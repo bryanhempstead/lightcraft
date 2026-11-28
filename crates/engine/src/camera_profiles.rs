@@ -283,6 +283,10 @@ impl CameraProfile {
 
 /// LightCraft's configuration folder (settings, GPU marker, camera profiles).
 pub fn config_dir() -> Option<PathBuf> {
+    // tests never touch the real settings folder: the command sweep once saved an empty lens-casts.json over his learned one
+    if cfg!(test) {
+        return Some(std::env::temp_dir().join(format!("lightcraft-test-config-{}", std::process::id())));
+    }
     if cfg!(target_os = "macos") {
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/LightCraft"))
     } else if cfg!(windows) {
