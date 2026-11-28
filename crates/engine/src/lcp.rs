@@ -738,7 +738,8 @@ fn match_lens_in(list: &[Installed], lens: &str, camera: &str) -> Option<PathBuf
             continue;
         }
         let shared = want.words.iter().filter(|w| have.words.contains(w)).count() as i64;
-        if shared == 0 {
+        // every word of the lens's own name: "Tele-Elmarit 1:2.8/90" is not the Elmarit-M 90
+        if shared == 0 || shared < want.words.len() as i64 {
             continue;
         }
         let extra = have.words.iter().filter(|w| !want.words.contains(w)).count() as i64;
@@ -1022,6 +1023,7 @@ mod tests {
             ("Voigtlander/Leica", "Voigtlander VM 15mm f4.5 Super Wide Heliar II Aspherical"),
             ("Voigtlander/Leica", "Voigtlander VM 15mm f4.5 Super Wide Heliar III Aspherical"),
             ("Voigtlander/Sony", "Voigtlander SUPER WIDE-HELIAR 15mm F4.5 III"),
+            ("Leica", "Leica ELMARIT-M 90 mm f2.8"),
         ] {
             let dir = root.join(folder);
             std::fs::create_dir_all(&dir).unwrap();
@@ -1058,7 +1060,7 @@ mod tests {
     fn manual_leica_lenses_match_their_profiles() {
         let root = fake_profiles("match");
         let list = listing(std::slice::from_ref(&root));
-        assert_eq!(list.len(), 10);
+        assert_eq!(list.len(), 11);
         assert!(list.iter().any(|i| i.make == "Voigtlander" && i.model == "Voigtlander VM 15mm f4.5 Super Wide Heliar II Aspherical"));
         let m = |lens: &str| match_lens_in(&list, lens, "LEICA M (Typ 262)").and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
         assert_eq!(m("Leica Summicron-M 1:2/50").as_deref(), Some("Leica Camera AG (Leica SUMMICRON-M 50 mm f2) - RAW.lcp"), "not the APO");
@@ -1069,6 +1071,9 @@ mod tests {
             "the Leica-mount one"
         );
         assert_eq!(m("Leitz Elmar 1:4/135"), None, "no Elmar 135 installed: not the APO-Telyt");
+        // his coded Tele-Elmarit 90 is another lens than the Elmarit-M 90 (no profile installed)
+        assert_eq!(m("Tele-Elmarit 1:2.8/90"), None, "not the Elmarit-M 90");
+        assert_eq!(m("Elmarit-M 1:2.8/90").as_deref(), Some("Leica Camera AG (Leica ELMARIT-M 90 mm f2.8) - RAW.lcp"));
         assert_eq!(m("Summicron"), None, "no focal length: no guess");
         assert_eq!(m(""), None);
         let _ = std::fs::remove_dir_all(root.parent().unwrap().parent().unwrap());

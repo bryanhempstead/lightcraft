@@ -346,8 +346,22 @@ pub fn load() -> Option<LensCasts> {
     serde_json::from_slice(&bytes).map_err(|e| log::warn!("lens casts: {}: {e}", p.display())).ok()
 }
 
-pub fn save(t: &LensCasts) -> Result<PathBuf, String> {
-    let p = path().ok_or("no config folder")?;
+/// Saves the table; `Ok(None)`: it learned nothing and a saved table with casts in it was kept
+/// (a run on an empty, demo or test library must never wipe what his real edits taught).
+pub fn save(t: &LensCasts) -> Result<Option<PathBuf>, String> {
+    save_to(&path().ok_or("no config folder")?, t)
+}
+
+fn save_to(p: &std::path::Path, t: &LensCasts) -> Result<Option<PathBuf>, String> {
+    let learned_nothing = t.lenses.is_empty() && t.devices.is_empty();
+    if learned_nothing {
+        let kept = std::fs::read(p).ok().and_then(|b| serde_json::from_slice::<LensCasts>(&b).ok());
+        if kept.is_some_and(|k| !k.lenses.is_empty() || !k.devices.is_empty()) {
+            log::warn!("lens casts: learned nothing; kept {}", p.display());
+            return Ok(None);
+        }
+    }
+    let p = p.to_path_buf();
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
@@ -355,7 +369,7 @@ pub fn save(t: &LensCasts) -> Result<PathBuf, String> {
     let tmp = p.with_extension("json.tmp");
     std::fs::write(&tmp, json).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &p).map_err(|e| format!("{}: {e}", p.display()))?;
-    Ok(p)
+    Ok(Some(p))
 }
 
 impl LensCasts {
@@ -510,6 +524,24 @@ mod tests {
         assert_eq!(lua_value("XTemperature = 4", "Temperature"), None);
         assert_eq!(lua_value("Temperature = ", "Temperature"), Some(""));
         assert!(build(&[], Evidence::default(), "empty").lenses.is_empty());
+    }
+
+    #[test]
+    fn an_empty_build_never_wipes_the_saved_casts() {
+        let dir = std::env::temp_dir().join(format!("lc-lens-casts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("lens-casts.json");
+        let mut learned = LensCasts::default();
+        learned.devices.insert("Apple iPhone 13 Pro".into(), Cast { mired: 3.2, sessions: 7, photos: 33, ..Cast::default() });
+        assert_eq!(save_to(&p, &learned).unwrap().as_deref(), Some(p.as_path()));
+        let before = std::fs::read(&p).unwrap();
+        // a run that learned nothing (demo / test / empty library) keeps the file
+        assert_eq!(save_to(&p, &build(&[], Evidence::default(), "library")).unwrap(), None);
+        assert_eq!(std::fs::read(&p).unwrap(), before);
+        // with nothing saved yet, an empty table is written
+        std::fs::remove_file(&p).unwrap();
+        assert!(save_to(&p, &LensCasts::default()).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

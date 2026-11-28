@@ -1223,8 +1223,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut out = table.summary();
                 out["rows"] = json!(rows.len());
                 if !bool_or(p, "dryRun", false) {
-                    let path = crate::lens_casts::save(&table).map_err(|e| bad(c, e))?;
-                    out["path"] = json!(path.display().to_string());
+                    match crate::lens_casts::save(&table).map_err(|e| bad(c, e))? {
+                        Some(path) => out["path"] = json!(path.display().to_string()),
+                        None => out["kept"] = json!("learned nothing: the saved casts were kept"),
+                    }
                 }
                 Ok(out)
             }
