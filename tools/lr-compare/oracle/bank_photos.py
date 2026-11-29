@@ -490,7 +490,7 @@ def run(a):
     sels = {}
     for d in sorted(os.listdir(BANK)):
         sel = cc.jload(f"{BANK}/{d}/selection.json", None)
-        if sel:
+        if sel and d == cc.slug(sel["model"]):   # a set-aside copy (e.g. FUJIFILM_X100F_smartpreview) never overrides the live folder
             sels[sel["model"]] = sel
     models = dict.fromkeys(sels)
     if a.model:
