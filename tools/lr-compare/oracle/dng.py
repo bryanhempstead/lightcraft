@@ -3,7 +3,7 @@ import struct, json, subprocess, os, numpy as np
 from fractions import Fraction
 
 DCP_DIR = "/Library/Application Support/Adobe/CameraRaw/CameraProfiles/Adobe Standard"
-DCP_INFO = os.path.expanduser("~/crafts/lightcraft/target/release/examples/dcp_info")
+DCP_INFO = os.environ.get("DCP_INFO") or os.path.expanduser("~/crafts/lightcraft/target/release/examples/dcp_info")
 CAMERAS = {  # model -> (Make, Model as in Exif, DCP file stem)
     "Canon EOS R6": ("Canon", "Canon EOS R6", "Canon EOS R6"),
     "LEICA M (Typ 262)": ("LEICA CAMERA AG", "LEICA M (Typ 262)", "LEICA M (Typ 262)"),

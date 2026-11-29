@@ -33,7 +33,7 @@ for i in $(seq 1 30); do
   sleep 5
 done
 [ "$n" = "0" ] || { echo "Photoshop doesn't answer (a hidden modal?): restart it"; exit 4; }
-sed "s|@ROOT@|$D/|" "$H/batch_hdr.jsx" > "$D/.batch-run.jsx"
+sed "s|@ROOT@|$D/|" "$H/${PS_JSX:-batch_hdr.jsx}" > "$D/.batch-run.jsx"   # PS_JSX: another batch script (batch_bank.jsx)
 cat > "$D/.run.applescript" <<AS
 set js to read (POSIX file "$D/.batch-run.jsx") as «class utf8»
 with timeout of 14400 seconds

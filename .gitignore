@@ -21,3 +21,4 @@ tools/lr-compare/oracle/manifest.txt
 tools/lr-compare/oracle/batch.log
 tools/lr-compare/oracle/.batch-run.jsx
 tools/lr-compare/oracle/.run.applescript
+__pycache__/

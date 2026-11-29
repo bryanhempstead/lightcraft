@@ -121,3 +121,16 @@ Round 16 (Shadows + by level, 38 raws): measurement switches `LIGHTCRAFT_HS_SPRE
 k × the rule's four networks' spread above the gate), `LIGHTCRAFT_HS_CEIL=<EV>` (highest level the rule reads, default +2), with
 `LIGHTCRAFT_HS_SUP` (scale). Extra raws are made like `make_scene.py`'s (APFS clones with one-slider sidecars, Shadows +50 / +100, rendered
 by `hdr_ps.sh`); every candidate is ~4 GB of float renders for 38 raws, so delete a build's renders after reading its table.
+
+Reference bank, many photos per camera (`bank_photos.py`, 2026-11-28, banked before the Adobe subscription ended): `select` picks about 8
+varied raws per model (night / high ISO, snow / bright, backlit, deep shadow, skin tones, sunset / dusk, daylight + the camera check's own frame) from
+their embedded previews (`selection.json` + `selection.jpg` per model); `run` renders a 34-step short set (base, Exposure ±1 / ±2, Contrast ±50 / ±100,
+Highlights / Shadows / Whites / Blacks ±100, Temperature 3000 / 3500 / 4500 / 7500 / 8000, Tint ±30, Texture / Clarity / Dehaze / Vibrance / Saturation ±100) on
+all of them and the study's full 88 steps on 2 per model, then (`--phase 3`) re-renders the synthetic sets (`SYN_SETS`: `make_set*.py`, `make_hs`, `make_curve`,
+`make_color`, `make_grid`, `make_wb`, `make_detail`, `make_fx`, `make_pv`, `make_r13`) into `reference/_synthetic/<set>/`. Everything is resumable (a step already
+in the bank is skipped), holds the shared Photoshop lock for the run, restarts Photoshop above 6 GB, and writes `reference/progress.log`. TIFFs are ZIP-compressed
+(`batch_bank.jsx`; `tiff.py` reads them). Bank layout: the primary photo's steps stay in `reference/<model>/index.json` `steps` (as `camera_check.py` reads them), every
+other photo is `photos[key]` of the same index (`tif` relative to the model folder). `bank_photos.py status` counts. `hdr_ps.sh` takes `PS_JSX` for another batch script.
+`dng.py` takes `DCP_INFO` (build: `CARGO_TARGET_DIR=/tmp/x cargo build --release -p lightcraft-dng-sdk-sys --example dcp_info`). Not banked: the library's X100F and
+iPhone 13 Pro raws and 4,310 of the R6's are on the `hempstead.studio` share (offline that night): X100F is banked from Lightroom smart previews (2560 px lossy DNG), the
+iPhone from his iPhone 17 Pro ProRAWs in ~/Pictures; redo them with the library's raws when the share is mounted (`select --force`, delete the model's folder first).
