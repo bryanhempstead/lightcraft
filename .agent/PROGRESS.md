@@ -13,7 +13,10 @@
 - Live: restarted 2× on Bryan's word (backups 2026-11-30 190359 + the green one). Committed on main, NOT pushed.
 - Scheduled tonight (Claude scheduled tasks): 1:00 `lightcraft-brush-size-fix` (brush size must not resize the applied
   spot, as LrC), 3:30 `lightcraft-hsl-targeted-fix` (HSL panel + targeted tool, deep, vs LrC).
-- Watch: dust detector found 12 "spots" on a patterned-wallpaper ISO 3200 GR shot — may be false hits on real photos.
+- [x] **Dust finder misses + apply exits** (Bryan's Leica L1003322 screenshot): multi-scale detector finds soft blobs,
+  smears (one blob) and faint specks; corner count = blobs (4 on L1003322, 0 false hits on 3 wallpaper/texture shots);
+  `apply.` clears the review and leaves the Remove tool. Restarted live (3rd, backup 2026-11-30 202647).
+- Watch (older note, likely fixed by the new detector): dust detector found 12 "spots" on a patterned-wallpaper ISO 3200 GR shot — may be false hits on real photos.
   `tests_suggest` skip without the `enhance` feature: run them with `-p lightcraft-ui-egui -p lightcraft`.
 
 ## 11-27 — Omega run sheet (Claude, written 2026-11-24 ~18:40) — the docket items 8 + 9 above as briefs

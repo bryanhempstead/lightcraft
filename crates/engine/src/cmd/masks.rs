@@ -682,17 +682,22 @@ pub fn specs() -> Vec<CommandSpec> {
                         match s.dust_spots(id, f64_or(p, "sensitivity", 50.0).clamp(0.0, 100.0) as f32) {
                             Ok(found) => {
                                 let base = Spot::default();
-                                let spots: Vec<Spot> = found
-                                    .iter()
-                                    .map(|d| Spot {
+                                // one candidate per blob: a smear is a chain of circles that go together
+                                let mut groups: Vec<(u32, Vec<Spot>)> = Vec::new();
+                                for d in &found {
+                                    let spot = Spot {
                                         mode: SpotMode::Heal,
                                         points: vec![Point::new(d.x, d.y)],
                                         size: d.radius.clamp(SPOT_SIZE.0, SPOT_SIZE.1),
                                         feather: base.feather,
                                         ..Default::default()
-                                    })
-                                    .collect();
-                                s.remove_found_dust(id, spots);
+                                    };
+                                    match groups.iter_mut().find(|g| g.0 == d.group) {
+                                        Some(g) => g.1.push(spot),
+                                        None => groups.push((d.group, vec![spot])),
+                                    }
+                                }
+                                s.remove_found_dust(id, groups.into_iter().map(|g| g.1).collect());
                             }
                             Err(e) => errors.push(e),
                         }

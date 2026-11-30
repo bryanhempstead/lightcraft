@@ -96,7 +96,11 @@ impl DustCountJob {
     pub fn run(self) -> DustCountDone {
         let (photo, key, develop_key) = (self.photo, self.key, self.develop_key);
         let image = self.job.run().rendered.ok().map(|r| std::sync::Arc::new(r.image));
-        let count = image.as_ref().map(|i| lightcraft_pipeline::dust::detect(i, COUNT_SENSITIVITY).len());
+        // (blobs, not circles: a smear is one speck however many circles heal it)
+        let count = image.as_ref().map(|i| {
+            let found = lightcraft_pipeline::dust::detect(i, COUNT_SENSITIVITY);
+            found.iter().map(|s| s.group).collect::<std::collections::HashSet<u32>>().len()
+        });
         DustCountDone { photo, key, develop_key, count, image }
     }
 }
@@ -167,16 +171,16 @@ impl Session {
         n
     }
 
-    /// Put the dust specks found (one heal spot each) in the list, first, one candidate per speck; what was there
-    /// of dust before goes (a new search replaces it), people and wires stay. → candidates added.
-    pub(crate) fn remove_found_dust(&mut self, id: PhotoId, spots: Vec<Spot>) -> usize {
+    /// Put the dust specks found in the list, first, one candidate per speck (`groups`: the heal spots of each; a smear
+    /// is several circles that go together); what was there of dust before goes (a new search replaces it), people and
+    /// wires stay. → candidates added.
+    pub(crate) fn remove_found_dust(&mut self, id: PhotoId, groups: Vec<Vec<Spot>>) -> usize {
         if self.remove_found.photo != Some(id) {
             self.remove_found_reset(id);
         }
         let aspect = self.photo_aspect(id);
         let mut items: Vec<Candidate> = Vec::new();
-        for spot in spots.into_iter().take(lightcraft_pipeline::dust::MAX_SPOTS) {
-            let spots = vec![spot];
+        for spots in groups.into_iter().take(lightcraft_pipeline::dust::MAX_SPOTS) {
             if let Some(rect) = bounds(&spots, aspect) {
                 items.push(Candidate { kind: Kind::Dust, label: format!("dust.{}", items.len() + 1), spots, rect });
             }

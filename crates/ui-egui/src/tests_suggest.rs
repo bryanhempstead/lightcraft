@@ -307,6 +307,37 @@ fn dust_is_found_in_the_background_and_reviewed_at_three_zooms() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// apply. in the dust review heals the picked specks and leaves: the review closes and so does the Remove tool (back
+/// to Edit, as done. does); the healed spots stay, as one undo step (Bryan, 2026-11-30: "when i hit apply exit that
+/// function").
+#[test]
+fn apply_in_the_dust_review_exits_the_remove_tool() {
+    let (mut h, dir) = dusty();
+    assert!(h.step_until(Duration::from_secs(60), |h| h.app.widgets.iter().any(|(w, _)| w == "notice:dustHint")), "the dust. card appears");
+    let id = h.app.session.active().unwrap();
+    let r = h.request("ui.clickWidget", json!({"id": "button:dustHint"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(T);
+    assert_eq!(h.app.ui.right, RightPanel::Remove);
+    assert_eq!(h.app.session.dust_view.reviewed, Some(id));
+    let spots0 = h.app.session.develop_of(id).unwrap().spots.len();
+    assert_eq!(spots0, 0);
+    let undo0 = h.app.session.undo.len();
+    let r = h.request("ui.clickWidget", json!({"id": "button:dustApply"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(T);
+    assert_eq!(h.app.ui.right, RightPanel::Edit, "the Remove tool closed");
+    assert!(h.app.ui.tool.is_empty());
+    assert_eq!(h.app.session.dust_view.reviewed, None, "the review closed");
+    assert!(h.app.session.remove_found.items.is_empty());
+    assert!(!has(&h, "button:dustApply"));
+    assert!(h.app.session.develop_of(id).unwrap().spots.len() >= 4, "the healed spots stay");
+    assert_eq!(h.app.session.undo.len(), undo0 + 1, "one undo step");
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(h.app.session.develop_of(id).unwrap().spots.len(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// done. in the Crop panel is the accent colour and applies the crop and closes the tool (as Return does).
 #[test]
 fn done_in_the_crop_panel_closes_the_tool() {
