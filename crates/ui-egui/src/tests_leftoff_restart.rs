@@ -175,13 +175,8 @@ fn a_restored_merges_spot_opens_the_merge_tab() {
     h.settle(SETTLE);
     let all = h.app.session.visible_cloned();
     let lib = h.app.session.library.as_ref().map(|l| l.dir.to_string_lossy().to_string()).unwrap_or_else(|| "memory".into());
-    h.app.ui.left_off.last = Some(crate::leftoff::Spot {
-        library: lib,
-        source: "merges:{\"kind\":\"all\"}".into(),
-        photo: all[2].0,
-        view: "detail".into(),
-        at: 5,
-    });
+    h.app.ui.left_off.last =
+        Some(crate::leftoff::Spot { library: lib, source: "merges:{\"kind\":\"all\"}".into(), photo: all[2].0, view: "detail".into(), at: 5 });
     h.app.run("view.resumeLastLeftOff", json!({})).unwrap();
     h.settle(SETTLE);
     assert!(matches!(h.app.session.source, lightcraft_engine::LibrarySource::Merges), "{:?}", h.app.session.source);
@@ -342,7 +337,19 @@ fn module_tabs_keep_the_subfolder() {
         assert_ne!(h.app.session.library_folder.as_deref(), Some(shoot.as_str()), "{step}: not the main folder");
     };
     for round in 0..2 {
-        for cmd in ["view.develop", "view.library", "view.merges", "view.map", "view.library", "view.galleries", "view.library", "view.develop", "view.merges", "view.develop", "view.library"] {
+        for cmd in [
+            "view.develop",
+            "view.library",
+            "view.merges",
+            "view.map",
+            "view.library",
+            "view.galleries",
+            "view.library",
+            "view.develop",
+            "view.merges",
+            "view.develop",
+            "view.library",
+        ] {
             let r = h.request("engine.execute", json!({"command": cmd, "params": {}}), T);
             assert_eq!(r["ok"], true, "{cmd}: {r}");
             h.settle(SETTLE);

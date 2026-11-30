@@ -276,7 +276,9 @@ fn picker_width(ui: &egui::Ui) -> f32 {
     let labels = ["Galleries", "Map", "Merge", "Develop", "Library"];
     let text: f32 = labels
         .iter()
-        .map(|l| ui.painter().layout_no_wrap(format!("{}.", crate::i18n::tr(l).to_lowercase()), t.semibold(18.0), egui::Color32::WHITE).size().x + 8.0)
+        .map(|l| {
+            ui.painter().layout_no_wrap(format!("{}.", crate::i18n::tr(l).to_lowercase()), t.semibold(18.0), egui::Color32::WHITE).size().x + 8.0
+        })
         .sum();
     text + 20.0 * (labels.len() - 1) as f32 + 12.0
 }
@@ -292,7 +294,13 @@ pub fn module_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect) -> 
     let items = [
         ("galleries", "Galleries", galleries, "view.galleries", "Client galleries, kept by Second Brain (⌘⌥4)"),
         ("map", "Map", map, "view.map", "Map (⌘⌥3)"),
-        ("merge", "Merge", merges, "view.merges", "Every merge found — panoramas, HDR brackets, focus stacks — in one place (⌘⇧M merges the picked photos)"),
+        (
+            "merge",
+            "Merge",
+            merges,
+            "view.merges",
+            "Every merge found — panoramas, HDR brackets, focus stacks — in one place (⌘⇧M merges the picked photos)",
+        ),
         ("develop", "Develop", app.ui.module == crate::state::Module::Develop, "view.develop", "Develop (D)"),
         ("library", "Library", library && !merges, "view.library", "Library (G)"),
     ];

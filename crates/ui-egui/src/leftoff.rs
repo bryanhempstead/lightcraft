@@ -170,7 +170,9 @@ fn remembered(app: &mut LightcraftApp, source: &str) -> Option<PhotoId> {
     let key = format!("{lib}|{source}");
     let folder = |src: &str| src.strip_prefix("libraryFolder:").or_else(|| src.strip_prefix("folder:")).map(str::to_string);
     if let Some(here) = folder(source) {
-        let related = |p: &str| same_folder(p, &here) || lightcraft_catalog::query::folder_within(p, &here) || lightcraft_catalog::query::folder_within(&here, p);
+        let related = |p: &str| {
+            same_folder(p, &here) || lightcraft_catalog::query::folder_within(p, &here) || lightcraft_catalog::query::folder_within(&here, p)
+        };
         let visible = app.session.visible();
         let best = app
             .ui

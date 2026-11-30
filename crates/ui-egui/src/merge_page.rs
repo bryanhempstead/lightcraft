@@ -387,8 +387,9 @@ pub fn filter_menus(app: &mut LightcraftApp, row: &mut egui::Ui) {
     let t = Tokens::get(&ctx);
     // kind.
     let kinds_label = format!("kind. {}", picks_label(&vp.kinds, vp.kinds_none, |k| k.tag()));
-    let btn = drop_button(row, "mergesFilterKind", "kind", &kinds_label, !vp.kinds.is_empty() || vp.kinds_none)
-        .on_hover_text(crate::i18n::tr("Which kinds of merge show (click: only that one, ⌘-click: add or take away, ⇧-click: the run from the last one)"));
+    let btn = drop_button(row, "mergesFilterKind", "kind", &kinds_label, !vp.kinds.is_empty() || vp.kinds_none).on_hover_text(crate::i18n::tr(
+        "Which kinds of merge show (click: only that one, ⌘-click: add or take away, ⇧-click: the run from the last one)",
+    ));
     let close = egui::Popup::default_response_id(&btn);
     egui::Popup::menu(&btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         let all: usize = data.kind_counts.values().sum();
@@ -422,8 +423,9 @@ pub fn filter_menus(app: &mut LightcraftApp, row: &mut egui::Ui) {
     // confidence.
     let from = app.ui.settings.merge.show_from;
     let conf_label = format!("confidence. {}", picks_label(&vp.confidences, vp.confidences_none, |c| c.tag()));
-    let btn = drop_button(row, "mergesFilterConfidence", "confidence", &conf_label, !vp.confidences.is_empty() || vp.confidences_none)
-        .on_hover_text(crate::i18n::tr("Which confidences show (click: only that one, ⌘-click: add or take away, ⇧-click: the run from the last one)"));
+    let btn = drop_button(row, "mergesFilterConfidence", "confidence", &conf_label, !vp.confidences.is_empty() || vp.confidences_none).on_hover_text(
+        crate::i18n::tr("Which confidences show (click: only that one, ⌘-click: add or take away, ⇧-click: the run from the last one)"),
+    );
     let close = egui::Popup::default_response_id(&btn);
     egui::Popup::menu(&btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         let mut pick: Option<Vec<Confidence>> = None;
@@ -483,7 +485,8 @@ pub fn filter_menus(app: &mut LightcraftApp, row: &mut egui::Ui) {
     });
     // how many groups show
     let n = data.open.len();
-    let count = if n == data.open_total { format!("{n} group{}", if n == 1 { "" } else { "s" }) } else { format!("{n} of {} groups", data.open_total) };
+    let count =
+        if n == data.open_total { format!("{n} group{}", if n == 1 { "" } else { "s" }) } else { format!("{n} of {} groups", data.open_total) };
     let g = row.painter().layout_no_wrap(crate::i18n::tr(&count).to_string(), t.font(12.0), t.text_dim);
     let (r, _) = row.allocate_exact_size(vec2(g.size().x, 24.0), Sense::hover());
     register(&ctx, "label:mergesFilterCount", r);

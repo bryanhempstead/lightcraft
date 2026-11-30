@@ -62,7 +62,16 @@ fn the_merge_page_is_three_columns_with_the_picked_group_on_the_right() {
     let texts = h.view.visible_texts();
     assert!(texts.iter().any(|(s, r, _)| s == "2" && count.expand(2.0).contains(r.center())), "2 open merges on the shoot: {count:?}");
     // centre: the bar, the filters, the groups; right: the panel
-    for w in ["merges:bar", "mergeFilter:kind", "mergeFilter:confidence", "mergeFilter:camera", "mergePage:right", "mergePage:footer", "button:mergePageMerge", "button:mergePageSendBack"] {
+    for w in [
+        "merges:bar",
+        "mergeFilter:kind",
+        "mergeFilter:confidence",
+        "mergeFilter:camera",
+        "mergePage:right",
+        "mergePage:footer",
+        "button:mergePageMerge",
+        "button:mergePageSendBack",
+    ] {
         assert!(has(&h, w), "{w}");
     }
     let (canvas, right) = (h.app.canvas_rect.unwrap(), widget(&h, "mergePage:right"));
@@ -493,9 +502,18 @@ fn kind_and_confidence_drop_downs_count_the_groups() {
         assert!((widget(&h, w).center().y - find.center().y).abs() <= 2.0, "{w} on find.'s row");
     }
     assert!(!has(&h, "merges:filters"), "no second filter row");
-    assert!(h.app.widgets.iter().all(|(w, _)| !w.starts_with("button:mergesKind") || w == "button:mergesFilterKind" || w.starts_with("button:mergesKind-")), "no kind chips");
+    assert!(
+        h.app
+            .widgets
+            .iter()
+            .all(|(w, _)| !w.starts_with("button:mergesKind") || w == "button:mergesFilterKind" || w.starts_with("button:mergesKind-")),
+        "no kind chips"
+    );
     let (kind, conf, cam) = (widget(&h, "mergeFilter:kind"), widget(&h, "mergeFilter:confidence"), widget(&h, "mergeFilter:camera"));
-    assert!(find.right() + 8.0 - 0.5 <= kind.left() && kind.right() + 8.0 - 0.5 <= conf.left() && conf.right() + 8.0 - 0.5 <= cam.left(), "8 px apart");
+    assert!(
+        find.right() + 8.0 - 0.5 <= kind.left() && kind.right() + 8.0 - 0.5 <= conf.left() && conf.right() + 8.0 - 0.5 <= cam.left(),
+        "8 px apart"
+    );
     assert!([kind, conf, cam].iter().all(|r| (r.height() - find.height()).abs() < 0.5), "one control height");
     assert_eq!(button_text(&h, "button:mergesFilterKind"), "kind. all.");
     assert_eq!(button_text(&h, "button:mergesFilterCamera"), "camera.");
@@ -692,7 +710,8 @@ fn tile(h: &Headless, gid: &str) -> egui::Rect {
 /// Tiles in the order shown: how many share the first one's top, and that they sit 12 px apart.
 fn across(h: &Headless, order: &[String]) -> usize {
     let first = tile(h, &order[0]);
-    let row: Vec<egui::Rect> = order.iter().filter_map(|g| rect_of(h, &format!("mergeTile:{g}"))).filter(|r| (r.top() - first.top()).abs() < 0.5).collect();
+    let row: Vec<egui::Rect> =
+        order.iter().filter_map(|g| rect_of(h, &format!("mergeTile:{g}"))).filter(|r| (r.top() - first.top()).abs() < 0.5).collect();
     for w in row.windows(2) {
         assert!(w[1].left() - w[0].right() >= 12.0 - 0.5, "tiles 12 px apart: {w:?}");
         assert!((w[1].height() - w[0].height()).abs() < 0.5, "a row of tiles is one height: {w:?}");
@@ -749,7 +768,12 @@ fn groups_are_tiles_per_row_across() {
 fn tiles_are_clean_at_1400_and_2000() {
     for (size, shot_name) in [([1400.0, 900.0], "mergetiles-1400.png"), ([2000.0, 1000.0], "mergetiles-2000.png")] {
         let (mut h, dir, order) = tiles_page(&format!("clean{}", size[0]), 9, size);
-        h.app.run("library.select", json!({"ids": merge_find::group(&h.app.session.catalog, &order[1]).unwrap().photos.iter().map(|p| p.0).collect::<Vec<_>>()})).unwrap();
+        h.app
+            .run(
+                "library.select",
+                json!({"ids": merge_find::group(&h.app.session.catalog, &order[1]).unwrap().photos.iter().map(|p| p.0).collect::<Vec<_>>()}),
+            )
+            .unwrap();
         h.settle(SETTLE);
         assert_eq!(across(&h, &order), 4, "{size:?}");
         audit(&h, &format!("{size:?}"));
@@ -813,7 +837,10 @@ fn the_minus_asks_what_to_do_with_the_frame() {
         assert!((w[1].height() - w[0].height()).abs() < 0.5 && (w[0].top() - w[1].top()).abs() < 0.5, "one row, one height");
     }
     let title = widget(&h, "label:mergesFrameMenuTitle");
-    assert!(bs.iter().all(|b| menu.contains_rect(*b) && b.left() - menu.left() >= 12.0 - 0.5 && menu.bottom() - b.bottom() >= 12.0 - 0.5), "12 px inside: {menu:?} {bs:?}");
+    assert!(
+        bs.iter().all(|b| menu.contains_rect(*b) && b.left() - menu.left() >= 12.0 - 0.5 && menu.bottom() - b.bottom() >= 12.0 - 0.5),
+        "12 px inside: {menu:?} {bs:?}"
+    );
     assert!(bs[0].top() - title.bottom() >= 12.0 - 0.5 && menu.contains_rect(title), "title 12 px over the buttons: {title:?}");
     let faults = crate::tests_panels::layout_faults(&h, menu);
     assert!(faults.is_empty(), "{faults:#?}");

@@ -743,8 +743,7 @@ fn detect_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                     app.toast(ui.ctx(), e.to_string());
                 }
             }
-            if text_button(ui, "removeClearFound", "clear.", false).on_hover_text(crate::i18n::tr("Forget what was detected")).clicked()
-            {
+            if text_button(ui, "removeClearFound", "clear.", false).on_hover_text(crate::i18n::tr("Forget what was detected")).clicked() {
                 app.ui.remove_picked.clear();
                 let _ = app.run("remove.clearCandidates", json!({}));
             }
