@@ -795,11 +795,16 @@ pub fn flyout_row(ui: &mut Ui, id: &str, title: &str, icon: Icon, open: bool) ->
 
 /// A small bordered text button (Auto, B&W, HDR…).
 pub fn text_button(ui: &mut Ui, id: &str, label: &str, active: bool) -> Response {
+    text_button_min(ui, id, label, active, 37.0)
+}
+
+/// [`text_button`] at least `min_w` points wide (a column of buttons of one width).
+pub fn text_button_min(ui: &mut Ui, id: &str, label: &str, active: bool, min_w: f32) -> Response {
     let label = if id.starts_with("labelSet-") { label } else { crate::i18n::tr(label) };
     let t = Tokens::get(ui.ctx());
     let font = t.semibold(11.5);
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, t.text);
-    let size = vec2((galley.size().x + 18.0).max(37.0), 24.0);
+    let size = vec2((galley.size().x + 18.0).max(min_w), 24.0);
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, label));
     register(ui.ctx(), format!("button:{id}"), r);
@@ -821,11 +826,16 @@ pub fn text_button(ui: &mut Ui, id: &str, label: &str, active: bool) -> Response
 /// The dialog's main button (`ok.`): filled with the accent colour, a black or white label
 /// (whichever reads on it), as tall as a [`text_button`].
 pub fn accent_button(ui: &mut Ui, id: &str, label: &str) -> Response {
+    accent_button_min(ui, id, label, 56.0)
+}
+
+/// [`accent_button`] at least `min_w` points wide.
+pub fn accent_button_min(ui: &mut Ui, id: &str, label: &str, min_w: f32) -> Response {
     let label = crate::i18n::tr(label);
     let t = Tokens::get(ui.ctx());
     // (PLACEHOLDER: the colour is picked against the fill when it is painted)
     let galley = ui.painter().layout_no_wrap(label.to_string(), t.semibold(11.5), Color32::PLACEHOLDER);
-    let size = vec2((galley.size().x + 24.0).max(56.0), 24.0);
+    let size = vec2((galley.size().x + 24.0).max(min_w), 24.0);
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     register(ui.ctx(), format!("button:{id}"), r);

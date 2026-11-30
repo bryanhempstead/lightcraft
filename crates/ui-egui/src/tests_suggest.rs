@@ -1,0 +1,334 @@
+//! Headless tests of the suggestion cards (denoise., dust.) and what goes with them (Bryan, 2026-11-30): the Crop
+//! strip's ratio labels, the cards inside the strip's column, the dust search in the background, review. and its
+//! zoom buttons, and done. in the Crop panel.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::headless::Headless;
+use crate::state::{RightPanel, Zoom};
+use crate::{LightcraftApp, Services};
+
+const T: Duration = Duration::from_secs(30);
+
+fn services() -> Services {
+    Services {
+        png: Some(Box::new(|img: &lightcraft_raster::Rgba8| {
+            lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(img), &lightcraft_codecs::EncodeMeta::default()).unwrap_or_default()
+        })),
+        write: Some(Box::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string()))),
+        ..Default::default()
+    }
+}
+
+fn widget(h: &Headless, id: &str) -> egui::Rect {
+    h.app.widgets.iter().rev().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("no widget {id}"))
+}
+
+fn has(h: &Headless, id: &str) -> bool {
+    h.app.widgets.iter().any(|(w, _)| w == id)
+}
+
+fn exec(h: &mut Headless, command: &str, params: Value) -> Value {
+    let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+    assert_eq!(r["ok"], true, "{command}: {r}");
+    h.settle(T);
+    r["result"].clone()
+}
+
+/// A demo session with one more photo: a raw shot at ISO `iso` (the first demo photo's picture), active.
+fn demo_with_raw(iso: u32) -> Headless {
+    let mut s = lightcraft_engine::Session::with_demo();
+    let first = s.visible_cloned()[0];
+    let mut p = lightcraft_catalog::Photo::clone(s.catalog.photo(first).unwrap());
+    let id = lightcraft_catalog::PhotoId(90_001);
+    p.id = id;
+    p.kind = lightcraft_catalog::MediaKind::Raw;
+    p.meta.iso = Some(iso);
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let mut app = LightcraftApp::new(s, services());
+    app.fix_notes = crate::fixnotes::FixNotes::default();
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    h.request("ui.set", json!({"module": "develop", "view": "detail"}), T);
+    h.settle(T);
+    h
+}
+
+fn open_crop(h: &mut Headless) {
+    exec(h, "panel.crop", json!({}));
+    h.step();
+    h.step();
+}
+
+/// Every strip preview shows its ratio under it all the time (no hover), 8 pt or more from its preview and the
+/// next one, previews at least 12 pt apart, and the label is really painted.
+#[test]
+fn the_strip_names_every_ratio_under_its_preview_without_hover() {
+    let mut h = demo_with_raw(100);
+    open_crop(&mut h);
+    // the pointer is nowhere near the strip
+    h.request("ui.move", json!({"x": 5.0, "y": 5.0}), T);
+    h.settle(T);
+    let strip = widget(&h, "cropStrip");
+    let labels = ["orig.", "1.1.", "4.5.", "3.2.", "16.9."];
+    let list = exec(&mut h, "crop.aspectPreviews", json!({}));
+    let list = list["aspects"].as_array().cloned().unwrap();
+    assert_eq!(list.len(), labels.len());
+    let img = h.snapshot(T);
+    let t = crate::theme::Tokens::get(&h.view.ctx);
+    for (i, want) in labels.iter().enumerate() {
+        assert_eq!(list[i]["label"], *want);
+        let (pv, lb) = (widget(&h, &format!("cropPreview-{i}")), widget(&h, &format!("cropPreviewLabel-{i}")));
+        assert!(lb.top() - pv.bottom() >= 8.0, "{i}: the label is 8 pt under its preview: {pv:?} {lb:?}");
+        assert!(strip.shrink(8.0).contains_rect(lb), "{i}: label {lb:?} inside {strip:?}");
+        if i + 1 < labels.len() {
+            let next = widget(&h, &format!("cropPreview-{}", i + 1));
+            assert!(next.top() - lb.bottom() >= 8.0, "{i}: the next preview is 8 pt under the label");
+            assert!(next.top() - pv.bottom() >= 12.0, "{i}: previews 12 pt apart");
+        }
+        // some pixels of the label differ from the strip's fill: the text is painted
+        let mut drawn = 0;
+        for y in lb.top().floor() as usize..lb.bottom().ceil() as usize {
+            for x in lb.left().floor() as usize..lb.right().ceil() as usize {
+                let p = img.pixels[y * img.width() + x];
+                let f = t.inset;
+                if [(p.r(), f.r()), (p.g(), f.g()), (p.b(), f.b())].iter().any(|(a, b)| a.abs_diff(*b) > 25) {
+                    drawn += 1;
+                }
+            }
+        }
+        assert!(drawn > 8, "{i}: label {want} is drawn ({drawn} pixels)");
+    }
+}
+
+/// The denoise. card sits inside the strip's column at its bottom; the previews end 12 pt above it, nothing overlaps;
+/// it stays after an edit; hide. takes it away for the photo.
+#[test]
+fn the_denoise_card_sits_at_the_foot_of_the_strip_and_stays_after_edits() {
+    if !lightcraft_engine::enhance::AVAILABLE {
+        return;
+    }
+    let mut h = demo_with_raw(6400);
+    open_crop(&mut h);
+    let strip = widget(&h, "cropStrip");
+    let check = |h: &Headless| {
+        let card = widget(h, "notice:denoiseHint");
+        assert!(strip.shrink(8.0).contains_rect(card), "inside the strip: {card:?} in {strip:?}");
+        assert!(card.width() >= 60.0, "the column's width: {card:?}");
+        for (id, r) in &h.app.widgets {
+            if id.starts_with("cropPreview") {
+                assert!(!r.intersects(card), "{id} {r:?} overlaps the card {card:?}");
+                assert!(r.bottom() <= card.top() - 12.0, "{id} {r:?} ends 12 pt above the card {card:?}");
+            }
+        }
+        for b in ["button:denoiseHint", "button:denoiseHintHide"] {
+            let r = widget(h, b);
+            assert!(card.contains_rect(r) && (r.width() - card.width()).abs() < 1.0, "{b} fills the column: {r:?} in {card:?}");
+        }
+        let (a, b) = (widget(h, "button:denoiseHint"), widget(h, "button:denoiseHintHide"));
+        assert!(b.top() - a.bottom() >= 8.0, "the buttons are stacked 8 pt apart");
+    };
+    check(&h);
+    // an edit leaves it
+    exec(&mut h, "develop.set", json!({"control": "light.exposure", "value": 0.5}));
+    h.step();
+    assert!(has(&h, "notice:denoiseHint"));
+    check(&h);
+    // denoise. opens Enhance with Denoise ticked
+    let r = h.request("ui.clickWidget", json!({"id": "button:denoiseHint"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(T);
+    assert!(matches!(&h.app.ui.dialog, Some(crate::state::Dialog::Enhance { opts }) if opts.denoise));
+    h.app.ui.dialog = None;
+    h.settle(T);
+    // hide. puts it away
+    let r = h.request("ui.clickWidget", json!({"id": "button:denoiseHintHide"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(T);
+    assert!(!has(&h, "notice:denoiseHint"));
+}
+
+/// Both cards: the dust. card under the denoise. card, 12 pt apart, in the strip; outside the Crop tool the same two
+/// stack in the corner 12 pt apart (the denoise. card nearest the corner); hide. on one leaves the other.
+#[test]
+fn the_cards_stack_12_pt_apart_in_the_strip_and_in_the_corner() {
+    if !lightcraft_engine::enhance::AVAILABLE {
+        return;
+    }
+    let mut h = demo_with_raw(6400);
+    let id = h.app.session.active().unwrap();
+    h.app.session.dust_count_set(id, 3);
+    open_crop(&mut h);
+    let strip = widget(&h, "cropStrip");
+    let (d, u) = (widget(&h, "notice:denoiseHint"), widget(&h, "notice:dustHint"));
+    assert!(u.top() - d.bottom() >= 12.0 - 0.5, "dust. under denoise.: {d:?} {u:?}");
+    assert!(strip.shrink(8.0).contains_rect(u) && strip.shrink(8.0).contains_rect(d));
+    for (pid, r) in &h.app.widgets {
+        if pid.starts_with("cropPreview") {
+            assert!(!r.intersects(d) && !r.intersects(u), "{pid} {r:?} overlaps a card");
+            assert!(r.bottom() <= d.top() - 12.0, "{pid} {r:?} ends 12 pt above the cards");
+        }
+    }
+    // leave the Crop tool: the corner
+    exec(&mut h, "tool.done", json!({}));
+    h.step();
+    h.step();
+    let canvas = h.app.canvas_rect.unwrap();
+    let (d, u) = (widget(&h, "notice:denoiseHint"), widget(&h, "notice:dustHint"));
+    assert!(d.right() <= canvas.right() - 15.0 && d.bottom() <= canvas.bottom() - 15.0, "bottom right: {d:?}");
+    assert!(d.top() - u.bottom() >= 12.0 - 0.5, "dust. above denoise. in a bottom corner: {u:?} {d:?}");
+    assert!((u.right() - d.right()).abs() < 1.0, "both against the same edge");
+    // the corner setting moves both
+    h.app.ui.settings.denoise_hint_corner = crate::state::HintCorner::TopLeft;
+    h.settle(T);
+    let (d, u) = (widget(&h, "notice:denoiseHint"), widget(&h, "notice:dustHint"));
+    assert!(d.left() >= canvas.left() + 15.0 && d.top() >= canvas.top() + 15.0, "top left: {d:?}");
+    assert!(u.top() - d.bottom() >= 12.0 - 0.5, "dust. under denoise. in a top corner");
+    // hide. on dust. leaves denoise.; the Settings switch takes the rest
+    h.app.ui.settings.denoise_hint_corner = crate::state::HintCorner::BottomRight;
+    h.settle(T);
+    let r = h.request("ui.clickWidget", json!({"id": "button:dustHintHide"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(T);
+    assert!(!has(&h, "notice:dustHint") && has(&h, "notice:denoiseHint"));
+    h.app.ui.settings.denoise_hint = false;
+    h.settle(T);
+    assert!(!has(&h, "notice:denoiseHint"));
+}
+
+/// A smooth sky with soft dark discs, as a PNG (specks like sensor dust).
+fn sky(discs: &[(f32, f32, f32)]) -> Vec<u8> {
+    let (w, h) = (900usize, 600usize);
+    let data: Vec<[u8; 4]> = (0..w * h)
+        .map(|i| {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            let mut v = 0.5 + 0.3 * (y / h as f32) + 0.04 * (x / w as f32);
+            for (cx, cy, depth) in discs {
+                v -= depth * (-((x - cx).powi(2) + (y - cy).powi(2)) / (2.0 * 36.0)).exp();
+            }
+            let b = (v * 255.0) as u8;
+            [b, b, (b as f32 * 1.15).min(255.0) as u8, 255]
+        })
+        .collect();
+    lightcraft_codecs::encode_png(
+        &lightcraft_codecs::EncodeImage::rgba8(&lightcraft_raster::Rgba8 { width: w, height: h, data }),
+        &Default::default(),
+    )
+    .unwrap()
+}
+
+/// A headless app on a library of one dusty photo (the search runs at once: no waiting to start it).
+fn dusty() -> (Headless, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("lc-suggest-dust-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let discs = [(150.0, 100.0, 0.09), (400.0, 220.0, 0.07), (700.0, 150.0, 0.1), (300.0, 450.0, 0.08)];
+    std::fs::write(dir.join("src").join("a.png"), sky(&discs)).unwrap();
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    s.open_library(dir.join("lib"), false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [dir.join("src").to_string_lossy()]})).unwrap();
+    let id = r["imported"][0].as_u64().unwrap();
+    s.execute("library.select", &json!({"ids": [id], "active": id})).unwrap();
+    let mut app = LightcraftApp::new(s, services());
+    app.fix_notes = crate::fixnotes::FixNotes::default();
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    h.app.dust_delay = 0.0;
+    h.request("ui.set", json!({"module": "develop", "view": "detail"}), T);
+    h.settle(T);
+    (h, dir)
+}
+
+/// The dust search runs in the background for the photo shown, the dust. card appears with the count, an edit that
+/// isn't a heal spot starts no second search, review. opens the Remove tool's review on the kept render, the zoom
+/// buttons frame the photo, and apply. is the accent colour.
+#[test]
+fn dust_is_found_in_the_background_and_reviewed_at_three_zooms() {
+    let (mut h, dir) = dusty();
+    assert!(h.step_until(Duration::from_secs(60), |h| h.app.widgets.iter().any(|(w, _)| w == "notice:dustHint")), "the dust. card appears");
+    let id = h.app.session.active().unwrap();
+    let n = h.app.session.dust_count(id).unwrap().0;
+    assert!((4..=6).contains(&n), "the clear specks: {n}");
+    let r = exec(&mut h, "remove.dustCount", json!({}));
+    assert_eq!((r["count"].as_u64(), r["ready"].clone(), r["current"].clone()), (Some(n as u64), json!(true), json!(true)), "{r}");
+    // the card says how many
+    let card = widget(&h, "notice:dustHint");
+    let canvas = h.app.canvas_rect.unwrap();
+    assert!(card.right() <= canvas.right() - 15.0 && card.bottom() <= canvas.bottom() - 15.0, "bottom right: {card:?}");
+    // review. → the Remove tool's dust review, on the render the search kept
+    let renders = h.app.session.dust_view.renders;
+    let r = h.request("ui.clickWidget", json!({"id": "button:dustHint"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(T);
+    assert_eq!(h.app.ui.right, RightPanel::Remove);
+    assert_eq!(h.app.session.dust_view.reviewed, Some(id));
+    assert_eq!(h.app.session.dust_view.renders, renders, "review. rendered nothing again (the search's render was kept)");
+    let spots = h.app.session.remove_found.items.iter().filter(|c| c.kind == lightcraft_engine::remove_detect::Kind::Dust).count();
+    assert_eq!(spots, n);
+    // fit. / 100. / 200.
+    for (b, want) in [("dustZoom-100", Zoom::Percent(100.0)), ("dustZoom-200", Zoom::Percent(200.0)), ("dustZoom-fit", Zoom::Fit)] {
+        let r = h.request("ui.clickWidget", json!({"id": format!("button:{b}")}), T);
+        assert_eq!(r["ok"], true, "{b}: {r}");
+        h.settle(T);
+        assert_eq!(h.app.ui.zoom, want, "{b}");
+        if want != Zoom::Fit {
+            let (x, y) = h.app.ui.pan;
+            assert!((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y), "{b}: pan {x} {y}");
+        }
+    }
+    // the review's buttons are one height; apply. is filled with the accent colour
+    let (zoom, apply) = (widget(&h, "button:dustZoom-100"), widget(&h, "button:dustApply"));
+    assert!((zoom.height() - apply.height()).abs() < 0.5);
+    let img = h.snapshot(T);
+    let t = crate::theme::Tokens::get(&h.view.ctx);
+    let px = img.pixels[(apply.center().y.round() as usize) * img.width() + apply.left().round() as usize + 4];
+    let (a, b) = ([px.r(), px.g(), px.b()], [t.accent.r(), t.accent.g(), t.accent.b()]);
+    assert!(a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) < 4), "apply. is the accent {b:?}, got {a:?}");
+    // a slider tick doesn't search again, and the card stays
+    let searches = h.app.session.dust_counts.searches;
+    exec(&mut h, "develop.set", json!({"control": "light.exposure", "value": 0.4}));
+    for _ in 0..30 {
+        h.step();
+    }
+    assert_eq!(h.app.session.dust_counts.searches, searches, "an edit started no new search");
+    assert!(has(&h, "notice:dustHint") && h.app.dust_task.is_none());
+    // the card is still there after all of it (the specks aren't healed yet)
+    h.app.ui.right = RightPanel::Edit;
+    h.settle(T);
+    assert!(has(&h, "notice:dustHint"));
+    // healing them takes it away: the search runs again and finds none
+    exec(&mut h, "remove.dust", json!({}));
+    exec(&mut h, "remove.apply", json!({"all": true, "generative": false}));
+    assert!(h.step_until(Duration::from_secs(60), |h| !h.app.widgets.iter().any(|(w, _)| w == "notice:dustHint") && h.app.dust_task.is_none()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// done. in the Crop panel is the accent colour and applies the crop and closes the tool (as Return does).
+#[test]
+fn done_in_the_crop_panel_closes_the_tool() {
+    let mut h = demo_with_raw(100);
+    open_crop(&mut h);
+    exec(&mut h, "crop.set", json!({"rect": [0.2, 0.2, 0.8, 0.8]}));
+    h.step();
+    let done = widget(&h, "button:cropDone");
+    let lock = widget(&h, "button:cropLock");
+    assert!(done.bottom() + 12.0 <= lock.top() + 0.5, "done. is first in the panel, 12 pt above the aspect row: {done:?} {lock:?}");
+    if let Some(dir) = std::env::var_os("LIGHTCRAFT_TEST_SHOTS") {
+        let p = std::path::Path::new(&dir).join("suggest-crop-panel.png");
+        h.request("ui.screenshot", json!({"path": p.to_string_lossy(), "headless": true}), T);
+    }
+    let img = h.snapshot(T);
+    let t = crate::theme::Tokens::get(&h.view.ctx);
+    let px = img.pixels[(done.center().y.round() as usize) * img.width() + done.left().round() as usize + 4];
+    let (a, b) = ([px.r(), px.g(), px.b()], [t.accent.r(), t.accent.g(), t.accent.b()]);
+    assert!(a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) < 4), "done. is the accent {b:?}, got {a:?} at {done:?}");
+    let r = h.request("ui.clickWidget", json!({"id": "button:cropDone"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(T);
+    assert_eq!(h.app.ui.right, RightPanel::Edit, "the Crop tool closed");
+    assert!(h.app.ui.tool.is_empty());
+    let id = h.app.session.active().unwrap();
+    let c = h.app.session.develop_of(id).unwrap().crop.geometry.rect;
+    assert!((c.x0 - 0.2).abs() < 1e-6 && (c.x1 - 0.8).abs() < 1e-6, "the crop was kept: {c:?}");
+}

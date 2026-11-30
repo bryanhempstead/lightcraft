@@ -3,8 +3,8 @@
 //!
 //! Template tokens (shared with import renaming and export file naming): `{name}` (current name
 //! without extension), `{num}` (the number at the end of the name: `IMG_0042` → `0042`), `{seq}` /
-//! `{seq:3}` (sequence number, zero-padded to 3 digits), `{date}` / `{date:%Y%m%d}` (capture date;
-//! `%Y %y %m %d %H %M %S`), `{folder}` (the original's folder name), `{camera}`, `{lens}`, `{iso}`,
+//! `{seq:3}` (sequence number, zero-padded to 3 digits), `{date}` (capture date, `14.Jan.2026`) / `{date:%Y%m%d}` (own format;
+//! `%Y %y %m %d %b %B %H %M %S`), `{folder}` (the original's folder name), `{camera}`, `{lens}`, `{iso}`,
 //! `{rating}`, `{title}`, `{creator}`, `{ext}` (extension, without the dot). Unknown tokens stay as
 //! typed. Characters that aren't allowed in file names become `-`. The original extension is always
 //! kept.
@@ -56,6 +56,10 @@ fn sanitize(s: &str) -> String {
         s.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '-' } else { c }).collect();
     t.trim().trim_matches('.').trim().to_string()
 }
+
+/// What a bare `{date}` gives: day.Mon.year, `14.Jan.2026` (Bryan, 2026-11-30: "day.month(abbreviation).year",
+/// as he names exports in Lightroom Classic). `{yyyymmdd}` / `{date:%Y%m%d}` keep the sortable form.
+const DATE_DEFAULT: &str = "%d.%b.%Y";
 
 /// `%Y%m%d`-style formatting of an ISO local time.
 fn format_date(iso: &str, fmt: &str) -> String {
@@ -220,7 +224,7 @@ pub const TOKENS: &[TokenHelp] = &[
     TokenHelp { tag: "{num}", aliases: &[], meaning: "The number at the end of the original name (IMG_0042 → 0042)" },
     TokenHelp { tag: "{seq}", aliases: &["{n}"], meaning: "Sequence number, counting from the start number" },
     TokenHelp { tag: "{seq:3}", aliases: &["{n:3}"], meaning: "Sequence number zero-padded to N digits (1–9)" },
-    TokenHelp { tag: "{date}", aliases: &[], meaning: "Capture date as YYYYMMDD" },
+    TokenHelp { tag: "{date}", aliases: &[], meaning: "Capture date as day.Mon.year (Bryan's Lightroom naming)" },
     TokenHelp { tag: "{date:%Y%m%d_%H%M%S}", aliases: &[], meaning: "Capture date and time in your own format (directives below)" },
     TokenHelp { tag: "{folder}", aliases: &[], meaning: "Name of the folder the original is in" },
     TokenHelp { tag: "{camera}", aliases: &[], meaning: "Camera make and model" },
@@ -533,7 +537,7 @@ pub fn expand_tokens_in(template: &str, p: &Photo, seq: usize, seq_width: usize,
                 let w: usize = arg.and_then(|a| a.parse().ok()).unwrap_or(seq_width).min(9);
                 format!("{seq:0w$}")
             }
-            "date" => format_date(p.date(), arg.unwrap_or("%Y%m%d")),
+            "date" => format_date(p.date(), arg.unwrap_or(DATE_DEFAULT)),
             "folder" => match &p.source {
                 Source::File { path } => {
                     Path::new(path).parent().and_then(Path::file_name).map(|f| f.to_string_lossy().to_string()).unwrap_or_default()
@@ -1366,7 +1370,7 @@ mod tests {
             }
         }
         assert_eq!(token_example("{seq:3}"), "001");
-        assert_eq!(token_example("{date}"), "20260114");
+        assert_eq!(token_example("{date}"), "14.Jan.2026");
         assert_eq!(token_example("{date:%Y%m%d_%H%M%S}"), "20260114_055848");
         assert_eq!(token_example("{ext}"), "CR3");
         assert_eq!(expand("{date:%Y%m%d_%H%M%S}_{seq:3}", &p, 1), "20260114_055848_001.CR3");
@@ -1396,7 +1400,7 @@ mod tests {
         p.meta.title = "Sunset: beach".into();
         assert_eq!(expand("{name}", &p, 1), "IMG_0042.CR2");
         assert_eq!(expand("Trip-{seq:3}", &p, 7), "Trip-007.CR2");
-        assert_eq!(expand("{date}_{name}", &p, 1), "20260930_IMG_0042.CR2");
+        assert_eq!(expand("{date}_{name}", &p, 1), "30.Sep.2026_IMG_0042.CR2", "day.Mon.year, as Bryan names exports in Lightroom");
         assert_eq!(expand("{date:%Y-%m-%d %H.%M.%S}", &p, 1), "2026-09-30 14.05.09.CR2");
         assert_eq!(expand("{camera} {title}", &p, 1), "Model X-2 Sunset- beach.CR2");
         assert_eq!(expand("{unknown}-{seq}", &p, 12), "{unknown}-12.CR2");

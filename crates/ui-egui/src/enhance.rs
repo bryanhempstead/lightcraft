@@ -393,6 +393,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut EnhanceDialog
         // before | after
         ui.vertical(|ui| {
             let side = PREVIEW_SIDE as f32;
+            zoom_buttons(app, ui);
             let (rect, _) = ui.allocate_exact_size(egui::vec2(2.0 * side + 12.0, side), egui::Sense::hover());
             let left = egui::Rect::from_min_size(rect.min, egui::vec2(side, side));
             let right = egui::Rect::from_min_size(rect.min + egui::vec2(side + 12.0, 0.0), egui::vec2(side, side));
@@ -507,6 +508,38 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut EnhanceDialog
         });
     });
     action
+}
+
+/// The zoom levels the buttons over the previews set (percent of the photo's pixels; `None` = the whole preview).
+const ZOOM_LEVELS: [(&str, Option<f32>, &str); 3] = [
+    ("fit.", None, "The whole preview"),
+    ("100.", Some(100.0), "100%: one photo pixel per screen point"),
+    ("200.", Some(200.0), "200%: twice as close, to judge the grain"),
+];
+
+/// `fit.` / `100.` / `200.` over the Before / After previews: both panes zoom to that level about their centre.
+fn zoom_buttons(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let size = app.enhance.preview.as_ref().map_or([PREVIEW_REGION, PREVIEW_REGION], |p| p.2);
+    let long = size[0].max(size[1]).max(1) as f32;
+    let now = app.enhance.view.zoom * PREVIEW_SIDE as f32 / long * 100.0;
+    let mut picked: Option<Option<f32>> = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        for (label, pct, tip) in ZOOM_LEVELS {
+            let on = match pct {
+                None => app.enhance.view.zoom <= 1.001,
+                Some(p) => (now - p).abs() < 1.0,
+            };
+            let id = format!("enhanceZoom-{}", pct.map_or("fit".to_string(), |p| format!("{p:.0}")));
+            if crate::widgets::text_button(ui, &id, label, on).on_hover_text(crate::i18n::tr(tip)).clicked() {
+                picked = Some(pct);
+            }
+        }
+    });
+    if let Some(pct) = picked {
+        let zoom = pct.map_or(1.0, |p| p / 100.0 * long / PREVIEW_SIDE as f32);
+        let _ = set_view(app, &json!({"zoom": zoom}));
+    }
 }
 
 /// `enhance.view {zoom?, center?: [x, y]}`: frame the Enhance previews (zoom 1 = the whole

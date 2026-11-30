@@ -151,6 +151,8 @@ or fainter than ~5× the sky's own grain, can still be missed.
 
 Commands: `remove.detect {people?, wires?, dust?, sensitivity?}` → candidates (a dust-only search keeps the people and
 wires already found), `remove.candidates`, `remove.apply {indices | all, generative?, sync?}`, `remove.clearCandidates`;
+`remove.dustCount {id?, compute?}` → `{count, ready, current, pending}` (the count the Develop view's dust. card shows: a background search
+of the photo shown, once per photo and spot list; its render is kept, so review. doesn't render again);
 `remove.detect {add: true}` keeps the old behaviour (every object at once); `spot.findDust` still heals everything found
 in one step (agents).
 

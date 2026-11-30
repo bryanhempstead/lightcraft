@@ -49,6 +49,7 @@ pub mod sb_pipeline;
 pub mod shortcuts;
 pub mod softpaint;
 pub mod state;
+pub mod suggest;
 pub mod tasks;
 pub mod theme;
 pub mod tiles;
@@ -159,6 +160,8 @@ mod tests_sb_pipeline;
 mod tests_scroll;
 #[cfg(test)]
 mod tests_shoots;
+#[cfg(test)]
+mod tests_suggest;
 #[cfg(test)]
 mod tests_switch_library;
 #[cfg(test)]
@@ -353,6 +356,14 @@ pub struct LightcraftApp {
     pub hdr_view: Option<Box<dyn hdr_view::HdrView>>,
     /// Photos whose denoise. prompt was put away with hide. (this session).
     pub denoise_hidden: std::collections::HashSet<lightcraft_catalog::PhotoId>,
+    /// Photos whose dust. prompt was put away with hide. (this session).
+    pub dust_hidden: std::collections::HashSet<lightcraft_catalog::PhotoId>,
+    /// The background dust search running now ([`suggest::dust_tick`]).
+    pub dust_task: Option<std::sync::mpsc::Receiver<lightcraft_engine::remove_detect::DustCountDone>>,
+    /// The photo the Develop view has shown since this time (seconds): its dust search waits for `dust_delay`.
+    pub dust_watch: Option<(lightcraft_catalog::PhotoId, f64)>,
+    /// How long a photo is shown before its dust search starts (seconds; tests set 0).
+    pub dust_delay: f64,
     /// The merge. tab is open: the sidebar's folder / collection picks show their merges.
     pub merge_tab: bool,
     /// The window surface's colour space, when the app can set it ([`display_p3::WindowSpace`]).
@@ -513,6 +524,10 @@ impl LightcraftApp {
             image_rect: None,
             hdr_view: None,
             denoise_hidden: Default::default(),
+            dust_hidden: Default::default(),
+            dust_task: None,
+            dust_watch: None,
+            dust_delay: 1.0,
             merge_tab: false,
             window_space: None,
             grid_scroll: None,

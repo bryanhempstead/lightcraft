@@ -406,29 +406,59 @@ fn the_crop_panels_button_rows_keep_their_spacing() {
 }
 
 fn scroll_at(h: &mut Headless, at: egui::Pos2, dy: f32) {
+    scroll_with(h, at, dy, false);
+}
+
+fn scroll_with(h: &mut Headless, at: egui::Pos2, dy: f32, shift: bool) {
     h.request("ui.move", json!({"x": at.x, "y": at.y}), T);
-    h.request("ui.scroll", json!({"dy": dy, "unit": "line"}), T);
+    h.request("ui.scroll", json!({"dy": dy, "unit": "line", "shift": shift}), T);
     for _ in 0..30 {
         h.step();
     }
 }
 
-/// The wheel in the Crop tool punches the crop in (up) and out (down) about its centre, keeping its
+/// Bryan, 2026-11-30: "i cropped to another aspect and it doesnt let me move up and down like light
+/// room". He scrolled to move the photo: the wheel punched instead, and at the largest crop of the
+/// shape (the strip's and the Aspect menu's pick) it could not punch out, so nothing moved at all.
+/// Scrolling in the Crop tool now moves the photo under the still frame, both ways, keeping size and angle.
+#[test]
+fn scrolling_moves_the_photo_up_and_down_under_a_full_width_crop() {
+    let mut h = crop_tool(false);
+    exec(&mut h, "crop.straighten", json!({"angle": 0.6}));
+    exec(&mut h, "crop.applyPreview", json!({"aspect": [21, 9]}));
+    h.step();
+    let before = geometry(&h);
+    assert!(before.rect.width() > 0.98, "the largest 21:9 crop is full width: {before:?}");
+    let at = frame_centre(&h);
+    // wheel up / trackpad down: the content (the photo) goes down, so the frame shows higher up
+    scroll_at(&mut h, at, 3.0);
+    let down = geometry(&h);
+    assert!(down.rect.center().y < before.rect.center().y - 0.02, "the photo moved down: {before:?} -> {down:?}");
+    scroll_at(&mut h, at, -6.0);
+    let up = geometry(&h);
+    assert!(up.rect.center().y > down.rect.center().y + 0.04, "and up: {down:?} -> {up:?}");
+    for g in [down, up] {
+        assert!((g.rect.width() - before.rect.width()).abs() < 1e-6 && (g.rect.height() - before.rect.height()).abs() < 1e-6, "size kept: {g:?}");
+        assert!((g.angle - before.angle).abs() < 1e-9, "angle kept");
+    }
+}
+
+/// ⇧-scroll in the Crop tool punches the crop in (up) and out (down) about its centre, keeping its
 /// shape, and leaves the loupe's own zoom alone; outside the Crop tool the wheel zooms the loupe as it
 /// always did.
 #[test]
-fn the_wheel_punches_the_crop_in_the_crop_tool_only() {
+fn shift_scroll_punches_the_crop_in_the_crop_tool_only() {
     use crate::state::Zoom;
     let mut h = crop_tool(false);
     let before = geometry(&h);
     let at = h.app.canvas_rect.unwrap().center() + egui::vec2(120.0, 60.0);
-    scroll_at(&mut h, at, 3.0);
+    scroll_with(&mut h, at, 3.0, true);
     let up = geometry(&h);
     assert!(up.rect.width() < before.rect.width() * 0.9, "in: {before:?} -> {up:?}");
     assert!((up.rect.center().x - before.rect.center().x).abs() < 1e-9 && (up.rect.center().y - before.rect.center().y).abs() < 1e-9);
     assert!((up.rect.width() / up.rect.height() - before.rect.width() / before.rect.height()).abs() < 1e-9, "shape kept");
     assert_eq!(h.app.ui.zoom, Zoom::Fit, "the loupe didn't zoom");
-    scroll_at(&mut h, at, -6.0);
+    scroll_with(&mut h, at, -6.0, true);
     let down = geometry(&h);
     assert!(down.rect.width() > up.rect.width() * 1.1, "out: {up:?} -> {down:?}");
     // a burst of notches ends as one undo step
@@ -1273,8 +1303,8 @@ fn clicking_a_strip_preview_applies_the_largest_crop_of_its_aspect_on_the_presen
         // the previews are laid out in a column, 8 px or more apart, none touching the strip's edge
         let r = widget(&h, &format!("cropPreview-{i}"));
         assert!(
-            strip_rect.shrink(8.0).contains_rect(r) || r.top() >= strip_rect.bottom(),
-            "preview {i} {r:?} inside {strip_rect:?} (or scrolled below)"
+            strip_rect.shrink(8.0).contains_rect(r) || r.bottom() > strip_rect.shrink(8.0).bottom() || r.top() < strip_rect.shrink(8.0).top(),
+            "preview {i} {r:?} inside {strip_rect:?} (or scrolled out: each preview has its ratio label under it now)"
         );
         if i > 0 {
             let above = widget(&h, &format!("cropPreview-{}", i - 1));

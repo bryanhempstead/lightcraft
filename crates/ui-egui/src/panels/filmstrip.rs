@@ -215,14 +215,24 @@ fn cells(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
     child.style_mut().always_scroll_the_only_direction = true;
     // only a new active photo (or the strip appearing) scrolls it; see `grid::follow_active`
     let follow = super::grid::follow_active(child.ctx(), egui::Id::new("film-follow-active"), active);
+    // the photo last picked by a click on the strip itself
+    let clicked_key = egui::Id::new("film-clicked");
+    let mut clicked: Option<lightcraft_catalog::PhotoId> = child.ctx().data(|d| d.get_temp(clicked_key)).flatten();
+    if clicked.is_some() && clicked != active {
+        // the active photo moved on some other way (a key, the loupe): the strip follows again
+        clicked = None;
+        child.ctx().data_mut(|d| d.remove::<Option<lightcraft_catalog::PhotoId>>(clicked_key));
+    }
     egui::ScrollArea::horizontal().id_salt("filmstrip").auto_shrink([false, false]).show_viewport(&mut child, |ui, vp| {
         let (area, _) = ui.allocate_exact_size(vec2(ids.len() as f32 * cell_w, r.height() - 12.0), Sense::hover());
         app.film_scroll = Some(vp.left());
         for (i, id) in ids.iter().enumerate() {
             let cr = Rect::from_min_size(pos2(area.left() + i as f32 * cell_w, area.top()), vec2(cell_w, area.height())).shrink2(vec2(2.0, 0.0));
             let local = Rect::from_min_size(pos2(i as f32 * cell_w, 0.0), cr.size());
-            // centred when it is (partly) off screen; a click on a visible thumbnail leaves the strip alone
-            if follow && Some(*id) == active && !(local.left() >= vp.left() && local.right() <= vp.right()) {
+            // centred when it is (partly) off screen (a key, the loupe's next / previous); a click on a
+            // thumbnail never moves the strip, not even one cut by the strip's edge (Bryan, 2026-11-30:
+            // "when you click on a photo on the bottom … i dont want it to move the whole thing")
+            if follow && Some(*id) == active && clicked != active && !(local.left() >= vp.left() && local.right() <= vp.right()) {
                 ui.scroll_to_rect(cr, Some(egui::Align::Center));
             }
             if !local.intersects(vp.expand2(vec2(cell_w * 4.0, 0.0))) {
@@ -302,6 +312,8 @@ fn cells(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                     "replace"
                 };
                 let _ = app.run("library.select", json!({"ids": [id.0], "mode": mode}));
+                let now = app.session.selection.active;
+                ui.ctx().data_mut(|d| d.insert_temp(clicked_key, now));
             }
             if resp.drag_started() {
                 if !app.session.selection.contains(*id) {

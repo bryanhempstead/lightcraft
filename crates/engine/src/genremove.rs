@@ -339,9 +339,11 @@ impl Shared {
     pub fn progress(&self) -> f32 {
         self.progress.load(Ordering::Relaxed).min(10_000) as f32 / 10_000.0
     }
+    #[cfg_attr(not(feature = "enhance"), allow(dead_code))]
     fn set(&self, f: f32) {
         self.progress.store((f.clamp(0.0, 1.0) * 10_000.0) as usize, Ordering::Relaxed);
     }
+    #[cfg_attr(not(feature = "enhance"), allow(dead_code))]
     fn current(&self, epoch: u64) -> bool {
         self.epoch.load(Ordering::SeqCst) == epoch
     }

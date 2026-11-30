@@ -180,6 +180,8 @@ impl Headless {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut app = app.with_control(rx);
         app.headless_host = true;
+        // no background dust search in headless runs unless a script asks for it (`app.dust_delay`: seconds, finite)
+        app.dust_delay = f64::INFINITY;
         Headless {
             app,
             view: HeadlessView::new(),
@@ -257,6 +259,8 @@ impl Headless {
             || self.app.session.segmenter.auto_busy()
             // Generative Remove making its pixels
             || self.app.session.genremove.busy() > 0
+            // the dust. suggestion's search
+            || self.app.dust_task.is_some()
     }
 
     /// Run frames until nothing is pending (renders finished, input consumed) for a few frames in

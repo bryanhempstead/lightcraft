@@ -119,22 +119,29 @@ The whole crop session, from entering the tool to Return, is ONE undo step; same
 `end_merge_run`). **Deliberate difference** from Classic's one entry per gesture (**Bryan**, 2026-11-24).
 
 ## 12. LightCraft-only
-- The wheel over the photo punches the crop in and out about its centre (`crop_wheel`).
+- Scrolling over the photo (wheel or trackpad) moves the photo under the still frame, like the hand drag (2.1–2.3); ⇧-scroll
+  punches the crop in and out about its centre (`crop_wheel`). **Bryan**, 2026-11-30: he scrolled to move a full-width
+  21:9 crop up and down and the old wheel punch could not punch out of the largest crop, so nothing moved (test
+  `scrolling_moves_the_photo_up_and_down_under_a_full_width_crop`).
 - ⇧-drag inside moves the frame; ⌘⇧-drag on a handle resizes from the centre.
 
 ## 13. The aspect strip (**Bryan**, 2026-11-29; `crates/ui-egui/src/crop_strip.rs`)
 13.1 In the Crop tool a fixed-width column (96 pt) sits at the photo area's right edge, outside the Develop panel (10 pt in
      from the window, the photo kept 12 pt clear of it). It shows this photo cropped to each aspect ticked in
-     Settings ▸ crop.: previews at most 72 pt on a side, 12 pt apart, 12 pt in from the column's edge; a long list
-     scrolls inside the column, which never grows. Nothing ticked: no column, the photo gets its room back.
+     Settings ▸ crop.: previews at most 72 pt on a side, 12 pt in from the column's edge, each with its ratio under it
+     (13.3); a long list scrolls inside the column, which never grows. Nothing ticked: no column, the photo gets its
+     room back.
 13.2 Each preview is the largest crop of that shape at the crop's angle, centred on the present crop's centre
      (`lightcraft_geom::largest_crop_near`: slid along an axis only as far as the turned photo needs, never outside it),
      cut out of the whole-photo texture the tool already draws (`crop_mesh_of`): opening, scrolling or clicking the strip
      starts NO pipeline render (test `the_aspect_strip_starts_no_pipeline_render`).
 13.3 A click applies that crop and the aspect lock (`crop.applyPreview`) as part of the crop session: still one undo step,
      Esc takes it back with the rest, the tool stays open. The active preview (the one last clicked while the crop still
-     has its shape, else the first with the crop's shape) is outlined in the theme accent; hover outlines a preview and
-     names its ratio over its foot in the label style (`orig.`, `1.1.`, `4.5.`, `16.9.`).
+     has its shape, else the first with the crop's shape) is outlined in the theme accent and its label is accent too;
+     hover outlines a preview. **Bryan, 2026-11-30:** every preview shows its ratio all the time, under it (not only on
+     hover), in the label style (`orig.`, `1.1.`, `4.5.`, `16.9.`): 8 pt under the preview, 14 pt tall, 12 pt
+     above the next preview; a click on the label applies it too
+     (widget `cropPreviewLabel-<i>`; test `the_strip_names_every_ratio_under_its_preview_without_hover`).
 13.4 Shapes are read literally (`4x5` portrait, `5x4` landscape, both offered); `orig.` is the photo's own shape.
 13.5 Settings ▸ crop.: a tick per aspect (the ten above plus the ratios of the crop aspect cycle list, `lc_cycle_cropAspect`,
      e.g. 21x9), ticked ones first with up. / down. to order them, all. / none. / default. (orig., 1.1., 4.5., 3.2., 16.9.).
@@ -143,7 +150,18 @@ The whole crop session, from entering the tool to Return, is ONE undo step; same
 13.6 Known limit: the previews are the render drawn small with the GPU's own filtering (no mipmaps), so a detailed photo
      shimmers a little at 72 pt; a downsampled copy would cost a pixel read-back, so it isn't done.
 
+13.7 **Suggestion cards (Bryan, 2026-11-30; `crates/ui-egui/src/suggest.rs`).** The denoise. card (`ISO n`, `denoise.`,
+     `hide.`) and the dust. card (`N spots`, `review.`, `hide.`) sit INSIDE the strip's column at its foot in narrow
+     form: the line, then the buttons stacked 8 pt apart at the column's full width, the cards 12 pt apart, and the
+     previews' scroll area ends 12 pt above them (nothing overlaps; tests `the_denoise_card_sits_at_the_foot_of_the_strip_and_stays_after_edits`,
+     `the_cards_stack_12_pt_apart_in_the_strip_and_in_the_corner`). Outside the Crop tool they are horizontal cards stacked
+     12 pt apart in the corner chosen in Settings ▸ General ▸ denoise: (denoise. nearest the corner). Both stay after any
+     edit; only `hide.` (that photo), Settings (denoise: / dust: off), an Enhanced copy (denoise.) or the specks healed
+     (dust.) take one away. dust. comes from a background search (`remove.dustCount`, docs/remove.md).
+13.8 **done.** (accent button, end of the Crop panel) applies the crop and closes the tool: `tool.done`, as Return does
+     (widget `button:cropDone`; test `done_in_the_crop_panel_closes_the_tool`).
+
 ## Test hooks
-Ids registered in `crop_overlay`: `cropBox`, `cropHandle:0..7`, `cropPhoto`, `cropPhotoCorner:0..3`, `button:cropAspectToggle`; the strip's `cropStrip`, `cropPreview-<i>`.
+Ids registered in `crop_overlay`: `cropBox`, `cropHandle:0..7`, `cropPhoto`, `cropPhotoCorner:0..3`, `button:cropAspectToggle`; the strip's `cropStrip`, `cropPreview-<i>`, `cropPreviewLabel-<i>`, `notice:denoiseHint`, `notice:dustHint`; the panel's `button:cropDone`.
 `ui.pointer` / `ui.drag` with modifiers, then `develop.crop.geometry`; `app.crop_cursor` names the cursor.
 Screenshots of the states above: set `LIGHTCRAFT_TEST_SHOTS=<folder>` and run `cargo test -p lightcraft-ui-egui --lib crop`.

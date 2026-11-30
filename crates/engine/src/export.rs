@@ -803,7 +803,7 @@ pub struct ExportOptions {
     pub sharpen_amount: SharpenAmount,
     /// File name template with the batch-rename tokens ([`crate::rename::expand_tokens`]): `{name}`
     /// (original stem), `{seq}` (zero-padded to 3, counting from `start_number`; `{seq:N}` for N
-    /// digits), `{date}` (capture date, YYYYMMDD; `{date:%Y-%m-%d}`…), `{num}`, `{folder}`,
+    /// digits), `{date}` (capture date, `14.Jan.2026`; `{date:%Y-%m-%d}`…), `{num}`, `{folder}`,
     /// `{camera}`, `{lens}`, `{iso}`, `{rating}`, `{title}`, `{creator}`, `{ext}`; the output
     /// extension is appended.
     pub naming: String,
@@ -3294,7 +3294,7 @@ mod tests {
         assert!(ExportOptions::has_size_param(&full.to_json()), "full size is explicit");
         let mut p = named("IMG.png");
         p.captured = Some("2026-09-30T10:00:00".into());
-        assert_eq!(o.file_name_for(&p, 2), "20260930-IMG-043.tif");
+        assert_eq!(o.file_name_for(&p, 2), "30.Sep.2026-IMG-043.tif");
     }
 
     #[test]

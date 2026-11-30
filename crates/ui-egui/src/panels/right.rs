@@ -367,6 +367,17 @@ fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     if !header(ui, "Crop & Straighten") {
         return;
     }
+    // done.: apply the crop and close the tool (Return, R, a double-click in the frame); first, so it is never
+    // scrolled out of the panel
+    padded(ui, |ui| {
+        if crate::widgets::accent_button(ui, "cropDone", "done.")
+            .on_hover_text(crate::i18n::tr("Apply the crop and close the tool (Return)"))
+            .clicked()
+        {
+            let _ = app.run("tool.done", json!({}));
+        }
+        ui.add_space(12.0);
+    });
     padded(ui, |ui| {
         let original = app.session.catalog.photo(id).map(|p| {
             let (w, h) = (p.width.max(1) as f64, p.height.max(1) as f64);
@@ -579,25 +590,31 @@ fn pick_new_dust(app: &mut LightcraftApp) {
     app.ui.remove_pick_anchor = None;
 }
 
-/// A filled accent-green button (the crop tool's #AACC00, dark label) as tall as a [`text_button`].
-fn green_button(ui: &mut egui::Ui, id: &str, label: &str) -> egui::Response {
-    let t = Tokens::get(ui.ctx());
-    let label = crate::i18n::tr(label);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), t.semibold(11.5), egui::Color32::from_rgb(24, 28, 0));
-    let (r, resp) = ui.allocate_exact_size(vec2((galley.size().x + 24.0).max(56.0), 24.0), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-    register(ui.ctx(), format!("button:{id}"), r);
-    let fill = if resp.is_pointer_button_down_on() {
-        crate::theme::CROP.gamma_multiply(0.85)
-    } else if resp.hovered() {
-        crate::widgets::lerp(crate::theme::CROP, egui::Color32::WHITE, 0.15)
-    } else {
-        crate::theme::CROP
+/// The dust review's zoom levels (`fit.`, then percent of the photo's pixels): over a speck, the photo at that level.
+const DUST_ZOOMS: [(&str, Option<f32>, &str); 3] = [
+    ("fit.", None, "The whole photo"),
+    ("100.", Some(100.0), "Zoom to 100% on the selected speck (the first when none is selected)"),
+    ("200.", Some(200.0), "Zoom to 200% on the selected speck (the first when none is selected)"),
+];
+
+/// Zoom the photo to `pct` percent (`None` = fit) centred on the selected dust speck: the last one clicked in the
+/// list, else the first picked, else the first found.
+fn zoom_to_dust(app: &mut LightcraftApp, pct: Option<f32>, dust: &[usize], picked: &[usize]) {
+    let Some(pct) = pct else {
+        let _ = app.run("view.navigate", json!({"zoom": "fit"}));
+        return;
     };
-    let p = ui.painter();
-    p.rect(r, egui::CornerRadius::same(4), fill, egui::Stroke::NONE, egui::StrokeKind::Inside);
-    p.galley(r.center() - galley.size() / 2.0, galley, egui::Color32::from_rgb(24, 28, 0));
-    resp
+    let pick = app.ui.remove_pick_anchor.filter(|i| dust.contains(i)).or_else(|| picked.first().copied()).or_else(|| dust.first().copied());
+    let Some(c) = pick.and_then(|i| app.session.remove_found.items.get(i)) else { return };
+    // the speck's place in the photo as shown (the crop's part of the uncropped photo the specks are found in)
+    let (cx, cy) = ((c.rect[0] + c.rect[2]) / 2.0, (c.rect[1] + c.rect[3]) / 2.0);
+    let crop = app.session.active().and_then(|id| app.session.develop_of(id)).map(|d| d.crop.geometry.rect);
+    let (u, v) = match crop {
+        Some(r) if r.width() > 1e-6 && r.height() > 1e-6 => ((cx - r.x0) / r.width(), (cy - r.y0) / r.height()),
+        _ => (cx, cy),
+    };
+    let (u, v) = (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
+    let _ = app.run("view.navigate", json!({"zoom": {"percent": pct}, "pan": [u, v]}));
 }
 
 /// Remove ▸ Detect ▸ dust review (Lightroom's Detect ▸ Dust): every speck found is a ring on the photo (picked = accent,
@@ -621,6 +638,23 @@ fn dust_review(app: &mut LightcraftApp, ui: &mut egui::Ui, has_others: bool) {
         }
     });
     ui.add_space(12.0);
+    // look at the specks: fit. / 100. / 200. over the selected one
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+        let now = app.ui.zoom;
+        for (label, pct, tip) in DUST_ZOOMS {
+            let on = match (pct, now) {
+                (None, crate::state::Zoom::Fit) => true,
+                (Some(p), crate::state::Zoom::Percent(z)) => (z - p).abs() < 1.0,
+                _ => false,
+            };
+            let id = format!("dustZoom-{}", pct.map_or("fit".to_string(), |p| format!("{p:.0}")));
+            if text_button(ui, &id, label, on).on_hover_text(crate::i18n::tr(tip)).clicked() {
+                zoom_to_dust(app, pct, &dust, &picked);
+            }
+        }
+    });
+    ui.add_space(12.0);
     let spec = lightcraft_develop::ControlSpec {
         id: "ui.removeSens",
         label: "sens.",
@@ -641,7 +675,7 @@ fn dust_review(app: &mut LightcraftApp, ui: &mut egui::Ui, has_others: bool) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
         let k = picked.len();
-        let r = green_button(ui, "dustApply", &format!("apply.{k}")).on_hover_text(if app.session.selection.ids.len() > 1 {
+        let r = crate::widgets::accent_button(ui, "dustApply", &format!("apply.{k}")).on_hover_text(if app.session.selection.ids.len() > 1 {
             crate::i18n::tr("Heal the picked spots on every selected photo")
         } else {
             crate::i18n::tr("Heal the picked spots")

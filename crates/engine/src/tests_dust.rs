@@ -119,3 +119,71 @@ fn dust_specks_are_candidates_applied_in_one_undo_step_and_synced() {
     assert_eq!(s.dust_view.reviewed, None);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The dust. suggestion: a background search counts the specks of the photo the Develop view shows (`remove.dustCount`),
+/// once per photo and spot list (a slider tick doesn't search again), and keeps its render for the review.
+#[test]
+fn the_dust_count_is_found_once_per_photo_and_spot_list() {
+    let dir = std::env::temp_dir().join(format!("lc-dustcount-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let discs = [(150.0, 100.0, 0.09), (400.0, 220.0, 0.07), (700.0, 150.0, 0.1), (300.0, 450.0, 0.08)];
+    std::fs::write(dir.join("src").join("a.png"), sky(&discs)).unwrap();
+    std::fs::write(dir.join("src").join("b.png"), sky(&[])).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("lib"), false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [dir.join("src").to_string_lossy()]})).unwrap();
+    let ids: Vec<u64> = r["imported"].as_array().unwrap().iter().filter_map(|v| v.as_u64()).collect();
+    assert_eq!(ids.len(), 2, "{r}");
+    // which of the two has the dust: the search says
+    let mut found = Vec::new();
+    for &i in &ids {
+        s.execute("library.select", &json!({"ids": [i], "active": i})).unwrap();
+        let r = s.execute("remove.dustCount", &json!({})).unwrap();
+        assert_eq!((r["ready"].clone(), r["count"].clone()), (json!(false), json!(0)), "nothing was searched yet: {r}");
+        let r = s.execute("remove.dustCount", &json!({"compute": true})).unwrap();
+        assert_eq!((r["ready"].clone(), r["current"].clone(), r["pending"].clone()), (json!(true), json!(true), json!(false)), "{r}");
+        found.push((i, r["count"].as_u64().unwrap()));
+    }
+    let (a, n) = *found.iter().max_by_key(|f| f.1).unwrap();
+    let (b, none) = *found.iter().min_by_key(|f| f.1).unwrap();
+    assert!((4..=6).contains(&n), "the clear specks are found: {found:?}");
+    assert_eq!(none, 0, "a clean sky has none: {found:?}");
+    let id_a = PhotoId(a);
+    s.execute("library.select", &json!({"ids": [a], "active": a})).unwrap();
+
+    // current: no second search, and a slider tick doesn't start one
+    let searches = s.dust_counts.searches;
+    assert!(s.dust_count_job(id_a).is_none());
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.7})).unwrap();
+    assert!(s.dust_count_job(id_a).is_none(), "an edit that isn't a heal spot keeps the count");
+    assert_eq!(s.dust_counts.searches, searches);
+    assert!(s.dust_count(id_a).unwrap().1);
+
+    // the render the search made is the one the review uses (after an edit it is searched afresh there)
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.0})).unwrap();
+    s.execute("remove.dustCount", &json!({"compute": true})).unwrap();
+    let renders = s.dust_view.renders;
+    s.dust_view.image = None;
+    // (a search done now seeds the view again)
+    s.dust_counts = Default::default();
+    s.execute("remove.dustCount", &json!({"compute": true})).unwrap();
+    assert!(s.dust_view.image.is_some(), "the background render is kept for review.");
+    assert_eq!(s.dust_view.renders, renders, "…without the review rendering");
+    let c = s.execute("remove.detect", &json!({"dust": true, "people": false, "wires": false})).unwrap();
+    assert_eq!(s.dust_view.renders, renders, "review. searched the kept render");
+    assert_eq!(c["candidates"].as_array().unwrap().len() as u64, n);
+
+    // healing the specks changes the spot list: the count is stale, a new search finds fewer
+    s.execute("remove.apply", &json!({"all": true, "generative": false})).unwrap();
+    let r = s.execute("remove.dustCount", &json!({})).unwrap();
+    assert_eq!((r["ready"].clone(), r["current"].clone()), (json!(true), json!(false)), "{r}");
+    let job = s.dust_count_job(id_a).expect("healed: search again");
+    assert!(s.dust_count_pending(id_a) && s.dust_count_job(id_a).is_none(), "one search at a time");
+    let done = job.run();
+    s.dust_count_done(done);
+    let r = s.execute("remove.dustCount", &json!({})).unwrap();
+    assert_eq!((r["current"].clone(), r["pending"].clone()), (json!(true), json!(false)), "{r}");
+    assert!(r["count"].as_u64().unwrap() < n, "the healed specks are gone: {r}");
+    let _ = (b, std::fs::remove_dir_all(&dir));
+}

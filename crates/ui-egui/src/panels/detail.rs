@@ -417,8 +417,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let resp = ui.interact(canvas, egui::Id::new("loupe"), Sense::click_and_drag());
     let mut target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
     let mut img_rect = animated_rect(ui.ctx(), &mut app.ui.zoom_anim, target_rect);
-    // the Crop tool's wheel punches the crop in and out (before the loupe's own wheel zoom sees it)
-    crop_wheel(app, ui, &resp, crop_tool);
+    // the Crop tool's scroll moves the photo under the frame, ⇧ punches (before the loupe's wheel zoom sees it)
+    crop_wheel(app, ui, &resp, crop_tool, img_rect);
     // a brush in use takes the wheel: size (⇧: feather), no zoom, pan or next photo
     crate::menus::brush_wheel(app, ui, &resp);
     let mut navigating = false;
@@ -823,7 +823,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     crate::eyedropper::overlay(app, ui, &resp, img_rect, main_area, id);
     // drawn and hit-tested above the loupe and its tools: clicks on it pan
     navigator(app, ui, canvas, img_rect, id);
-    denoise_hint(app, ui, canvas, img_rect, &photo);
+    // the suggestion cards (denoise., dust.): in the Crop tool inside the strip's column, else in the corner
+    crate::suggest::dust_tick(app, ui.ctx(), id);
+    if !strip {
+        crate::suggest::corner(app, ui, canvas, img_rect, id);
+    }
     // the original is gone (moved, renamed, its disk not connected): say so over the photo, with
     // the ways to point the library at it again (a cached answer, checked off the UI thread)
     let missing = !fullscreen && missing_banner(app, ui, canvas, &photo, shown != "none");
@@ -1383,68 +1387,7 @@ fn pretty_date(iso: &str) -> String {
 }
 
 /// Size of the Navigator mini map (points).
-const NAV_W: f32 = 180.0;
-
-/// denoise.: a raw shot at Settings ▸ General ▸ denoise:'s ISO or above offers Denoise in a corner
-/// of the preview — `denoise.` opens the Enhance box with Denoise ticked (amount and the rest to
-/// play with there), `hide.` puts it away for this photo. Not on Enhanced copies, in full screen
-/// or behind a dialog; above the Navigator when both want the bottom right.
-fn denoise_hint(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, img: Rect, photo: &lightcraft_catalog::Photo) {
-    let s = &app.ui.settings;
-    let iso = photo.meta.iso.unwrap_or(0);
-    if !s.denoise_hint
-        || iso < s.denoise_hint_iso.max(1)
-        || !lightcraft_engine::enhance::AVAILABLE
-        || app.ui.fullscreen
-        || app.ui.dialog.is_some()
-        || !photo.develops_raw()
-        || photo.file_name.contains("-Enhanced-")
-        || app.denoise_hidden.contains(&photo.id)
-    {
-        return;
-    }
-    use crate::state::HintCorner as C;
-    let corner = s.denoise_hint_corner;
-    let zoomed = img.width() > canvas.width() + 1.0 || img.height() > canvas.height() + 1.0;
-    let nav = if corner == C::BottomRight && app.ui.navigator && zoomed { NAV_W + 8.0 } else { 0.0 };
-    let (pivot, at) = match corner {
-        C::TopLeft => (egui::Align2::LEFT_TOP, canvas.left_top() + vec2(16.0, 16.0)),
-        C::TopRight => (egui::Align2::RIGHT_TOP, canvas.right_top() + vec2(-16.0, 16.0)),
-        C::BottomLeft => (egui::Align2::LEFT_BOTTOM, canvas.left_bottom() + vec2(16.0, -16.0)),
-        C::BottomRight => (egui::Align2::RIGHT_BOTTOM, canvas.right_bottom() + vec2(-16.0, -16.0 - nav)),
-    };
-    let t = Tokens::get(ui.ctx());
-    let mut act: Option<(&str, serde_json::Value)> = None;
-    let r = egui::Area::new(egui::Id::new("denoise-hint")).pivot(pivot).fixed_pos(at).show(ui.ctx(), |ui| {
-        egui::Frame::new().fill(Color32::from_black_alpha(185)).corner_radius(8.0).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(egui::RichText::new(format!("ISO {iso}")).color(Color32::WHITE).font(t.font(12.0)));
-                if crate::widgets::text_button(ui, "denoiseHint", "denoise.", true)
-                    .on_hover_text(crate::i18n::tr("Shot at a high ISO: open Enhance with Denoise to clean it up"))
-                    .clicked()
-                {
-                    act = Some(("dialog.enhance", json!({"denoise": true})));
-                }
-                if crate::widgets::text_button(ui, "denoiseHintHide", "hide.", false)
-                    .on_hover_text(crate::i18n::tr("Not for this photo (Settings ▸ General ▸ denoise: turns it off)"))
-                    .clicked()
-                {
-                    act = Some(("view.hideDenoiseHint", json!({"id": photo.id.0})));
-                }
-            });
-        });
-    });
-    register(ui.ctx(), "notice:denoiseHint", r.response.rect);
-    if let Some((cmd, p)) = act {
-        if cmd == "dialog.enhance" {
-            let _ = app.run("library.select", json!({"ids": [photo.id.0]}));
-        }
-        if let Err(e) = app.run(cmd, p) {
-            app.toast_soon(e.to_string(), 4.0);
-        }
-    }
-}
+pub(crate) const NAV_W: f32 = 180.0;
 
 /// The Navigator: while zoomed in, a mini map of the photo at the canvas' bottom right with the
 /// visible region outlined; click or drag on it to pan.
@@ -1933,29 +1876,47 @@ fn general_interaction(
 /// How much one wheel notch punches the crop: up (away from you) goes in by this factor.
 const CROP_WHEEL_STEP: f32 = 0.94;
 
-/// The scroll wheel in the Crop tool (and only there): up punches the crop in, down out, about the
-/// crop's centre and keeping its shape (`crop.nudge`), instead of zooming the loupe. The notches of a
-/// burst are one undo step, closed [`crate::CROP_WHEEL_HOLD`] after the last. Pinch and ⌘-wheel (a zoom
-/// to egui), ⌥-scroll (pan) and a trackpad's pan of a zoomed loupe keep their loupe meanings.
-fn crop_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, crop_tool: bool) {
+/// Scrolling in the Crop tool (and only there) moves the photo under the still frame, the way a drag
+/// inside the frame does (Lightroom; Bryan, 2026-11-30: "it doesnt let me move up and down"): the
+/// photo goes the way the content scrolls, 1:1 in screen points over `img` (the photo on screen), and
+/// stops where its edge meets the frame (`crop.drag` ▸ move). ⇧-scroll punches the crop in (up) and
+/// out (down) about its centre, keeping its shape (`crop.nudge`). The events of a burst are one undo
+/// step, closed [`crate::CROP_WHEEL_HOLD`] after the last. Pinch and ⌘-wheel (a zoom to egui),
+/// ⌥-scroll (pan) and a trackpad's pan of a zoomed loupe keep their loupe meanings.
+fn crop_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, crop_tool: bool, img: Rect) {
     let now = ui.input(|i| i.time);
     if !crop_tool || !resp.hovered() || app.gesture.is_some() {
         return;
     }
-    let (scroll, zoom, alt, touch, mouse) = ui.input(|i| {
+    let (delta, zoom, alt, shift, touch, mouse) = ui.input(|i| {
         let mouse = i.events.iter().rev().find_map(|e| match e {
             egui::Event::MouseWheel { unit, phase, .. } => Some(*unit != egui::MouseWheelUnit::Point && *phase == egui::TouchPhase::Move),
             _ => None,
         });
-        (i.smooth_scroll_delta.y, i.zoom_delta(), i.modifiers.alt || i.modifiers.command, i.multi_touch().is_some(), mouse)
+        // ⇧ as the scroll was made (an event carries its own modifiers; the held ones can lag it)
+        let shift = i.events.iter().rev().find_map(|e| match e {
+            egui::Event::MouseWheel { modifiers, .. } => Some(modifiers.shift || i.modifiers.shift),
+            _ => None,
+        });
+        (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.alt || i.modifiers.command, shift, i.multi_touch().is_some(), mouse)
     });
+    // the smoothed tail of a scroll comes in later frames without its event: it keeps that event's ⇧
+    let shift_key = egui::Id::new("crop-wheel-shift");
+    let shift = match shift {
+        Some(s) => {
+            ui.ctx().data_mut(|d| d.insert_temp(shift_key, s));
+            s
+        }
+        None => ui.ctx().data(|d| d.get_temp::<bool>(shift_key)).unwrap_or(false),
+    };
     let mouse = mouse.unwrap_or(app.ui.wheel_mouse);
-    // a trackpad's scroll of a zoomed loupe is its pan; everything else vertical is the crop's
+    // a trackpad's scroll of a zoomed loupe is its pan; everything else is the crop's
     let pans_loupe = !mouse && app.ui.zoom != crate::state::Zoom::Fit;
-    if scroll == 0.0 || !scroll.is_finite() || zoom != 1.0 || alt || touch || pans_loupe {
+    if delta == egui::Vec2::ZERO || !delta.x.is_finite() || !delta.y.is_finite() || zoom != 1.0 || alt || touch || pans_loupe {
         return;
     }
-    let k = CROP_WHEEL_STEP.powf((scroll / NOTCH).clamp(-8.0, 8.0));
+    // ⇧ turns a mouse wheel's notches sideways on macOS: the punch reads whichever axis moved
+    let punch = shift.then_some(if delta.y != 0.0 { delta.y } else { delta.x });
     if app.crop_wheel.is_none() && app.session.interaction.is_none() {
         let _ = app.run("develop.beginInteraction", json!({"label": "Crop"}));
         app.crop_wheel = Some(now);
@@ -1963,7 +1924,17 @@ fn crop_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response,
     if app.crop_wheel.is_some() {
         app.crop_wheel = Some(now);
     }
-    let _ = app.run("crop.nudge", json!({"scale": (1.0 - k as f64) * 100.0}));
+    if let Some(scroll) = punch {
+        let k = CROP_WHEEL_STEP.powf((scroll / NOTCH).clamp(-8.0, 8.0));
+        let _ = app.run("crop.nudge", json!({"scale": (1.0 - k as f64) * 100.0}));
+    } else {
+        // the photo moves with the scrolled content: the frame moves the opposite way
+        let (dx, dy) = ((delta.x / img.width().max(1.0)) as f64, (delta.y / img.height().max(1.0)) as f64);
+        let c = app.session.active().and_then(|id| app.session.develop_of(id)).map(|d| d.crop.geometry.rect.center());
+        if let Some(c) = c {
+            let _ = app.run("crop.drag", json!({"handle": 8, "from": [c.x, c.y], "to": [c.x - dx, c.y - dy]}));
+        }
+    }
     app.crop_touch = Some(std::time::Instant::now());
     ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
     ui.ctx().request_repaint();

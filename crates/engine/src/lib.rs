@@ -345,6 +345,8 @@ pub struct Session {
     pub remove_found: remove_detect::Found,
     /// The rendered photo Remove ▸ Detect's dust search reads (a new sensitivity searches it again, no render).
     pub dust_view: remove_detect::DustView,
+    /// How many dust specks a background search found in each photo the Develop view showed (the dust. suggestion).
+    pub dust_counts: remove_detect::DustCounts,
     /// People, AI culling and AI search: models, indexes, background runs.
     pub vision: vision::Vision,
     /// The People view's caches (face clusters, the last view).
@@ -527,6 +529,7 @@ impl Session {
             genremove: genremove::GenRemover::default(),
             remove_found: remove_detect::Found::default(),
             dust_view: remove_detect::DustView::default(),
+            dust_counts: remove_detect::DustCounts::default(),
             vision: vision::Vision::default(),
             people_cache: people::PeopleCache::default(),
             active_spot: None,

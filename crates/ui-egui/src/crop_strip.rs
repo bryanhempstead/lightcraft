@@ -5,6 +5,9 @@
 //! Crop tool already shows (so opening the strip, or clicking in it, starts no render). A click applies
 //! that aspect as part of the crop session (`crop.applyPreview`: still one undo step) and stays in the tool.
 //!
+//! Each preview has its ratio under it all the time. The denoise. / dust. suggestion cards sit in the column's foot
+//! ([`crate::suggest`]); the previews scroll above them.
+//!
 //! Commands: `crop.aspectPreviews` (what the strip shows: aspect, label, normalized rect, active) and
 //! `app.cropAspects` (get / set the ticked list). Widgets: `cropStrip`, `cropPreview-<i>`.
 
@@ -29,6 +32,9 @@ pub const STRIP_W: f32 = 96.0;
 const CELL: f32 = 72.0;
 const GAP: f32 = 12.0;
 const EDGE: f32 = 12.0;
+/// A preview's ratio label sits this far under it and is this tall.
+const LABEL_GAP: f32 = 8.0;
+const LABEL_H: f32 = 14.0;
 /// Space between the strip and the canvas edge, and between the strip and the photo.
 const MARGIN: f32 = 10.0;
 const BESIDE_PHOTO: f32 = 12.0;
@@ -237,8 +243,19 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, id: PhotoI
     let (ow, oh) = size;
     let mut clicked: Option<String> = None;
     let inner = strip.shrink2(vec2(EDGE, EDGE));
-    let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Center)));
-    cui.set_clip_rect(strip.shrink(1.0).intersect(ui.clip_rect()));
+    // the suggestion cards (denoise., dust.) sit at the column's foot; the previews end 12 pt above them
+    let cards = crate::suggest::wants(app, id);
+    let cards_h = crate::suggest::column_height(&cards);
+    let mut scroll = inner;
+    if cards_h > 0.0 {
+        scroll.max.y = (inner.bottom() - cards_h - crate::suggest::CARD_GAP).max(inner.top());
+    }
+    let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(scroll).layout(Layout::top_down(Align::Center)));
+    cui.set_clip_rect(
+        Rect::from_min_max(strip.min, pos2(strip.right(), if cards_h > 0.0 { scroll.bottom() } else { strip.bottom() }))
+            .shrink(1.0)
+            .intersect(ui.clip_rect()),
+    );
     egui::ScrollArea::vertical()
         .id_salt("cropStripScroll")
         .auto_shrink([false, false])
@@ -248,7 +265,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, id: PhotoI
             ..egui::containers::scroll_area::ScrollSource::NONE
         })
         .show(&mut cui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, GAP);
+            // preview, 8 pt, its ratio, then GAP to the next preview
+            ui.spacing_mut().item_spacing = vec2(0.0, LABEL_GAP);
             ui.set_width(inner.width() - 4.0);
             for (i, pv) in list.iter().enumerate() {
                 let r = pv.geometry.rect_px(ow, oh);
@@ -274,15 +292,19 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, id: PhotoI
                 } else if resp.hovered() {
                     p.rect_stroke(rect, 1.0, Stroke::new(1.0, Color32::from_white_alpha(150)), StrokeKind::Inside);
                 }
-                if resp.hovered() {
-                    // the ratio, in the app's label style, over the preview's foot
-                    let g = p.layout_no_wrap(pv.label.clone(), t.font(11.0), Color32::WHITE);
-                    let size = (g.size() + vec2(10.0, 6.0)).min(rect.size());
-                    let chip = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 4.0 - size.y / 2.0), size);
-                    p.rect_filled(chip, 3.0, Color32::from_black_alpha(190));
-                    p.galley(chip.center() - g.size() / 2.0, g, Color32::WHITE);
-                }
-                if resp.clicked() {
+                // the ratio under the preview, always (the app's label style: `orig.`, `4.5.`, `16.9.`)
+                let (lrect, lresp) = ui.allocate_exact_size(vec2(ui.available_width(), LABEL_H), Sense::click());
+                register(ui.ctx(), format!("cropPreviewLabel-{i}"), lrect);
+                let color = if pv.active {
+                    t.accent
+                } else if resp.hovered() || lresp.hovered() {
+                    t.text
+                } else {
+                    t.text_dim
+                };
+                ui.painter().text(lrect.center(), Align2::CENTER_CENTER, &pv.label, t.font(11.0), color);
+                ui.add_space(GAP - LABEL_GAP);
+                if resp.clicked() || lresp.clicked() {
                     clicked = Some(pv.aspect.clone());
                 }
             }
@@ -293,4 +315,5 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, id: PhotoI
         let _ = app.run("crop.applyPreview", json!({"aspect": a}));
         app.crop_strip_pick = Some((id, a));
     }
+    crate::suggest::show_in_strip(app, ui, inner, id, &cards);
 }

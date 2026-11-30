@@ -408,6 +408,9 @@ pub struct AppSettings {
     pub denoise_hint: bool,
     pub denoise_hint_iso: u32,
     pub denoise_hint_corner: HintCorner,
+    /// dust.: offer a review of the dust specks / sensor spots found in the photo, in the same corner as the denoise.
+    /// prompt (Settings ▸ General ▸ dust:).
+    pub dust_hint: bool,
     /// GPU rendering allowed (`app.gpu`).
     pub gpu: bool,
     /// Largest long edge (pixels) the loupe renders at.
@@ -532,6 +535,7 @@ impl Default for AppSettings {
             denoise_hint: true,
             denoise_hint_iso: 3200,
             denoise_hint_corner: HintCorner::BottomRight,
+            dust_hint: true,
             gpu: true,
             preview_edge: 2560,
             crop_aspects: crate::crop_strip::DEFAULT_ASPECTS.iter().map(|a| a.to_string()).collect(),

@@ -910,6 +910,8 @@ fn selection_actions_show_for_two_or_more_photos() {
 fn crop_overlays_cycle_the_chosen_ones_and_before_after_cycles_layouts() {
     use crate::state::{BeforeAfter, CropOverlay};
     let mut h = demo();
+    // (a taller window: the Crop panel's done. row is above cycle. now, and the cycle. menu opens below it)
+    h.size = egui::vec2(1400.0, 1000.0);
     let first = h.app.session.catalog.photos().next().unwrap().id.0;
     exec(&mut h, "library.select", json!({"ids": [first]}));
     let r = h.request("ui.set", json!({"view": "detail", "right": "crop"}), T);

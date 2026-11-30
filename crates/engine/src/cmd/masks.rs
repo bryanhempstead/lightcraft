@@ -746,6 +746,32 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         cmd!(
+            query "remove.dustCount",
+            "Dust Spot Count",
+            [],
+            None,
+            "{id?: photo (the active one), compute?: bool (false)} — how many dust specks the background search found in the photo (the dust. suggestion the Develop view shows): {count, ready, current, pending}. `ready` = a search has finished for it; `current` = that count still holds (the photo's spots haven't changed since); with `compute` a missing or stale count is searched now (renders the photo: slow) → same",
+            has_active,
+            |s, p| {
+                let c = "remove.dustCount";
+                let id = match p.get("id").and_then(Value::as_u64) {
+                    Some(n) => lightcraft_catalog::PhotoId(n),
+                    None => s.active().ok_or_else(|| bad(c, "no active photo"))?,
+                };
+                if s.catalog.photo(id).is_none() {
+                    return Err(bad(c, "no such photo"));
+                }
+                if bool_or(p, "compute", false)
+                    && let Some(job) = s.dust_count_job(id)
+                {
+                    let done = job.run();
+                    s.dust_count_done(done);
+                }
+                let found = s.dust_count(id);
+                Ok(json!({"count": found.map_or(0, |f| f.0), "ready": found.is_some(), "current": found.is_some_and(|f| f.1), "pending": s.dust_count_pending(id)}))
+            }
+        ),
+        cmd!(
             "remove.apply",
             "Remove Detected Objects",
             [],

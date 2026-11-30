@@ -53,6 +53,54 @@ pub struct DustView {
     pub reviewed: Option<PhotoId>,
 }
 
+/// The dust suggestion's counts (Bryan, 2026-11-30: "recognise spots/dust on the image or sensor"): how many specks
+/// a background search found in each photo the Develop view showed, so the dust. card can offer `review.` without a
+/// click having started anything. Kept per photo; a count is current while the photo's spot list is what it was
+/// (healing the specks changes it; slider ticks and other edits don't search again).
+#[derive(Clone, Debug, Default)]
+pub struct DustCounts {
+    done: std::collections::HashMap<PhotoId, (u64, usize)>,
+    /// The search running now (photo, key), when one is.
+    pending: Option<(PhotoId, u64)>,
+    /// How many searches finished (tests check a slider tick doesn't start one).
+    pub searches: usize,
+}
+
+/// Sensitivity of the background search (the Remove panel's default).
+pub const COUNT_SENSITIVITY: f32 = 50.0;
+/// Longest edge of the render the background search looks at (the same render `remove.detect` makes).
+const COUNT_EDGE: usize = 1600;
+/// Most photos' counts kept.
+const COUNTS_KEPT: usize = 2000;
+
+/// One background dust search, detached from the session: render the photo, search it. Run it on a worker thread
+/// and give the result to [`Session::dust_count_done`].
+pub struct DustCountJob {
+    photo: PhotoId,
+    key: u64,
+    develop_key: u64,
+    job: crate::media::RenderJob,
+}
+
+/// What a [`DustCountJob`] found (`count` is `None` when the photo couldn't be rendered).
+pub struct DustCountDone {
+    pub photo: PhotoId,
+    key: u64,
+    develop_key: u64,
+    pub count: Option<usize>,
+    image: Option<std::sync::Arc<lightcraft_raster::Rgba8>>,
+}
+
+impl DustCountJob {
+    /// Render and search (slow: off the UI thread).
+    pub fn run(self) -> DustCountDone {
+        let (photo, key, develop_key) = (self.photo, self.key, self.develop_key);
+        let image = self.job.run().rendered.ok().map(|r| std::sync::Arc::new(r.image));
+        let count = image.as_ref().map(|i| lightcraft_pipeline::dust::detect(i, COUNT_SENSITIVITY).len());
+        DustCountDone { photo, key, develop_key, count, image }
+    }
+}
+
 /// Most points one merged (generative) object spot keeps.
 const MAX_POINTS: usize = 4000;
 
@@ -97,6 +145,7 @@ impl Session {
     }
 
     /// Add detected objects (people, or the wires and cables) as candidates.
+    #[cfg_attr(not(feature = "sam"), allow(dead_code))]
     pub(crate) fn remove_found_add(&mut self, id: PhotoId, kind: Kind, segs: &[SegMask]) -> usize {
         if self.remove_found.photo != Some(id) {
             self.remove_found_reset(id);
@@ -154,6 +203,83 @@ impl Session {
         let image = self.dust_view.image.clone().ok_or("no photo")?;
         self.dust_view.searches += 1;
         Ok(lightcraft_pipeline::dust::detect(&image, sensitivity))
+    }
+
+    /// What makes a dust count current: the photo's spot list (healing specks changes the picture; other edits
+    /// hardly move where dust is).
+    fn dust_count_key(&self, id: PhotoId) -> Option<u64> {
+        Some(self.develop_of(id)?.spots.len() as u64)
+    }
+
+    /// The dust count of photo `id` (what the last finished search found) and whether it is current for the photo's
+    /// spots now. `None` before any search finished.
+    pub fn dust_count(&self, id: PhotoId) -> Option<(usize, bool)> {
+        let (key, n) = *self.dust_counts.done.get(&id)?;
+        Some((n, Some(key) == self.dust_count_key(id)))
+    }
+
+    /// A background search for photo `id`'s dust, unless its count is current or a search is already running.
+    /// The caller runs the job off the UI thread ([`DustCountJob::run`]) and gives the result to
+    /// [`Session::dust_count_done`].
+    pub fn dust_count_job(&mut self, id: PhotoId) -> Option<DustCountJob> {
+        let key = self.dust_count_key(id)?;
+        if self.dust_counts.pending.is_some() || self.dust_counts.done.get(&id).is_some_and(|(k, _)| *k == key) {
+            return None;
+        }
+        let kind = self.catalog.photo(id)?.kind;
+        if kind == lightcraft_catalog::MediaKind::Video {
+            return None;
+        }
+        let develop_key = self.develop_of(id)?.hash64();
+        // the uncropped photo, as `remove.detect` sees it
+        let job = self.render_job(id, COUNT_EDGE, COUNT_EDGE, false, false)?;
+        self.dust_counts.pending = Some((id, key));
+        Some(DustCountJob { photo: id, key, develop_key, job })
+    }
+
+    /// Record `count` specks for photo `id` as found now, without searching (a test hook: a screen test that
+    /// needs the dust. card without rendering a photo).
+    pub fn dust_count_set(&mut self, id: PhotoId, count: usize) {
+        if let Some(key) = self.dust_count_key(id) {
+            self.dust_counts.done.insert(id, (key, count));
+        }
+    }
+
+    /// A background search for photo `id` is running.
+    pub fn dust_count_pending(&self, id: PhotoId) -> bool {
+        self.dust_counts.pending.is_some_and(|(p, _)| p == id)
+    }
+
+    /// A search ended without a result (its thread died): no count for the photo's present spots, not tried again
+    /// until they change.
+    pub fn dust_count_failed(&mut self) {
+        if let Some((id, key)) = self.dust_counts.pending.take() {
+            self.dust_counts.done.insert(id, (key, 0));
+        }
+    }
+
+    /// Take a finished search: remember its count, and keep its render for the dust review when it is still what
+    /// `remove.detect` would render (so `review.` doesn't render again).
+    pub fn dust_count_done(&mut self, done: DustCountDone) {
+        self.dust_counts.pending = None;
+        let Some(n) = done.count else {
+            // couldn't render: no count, and not tried again until the photo's spots change
+            self.dust_counts.done.insert(done.photo, (done.key, 0));
+            return;
+        };
+        if self.dust_counts.done.len() >= COUNTS_KEPT {
+            self.dust_counts.done.clear();
+        }
+        self.dust_counts.done.insert(done.photo, (done.key, n));
+        self.dust_counts.searches += 1;
+        if let Some(img) = done.image
+            && self.develop_of(done.photo).is_some_and(|d| d.hash64() == done.develop_key)
+            && (self.dust_view.photo != Some(done.photo) || self.dust_view.key != done.develop_key || self.dust_view.image.is_none())
+        {
+            self.dust_view.photo = Some(done.photo);
+            self.dust_view.key = done.develop_key;
+            self.dust_view.image = Some(img);
+        }
     }
 
     /// The candidates of photo `id` as JSON.

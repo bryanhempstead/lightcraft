@@ -194,6 +194,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("mask.centerDefault", "Set Center Mask as Default", None, ""),
     ("dialog.enhance", "Enhance…", Some("Ctrl+Alt+I"), "Photo"),
     ("view.hideDenoiseHint", "Hide the Denoise Prompt", None, ""),
+    ("view.hideDustHint", "Hide the Dust Prompt", None, ""),
     ("view.merges", "Merge", None, "Window"),
     // frame the Enhance / Merge previews (what dragging and the wheel do over them)
     ("enhance.view", "Frame Enhance Preview", None, ""),
@@ -1783,6 +1784,13 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         "view.hideDenoiseHint" => match p.get("id").and_then(Value::as_u64).map(lightcraft_catalog::PhotoId).or(app.session.active()) {
             Some(id) => {
                 app.denoise_hidden.insert(id);
+                Ok(json!({"hidden": id.0}))
+            }
+            None => Err("no photo".into()),
+        },
+        "view.hideDustHint" => match p.get("id").and_then(Value::as_u64).map(lightcraft_catalog::PhotoId).or(app.session.active()) {
+            Some(id) => {
+                app.dust_hidden.insert(id);
                 Ok(json!({"hidden": id.0}))
             }
             None => Err("no photo".into()),

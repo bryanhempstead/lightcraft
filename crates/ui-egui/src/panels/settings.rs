@@ -195,10 +195,16 @@ fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
                 app.ui.settings.denoise_hint_corner = c;
             }
         });
+        row(ui, t, "dust:", |ui| {
+            let mut on = app.ui.settings.dust_hint;
+            if choices(ui, "settingsDustHint", &[(true, "on."), (false, "off.")], &mut on) {
+                app.ui.settings.dust_hint = on;
+            }
+        });
         hint(
             ui,
             t,
-            "A raw photo shot at this ISO or higher shows ISO · denoise. · hide. in that corner of the photo preview: denoise. opens Enhance with Denoise ticked so you can set the amount and try it; hide. puts it away for that photo.",
+            "A raw photo shot at this ISO or higher shows ISO · denoise. · hide. in that corner of the photo preview: denoise. opens Enhance with Denoise ticked so you can set the amount and try it; hide. puts it away for that photo. dust: looks for dust and sensor spots in the background and, when it finds some, shows N spots · review. · hide. under it (in the Crop tool both sit at the foot of the aspect column): review. opens them in Remove.",
         );
     }
     if heading(ui, t, "settings.general.startup", crate::i18n::tr("Startup")) {

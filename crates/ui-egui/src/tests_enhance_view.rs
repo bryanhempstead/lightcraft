@@ -241,3 +241,30 @@ fn high_iso_raw_offers_denoise_in_a_corner() {
     h.settle(SETTLE);
     assert!(!h.app.widgets.iter().any(|(w, _)| w == "notice:denoiseHint"));
 }
+
+/// fit. / 100. / 200. over the previews set both panes' zoom (as the % in the info line says) and light for the
+/// level the previews are at.
+#[test]
+fn the_zoom_buttons_over_the_previews_set_both_panes() {
+    let mut h = demo();
+    open_with_preview(&mut h);
+    let preview = widget(&h, "enhance.preview");
+    for id in ["enhanceZoom-fit", "enhanceZoom-100", "enhanceZoom-200"] {
+        let b = widget(&h, &format!("button:{id}"));
+        assert!(b.bottom() + 8.0 <= preview.top() && b.left() >= preview.left(), "{id} sits over the previews: {b:?} {preview:?}");
+    }
+    let (a, b) = (widget(&h, "button:enhanceZoom-fit"), widget(&h, "button:enhanceZoom-100"));
+    assert!(b.left() - a.right() >= 8.0 - 0.5, "8 pt apart");
+    let side = 360.0_f32;
+    for (id, zoom) in [("enhanceZoom-fit", 1.0), ("enhanceZoom-100", 640.0 / side), ("enhanceZoom-200", 2.0 * 640.0 / side), ("enhanceZoom-fit", 1.0)]
+    {
+        let r = h.request("ui.clickWidget", json!({"id": format!("button:{id}")}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let v = h.app.enhance.view;
+        assert!((v.zoom - zoom).abs() < 1e-3, "{id}: {v:?} wanted zoom {zoom}");
+    }
+    let layout = widget(&h, "dialog:window");
+    let faults = layout_faults(&h, layout);
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
+}
