@@ -1,5 +1,17 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 11-30 — camera time sync, capture. panel, grid info. line (Claude, side session, branch claude/time-sync)
+- [x] **LR-LIB-CAMERASYNC** (Bryan's ask: date/time editable top right, camera/date/time on thumbnails with a checkbox,
+  pick one camera's shot → sync.time. → another camera's shot → edit → apply moves that camera's photos). His answers:
+  that camera body in the same shoot (serial when known); write the new time into the files too; 12-hour am/pm.
+  Engine: `scope:"shoot"`, body = model + serial (serial read from file header when the catalog has none, cached),
+  `library.shootCameras`, `captured_original` + `captured_changed` (catalog v13), in-file EXIF patch for DNG/TIFF/JPEG
+  (`time_files.rs`, checked, same length, undo/redo write back; raws = XMP only; File Date never writes files).
+  UI: `time_sync.rs` (banner, sync window, capture. panel section, cell info line, info. checkbox `grid_capture_info`).
+  Reviewer pass: 8 defects fixed with tests (stale undo., unreported file failures, serial reads, panel buffers…).
+- Not done: the XMP packet embedded inside DNG/JPEG isn't rewritten; content_hash not refreshed after a file write;
+  no Lightroom-file guard exists (Bryan chose writing into files). Not tried on his real cameras' files yet.
+
 ## 11-30 — crop scroll, suggestions corner, filmstrip, {date}, green accent (Claude, side session of the Monogram session)
 - [x] **LR-EDIT-CROP "can't move up and down"**: his library log showed he SCROLLED a full-width 21:9 crop; the Crop
   tool's wheel punched instead and at the largest crop couldn't punch out → nothing moved. Now scroll = move the photo
