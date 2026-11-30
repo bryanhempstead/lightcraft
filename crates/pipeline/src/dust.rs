@@ -1,30 +1,81 @@
-//! Dust-spot detection: sensor dust shows as small, soft, darker-than-surroundings round spots
-//! on smooth areas (sky, walls). Classical: a blurred copy gives the surroundings, the darkening
-//! is compared with the local texture so detail doesn't trigger it, and each candidate blob
-//! must be small and roughly round.
+//! Dust-spot detection: sensor dust shows as darker-than-surroundings blobs on smooth areas (sky, walls): a
+//! small sharp speck, a soft disc tens of pixels across (dust at a small aperture), or an elongated smear. Classical:
+//! a blurred copy gives the surroundings, the darkening is compared with the local texture so detail doesn't
+//! trigger it, and it is measured at three scales (a fine speck, a mid blob, a large soft disc / smear), each
+//! scale compared with its own (much lower) noise. Each candidate must be a filled ellipse that stands out
+//! from a quiet ring around it, and neutral (dust dims every colour alike; a green diamond on white tile does not).
 
 use lightcraft_raster::{Plane, Rgba8, blur::gaussian};
 
 /// A found spot: centre (0..1 of the image's width / height) and radius (fraction of the long
-/// edge), with how much darker it is (0..1).
+/// edge), with how much darker it is (0..1). One smear is several overlapping spots with the same `group`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DustSpot {
     pub x: f64,
     pub y: f64,
     pub radius: f64,
     pub strength: f32,
+    /// Spots with one `group` are one blob (a smear healed by a chain of circles).
+    pub group: u32,
 }
 
 /// Most spots one search returns (the strongest first).
 pub const MAX_SPOTS: usize = 400;
 
+/// How much darker than the surroundings a pixel must be for the surroundings' estimate to forget it.
+const FORGET: f32 = 0.008;
+
+/// How many times quieter than the blob the texture in the ring around it must be (rms).
+const RING_RATIO: f32 = 8.0;
+
+/// The most dimming (natural log of the brightness ratio, inside / around) a speck of dust can have.
+const MAX_DIMMING: f32 = -0.35;
+/// The sharpest edge a speck of dust can have ([`Blob::sharp`]), for blobs clearly darker than the noise.
+const MAX_SHARP: f32 = 3.5;
+
+/// Most circles one elongated smear is healed with.
+const MAX_CHAIN: usize = 8;
+
+/// One blob found at one scale.
+#[derive(Clone, Copy, Debug)]
+struct Blob {
+    cx: f32,
+    cy: f32,
+    /// Semi axes (px) of the ellipse with the blob's second moments, and the major axis' angle.
+    a: f32,
+    b: f32,
+    theta: f32,
+    peak: f32,
+    z: f32,
+    scale: usize,
+    /// How sharp its edge is: the steepest slope around it × its size ÷ its depth (a soft disc ≈ 1, a sharp-edged object more).
+    sharp: f32,
+}
+
+impl Blob {
+    /// Is (`x`, `y`) within the ellipse grown by `grow` times (+ 2 px)?
+    fn covers(&self, x: f32, y: f32, grow: f32) -> bool {
+        let (dx, dy) = (x - self.cx, y - self.cy);
+        let (c, s) = (self.theta.cos(), self.theta.sin());
+        let (u, v) = (dx * c + dy * s, -dx * s + dy * c);
+        let (a, b) = (self.a * grow + 2.0, self.b * grow + 2.0);
+        (u / a).powi(2) + (v / b).powi(2) <= 1.0
+    }
+}
+
+/// The three scales: Gaussian sigma as a fraction of the long edge (and at least `.1` px), the factor on the
+/// fine scale's darkness floor, and the sigma (fraction of the long edge) of the surroundings' estimate.
+const SCALES: [(f32, f32, f32, f32); 3] = [(0.0012, 0.8, 1.0, 0.012), (0.0035, 2.5, 0.6, 0.02), (0.009, 5.0, 0.4, 0.035)];
+
 /// Dust spots in a rendered image; `sensitivity` 0..100 (higher finds fainter spots: about 2.5% darker at 0,
-/// 1.5% at the default 50, 0.5% at 100 — never below what the surroundings' own texture could explain).
+/// 1.5% at the default 50, 0.5% at 100 for a fine speck, less for the bigger scales, whose noise is lower — never
+/// below what the surroundings' own texture could explain).
 ///
 /// How: the surroundings are estimated with a Gaussian that repeatedly forgets the pixels darker than it
 /// (so a spot, big or small, doesn't dilute its own background and a gentle gradient leaves no trace); what
-/// is darker than that is a spot when it is a filled round blob of dust size, and clearly stronger than the
-/// texture in a ring around it (soft-edged discs on sky pass, detail on busy areas doesn't).
+/// is darker than that at one of three scales is a spot when it is a filled ellipse of dust size, clearly
+/// stronger than the texture in a ring around it (soft-edged discs and smears on sky pass, detail on busy areas
+/// doesn't) and dims the colours alike.
 pub fn detect(img: &Rgba8, sensitivity: f32) -> Vec<DustSpot> {
     let (w, h) = (img.width, img.height);
     if w < 32 || h < 32 || img.data.len() < w * h {
@@ -35,27 +86,120 @@ pub fn detect(img: &Rgba8, sensitivity: f32) -> Vec<DustSpot> {
         let p = img.data[y * w + x];
         (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 255.0
     });
-    // a little smoothing: noise shrinks, a 2 px speck keeps most of its depth
-    let ls = gaussian(&l, (0.0012 * long).max(0.8));
-    let sigma_bg = (0.035 * long).max(6.0);
-    let mut bg = gaussian(&ls, sigma_bg);
-    for _ in 0..3 {
-        let kept = Plane::from_fn(w, h, |x, y| ls.data[y * w + x].max(bg.data[y * w + x]));
-        bg = gaussian(&kept, sigma_bg);
-    }
-    // darker than the surroundings (negative: brighter)
-    let dark: Vec<f32> = bg.data.iter().zip(&ls.data).map(|(b, v)| b - v).collect();
+    let ls = gaussian(&l, (SCALES[0].0 * long).max(SCALES[0].1));
+    // the picture with hardly any smoothing, for how sharp an edge is
+    let fine = gaussian(&l, 0.7);
     let s = (sensitivity.clamp(0.0, 100.0) / 100.0).max(0.0);
-    // grain: a speck must stand well above how much its own area varies (32 px blocks, each measured robustly):
-    // busy foliage sets a high bar, a quiet sky a low one. One bar for the whole photo was too high on a photo
-    // that is mostly trees and grass, and its sky dust was never found.
-    let grain = Grain::of(&dark, w, h);
     let base = 0.025 - 0.02 * s;
-    let min_dark = |i: usize| base.max(5.0 * grain.at(i % w, i / w));
-    let mut seeds: Vec<(f32, u32)> = dark.iter().enumerate().filter(|(i, v)| **v >= min_dark(*i)).map(|(i, v)| (*v, i as u32)).collect();
+    let mut blobs: Vec<Blob> = Vec::new();
+    for (k, (frac, min_sigma, floor, bg_frac)) in SCALES.iter().enumerate() {
+        let sigma = (frac * long).max(*min_sigma);
+        // the surroundings, at a size that follows a lens's vignetting and sky gradients: a Gaussian that repeatedly
+        // forgets what is clearly darker (so a spot doesn't dilute its own background), and what is within the
+        // noise stays itself (so the estimate isn't biased towards the bright side of the noise)
+        let sigma_bg = (bg_frac * long).max(6.0);
+        let mut bg = gaussian(&ls, sigma_bg);
+        for _ in 0..4 {
+            let kept = Plane::from_fn(w, h, |x, y| {
+                let (v, b) = (ls.data[y * w + x], bg.data[y * w + x]);
+                if v < b - FORGET { b } else { v }
+            });
+            bg = gaussian(&kept, sigma_bg);
+        }
+        let sm = if k == 0 { ls.clone() } else { gaussian(&l, sigma) };
+        // darker than the surroundings (negative: brighter)
+        let dark: Vec<f32> = bg.data.iter().zip(&sm.data).map(|(b, v)| b - v).collect();
+        let grain = Grain::of(&dark, w, h);
+        let thr = |i: usize| (base * floor).max(5.0 * grain.at(i % w, i / w));
+        blobs.extend(extract(&dark, &fine, w, h, k, sigma, long, &thr));
+    }
+    // the finest scale first (a bigger scale's blob is wider for the blur alone), then the clearest: a blob centred inside a
+    // kept one is part of it
+    blobs.sort_by(|p, q| p.scale.cmp(&q.scale).then(q.z.total_cmp(&p.z)));
+    let mut kept: Vec<Blob> = Vec::new();
+    for b in blobs {
+        if kept.iter().any(|k| k.covers(b.cx, b.cy, 1.2)) {
+            continue;
+        }
+        if let Some((dim, shift)) = neutral(img, &b) {
+            // dust shadows a colour, it doesn't change it, and it never darkens more than about a third
+            if shift > 0.03 + 0.15 * dim.abs() || dim < MAX_DIMMING {
+                continue;
+            }
+        }
+        // a clearly dark thing with a sharp edge is detail (a thin line, a hole, an eye): dust is out of focus
+        if b.peak >= 0.08 && b.sharp > MAX_SHARP {
+            continue;
+        }
+        kept.push(b);
+    }
+    let mut out = Vec::new();
+    for (g, b) in kept.iter().enumerate() {
+        circles(b, g as u32, w, h, long, &mut out);
+    }
+    out.sort_by(|a, b| b.strength.total_cmp(&a.strength));
+    out.truncate(MAX_SPOTS);
+    out
+}
+
+/// The heal circles of one blob: one for a roundish blob, a chain along the major axis for a smear.
+fn circles(b: &Blob, group: u32, w: usize, h: usize, long: f32, out: &mut Vec<DustSpot>) {
+    let mut push = |x: f32, y: f32, r: f32| {
+        out.push(DustSpot { x: (x as f64 + 0.5) / w as f64, y: (y as f64 + 0.5) / h as f64, radius: (r / long) as f64, strength: b.peak, group });
+    };
+    if b.a <= 2.4 * b.b {
+        push(b.cx, b.cy, (1.5 * (b.a * b.b).sqrt() + 1.0).max(b.a * 1.1 + 1.0));
+        return;
+    }
+    let r = (b.b * 1.5 + 1.0).max((b.a - b.b) / 3.0);
+    let half = (b.a * 1.1 - r * 0.5).max(0.0);
+    let n = ((2.0 * half / (r * 1.2)).ceil() as usize + 1).clamp(2, MAX_CHAIN);
+    let (c, s) = (b.theta.cos(), b.theta.sin());
+    for i in 0..n {
+        let t = -half + 2.0 * half * i as f32 / (n - 1) as f32;
+        push(b.cx + t * c, b.cy + t * s, r);
+    }
+}
+
+/// Does the blob dim the colours alike (dust is a shadow: each channel by the same ratio) rather than change the
+/// colour (a dark green diamond on white tile)? Compared: the blob's core, and a ring around it.
+fn neutral(img: &Rgba8, b: &Blob) -> Option<(f32, f32)> {
+    let (w, h) = (img.width, img.height);
+    let (c, s) = (b.theta.cos(), b.theta.sin());
+    // the mean colour of samples on the ellipse (`ra`, `rb`) around the blob (just the centre for 0), if enough are inside
+    let mean = |ra: f32, rb: f32, count: usize| -> Option<[f32; 3]> {
+        let (mut acc, mut n) = ([0.0f32; 3], 0usize);
+        for i in 0..count {
+            let t = i as f32 * std::f32::consts::TAU / count as f32;
+            let (u, v) = (ra * t.cos(), rb * t.sin());
+            let (x, y) = ((b.cx + u * c - v * s).round(), (b.cy + u * s + v * c).round());
+            if x < 0.0 || y < 0.0 || x >= w as f32 || y >= h as f32 {
+                continue;
+            }
+            let Some(p) = img.data.get(y as usize * w + x as usize) else { continue };
+            for k in 0..3 {
+                acc[k] += f32::from(p[k]) + 4.0;
+            }
+            n += 1;
+        }
+        (n >= count / 2).then(|| [acc[0] / n as f32, acc[1] / n as f32, acc[2] / n as f32])
+    };
+    let off = b.b.max(1.5) * 1.2 + 2.0;
+    let (Some(inside), Some(around)) = (mean(0.0, 0.0, 1), mean(b.a + off, b.b + off, 24)) else { return None };
+    let (si, sa) = (inside[0] + inside[1] + inside[2], around[0] + around[1] + around[2]);
+    // how much the dimming is, and how far the colour (each channel's share of the sum) moved
+    let dim = (si / sa).ln();
+    let shift = (0..3).map(|k| (inside[k] / si - around[k] / sa).abs()).fold(0.0, f32::max);
+    Some((dim, shift))
+}
+
+/// Blobs of `dark` (`w`×`h`) at one scale that stand above the threshold `thr(pixel)`.
+#[allow(clippy::too_many_arguments)]
+fn extract(dark: &[f32], fine: &Plane, w: usize, h: usize, scale: usize, sigma: f32, long: f32, thr: &dyn Fn(usize) -> f32) -> Vec<Blob> {
+    let mut seeds: Vec<(f32, u32)> = dark.iter().enumerate().filter(|(i, v)| **v >= thr(*i)).map(|(i, v)| (*v, i as u32)).collect();
     seeds.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    let (rmin, rmax) = ((0.0008 * long).max(1.0), 0.025 * long);
-    let max_n = (std::f32::consts::PI * rmax * rmax * 1.5) as usize;
+    let (rmin, amax) = ((0.0008 * long).max(1.0), 0.03 * long);
+    let max_n = (std::f32::consts::PI * amax * amax) as usize;
     let mut claimed = vec![false; w * h];
     let mut out = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
@@ -64,10 +208,11 @@ pub fn detect(img: &Rgba8, sensitivity: f32) -> Vec<DustSpot> {
         if claimed.get(seed).copied().unwrap_or(true) {
             continue;
         }
+        let t = thr(seed);
         // the spot: everything connected to its darkest pixel that is at least a third as dark
-        let level = (0.35 * peak).max(0.004);
+        let level = (0.35 * peak).max(0.4 * t).max(0.002);
         let (mut n, mut sx, mut sy, mut sw) = (0usize, 0.0f64, 0.0f64, 0.0f64);
-        let (mut x0, mut x1, mut y0, mut y1) = (w, 0, h, 0);
+        let (mut mx, mut my, mut mxx, mut myy, mut mxy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
         stack.clear();
         stack.push(seed);
         claimed[seed] = true;
@@ -79,7 +224,12 @@ pub fn detect(img: &Rgba8, sensitivity: f32) -> Vec<DustSpot> {
                 sx += x as f64 * wt;
                 sy += y as f64 * wt;
                 sw += wt;
-                (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
+                let (fx, fy) = (x as f64, y as f64);
+                mx += fx;
+                my += fy;
+                mxx += fx * fx;
+                myy += fy * fy;
+                mxy += fx * fy;
             }
             let mut go = |j: usize| {
                 if !claimed[j] && dark[j] >= level {
@@ -103,50 +253,67 @@ pub fn detect(img: &Rgba8, sensitivity: f32) -> Vec<DustSpot> {
         if n > max_n || sw <= 0.0 {
             continue;
         }
-        let (bw, bh) = ((x1 - x0 + 1) as f32, (y1 - y0 + 1) as f32);
-        let r_eq = (n as f32 / std::f32::consts::PI).sqrt();
-        let round = bw.max(bh) / bw.min(bh) <= 1.8 && n as f32 >= 0.5 * bw * bh;
-        if !round || r_eq < rmin || r_eq > rmax {
+        let nf = n as f64;
+        let (mx, my) = (mx / nf, my / nf);
+        let (vxx, vyy, vxy) = (mxx / nf - mx * mx + 1.0 / 12.0, myy / nf - my * my + 1.0 / 12.0, mxy / nf - mx * my);
+        let tr = 0.5 * (vxx + vyy);
+        let disc = (0.25 * (vxx - vyy).powi(2) + vxy * vxy).sqrt();
+        let (l1, l2) = ((tr + disc).max(1e-9), (tr - disc).max(1e-9));
+        let (a, b) = ((2.0 * l1.sqrt()) as f32, (2.0 * l2.sqrt()) as f32);
+        let theta = (0.5 * (2.0 * vxy).atan2(vxx - vyy)) as f32;
+        let fill = n as f32 / (std::f32::consts::PI * a * b);
+        let r_eq = (a * b).sqrt();
+        let (cx, cy) = ((sx / sw) as f32, (sy / sw) as f32);
+        if r_eq < rmin || a > amax || fill < 0.65 || a > 7.0 * b {
             continue;
         }
-        let (cx, cy) = ((sx / sw) as f32, (sy / sw) as f32);
-        // the texture around it: a ring of samples a spot's size away must stay quiet
-        let r0 = r_eq.max(1.5);
+        // the texture around it: rings of samples a spot's size away must stay quiet
+        let (c, s) = (theta.cos(), theta.sin());
         let (mut cnt, mut sq, mut dim) = (0usize, 0.0f32, 0usize);
         for k in 0..3 {
-            let rr = r0 * (1.8 + 0.6 * k as f32);
-            for a in 0..16 {
-                let ang = (a as f32 + 0.5 * (k % 2) as f32) * std::f32::consts::TAU / 16.0;
-                let (px, py) = ((cx + rr * ang.cos()).round(), (cy + rr * ang.sin()).round());
+            let off = (0.8 + 0.6 * k as f32) * b.max(1.5) + 1.5 * sigma;
+            let (ra, rb) = (a + off, b + off);
+            for i in 0..16 {
+                let ang = (i as f32 + 0.5 * (k % 2) as f32) * std::f32::consts::TAU / 16.0;
+                let (u, v) = (ra * ang.cos(), rb * ang.sin());
+                let (px, py) = ((cx + u * c - v * s).round(), (cy + u * s + v * c).round());
                 if px < 0.0 || py < 0.0 || px >= w as f32 || py >= h as f32 {
                     continue;
                 }
-                let v = dark[py as usize * w + px as usize];
+                let d = dark[py as usize * w + px as usize];
                 cnt += 1;
-                sq += v * v;
-                dim += usize::from(v > 0.5 * peak);
+                sq += d * d;
+                dim += usize::from(d > 0.5 * peak);
             }
         }
         if cnt < 12 {
             continue;
         }
         let rms = (sq / cnt as f32).sqrt();
-        if peak < 4.0 * rms || dim * 5 > cnt {
+        if peak < RING_RATIO * rms || dim * 5 > cnt {
             continue;
         }
-        out.push(DustSpot {
-            x: (cx as f64 + 0.5) / w as f64,
-            y: (cy as f64 + 0.5) / h as f64,
-            radius: ((r_eq * 1.5 + 1.0) / long) as f64,
-            strength: peak,
-        });
+        // the steepest slope on the blob's edge
+        let mut grad = 0.0f32;
+        for i in 0..32 {
+            let ang = i as f32 * std::f32::consts::TAU / 32.0;
+            let (u, v) = (a * ang.cos(), b * ang.sin());
+            let (px, py) = ((cx + u * c - v * s).round(), (cy + u * s + v * c).round());
+            if px < 1.0 || py < 1.0 || px + 2.0 > w as f32 || py + 2.0 > h as f32 {
+                continue;
+            }
+            let (xi, yi) = (px as usize, py as usize);
+            let f = |x: usize, y: usize| fine.data.get(y * w + x).copied().unwrap_or(0.0);
+            let (gx, gy) = (0.5 * (f(xi + 1, yi) - f(xi - 1, yi)), 0.5 * (f(xi, yi + 1) - f(xi, yi - 1)));
+            grad = grad.max(gx.hypot(gy));
+        }
+        let sharp = grad * r_eq / peak.max(1e-6);
+        out.push(Blob { cx, cy, a, b, theta, peak, z: peak / t, scale, sharp });
     }
-    out.sort_by(|a, b| b.strength.total_cmp(&a.strength));
-    out.truncate(MAX_SPOTS);
     out
 }
 
-/// The grain of `dark` (`w`×`h`) block by block: 1.4826 × the median absolute value of each 32 px block.
+/// The grain of `dark` (`w`×`h`) block by block: 1.4826 × the median absolute deviation of each 32 px block.
 struct Grain {
     cols: usize,
     spread: Vec<f32>,
@@ -164,7 +331,12 @@ impl Grain {
                 block.clear();
                 for y in by..(by + Self::B).min(h) {
                     let row = y * w;
-                    block.extend(dark.get(row + bx..row + (bx + Self::B).min(w)).unwrap_or_default().iter().map(|v| v.abs()));
+                    block.extend(dark.get(row + bx..row + (bx + Self::B).min(w)).unwrap_or_default().iter().copied());
+                }
+                block.sort_unstable_by(f32::total_cmp);
+                let med = block.get(block.len() / 2).copied().unwrap_or(0.0);
+                for v in block.iter_mut() {
+                    *v = (*v - med).abs();
                 }
                 block.sort_unstable_by(f32::total_cmp);
                 spread.push(block.get(block.len() / 2).copied().unwrap_or(0.0) * 1.4826);
@@ -331,6 +503,99 @@ mod tests {
         let hit = hits(&found, &sky, img.width, img.height);
         assert!(hit as f32 >= 0.8 * sky.len() as f32, "{hit}/{} in the sky {sky:?}: {found:?}", sky.len());
         assert!(found.len() <= sky.len() + 3, "{} found for {} specks: foliage is not dust", found.len(), sky.len());
+    }
+
+    /// A noisy gradient sky with elliptical soft dark shapes `(x, y, semi-major, semi-minor, angle, depth)` (px), and
+    /// a patch of dense texture (foliage-like, strong) in the bottom right corner.
+    fn sky_with_shapes(shapes: &[(f32, f32, f32, f32, f32, f32)], textured: bool) -> Rgba8 {
+        let (w, h) = (1200usize, 800usize);
+        let mut rng = Rng(0x9E3779B97F4A7C15);
+        // coarse random field, bilinearly smoothed: the patch's "leaves"
+        let cell = 6usize;
+        let (gw, gh) = (w / cell + 2, h / cell + 2);
+        let field: Vec<f32> = (0..gw * gh).map(|_| rng.next()).collect();
+        let data = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f32, (i / w) as f32);
+                let (u, v) = (x / w as f32, y / h as f32);
+                let mut c = 0.5 + 0.28 * v + 0.05 * u - 0.07 * ((u - 0.5).powi(2) + (v - 0.5).powi(2)) + 0.01 * (5.0 * u + 4.0 * v).sin();
+                for (cx, cy, a, b, ang, depth) in shapes {
+                    let (dx, dy) = (x - cx, y - cy);
+                    let (p, q) = (dx * ang.cos() + dy * ang.sin(), -dx * ang.sin() + dy * ang.cos());
+                    let d = (p / a).hypot(q / b);
+                    let t = ((d - 0.6) / 0.8).clamp(0.0, 1.0);
+                    c -= depth * (1.0 - t * t * (3.0 - 2.0 * t));
+                }
+                if textured && x >= 900.0 && y >= 560.0 {
+                    let (fx, fy) = (x / cell as f32, y / cell as f32);
+                    let (ix, iy) = (fx as usize, fy as usize);
+                    let (tx, ty) = (fx - ix as f32, fy - iy as f32);
+                    let f = |a: usize, b: usize| field[(iy + b) * gw + ix + a];
+                    let t = (f(0, 0) * (1.0 - tx) + f(1, 0) * tx) * (1.0 - ty) + (f(0, 1) * (1.0 - tx) + f(1, 1) * tx) * ty;
+                    c = 0.35 + 0.35 * t;
+                }
+                c += 0.015 * (rng.next() - 0.5);
+                let b = (c * 255.0).clamp(0.0, 255.0) as u8;
+                [b, b, (b as f32 * 1.1).min(255.0) as u8, 255]
+            })
+            .collect();
+        Rgba8 { width: w, height: h, data }
+    }
+
+    /// Dust is not only small sharp specks: a soft disc tens of pixels across, an elongated smear (a fibre or a streak
+    /// of the sensor's coating) and a faint small speck on a noisy sky are all found (Bryan's Leica sky: the detector
+    /// found one of four), and a patch of dense texture in the same photo gives nothing.
+    #[test]
+    fn soft_large_discs_smears_and_faint_specks_are_found_and_texture_is_not() {
+        let shapes = [
+            (260.0, 200.0, 30.0, 30.0, 0.0, 0.04), // a soft large disc, 4% darker
+            (700.0, 150.0, 26.0, 4.0, 0.5, 0.05),  // an elongated smear, 5%
+            (480.0, 420.0, 3.0, 3.0, 0.0, 0.03),   // a faint small speck, 3%
+            (1000.0, 100.0, 5.0, 5.0, 0.0, 0.025), // a fainter one, 2.5%
+        ];
+        let img = sky_with_shapes(&shapes, true);
+        let found = detect(&img, 50.0);
+        let (w, h) = (img.width as f64, img.height as f64);
+        for (cx, cy, a, _, _, _) in shapes {
+            // found: a spot of the group within the shape's reach, and its size covers it
+            let near: Vec<&DustSpot> = found.iter().filter(|s| (s.x * w - cx as f64).hypot(s.y * h - cy as f64) <= a as f64 + 4.0).collect();
+            assert!(!near.is_empty(), "({cx},{cy}) not found: {found:?}");
+        }
+        // the smear is one blob of several circles that go together; the discs are one circle each
+        let smear: Vec<&DustSpot> = found.iter().filter(|s| (s.x * w - 700.0).hypot(s.y * h - 150.0) <= 30.0).collect();
+        assert!(smear.len() >= 2 && smear.iter().all(|s| s.group == smear[0].group), "{smear:?}");
+        let disc: Vec<&DustSpot> = found.iter().filter(|s| (s.x * w - 260.0).hypot(s.y * h - 200.0) <= 34.0).collect();
+        assert_eq!(disc.len(), 1, "{disc:?}");
+        assert!(disc[0].radius * w >= 28.0, "the circle covers the disc: {disc:?}");
+        // nothing from the texture patch (bottom right, x >= 900, y >= 560), and no strays
+        let strays: Vec<&DustSpot> = found.iter().filter(|s| s.x * w >= 880.0 && s.y * h >= 540.0).collect();
+        assert!(strays.is_empty(), "texture is not dust: {strays:?}");
+        let groups: std::collections::HashSet<u32> = found.iter().map(|s| s.group).collect();
+        assert!(groups.len() <= shapes.len() + 1, "{} blobs for {} shapes: {found:?}", groups.len(), shapes.len());
+        // without the dust, the same sky (and its texture) is clean
+        assert!(detect(&sky_with_shapes(&[], true), 50.0).is_empty());
+    }
+
+    /// Sharp-edged dark detail (a thin line, a hard black disc) is not dust, however isolated.
+    #[test]
+    fn hard_edged_detail_on_a_sky_is_not_dust() {
+        let (w, h) = (800usize, 500usize);
+        let data = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f32, (i / w) as f32);
+                let mut c = 0.7 - 0.2 * y / h as f32;
+                if (x - 300.0).hypot(y - 250.0) < 9.0 {
+                    c = 0.1;
+                }
+                if (x - 600.0).abs() < 1.5 && (y - 250.0).abs() < 20.0 {
+                    c = 0.2;
+                }
+                let b = (c * 255.0) as u8;
+                [b, b, b, 255]
+            })
+            .collect();
+        let found = detect(&Rgba8 { width: w, height: h, data }, 100.0);
+        assert!(found.is_empty(), "{found:?}");
     }
 
     #[test]

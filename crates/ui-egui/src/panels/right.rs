@@ -684,10 +684,14 @@ fn dust_review(app: &mut LightcraftApp, ui: &mut egui::Ui, has_others: bool) {
             let sync = app.session.selection.ids.len() > 1;
             match app.run("remove.apply", json!({"indices": picked, "sync": sync, "generative": false})) {
                 Ok(_) => {
-                    app.ui.remove_picked.retain(|p| !dust.contains(p));
-                    let left = dust.len().saturating_sub(k);
-                    app.ui.remove_picked = app.ui.remove_picked.iter().map(|p| p.saturating_sub(k)).collect();
-                    app.ui.remove_dust_n = left;
+                    // the healed spots stay; the review and the Remove tool close (back to Edit, as done. does):
+                    // Bryan, 2026-11-30: "when i hit apply exit that function"
+                    app.ui.remove_picked.clear();
+                    app.ui.remove_pick_anchor = None;
+                    app.ui.remove_hover_chip = None;
+                    app.ui.remove_dust_n = 0;
+                    let _ = app.run("remove.clearCandidates", json!({}));
+                    let _ = app.run("tool.done", json!({}));
                 }
                 Err(e) => app.toast(ui.ctx(), e.to_string()),
             }
