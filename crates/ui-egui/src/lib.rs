@@ -10,6 +10,7 @@ pub mod accents;
 pub mod capture_time_dialog;
 pub mod control;
 pub mod credits;
+pub mod crop_flash;
 pub mod device_cmds;
 pub mod dial;
 pub mod display_p3;
@@ -65,6 +66,8 @@ mod tests_classic;
 mod tests_collection_parts;
 #[cfg(test)]
 mod tests_crop_drag;
+#[cfg(test)]
+mod tests_crop_flash;
 #[cfg(test)]
 mod tests_curve;
 #[cfg(test)]
@@ -403,6 +406,10 @@ pub struct LightcraftApp {
     /// The keys of the last few uncropped crop-dial drafts: one still on screen while the next
     /// renders (a new size, a new source) is drawn cut too, not as the whole photo in the crop's frame.
     pub reframe_keys: Vec<u64>,
+    /// The keys of the last few Main renders the Crop tool asked for (the whole photo, crop left out).
+    /// One still on screen when the tool closes is drawn cut to the new crop (like a crop dial's
+    /// draft) until the cropped render arrives, not as the whole photo squeezed into the crop's frame.
+    pub crop_tool_keys: Vec<u64>,
     /// The size and source the turn's uncropped draft keeps ([`lightcraft_engine::Session::reframe_draft_job`]);
     /// dropped when the crop dial lets go.
     pub reframe_pin: Option<lightcraft_engine::media::ReframePin>,
@@ -504,6 +511,7 @@ impl LightcraftApp {
             crop_was_open: false,
             reframe_key: None,
             reframe_keys: Vec::new(),
+            crop_tool_keys: Vec::new(),
             reframe_pin: None,
             reframe_drawn: std::cell::Cell::new(None),
             control_retry: Vec::new(),

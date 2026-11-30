@@ -391,7 +391,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let main_area = *areas.last().unwrap_or(&area);
     // (a crop dial's uncropped draft is drawn cut to the crop: its own aspect says nothing about the
     // frame it is drawn into, and following it stretched the crop out of shape)
-    let main_is_cut = app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == id && app.reframe_shows(t.key));
+    let main_is_cut = app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == id && app.cut_shows(t.key, crop_tool));
     let visible_texture_aspect = app
         .renderer
         .textures
@@ -460,6 +460,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             Some(h) if !app.ui.soft_proof => job.with_hdr_view(h),
             _ => job,
         };
+        app.note_crop_tool_key(job.key, crop_tool);
         app.renderer.request(Slot::Main, job, 100);
     }
     // hovering a preset or profile: the photo with that look, shown instead of the loupe render
@@ -542,7 +543,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             (Some(px), Some(view)) => view.texture(&format!("{slot:?}"), px).unwrap_or(tex.tex.id()),
             _ => tex.tex.id(),
         };
-        if slot == Slot::Main && app.reframe_shows(tex.key) {
+        if slot == Slot::Main && app.cut_shows(tex.key, crop_tool) {
             // a crop dial's uncropped draft: this detent's crop out of it
             let mesh = crop_mesh(id, r, &frame);
             app.reframe_drawn.set(Some((r, [0, 1, 2, 3].map(|i| mesh.vertices[i].uv), tex.size)));
