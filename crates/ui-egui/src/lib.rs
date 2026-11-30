@@ -136,6 +136,8 @@ mod tests_quit_unsaved;
 #[cfg(test)]
 mod tests_recheck;
 #[cfg(test)]
+mod tests_remove_brush;
+#[cfg(test)]
 mod tests_reorder;
 #[cfg(test)]
 mod tests_sb_pipeline;

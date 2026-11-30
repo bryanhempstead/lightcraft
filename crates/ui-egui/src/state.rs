@@ -1073,6 +1073,11 @@ pub struct UiState {
     pub remove_picked: Vec<usize>,
     pub remove_pick_anchor: Option<usize>,
     pub remove_hover_chip: Option<usize>,
+    /// Remove ▸ Detect ▸ dust review: the sensitivity (0..100), how many searches were already shown (a new one
+    /// picks every speck) and how many specks the list had then (people / wires picks shift by the change).
+    pub remove_sens: f32,
+    pub remove_dust_seen: usize,
+    pub remove_dust_n: usize,
     /// Selected Point Color sample.
     pub point_color: usize,
     /// Point Color "Visualize range": the selected sample's range in colour, the rest grey.
@@ -1603,6 +1608,9 @@ impl Default for UiState {
             remove_picked: Vec::new(),
             remove_pick_anchor: None,
             remove_hover_chip: None,
+            remove_sens: 50.0,
+            remove_dust_seen: 0,
+            remove_dust_n: 0,
             point_color: 0,
             point_color_visualize: false,
             hdr_visualize: false,

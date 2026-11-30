@@ -2541,7 +2541,7 @@ fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respo
                 // dust is scattered: a ring on each speck, no box
                 for s in &c.spots {
                     for q in &s.points {
-                        p.circle_stroke(map.screen(*q), ((s.size * long) as f32).max(4.0), Stroke::new(1.0, col));
+                        p.circle_stroke(map.screen(*q), ((s.size * long) as f32).max(4.0), Stroke::new(if picked || hot { 1.5 } else { 1.0 }, col));
                     }
                 }
             } else {
@@ -2688,7 +2688,7 @@ fn candidate_at(app: &LightcraftApp, map: &CanvasMap, q: Pos2, long: f64) -> Opt
         .items
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.spots.iter().any(|s| s.points.iter().any(|p| map.screen(*p).distance(q) <= (s.size * long) as f32)))
+        .filter(|(_, c)| c.spots.iter().any(|s| s.points.iter().any(|p| map.screen(*p).distance(q) <= ((s.size * long) as f32).max(7.0))))
         .min_by(|a, b| {
             let area = |r: &[f64; 4]| (r[2] - r[0]) * (r[3] - r[1]);
             area(&a.1.rect).partial_cmp(&area(&b.1.rect)).unwrap_or(std::cmp::Ordering::Equal)
