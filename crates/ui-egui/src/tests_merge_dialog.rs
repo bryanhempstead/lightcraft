@@ -110,7 +110,10 @@ fn the_merge_window_is_centred_and_fits_the_screen() {
         open(&mut h, [0.05, 0.1, 0.9, 0.8]);
         let screen = h.view.ctx.content_rect();
         let win = widget(&h, "dialog:window");
-        assert!((win.center().x - screen.center().x).abs() <= 2.0 && (win.center().y - screen.center().y).abs() <= 2.0, "{size:?}: {win:?} on {screen:?}");
+        assert!(
+            (win.center().x - screen.center().x).abs() <= 2.0 && (win.center().y - screen.center().y).abs() <= 2.0,
+            "{size:?}: {win:?} on {screen:?}"
+        );
         assert!(screen.contains_rect(win), "{size:?}: {win:?} inside {screen:?}");
         // the title: drawn once, in the middle of the window
         let title = crate::merge::MergeDialog::for_command("merge.panorama").title();
@@ -125,9 +128,13 @@ fn the_merge_window_is_centred_and_fits_the_screen() {
         assert!((ok.height() - cancel.height()).abs() < 0.5 && (ok.center().y - cancel.center().y).abs() < 0.5, "one row, one height");
         assert!(ok.bottom() <= win.bottom() - 8.0, "{ok:?} in {win:?}");
         // the checkboxes and the warp. slider share one left edge
-        let (warp, fill, auto) = (widget(&h, "sliderLabel:merge.boundaryWarp"), widget(&h, "check:merge.fillEdges"), widget(&h, "check:merge.autoCrop"));
+        let (warp, fill, auto) =
+            (widget(&h, "sliderLabel:merge.boundaryWarp"), widget(&h, "check:merge.fillEdges"), widget(&h, "check:merge.autoCrop"));
         assert!((warp.left() - fill.left()).abs() <= 1.0 && (fill.left() - auto.left()).abs() <= 0.5, "left edges: {warp:?} {fill:?} {auto:?}");
-        assert!(warp.left() >= pre.right() + 12.0 - 1.0 && warp.right() <= win.right() - 16.0 + 1.0, "inside the options column: {warp:?} {pre:?} {win:?}");
+        assert!(
+            warp.left() >= pre.right() + 12.0 - 1.0 && warp.right() <= win.right() - 16.0 + 1.0,
+            "inside the options column: {warp:?} {pre:?} {win:?}"
+        );
         let faults = layout_faults(&h, win);
         assert!(faults.is_empty(), "{size:?}: {}", faults.join("\n"));
         shot(&mut h, &format!("merge-dialog-{}x{}.png", size[0], size[1]));
@@ -221,7 +228,10 @@ fn picking_16_9_gives_that_ratio_and_a_corner_drag_keeps_it() {
     click(&mut h, "button:mergeAspect-16:9");
     let c = opts(&h).crop.expect("a frame was fitted");
     assert!((pixel_ratio(c) - 16.0 / 9.0).abs() < 1e-3, "{c:?} {}", pixel_ratio(c));
-    assert!(c[0] >= start[0] - 1e-9 && c[1] >= start[1] - 1e-9 && c[2] <= start[2] + 1e-9 && c[3] <= start[3] + 1e-9, "inside the old frame: {start:?} -> {c:?}");
+    assert!(
+        c[0] >= start[0] - 1e-9 && c[1] >= start[1] - 1e-9 && c[2] <= start[2] + 1e-9 && c[3] <= start[3] + 1e-9,
+        "inside the old frame: {start:?} -> {c:?}"
+    );
     assert!(((c[0] + c[2]) / 2.0 - (start[0] + start[2]) / 2.0).abs() < 1e-9, "centred on it");
     assert_eq!(h.app.merge.crop_aspect, Some("16:9"));
     // a corner drag keeps the shape (bottom-right in, then top-left out)
@@ -271,7 +281,10 @@ fn the_checkbox_rows_are_evenly_spaced() {
     for size in [[1400.0, 900.0], [2000.0, 1000.0]] {
         let mut h = demo(size);
         open(&mut h, [0.05, 0.1, 0.9, 0.8]);
-        let tops: Vec<f32> = ["merge.fillEdges", "merge.autoCrop", "merge.autoSettings", "merge.stack"].iter().map(|id| widget(&h, &format!("check:{id}")).top()).collect();
+        let tops: Vec<f32> = ["merge.fillEdges", "merge.autoCrop", "merge.autoSettings", "merge.stack"]
+            .iter()
+            .map(|id| widget(&h, &format!("check:{id}")).top())
+            .collect();
         let gaps: Vec<f32> = tops.windows(2).map(|w| w[1] - w[0]).collect();
         assert!(gaps.iter().all(|g| *g > 0.0), "{size:?}: in order {tops:?}");
         assert!(gaps.iter().all(|g| (g - gaps[0]).abs() <= 1.0), "{size:?}: row pitch {gaps:?}");
@@ -289,4 +302,182 @@ fn the_last_settings_do_not_keep_the_crop_frame() {
     let last = h.app.merge.last.get("merge.panorama").expect("remembered");
     assert_eq!(last.crop, None, "the crop frame is not a setting");
     assert_eq!(last.auto_crop, o.auto_crop, "the rest is");
+}
+
+fn click_with(h: &mut Headless, id: &str, mods: Value) {
+    let c = widget(h, id).center();
+    let mut p = json!({"x": c.x, "y": c.y});
+    if let (Some(m), Some(o)) = (mods.as_object(), p.as_object_mut()) {
+        o.extend(m.clone());
+    }
+    let r = h.request("ui.click", p, T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+}
+
+/// The ids ticked keep. now, in photo order.
+fn kept(h: &Headless) -> Vec<u64> {
+    let o = opts(h);
+    h.app.merge.ids.iter().map(|p| p.0).filter(|id| crate::merge::is_kept(&o, *id)).collect()
+}
+
+/// Under the preview: a thumbnail per source with a keep. tick. Untouched, the ticks follow stack.;
+/// unticking one stacks it (and turns stack. on), all. / none. / ⇧-click work, and the choice goes
+/// out as the command's `keep`.
+#[test]
+fn the_source_thumbnails_tick_which_photos_stay_out_of_the_stack() {
+    let mut h = demo([1600.0, 1000.0]);
+    open(&mut h, [0.05, 0.1, 0.9, 0.8]);
+    let ids: Vec<u64> = h.app.merge.ids.iter().map(|p| p.0).collect();
+    assert_eq!(ids.len(), 3);
+    // today's behaviour: stack. off, every source stays visible
+    assert!(!opts(&h).stack);
+    assert_eq!(kept(&h), ids);
+    assert!(opts(&h).keep.is_none() && opts(&h).params().get("keep").is_none(), "nothing sent until it is touched");
+    // untick the middle one: it is stacked, the others stay
+    click(&mut h, "button:mergeKeepAll");
+    click(&mut h, "mergeKeep-1");
+    assert_eq!(kept(&h), vec![ids[0], ids[2]]);
+    assert!(opts(&h).stack, "an unticked source is stacked");
+    assert_eq!(opts(&h).params()["keep"], json!([ids[0], ids[2]]));
+    shot(&mut h, "merge-keep-ticked.png");
+    // ⇧-click from the last click: the run takes the clicked one's new state
+    click_with(&mut h, "mergeKeep-2", json!({"shift": true}));
+    assert_eq!(kept(&h), vec![ids[0]], "{:?}", opts(&h).keep);
+    // none. / all.
+    click(&mut h, "button:mergeKeepNone");
+    assert!(kept(&h).is_empty() && opts(&h).stack);
+    click(&mut h, "button:mergeKeepAll");
+    assert_eq!(kept(&h), ids);
+    assert!(!opts(&h).stack, "everything kept: nothing to stack");
+    // the preview was not re-rendered for any of it
+    assert!(h.app.merge.preview_task.is_none());
+    // stack. again starts the ticks over
+    click(&mut h, "mergeKeep-0");
+    click(&mut h, "check:merge.stack");
+    assert!(opts(&h).keep.is_none());
+}
+
+/// Layout: the thumbnails sit under the preview, left of the options, 8+ px apart, inside the
+/// window; hovering one shows a larger photo; and merge. is at the bottom right with cancel. left.
+#[test]
+fn the_keep_strip_and_the_footer_are_laid_out() {
+    let mut h = demo([1600.0, 1000.0]);
+    open(&mut h, [0.05, 0.1, 0.9, 0.8]);
+    let win = widget(&h, "dialog:window");
+    let prev = widget(&h, "merge.preview");
+    let ts: Vec<egui::Rect> = (0..3).map(|i| widget(&h, &format!("mergeKeep-{i}"))).collect();
+    for r in &ts {
+        assert!(r.top() >= prev.bottom() + 12.0 - 0.5, "under the preview: {r:?} vs {prev:?}");
+        assert!(r.right() <= prev.right() + 0.5 && win.contains_rect(*r));
+    }
+    for w in ts.windows(2) {
+        assert!(w[1].left() - w[0].right() >= 8.0 - 0.5, "{w:?}");
+    }
+    let (ok, cancel) = (widget(&h, "button:dialogOk"), widget(&h, "button:dialogCancel"));
+    assert!(ok.left() - cancel.right() >= 8.0 - 0.5, "{cancel:?} {ok:?}");
+    // the bottom right of the window, the same margin as the left edge of the preview
+    let margin = win.right() - ok.right();
+    assert!((margin - (prev.left() - win.left())).abs() <= 1.5, "right margin {margin} vs left {}", prev.left() - win.left());
+    assert!(win.bottom() - ok.bottom() >= 8.0, "{ok:?} in {win:?}");
+    for r in [ok, cancel] {
+        assert!(r.top() >= ts[0].bottom() + 8.0, "footer below the strip");
+    }
+    eprintln!(
+        "MEASURE window {win:?} ok {ok:?} cancel {cancel:?} gap {} right-margin {margin} bottom-margin {}",
+        ok.left() - cancel.right(),
+        win.bottom() - ok.bottom()
+    );
+    eprintln!(
+        "MEASURE thumbs {ts:?} gaps {:?} below-preview {}",
+        ts.windows(2).map(|w| w[1].left() - w[0].right()).collect::<Vec<_>>(),
+        ts[0].top() - prev.bottom()
+    );
+    // staying put when another kind is picked
+    click(&mut h, "button:mergeKind-merge.hdr");
+    let ok2 = widget(&h, "button:dialogOk");
+    assert!((win.right() - ok2.right() - margin).abs() <= 1.5, "{ok2:?}");
+    // hover: a larger photo
+    click(&mut h, "button:mergeKeepNone");
+    shot(&mut h, "merge-keep.png");
+    let id = h.app.merge.ids[0];
+    crate::panels::grid::request_thumb(&mut h.app, id, 512, 4);
+    h.settle(SETTLE);
+    let c = widget(&h, "mergeKeep-0").center();
+    let r = h.request("ui.move", json!({"x": c.x, "y": c.y}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..30 {
+        h.settle(SETTLE);
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    shot(&mut h, "merge-keep-hover.png");
+}
+
+/// Best take on two brackets with one tagged face (Kate) on both: the dialog lists her with a face
+/// per photo, the faces are 72 px, and clicking photo 2's face (`takeFace-0-1`) swaps donor 1 in.
+#[test]
+fn best_take_lists_faces_and_a_click_swaps_one_in() {
+    use lightcraft_catalog::{Op, PhotoId};
+    let dir = std::env::temp_dir().join(format!("lc-ui-take-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut paths = Vec::new();
+    for (i, b) in lightcraft_merge::synth::bracket_dngs(320, 240, &[0.0, 0.3]).unwrap().into_iter().enumerate() {
+        let p = dir.join(format!("IMG_{i}.dng"));
+        std::fs::write(&p, b).unwrap();
+        paths.push(p.to_string_lossy().to_string());
+    }
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    let r = session.execute("library.import", &json!({"paths": paths})).unwrap();
+    let ids: Vec<PhotoId> = r["imported"].as_array().unwrap().iter().map(|v| PhotoId(v.as_u64().unwrap())).collect();
+    assert_eq!(ids.len(), 2, "{r}");
+    for (k, id) in ids.iter().enumerate() {
+        let mut m = session.catalog.photo(*id).unwrap().meta.clone();
+        let x = 0.40 + 0.02 * k as f64;
+        m.regions = vec![lightcraft_meta::Region {
+            rect: lightcraft_geom::Rect { x0: x, y0: 0.3, x1: x + 0.2, y1: 0.6 },
+            kind: lightcraft_meta::RegionKind::Face,
+            name: Some("Kate".into()),
+            description: None,
+            rejected: Vec::new(),
+            drawn: false,
+        }];
+        session.catalog.apply(Op::SetMeta { id: *id, meta: Box::new(m) }).unwrap();
+    }
+    let services = Services {
+        png: Some(Box::new(|img: &lightcraft_raster::Rgba8| {
+            lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(img), &lightcraft_codecs::EncodeMeta::default()).unwrap_or_default()
+        })),
+        write: Some(Box::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string()))),
+        ..Default::default()
+    };
+    let mut app = LightcraftApp::new(session, services);
+    app.fix_notes = crate::fixnotes::FixNotes::default();
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    let r = h.request("ui.set", json!({"view": "photoGrid"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let sel: Vec<u64> = ids.iter().map(|i| i.0).collect();
+    h.app.run("library.select", json!({"ids": sel})).unwrap();
+    crate::merge::open(&mut h.app, "merge.take").unwrap();
+    h.settle(SETTLE);
+
+    // the dialog lists her, with a face from each photo
+    let o = opts(&h);
+    assert_eq!(o.people.len(), 1, "{o:?}");
+    assert_eq!(o.people[0].name, "Kate");
+    let (f0, f1) = (widget(&h, "takeFace-0-0"), widget(&h, "takeFace-0-1"));
+    assert!((f0.width() - 72.0).abs() < 0.5 && (f0.height() - 72.0).abs() < 0.5, "{f0:?}");
+    assert!(f1.left() - f0.right() >= 8.0 - 0.5, "faces 8 px apart: {f0:?} {f1:?}");
+
+    // the start photo is the first one; photo 2's face is used for Kate
+    click(&mut h, "takeBase-0");
+    assert_eq!(opts(&h).base, 0);
+    click(&mut h, "takeFace-0-1");
+    let o = opts(&h);
+    assert_eq!(o.people[0].from, 1, "{o:?}");
+    let swaps = o.params()["swaps"].clone();
+    assert!(swaps.as_array().is_some_and(|a| a.iter().any(|s| s["donor"] == 1)), "{swaps}");
+    shot(&mut h, "merge-take.png");
+    let _ = std::fs::remove_dir_all(&dir);
 }

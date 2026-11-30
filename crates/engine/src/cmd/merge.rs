@@ -265,7 +265,7 @@ fn base_specs() -> Vec<CommandSpec> {
             "HDR Merge",
             [],
             None,
-            "{ids?, align=true, deghost=none|low|medium|high, autoSettings=true, stack=false, preview=false, showOverlay=false, previewPath?}",
+            "{ids?, align=true, deghost=none|low|medium|high, autoSettings=true, stack=false, keep?: [photo ids that stay visible, out of the stack], preview=false, showOverlay=false, previewPath?}",
             can_merge,
             |s, p| run(s, "merge.hdr", p)
         ),
@@ -274,7 +274,7 @@ fn base_specs() -> Vec<CommandSpec> {
             "Panorama Merge",
             [],
             None,
-            "{ids?, projection=auto|spherical|cylindrical|perspective, boundaryWarp=0..100, autoCrop=false, fillEdges=false, autoSettings=true, stack=false, maxMegapixels=40, preview=false, previewPath?}",
+            "{ids?, projection=auto|spherical|cylindrical|perspective, boundaryWarp=0..100, autoCrop=false, fillEdges=false, autoSettings=true, stack=false, keep?: [photo ids that stay visible, out of the stack], maxMegapixels=40, preview=false, previewPath?}",
             can_merge,
             |s, p| run(s, "merge.panorama", p)
         ),
@@ -283,7 +283,7 @@ fn base_specs() -> Vec<CommandSpec> {
             "HDR Panorama Merge",
             [],
             None,
-            "{ids?, bracket=0 (auto from EXIF), align, deghost, projection, boundaryWarp, autoCrop, fillEdges, autoSettings, stack, preview, previewPath?}",
+            "{ids?, bracket=0 (auto from EXIF), align, deghost, projection, boundaryWarp, autoCrop, fillEdges, autoSettings, stack, keep?: [photo ids that stay visible, out of the stack], preview, previewPath?}",
             can_merge,
             |s, p| run(s, "merge.hdrPanorama", p)
         ),
@@ -292,7 +292,7 @@ fn base_specs() -> Vec<CommandSpec> {
             "Focus Stack Merge",
             [],
             None,
-            "{ids?, align=true, autoSettings=true, stack=false, preview=false, previewPath?} — photos focused at different distances → one DNG sharp throughout (`<name>-Focus.dng`)",
+            "{ids?, align=true, autoSettings=true, stack=false, keep?: [photo ids that stay visible, out of the stack], preview=false, previewPath?} — photos focused at different distances → one DNG sharp throughout (`<name>-Focus.dng`)",
             can_merge,
             |s, p| run(s, "merge.focus", p)
         ),
@@ -314,7 +314,7 @@ fn base_specs() -> Vec<CommandSpec> {
             "Best Take Merge",
             [],
             None,
-            "{ids?, base: index of the photo to start from, swaps: [{donor: photo index, baseBox: [x, y, w, h], donorBox}] (boxes from merge.faces), autoSettings=true, stack=false, preview=false, previewPath?} — each picked face onto the base photo → `<name>-Take.dng`",
+            "{ids?, base: index of the photo to start from, swaps: [{donor: photo index, baseBox: [x, y, w, h], donorBox}] (boxes from merge.faces), autoSettings=true, stack=false, keep?: [photo ids that stay visible, out of the stack], preview=false, previewPath?} — each picked face onto the base photo → `<name>-Take.dng`",
             can_merge,
             |s, p| run(s, "merge.take", p)
         ),

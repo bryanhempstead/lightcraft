@@ -98,8 +98,20 @@ pub fn decoded_by_macos(reason: &str) -> bool {
     reason.starts_with(lightcraft_engine::files::sysdecode::MARK)
 }
 
+/// A HEIC / HEIF photo decoded by macOS: a processed image from a phone or camera, not a raw.
+pub fn heic_by_macos(reason: &str) -> bool {
+    let r = reason.to_ascii_lowercase();
+    decoded_by_macos(reason) && (r.contains("heic") || r.contains("heif"))
+}
+
 /// What a preview-only raw means for the user (see `Photo::preview_only`).
 pub fn preview_only_explanation(reason: &str) -> String {
+    if heic_by_macos(reason) {
+        return crate::i18n::tr(
+            "HEIC photo: edited as a processed image, not a raw. The phone already developed it, so white balance and highlights have less room than a raw.",
+        )
+        .to_string();
+    }
     if decoded_by_macos(reason) {
         return crate::i18n::tr(
             "LightCraft has no built-in decoder for this file yet, so macOS's own image engine decoded it. You're editing macOS's rendered image (like a TIFF): white balance and highlight recovery have less room than a raw decode.",
@@ -126,7 +138,13 @@ pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str) {
             ui.horizontal(|ui| {
                 let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
                 paint(ui.painter(), ir, Icon::Info, t.caution);
-                let title = if decoded_by_macos(reason) { "Decoded by macOS" } else { "Preview only" };
+                let title = if heic_by_macos(reason) {
+                    "HEIC photo"
+                } else if decoded_by_macos(reason) {
+                    "Decoded by macOS"
+                } else {
+                    "Preview only"
+                };
                 ui.label(egui::RichText::new(crate::i18n::tr(title)).font(t.semibold(12.5)).color(t.text));
             });
             ui.add_space(2.0);
@@ -800,12 +818,13 @@ pub fn text_button(ui: &mut Ui, id: &str, label: &str, active: bool) -> Response
     resp
 }
 
-/// The dialog's main button (`ok.`): filled with the accent colour, white label, as tall as a
-/// [`text_button`].
+/// The dialog's main button (`ok.`): filled with the accent colour, a black or white label
+/// (whichever reads on it), as tall as a [`text_button`].
 pub fn accent_button(ui: &mut Ui, id: &str, label: &str) -> Response {
     let label = crate::i18n::tr(label);
     let t = Tokens::get(ui.ctx());
-    let galley = ui.painter().layout_no_wrap(label.to_string(), t.semibold(11.5), Color32::WHITE);
+    // (PLACEHOLDER: the colour is picked against the fill when it is painted)
+    let galley = ui.painter().layout_no_wrap(label.to_string(), t.semibold(11.5), Color32::PLACEHOLDER);
     let size = vec2((galley.size().x + 24.0).max(56.0), 24.0);
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
@@ -818,7 +837,7 @@ pub fn accent_button(ui: &mut Ui, id: &str, label: &str) -> Response {
         t.accent
     };
     ui.painter().rect_filled(r, CornerRadius::same(4), fill);
-    ui.painter().galley(r.center() - galley.size() / 2.0, galley, Color32::WHITE);
+    ui.painter().galley(r.center() - galley.size() / 2.0, galley, crate::theme::text_on(fill));
     resp
 }
 
@@ -1049,4 +1068,24 @@ pub(crate) fn elide_head(text: &str, max: f32, width: impl Fn(&str) -> f32) -> S
         }
     }
     "…".to_string()
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    /// A HEIC photo says plainly what it is (a processed image, not a raw), not "no built-in decoder yet".
+    #[test]
+    fn heic_photos_say_they_are_processed_images() {
+        for reason in ["decoded by macOS (no pure-Rust Heic decoder)", "decoded by macOS (HEIC file)", "decoded by macOS (HEIF file)"] {
+            assert!(heic_by_macos(reason), "{reason}");
+            let text = preview_only_explanation(reason);
+            assert!(text.starts_with("HEIC photo: edited as a processed image, not a raw"), "{text}");
+            assert!(!text.contains("no built-in decoder"), "{text}");
+        }
+        let raw = "decoded by macOS (no native decoder for this raw: unsupported raw variant: X)";
+        assert!(!heic_by_macos(raw));
+        assert!(preview_only_explanation(raw).contains("macOS"));
+        assert!(!heic_by_macos("Nikon lossy after split NEF (…)"));
+    }
 }

@@ -128,13 +128,31 @@ Candidates weighed for a local model on an M3 Pro (18 GB) whose licence Bryan's 
 
 **detect.** (Lightroom: *Detect*) finds **people** (SAM 3, else the Scene parser of `docs/ai-masks.md`), **wires and
 cables** (SAM 3) and **sensor dust**, and offers them: each person is a chip (**1.**, **2.**, …), the wires one
-(**wires.**), all the dust one (**dust.N**). Hovering a chip or the object on the photo highlights it; click a chip
+(**wires.**); sensor dust has its own review (below). Hovering a chip or the object on the photo highlights it; click a chip
 or the object to pick it, ⌘-click to add or remove one, ⇧-click for the run from the last one, **all.** / **none.**.
 **remove.N** removes the picked ones in one undo step — each object as one Generative Remove spot when the model is
-installed (else content-aware Fill rows), dust with heal spots — and **clear.** forgets what was found.
+installed (else content-aware Fill rows) — and **clear.** forgets what was found.
 
-Commands: `remove.detect {people?, wires?, dust?}` → candidates, `remove.candidates`, `remove.apply {indices | all,
-generative?}`, `remove.clearCandidates`; `remove.detect {add: true}` keeps the old behaviour (every object at once).
+**Dust review** (Lightroom's *Detect ▸ Dust*; **detect.**, the **dust.** quick tool and **find.dust.** (menu: Find Dust Spots) all end
+here). Every speck is its own candidate (`dust.1`, `dust.2`, …), a ring on the photo: picked = accent, unpicked = dim,
+all picked after a search. Click a ring to pick just it, ⌘-click to add or remove one, ⇧-click for the run from the last
+one. The Remove panel shows the count (**12 spots**, a quiet **0 spots** when there are none), **all.** / **none.**, the
+**sens.** slider (0–100, default 50; it searches again live — the rendered photo is kept, only the detector reruns) and
+a green **apply.N**, which heals the picked specks in one undo step. With several photos selected **apply.** puts the
+same specks (same places and sizes, a source of their own on each photo) on all of them, still one undo step.
+
+The detector (`crates/pipeline/src/dust.rs`) estimates the surroundings with a Gaussian that keeps forgetting the
+pixels darker than itself, so soft dark discs of 0.1% to 2.5% of the long edge show on sky, walls and gentle gradients
+whatever their size (down to about 1.5% darker at the default, 0.5% at 100); a blob counts when it is filled, round and
+clearly stronger than the texture in a ring around it, so busy areas give few false spots. The grain bar is set per 32 px block
+(5× that block's own spread), so a quiet sky above busy trees and grass still finds its dust (one bar for the whole
+photo hid the sky dust of Bryan's Lightroom panos). Specks closer than about two background radii to busy texture,
+or fainter than ~5× the sky's own grain, can still be missed.
+
+Commands: `remove.detect {people?, wires?, dust?, sensitivity?}` → candidates (a dust-only search keeps the people and
+wires already found), `remove.candidates`, `remove.apply {indices | all, generative?, sync?}`, `remove.clearCandidates`;
+`remove.detect {add: true}` keeps the old behaviour (every object at once); `spot.findDust` still heals everything found
+in one step (agents).
 
 ## Remove Reflections
 

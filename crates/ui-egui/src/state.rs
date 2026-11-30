@@ -412,6 +412,9 @@ pub struct AppSettings {
     pub gpu: bool,
     /// Largest long edge (pixels) the loupe renders at.
     pub preview_edge: u32,
+    /// crop.: the aspects the Crop tool's strip shows previews of, in order (ids: `original` or `WxH`,
+    /// [`crate::crop_strip`]); empty = no strip (Settings ▸ crop.).
+    pub crop_aspects: Vec<String>,
     /// Edit in External Editor: the application ("" = the system's default for TIFF files).
     pub external_editor: String,
     /// Edit In (⌘E): the copy's format, "psd" (default: PhotoCraft's ⌘S saves it back in place) or "tiff".
@@ -531,6 +534,7 @@ impl Default for AppSettings {
             denoise_hint_corner: HintCorner::BottomRight,
             gpu: true,
             preview_edge: 2560,
+            crop_aspects: crate::crop_strip::DEFAULT_ASPECTS.iter().map(|a| a.to_string()).collect(),
             external_editor: String::new(),
             external_format: "psd".into(),
             external_hold_grain: true,
@@ -921,7 +925,13 @@ pub struct UiState {
     pub mask_overlay_mode: String,
     pub mask_overlay_color: [u8; 3],
     pub mask_overlay_opacity: f32,
-    pub mask_pins: bool,
+    /// How pins show on the photo (`pins.` in the toolbar; H: always ⇄ never). An old ui.json's
+    /// `maskPins` true / false reads as always / never.
+    #[serde(alias = "maskPins")]
+    pub pins_mode: crate::overlay_pins::PinsMode,
+    /// `ovl.` in the toolbar: the stroke overlay stays on the photo instead of fading ~0.6 s after
+    /// a stroke (and the rendered mask overlay is on).
+    pub overlay_keep: bool,
     /// The overlay (on, mode) to go back to when Show Luminance Map is turned off.
     #[serde(skip)]
     pub luminance_map_restore: Option<(bool, String)>,
@@ -1067,8 +1077,16 @@ pub struct UiState {
     /// Remove ▸ Detect: the picked candidates, the last one clicked (⇧-click runs from it) and the one whose
     /// chip the pointer is over (highlighted on the photo).
     pub remove_picked: Vec<usize>,
+    /// The mask a Linear/Radial tool key just made, as it was made: pressing the key again deletes
+    /// it only while it is still untouched.
+    pub fresh_mask: Option<lightcraft_develop::Mask>,
     pub remove_pick_anchor: Option<usize>,
     pub remove_hover_chip: Option<usize>,
+    /// Remove ▸ Detect ▸ dust review: the sensitivity (0..100), how many searches were already shown (a new one
+    /// picks every speck) and how many specks the list had then (people / wires picks shift by the change).
+    pub remove_sens: f32,
+    pub remove_dust_seen: usize,
+    pub remove_dust_n: usize,
     /// Selected Point Color sample.
     pub point_color: usize,
     /// Point Color "Visualize range": the selected sample's range in colour, the rest grey.
@@ -1538,7 +1556,8 @@ impl Default for UiState {
             mask_overlay_mode: "color".into(),
             mask_overlay_color: [230, 30, 40],
             mask_overlay_opacity: 50.0,
-            mask_pins: true,
+            pins_mode: crate::overlay_pins::PinsMode::default(),
+            overlay_keep: false,
             crop_overlay: CropOverlay::Thirds,
             crop_overlay_cycle: Vec::new(),
             curve_snap: false,
@@ -1597,8 +1616,12 @@ impl Default for UiState {
             remove_generative: false,
             remove_quick: false,
             remove_picked: Vec::new(),
+            fresh_mask: None,
             remove_pick_anchor: None,
             remove_hover_chip: None,
+            remove_sens: 50.0,
+            remove_dust_seen: 0,
+            remove_dust_n: 0,
             point_color: 0,
             point_color_visualize: false,
             hdr_visualize: false,
@@ -1754,6 +1777,7 @@ impl UiState {
         if !crate::state::PREVIEW_EDGES.contains(&self.settings.preview_edge) {
             self.settings.preview_edge = AppSettings::default().preview_edge;
         }
+        self.settings.crop_aspects = crate::crop_strip::clean(std::mem::take(&mut self.settings.crop_aspects));
         match self.settings.startup_view {
             StartupView::Last => {}
             StartupView::Grid => self.view = ViewMode::PhotoGrid,

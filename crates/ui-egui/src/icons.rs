@@ -154,6 +154,64 @@ fn star_pts(cx: f32, cy: f32, r: f32) -> Vec<(f32, f32)> {
         .collect()
 }
 
+/// The pipette's tip on the 20 × 20 icon grid (bottom left): the point a picker samples, so the
+/// pointer is drawn with this point on the mouse position ([`pipette_tip`]).
+pub const PIPETTE_TIP: (f32, f32) = (1.0, 19.0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipettePart {
+    /// The thin glass tube, ending in a fine tip.
+    Tube,
+    /// The band where the tube meets the bulb.
+    Collar,
+    /// The rubber bulb at the top right.
+    Bulb,
+}
+
+/// The pipette's outlines (convex polygons, 20 × 20 grid), tube first: a slanted dropper, the
+/// rubber bulb at the top right, a collar, a thin glass tube down to a fine tip at the bottom
+/// left. Original work: built from a length (`s`) along the 45° axis and a width (`w`) across it.
+pub fn pipette_parts() -> [(PipettePart, Vec<(f32, f32)>); 3] {
+    const K: f32 = 1.2;
+    let c = std::f32::consts::FRAC_1_SQRT_2;
+    let at = |s: f32, w: f32| (PIPETTE_TIP.0 + c * K * (s + w), PIPETTE_TIP.1 + c * K * (w - s));
+    // (the tube ends in a blunt 0.6-wide point half a unit short of the tip: the outline stroke carries
+    // the visible end out to PIPETTE_TIP, where a sharp vertex's mitre would overshoot it by 3 px)
+    let tube = vec![at(0.5, -0.3), at(0.5, 0.3), at(3.5, 0.8), at(9.5, 1.0), at(9.5, -1.0), at(3.5, -0.8)];
+    let collar = vec![at(9.5, -1.9), at(11.0, -1.9), at(11.0, 1.9), at(9.5, 1.9)];
+    let half = [(11.0, 1.5), (12.2, 2.3), (14.0, 2.7), (15.8, 2.4), (17.0, 1.6), (17.7, 0.6)];
+    let mut bulb: Vec<(f32, f32)> = half.iter().map(|&(s, w)| at(s, -w)).collect();
+    bulb.push(at(18.0, 0.0));
+    bulb.extend(half.iter().rev().map(|&(s, w)| at(s, w)));
+    [(PipettePart::Tube, tube), (PipettePart::Collar, collar), (PipettePart::Bulb, bulb)]
+}
+
+/// Where the pipette's tip lands when the icon is painted into `rect` (the square [`paint`] uses).
+pub fn pipette_tip(rect: Rect) -> Pos2 {
+    let side = rect.width().min(rect.height());
+    let k = side / 20.0;
+    let c = rect.center();
+    pos2(c.x - side / 2.0 + PIPETTE_TIP.0 * k, c.y - side / 2.0 + PIPETTE_TIP.1 * k)
+}
+
+/// The pipette as a pointer: filled in glass-white / grey with a dark outline (reads on light and
+/// dark photos), in the same box and shape as [`Icon::Picker`].
+pub fn paint_pipette(p: &Painter, rect: Rect) {
+    let side = rect.width().min(rect.height());
+    let origin = rect.center() - vec2(side, side) / 2.0;
+    let k = side / 20.0;
+    let outline = Stroke::new((1.1 * k).max(1.0), Color32::from_rgba_unmultiplied(15, 15, 18, 235));
+    for (part, pts) in pipette_parts() {
+        let v: Vec<Pos2> = pts.iter().map(|(x, y)| pos2(origin.x + x * k, origin.y + y * k)).collect();
+        let fill = match part {
+            PipettePart::Tube => Color32::from_rgba_unmultiplied(250, 250, 252, 245),
+            PipettePart::Collar => Color32::from_gray(176),
+            PipettePart::Bulb => Color32::from_gray(222),
+        };
+        p.add(Shape::convex_polygon(v, fill, outline));
+    }
+}
+
 /// Paint `icon` centred in `rect` (square area used) with `color`.
 pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let side = rect.width().min(rect.height());
@@ -470,8 +528,10 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             pen.line(&[(12.0, 15.5), (18.0, 15.5)]);
         }
         Picker => {
-            pen.line(&[(4.0, 16.0), (11.5, 8.5)]);
-            pen.closed(&[(11.0, 5.0), (15.0, 9.0), (17.0, 7.0), (13.0, 3.0)]);
+            // the pipette: glass tube, collar and rubber bulb (the same drawing the pointer wears)
+            for (_, pts) in pipette_parts() {
+                pen.closed(&pts);
+            }
         }
         Rotate => {
             pen.arc(10.0, 10.0, 6.5, 200.0, 470.0);

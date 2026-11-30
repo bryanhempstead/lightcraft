@@ -21,7 +21,6 @@ fn closing_the_crop_tool_draws_the_whole_photo_cut_to_the_new_crop() {
     assert!(h.settle(T), "{}", h.app.renderer.diagnose());
     assert_eq!(h.app.ui.right, RightPanel::Crop);
     let whole = h.app.renderer.textures.get(&Slot::Main).map(|t| t.key).expect("the tool's whole-photo render");
-    assert!(h.app.crop_tool_keys.contains(&whole), "the loupe noted the tool's render");
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.2, 0.3, 0.7, 0.8]}}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(T);

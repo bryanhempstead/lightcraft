@@ -817,9 +817,29 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 }
             }
             // the Export dialogs draw their own buttons (Lightroom's row)
-            let own_buttons = matches!(dlg, Dialog::Export { .. } | Dialog::ExportExisting { .. } | Dialog::Enhance { .. });
+            let own_buttons = matches!(dlg, Dialog::Export { .. } | Dialog::ExportExisting { .. } | Dialog::Enhance { .. } | Dialog::Merge { .. });
             if !own_buttons {
                 ui.add_space(4.0);
+            }
+            // the Merge dialog (Mac-style): [cancel.] [merge.] at the bottom right, merge. the accent
+            // one; the row is as wide as the window, so it stays right however the kind changes
+            if merge {
+                ui.add_space(12.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 24.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        // neighbours 8 px apart (DESIGN.md §15)
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if crate::widgets::accent_button(ui, "dialogOk", "merge.").clicked() {
+                            confirm = true;
+                        }
+                        if crate::widgets::text_button(ui, "dialogCancel", "cancel.", false).clicked() {
+                            close = true;
+                        }
+                    },
+                );
+                ok_button = (true, false);
             }
             if !own_buttons { ui.horizontal(|ui| {
                 // neighbours 8 px apart (DESIGN.md §15)
@@ -1212,7 +1232,7 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             json!({"groups": groups, "masks": masks, "matchExposure": match_exposure, "autoAlign": auto_align, "matchCameraColor": match_color}),
         ),
         Dialog::PasteSettings { groups, merge_masks } => {
-            app.ui.sync_prefs.groups = Some(groups.clone());   // the next paste / sync box starts from these ticks
+            app.ui.sync_prefs.groups = Some(groups.clone()); // the next paste / sync box starts from these ticks
             app.run("develop.paste", json!({"groups": groups, "maskMode": if *merge_masks { "merge" } else { "replace" }}))
         }
         Dialog::PasteMasks { params, merge } => {

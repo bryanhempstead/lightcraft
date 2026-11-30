@@ -169,7 +169,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     // fav.: only the hearted photos (click again for all)
     let fav = f.favorite;
-    let resp = toggle(ui, "favorite", fav, "Favorites only", |p, r, c| paint(p, r, if fav { Icon::HeartFilled } else { Icon::Heart }, if fav { t.fav } else { c }));
+    let resp = toggle(ui, "favorite", fav, "Favorites only", |p, r, c| {
+        paint(p, r, if fav { Icon::HeartFilled } else { Icon::Heart }, if fav { t.fav } else { c })
+    });
     if resp.clicked() {
         filter(app, json!({"favorite": !fav}));
     }

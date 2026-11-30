@@ -108,12 +108,35 @@ pub fn drag_crop(start: CropGeometry, handle: CropHandle, grab: Point, pointer: 
 
     let out = match (handle, aspect) {
         (CropHandle::Move, _) => {
-            let slide = |cur: Rect, ax: f64, ay: f64| {
-                let t = bisect(0.0, 1.0, |t| feasible(cur.translate(crate::Vec2::new(ax * t, ay * t))));
-                cur.translate(crate::Vec2::new(ax * t, ay * t))
-            };
-            let cur = slide(sr, dx, 0.0);
-            slide(cur, 0.0, dy)
+            // The frame goes where the pointer asks, or, where that would leave the image, to the nearest
+            // place that doesn't: the exact Euclidean projection of the move onto the moves that fit. It is
+            // continuous and never moves further than the pointer did, so along a turned photo's edge the
+            // frame slides with the pointer's component along that edge instead of jumping.
+            //
+            // In the image's own axes (turn the straightened frame back by the angle) the moves that keep
+            // all four corners inside are an axis-aligned box, so the projection is a clamp per axis.
+            let centre = Point::new(w / 2.0, h / 2.0);
+            let back = crate::Affine::rotate_about(-base.angle.to_radians(), centre);
+            let turn = crate::Affine::rotate(base.angle.to_radians());
+            let (mut lo, mut hi) = (crate::Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY), crate::Vec2::new(f64::INFINITY, f64::INFINITY));
+            for c in sr.corners() {
+                let q = back.apply(c);
+                lo = crate::Vec2::new(lo.x.max(-q.x), lo.y.max(-q.y));
+                hi = crate::Vec2::new(hi.x.min(w - q.x), hi.y.min(h - q.y));
+            }
+            // (a frame as wide as the image leaves no room on that axis: rounding must not invert the box)
+            let mid = |a: f64, b: f64| if a > b { (a + b) / 2.0 } else { a };
+            let mid_hi = |a: f64, b: f64| if a > b { (a + b) / 2.0 } else { b };
+            let (lo, hi) = (crate::Vec2::new(mid(lo.x, hi.x), mid(lo.y, hi.y)), crate::Vec2::new(mid_hi(lo.x, hi.x), mid_hi(lo.y, hi.y)));
+            let u = back.apply_vec(crate::Vec2::new(dx, dy));
+            let moved = turn.apply_vec(crate::Vec2::new(u.x.clamp(lo.x, hi.x), u.y.clamp(lo.y, hi.y)));
+            let r = sr.translate(moved);
+            if base.angle == 0.0 {
+                // exactly inside, as the other handles leave it
+                Rect::new(r.x0.max(0.0), r.y0.max(0.0), r.x1.min(w), r.y1.min(h))
+            } else {
+                r
+            }
         }
         (hd, None) => {
             let (mx0, mx1, my0, my1) = sides(hd);
@@ -196,6 +219,87 @@ pub fn drag_crop(start: CropGeometry, handle: CropHandle, grab: Point, pointer: 
             } else {
                 sr
             }
+        }
+    };
+    let rect = out.scale(1.0 / w, 1.0 / h);
+    if [rect.x0, rect.y0, rect.x1, rect.y1].iter().all(|v| v.is_finite()) { CropGeometry { rect, angle: base.angle } } else { start }
+}
+
+/// [`drag_crop`] with the frame growing or shrinking about its own centre (Lightroom's ⌥-drag, and
+/// ⌘⇧-drag): the centre stays where it was and the handle's side and the opposite one move by the
+/// same amount (a corner moves all four sides, an edge two). With `aspect` the frame keeps that
+/// shape. [`CropHandle::Move`] is a plain move (there is no edge to mirror).
+///
+/// The same guarantees as [`drag_crop`] hold for any input: the result lies inside the rotated
+/// image and the drag stops at the image edge instead of pushing the centre around.
+pub fn drag_crop_centred(start: CropGeometry, handle: CropHandle, grab: Point, pointer: Point, w: f64, h: f64, aspect: Option<f64>) -> CropGeometry {
+    if handle == CropHandle::Move {
+        return drag_crop(start, handle, grab, pointer, w, h, aspect);
+    }
+    let r0 = start.rect;
+    if ![w, h, grab.x, grab.y, pointer.x, pointer.y, start.angle, r0.x0, r0.y0, r0.x1, r0.y1].iter().copied().all(f64::is_finite)
+        || w <= 0.0
+        || h <= 0.0
+        || r0.is_empty()
+        || aspect.is_some_and(|a| !(a.is_finite() && a > 0.0))
+    {
+        return start;
+    }
+    let mut base = start.constrained(w, h);
+    if base.angle == 0.0 {
+        let r = base.rect;
+        base.rect = Rect::new(r.x0.clamp(0.0, 1.0), r.y0.clamp(0.0, 1.0), r.x1.clamp(0.0, 1.0), r.y1.clamp(0.0, 1.0));
+    }
+    let sr = base.rect_px(w, h);
+    let c = sr.center();
+    let (dx, dy) = (((pointer.x - grab.x) * w).clamp(-2.0 * w, 2.0 * w), ((pointer.y - grab.y) * h).clamp(-2.0 * h, 2.0 * h));
+    let feasible = |r: Rect| {
+        if base.angle == 0.0 {
+            r.x0 >= 0.0 && r.y0 >= 0.0 && r.x1 <= w && r.y1 <= h
+        } else {
+            CropGeometry { rect: r.scale(1.0 / w, 1.0 / h), angle: base.angle }.is_within_image(w, h)
+        }
+    };
+    let min_side = MIN_CROP_FRACTION * w.min(h);
+    let centred = |hw: f64, hh: f64| Rect::new(c.x - hw, c.y - hh, c.x + hw, c.y + hh);
+    let (mx0, mx1, my0, my1) = sides(handle);
+    // which way the handle's side moves outwards on each axis (0: that axis is not dragged)
+    let (sx, sy) = (
+        if mx0 {
+            -1.0
+        } else if mx1 {
+            1.0
+        } else {
+            0.0
+        },
+        if my0 {
+            -1.0
+        } else if my1 {
+            1.0
+        } else {
+            0.0
+        },
+    );
+    let (hw0, hh0) = (sr.width() / 2.0, sr.height() / 2.0);
+    let (want_hw, want_hh) = ((hw0 + sx * dx).max(min_side / 2.0), (hh0 + sy * dy).max(min_side / 2.0));
+    let out = match aspect.map(|a| a.clamp(1.0 / MAX_RATIO, MAX_RATIO)) {
+        None => {
+            let (tw, th) = (if sx == 0.0 { hw0 } else { want_hw }, if sy == 0.0 { hh0 } else { want_hh });
+            let tx = bisect(0.0, 1.0, |t| feasible(centred(hw0 + (tw - hw0) * t, hh0)));
+            let hw = hw0 + (tw - hw0) * tx;
+            let ty = bisect(0.0, 1.0, |t| feasible(centred(hw, hh0 + (th - hh0) * t)));
+            centred(hw, hh0 + (th - hh0) * ty)
+        }
+        Some(a) => {
+            let (min_w, min_h) = (min_side.max(min_side * a), min_side.max(min_side / a));
+            let target_w = match (sx != 0.0, sy != 0.0) {
+                (true, true) => ((2.0 * want_hw + 2.0 * want_hh * a) / 2.0).max(min_w),
+                (true, false) => (2.0 * want_hw).max(min_w),
+                _ => (2.0 * want_hh * a).max(min_h * a),
+            }
+            .min(2.0 * w.max(h * a));
+            let at = |n: f64| centred(n / 2.0, n / (2.0 * a));
+            if feasible(at(min_w)) { at(bisect_range(min_w, target_w.max(min_w), |n| feasible(at(n)))) } else { sr }
         }
     };
     let rect = out.scale(1.0 / w, 1.0 / h);
@@ -409,6 +513,105 @@ mod tests {
     fn given_an_unrotated_image_then_results_never_leave_the_unit_square() {
         let g = drag(geo(0.2, 0.2, 0.8, 0.8), BottomRight, p(0.8, 0.8), p(5.0, 5.0), None);
         assert!(g.rect.x1 <= 1.0 && g.rect.y1 <= 1.0 && g.rect.x0 >= 0.0 && g.rect.y0 >= 0.0, "{:?}", g.rect);
+    }
+
+    //   Scenario: pushing the whole frame against a turned photo's edge (the hand drag)
+    #[test]
+    fn given_a_turned_photo_when_the_frame_is_pushed_against_its_edge_then_it_slides_and_never_jumps() {
+        let full = crate::crop_fit_angle(W, H, 8.0, Some(1.5));
+        let start = CropGeometry { rect: Rect::from_center(full.rect.center(), full.rect.width() * 0.4, full.rect.height() * 0.4), angle: 8.0 };
+        for (sx, sy) in [(1.0f64, 0.0f64), (1.0, 0.5), (-1.0, -0.5), (0.0, 1.0), (-0.3, 1.0), (1.0, -1.0)] {
+            let mut last = start.rect.center();
+            let c0 = start.rect.center();
+            for i in 1..=220 {
+                // the pointer moves 1 px per step, in image pixels, along (sx, sy)
+                let k = f64::from(i) / (sx.hypot(sy));
+                let to = p(0.5 + sx * k / W, 0.5 + sy * k / H);
+                let g = drag(start, Move, p(0.5, 0.5), to, None);
+                assert!(g.is_within_image(W, H), "{sx},{sy} step {i}: {:?}", g.rect);
+                assert!((g.rect.width() - start.rect.width()).abs() < 1e-9 && (g.rect.height() - start.rect.height()).abs() < 1e-9);
+                assert_eq!(g.angle, 8.0);
+                let c = g.rect.center();
+                let step = ((c.x - last.x) * W).hypot((c.y - last.y) * H);
+                assert!(step <= 1.0 + 1e-6, "{sx},{sy} step {i}: the frame moved {step} px for a 1 px pointer step");
+                last = c;
+            }
+            // it went as far as it can in the pointer's direction: the frame has moved, and is on the edge
+            let moved = ((last.x - c0.x) * W).hypot((last.y - c0.y) * H);
+            assert!(moved > 20.0, "{sx},{sy}: moved {moved}");
+        }
+    }
+
+    //   Scenario: dragging from the centre (⌥, or ⌘⇧)
+    #[test]
+    fn given_centred_drag_when_corner_dragged_then_the_centre_stays_and_all_sides_move() {
+        let start = geo(0.3, 0.3, 0.7, 0.7);
+        let g = drag_crop_centred(start, BottomRight, p(0.7, 0.7), p(0.8, 0.75), W, H, None);
+        assert!(near(g.rect.center().x, 0.5) && near(g.rect.center().y, 0.5), "{:?}", g.rect);
+        assert!(near(g.rect.x1, 0.8) && near(g.rect.x0, 0.2) && near(g.rect.y1, 0.75) && near(g.rect.y0, 0.25), "{:?}", g.rect);
+        // inwards it shrinks about the centre
+        let g = drag_crop_centred(start, TopLeft, p(0.3, 0.3), p(0.4, 0.4), W, H, None);
+        assert!(near(g.rect.x0, 0.4) && near(g.rect.x1, 0.6) && near(g.rect.y0, 0.4) && near(g.rect.y1, 0.6), "{:?}", g.rect);
+        // …where a plain drag keeps the opposite corner instead
+        let plain = drag(start, BottomRight, p(0.7, 0.7), p(0.8, 0.75), None);
+        assert!(near(plain.rect.x0, 0.3) && near(plain.rect.y0, 0.3));
+    }
+
+    #[test]
+    fn given_centred_drag_when_edge_dragged_then_only_that_axis_changes() {
+        let start = geo(0.3, 0.3, 0.7, 0.7);
+        let g = drag_crop_centred(start, Right, p(0.7, 0.5), p(0.8, 0.9), W, H, None);
+        assert!(near(g.rect.x0, 0.2) && near(g.rect.x1, 0.8) && near(g.rect.y0, 0.3) && near(g.rect.y1, 0.7), "{:?}", g.rect);
+        let g = drag_crop_centred(start, Top, p(0.5, 0.3), p(0.9, 0.2), W, H, None);
+        assert!(near(g.rect.y0, 0.2) && near(g.rect.y1, 0.8) && near(g.rect.x0, 0.3) && near(g.rect.x1, 0.7), "{:?}", g.rect);
+    }
+
+    #[test]
+    fn given_centred_drag_past_the_image_edge_then_it_stops_there_with_the_centre_fixed() {
+        let start = geo(0.4, 0.4, 0.6, 0.6);
+        let g = drag_crop_centred(start, BottomRight, p(0.6, 0.6), p(3.0, 0.7), W, H, None);
+        assert!(near(g.rect.x0, 0.0) && near(g.rect.x1, 1.0), "{:?}", g.rect);
+        assert!(near(g.rect.center().y, 0.5) && near(g.rect.y1, 0.7), "{:?}", g.rect);
+    }
+
+    #[test]
+    fn given_centred_drag_with_a_locked_ratio_then_the_ratio_and_centre_hold_on_every_handle() {
+        let a = 1.5;
+        let start = geo(0.3, 0.3, 0.7, 0.3 + 0.4 * W / (a * H));
+        let c = start.rect.center();
+        for hd in [TopLeft, TopRight, BottomRight, BottomLeft, Top, Right, Bottom, Left] {
+            for to in [p(0.9, 0.9), p(0.1, 0.1), p(0.5, 0.5), p(5.0, -5.0)] {
+                let g = drag_crop_centred(start, hd, p(0.7, 0.5), to, W, H, Some(a));
+                assert!(near(px_aspect(&g), a), "{hd:?} {to:?}: {}", px_aspect(&g));
+                assert!(near(g.rect.center().x, c.x) && near(g.rect.center().y, c.y), "{hd:?} {to:?}: {:?}", g.rect);
+                assert!(g.is_within_image(W, H));
+            }
+        }
+    }
+
+    #[test]
+    fn given_centred_drag_on_a_straightened_image_then_it_stays_inside_and_keeps_the_angle() {
+        let start = crate::crop_fit_angle(W, H, 12.0, Some(1.5));
+        let shrunk = CropGeometry { rect: Rect::from_center(start.rect.center(), start.rect.width() * 0.5, start.rect.height() * 0.5), angle: 12.0 };
+        for hd in [TopLeft, TopRight, BottomRight, BottomLeft, Top, Right, Bottom, Left, Move] {
+            for aspect in [None, Some(1.5)] {
+                let g = drag_crop_centred(shrunk, hd, shrunk.rect.center(), p(3.0, -3.0), W, H, aspect);
+                assert!(g.is_within_image(W, H), "{hd:?} {aspect:?}: {:?}", g.rect);
+                assert_eq!(g.angle, 12.0);
+            }
+        }
+    }
+
+    #[test]
+    fn given_hostile_numbers_a_centred_drag_returns_the_start() {
+        let s = geo(0.2, 0.2, 0.8, 0.8);
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert_eq!(drag_crop_centred(s, BottomRight, p(0.8, 0.8), p(bad, 0.5), W, H, None), s);
+        }
+        assert_eq!(drag_crop_centred(s, BottomRight, p(0.8, 0.8), p(0.9, 0.9), 0.0, H, None), s);
+        assert_eq!(drag_crop_centred(s, BottomRight, p(0.8, 0.8), p(0.9, 0.9), W, H, Some(f64::NAN)), s);
+        let g = drag_crop_centred(s, BottomRight, p(0.8, 0.8), p(1e300, 1e300), W, H, Some(1.5));
+        assert!(g.is_within_image(W, H));
     }
 
     #[test]

@@ -187,8 +187,13 @@ fn generative_remove_with_lama() {
     let quick = std::env::var_os("LC_GEN_QUICK").is_some();
     let r = s.execute("spot.add", &json!({"generative": true, "quick": quick, "points": points, "size": size})).unwrap();
     eprintln!("3 variations in {:.1} s: {r}", t.elapsed().as_secs_f64());
-    assert!(r.get("notice").is_none(), "{r}");
+    // gen.ai. without the diffusion model: LaMa fills it, and says so once (a notice, not an error)
+    let lama_only = !quick && !crate::genremove::diffusion_installed(&s.enhancer.models_root);
+    assert_eq!(r.get("notice").is_some(), lama_only, "{r}");
     assert_eq!(r["status"]["spots"][0]["made"], json!([true, true, true]), "{r}");
+    if lama_only {
+        assert_eq!(r["status"]["spots"][0]["fallback"], json!(["missing", "missing", "missing"]), "{r}");
+    }
     let out = std::env::var("LC_OUT").ok();
     let mut renders = Vec::new();
     for v in 0..3 {

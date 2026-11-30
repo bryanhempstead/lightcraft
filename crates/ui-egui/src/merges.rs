@@ -191,7 +191,15 @@ pub struct MergeView {
 
 impl Default for MergeView {
     fn default() -> Self {
-        MergeView { layout: Layout::Waves, aspect: CardAspect::Original, per_row: 4, kinds: Vec::new(), confidences: Vec::new(), kinds_none: false, confidences_none: false }
+        MergeView {
+            layout: Layout::Waves,
+            aspect: CardAspect::Original,
+            per_row: 4,
+            kinds: Vec::new(),
+            confidences: Vec::new(),
+            kinds_none: false,
+            confidences_none: false,
+        }
     }
 }
 
@@ -352,7 +360,9 @@ pub fn run_ui(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Val
                 None => None,
             };
             let aspect = match p.get("aspect").and_then(Value::as_str) {
-                Some(a) => Some(CardAspect::parse(a).ok_or_else(|| format!("merge.layout: aspect is original, square, 3:2, 4:5 or 16:9, not `{a}`"))?),
+                Some(a) => {
+                    Some(CardAspect::parse(a).ok_or_else(|| format!("merge.layout: aspect is original, square, 3:2, 4:5 or 16:9, not `{a}`"))?)
+                }
                 None => None,
             };
             let per_row = match p.get("perRow") {
@@ -537,9 +547,7 @@ fn bar_buttons(app: &mut LightcraftApp, row: &mut egui::Ui) {
     // the filters (kind., confidence., camera.) and the group count, on this same row
     crate::merge_page::filter_menus(app, row);
     gap(row);
-    if crate::widgets::text_button(row, "mergesAll", "all.", false)
-        .on_hover_text(crate::i18n::tr("Pick every group and merged photo (⌘A)"))
-        .clicked()
+    if crate::widgets::text_button(row, "mergesAll", "all.", false).on_hover_text(crate::i18n::tr("Pick every group and merged photo (⌘A)")).clicked()
     {
         let ids: Vec<u64> = app.session.visible_cloned().iter().map(|p| p.0).collect();
         let _ = app.run("library.select", json!({"ids": ids}));
@@ -732,7 +740,10 @@ pub(crate) fn view_data(app: &LightcraftApp, ctx: &egui::Context) -> Arc<ViewDat
     let vp = view_prefs(app);
     let from = app.ui.settings.merge.show_from;
     let key = egui::Id::new("merges-view-data");
-    let rev = (app.session.catalog.revision, format!("{scope:?} {:?} {:?} {:?} {from:?} {} {}", filter.camera, vp.kinds, vp.confidences, vp.kinds_none, vp.confidences_none));
+    let rev = (
+        app.session.catalog.revision,
+        format!("{scope:?} {:?} {:?} {:?} {from:?} {} {}", filter.camera, vp.kinds, vp.confidences, vp.kinds_none, vp.confidences_none),
+    );
     if let Some((r, d)) = ctx.data(|d| d.get_temp::<((u64, String), Arc<ViewData>)>(key))
         && r == rev
     {
@@ -954,7 +965,6 @@ fn block(open: bool, head_h: f32, reasons_h: f32, wave: &Wave, t: f32) -> Block 
     let wave_h = (wave.stack_h + (wave.spread_h - wave.stack_h) * t).max(wave.stack_h);
     Block { height: wave_top + wave_h + PAD + 2.0, head_h, reasons_top, wave_top, wave_h, t }
 }
-
 
 /// The merges. view (Bryan, 2026-11-24: not the grid — "a stacked wave that shows all the
 /// photos"): each open group is a panel with its header (kind, confidence, camera, subfolder,
@@ -1367,7 +1377,9 @@ fn group_block(
                     break;
                 }
                 let font = t.font(11.5);
-                let shown = crate::widgets::elide_head(label, room - 20.0, |s| row3.painter().layout_no_wrap(s.to_string(), font.clone(), t.text_label).size().x);
+                let shown = crate::widgets::elide_head(label, room - 20.0, |s| {
+                    row3.painter().layout_no_wrap(s.to_string(), font.clone(), t.text_label).size().x
+                });
                 let tip = if id.starts_with("mergesCamera") { "The camera" } else { "The subfolder of the shoot" };
                 chip(&mut row3, &format!("{id}-{k}"), &shown, None).on_hover_text(format!("{label}\n{}", crate::i18n::tr(tip)));
             }
@@ -1459,7 +1471,11 @@ pub(crate) fn frame_card(app: &mut LightcraftApp, ui: &mut egui::Ui, place: &str
     };
     p.rect_stroke(r, 4.0, edge, egui::StrokeKind::Inside);
     // the ⊖ (a circle with a minus): opens the question; a frame already out shows it filled white
-    let (fill, ink) = if in_group { (Color32::from_black_alpha(if minus_resp.hovered() { 235 } else { 200 }), Color32::WHITE) } else { (Color32::WHITE, Color32::BLACK) };
+    let (fill, ink) = if in_group {
+        (Color32::from_black_alpha(if minus_resp.hovered() { 235 } else { 200 }), Color32::WHITE)
+    } else {
+        (Color32::WHITE, Color32::BLACK)
+    };
     let c = minus.center();
     p.circle(c, MINUS_D / 2.0 - 2.0, fill, Stroke::new(1.5, if minus_resp.hovered() { t.accent } else { ink }));
     p.line_segment([c - vec2(4.5, 0.0), c + vec2(4.5, 0.0)], Stroke::new(2.0, ink));
@@ -1645,11 +1661,8 @@ fn frame_menu(app: &mut LightcraftApp, ctx: &egui::Context) {
         g => format!("{what} in {g} groups"),
     };
     let mut act: Option<&'static str> = None;
-    let area = egui::Area::new(egui::Id::new("merges-frame-menu-area"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(m.at)
-        .constrain(true)
-        .show(ctx, |ui| {
+    let area =
+        egui::Area::new(egui::Id::new("merges-frame-menu-area")).order(egui::Order::Foreground).fixed_pos(m.at).constrain(true).show(ctx, |ui| {
             egui::Frame::NONE
                 .fill(t.chrome)
                 .stroke(Stroke::new(1.0, t.divider))
@@ -1679,7 +1692,11 @@ fn frame_menu(app: &mut LightcraftApp, ctx: &egui::Context) {
                             let (id, label, tt) = if m.put_back {
                                 ("mergesFrameOutOfGroup", "put.back.", "Back into the merge group")
                             } else {
-                                ("mergesFrameOutOfGroup", "out.of.group.", "Out of this merge group only: the photo stays in the library and Develop as normal")
+                                (
+                                    "mergesFrameOutOfGroup",
+                                    "out.of.group.",
+                                    "Out of this merge group only: the photo stays in the library and Develop as normal",
+                                )
                             };
                             if crate::widgets::text_button(ui, id, label, false).on_hover_text(tip(tt)).clicked() {
                                 act = Some("group");
@@ -1813,7 +1830,14 @@ pub fn toggle_frame(app: &mut LightcraftApp, ctx: &egui::Context, gid: &str, pid
 
 /// A click on a group's header: its frames are picked (`library.select`); ⌘: added, or taken
 /// away when it was picked; ⇧: every group from the one clicked last.
-pub(crate) fn pick_group(app: &mut LightcraftApp, ctx: &egui::Context, gid: &str, frames: &[PhotoId], order: &[(String, Vec<PhotoId>)], m: egui::Modifiers) {
+pub(crate) fn pick_group(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    gid: &str,
+    frames: &[PhotoId],
+    order: &[(String, Vec<PhotoId>)],
+    m: egui::Modifiers,
+) {
     let anchor_key = egui::Id::new("merges-anchor");
     let ids = |v: &[PhotoId]| v.iter().map(|p| p.0).collect::<Vec<_>>();
     let r = if m.shift {

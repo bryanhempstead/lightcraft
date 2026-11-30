@@ -184,7 +184,7 @@ fn map_leaves_unplaced_photos_off_and_counts_them() {
     assert!(rect(&mut h, "map:unplaced").is_some(), "the count of photos without a location");
     let texts: Vec<String> = h.view.texts().into_iter().map(|t| t.0).collect();
     let want = format!("{} without a location", ids.len() - 1);
-    assert!(texts.iter().any(|t| *t == want), "{want} in {texts:?}");
+    assert!(texts.contains(&want), "{want} in {texts:?}");
     let (x, y, w, hh) = rect(&mut h, "map:canvas").unwrap();
     let canvas = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, hh));
     let faults = crate::tests_panels::layout_faults(&h, canvas);

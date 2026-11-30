@@ -171,6 +171,7 @@ pub struct Headless {
     events: Vec<egui::Event>,
     control: Sender<ControlRequest>,
     quit: bool,
+    cursor: egui::CursorIcon,
 }
 
 impl Headless {
@@ -189,6 +190,7 @@ impl Headless {
             events: vec![],
             control: tx,
             quit: false,
+            cursor: egui::CursorIcon::Default,
         }
     }
 
@@ -211,10 +213,13 @@ impl Headless {
         let mut raw = HeadlessView::raw_input(self.size, self.pixels_per_point, self.time, std::mem::take(&mut self.events));
         self.app.raw_input_hook(&mut raw);
         let app = &mut self.app;
+        let mut cursor = egui::CursorIcon::Default;
         let commands = self.view.run(raw, |ui| {
             app.logic(ui.ctx());
             app.ui(ui);
+            cursor = ui.ctx().output(|o| o.cursor_icon);
         });
+        self.cursor = cursor;
         self.time += FRAME_DT;
         self.frames += 1;
         for c in commands {
@@ -228,6 +233,11 @@ impl Headless {
                 _ => {}
             }
         }
+    }
+
+    /// The mouse cursor the last frame asked for (`CursorIcon::None` = hidden: the app draws its own).
+    pub fn cursor(&self) -> egui::CursorIcon {
+        self.cursor
     }
 
     /// Is anything still in progress (renders, file-system checks the sidebar waits for, queued
@@ -2163,9 +2173,9 @@ mod tests {
         h.request("ui.move", json!({"x": anchor.x, "y": anchor.y}), t);
         for (tool, expected) in [
             ("", egui::CursorIcon::Grab),
-            ("wbPicker", egui::CursorIcon::None), // the WB dropper is drawn at the pointer
-            ("colorRange", egui::CursorIcon::Crosshair),
-            ("pointColor", egui::CursorIcon::Crosshair),
+            ("wbPicker", egui::CursorIcon::None),   // the WB dropper is drawn at the pointer
+            ("colorRange", egui::CursorIcon::None), // every picker wears the drawn pipette
+            ("pointColor", egui::CursorIcon::None),
             ("tat:curve", egui::CursorIcon::ResizeVertical),
         ] {
             h.app.ui.tool = tool.into();

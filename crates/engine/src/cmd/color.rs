@@ -197,7 +197,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 let lr = lightcraft_pipeline::point_color_cr::picked(rgb);
                 // (the OkLCh fields only paint the swatch chip)
                 let [l, ch, h] = pp_to_oklch(rgb);
-                let sample = PointColor { lum: l as f64, chroma: ch as f64, hue: (h as f64).to_degrees().rem_euclid(360.0), lr: Some(lr), ..Default::default() };
+                let sample = PointColor {
+                    lum: l as f64,
+                    chroma: ch as f64,
+                    hue: (h as f64).to_degrees().rem_euclid(360.0),
+                    lr: Some(lr),
+                    ..Default::default()
+                };
                 let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
                 d.point_colors.push(sample);
                 let i = d.point_colors.len() - 1;

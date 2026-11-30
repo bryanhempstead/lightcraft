@@ -180,7 +180,9 @@ impl CropGeometry {
         }
         let aspect = r.width() / r.height();
         let (centre, ideal) = match framing {
-            Some(f) if f.result == *self && f.width.is_finite() && f.width > 0.0 && f.centre.x.is_finite() && f.centre.y.is_finite() => (f.centre, f.width),
+            Some(f) if f.result == *self && f.width.is_finite() && f.width > 0.0 && f.centre.x.is_finite() && f.centre.y.is_finite() => {
+                (f.centre, f.width)
+            }
             _ => (self.rect.center(), self.rect.width()),
         };
         let biggest = crop_fit_angle(w, h, angle, Some(aspect)).rect.width();
@@ -258,6 +260,60 @@ pub fn crop_fit_angle(w: f64, h: f64, angle_deg: f64, aspect: Option<f64>) -> Cr
     let s = max_inscribed_scale(w, h, angle_deg, base.width(), base.height()).min(1.0);
     let r = Rect::from_center(Point::new(w / 2.0, h / 2.0), base.width() * s, base.height() * s);
     CropGeometry { rect: r.scale(1.0 / w, 1.0 / h), angle: angle_deg }
+}
+
+/// A crop-aspect id as the strip and the Settings list name it: `original` (the photo's own shape,
+/// `None` here: the caller knows it) or `WxH` (`4x5`, `8.5x11`, `21x9`) read literally, width over
+/// height. `None` for anything else, a non-positive number or a shape beyond 20:1.
+pub fn parse_aspect(id: &str) -> Option<(f64, f64)> {
+    let (x, y) = id.split_once('x')?;
+    let (x, y): (f64, f64) = (x.trim().parse().ok()?, y.trim().parse().ok()?);
+    let ratio = x / y;
+    (x.is_finite() && y.is_finite() && x > 0.0 && y > 0.0 && ratio.is_finite() && (1.0 / crate::MAX_RATIO..=crate::MAX_RATIO).contains(&ratio))
+        .then_some((x, y))
+}
+
+/// The largest crop of shape `aspect` (width / height in pixels) the `w × h` image holds at `angle_deg`,
+/// centred on `centre` (normalized, in the straightened frame) or, where that would leave the rotated
+/// image, as near to it as the image allows: it slides along each axis only as far as it must (a
+/// full-width crop keeps its height position, a full-height one its width position). Never non-finite;
+/// bad input gives the default (whole-frame) crop. The Crop tool's aspect strip draws and applies this.
+pub fn largest_crop_near(angle_deg: f64, aspect: f64, centre: Point, w: f64, h: f64) -> CropGeometry {
+    if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && angle_deg.is_finite() && aspect.is_finite() && aspect > 0.0) {
+        return CropGeometry::default();
+    }
+    let angle = angle_deg.clamp(-45.0, 45.0);
+    let big = crop_fit_angle(w, h, angle, Some(aspect));
+    let r = big.rect_px(w, h);
+    let (cw, ch) = (r.width(), r.height());
+    let mid = Point::new(w / 2.0, h / 2.0);
+    let want = if centre.x.is_finite() && centre.y.is_finite() { Point::new(centre.x * w, centre.y * h) } else { mid };
+    let at = |c: Point| CropGeometry { rect: Rect::from_center(c, cw, ch).scale(1.0 / w, 1.0 / h), angle };
+    let fits = |c: Point| at(c).is_within_image(w, h);
+    if fits(want) {
+        return at(want);
+    }
+    // the nearest place along `from → to` that fits (`to` fits)
+    let slide = |from: Point, to: Point| {
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..40 {
+            let t = (lo + hi) / 2.0;
+            if fits(from.lerp(to, t)) {
+                hi = t;
+            } else {
+                lo = t;
+            }
+        }
+        from.lerp(to, hi)
+    };
+    // one axis first, then the other where that was not enough; the nearer outcome wins
+    let one_way = |x_first: bool| {
+        let a = if x_first { Point::new(mid.x, want.y) } else { Point::new(want.x, mid.y) };
+        if fits(a) { slide(want, a) } else { slide(a, mid) }
+    };
+    let (p, q) = (one_way(true), one_way(false));
+    let dist = |c: Point| (c.x - want.x).hypot(c.y - want.y);
+    at(if dist(p) <= dist(q) { p } else { q })
 }
 
 #[cfg(test)]
@@ -447,7 +503,12 @@ mod tests {
         let c = CropGeometry { rect: Rect::from_center(Point::new(0.4, 0.55), 0.2, 0.2), angle: 0.0 };
         let (t, _) = c.turned(5.0, None, w, h);
         assert_eq!(t.angle, 5.0);
-        assert!([(t.rect.x0, c.rect.x0), (t.rect.y0, c.rect.y0), (t.rect.x1, c.rect.x1), (t.rect.y1, c.rect.y1)].iter().all(|(a, b)| (a - b).abs() < 1e-12), "{t:?}");
+        assert!(
+            [(t.rect.x0, c.rect.x0), (t.rect.y0, c.rect.y0), (t.rect.x1, c.rect.x1), (t.rect.y1, c.rect.y1)]
+                .iter()
+                .all(|(a, b)| (a - b).abs() < 1e-12),
+            "{t:?}"
+        );
         // full frame: shrinks in even steps about the centre, and comes back
         let mut g = crop_fit_angle(w, h, 0.0, None);
         let mut f = None;
@@ -460,7 +521,10 @@ mod tests {
             (g, f) = (n, Some(nf));
         }
         let d: Vec<f64> = widths.windows(2).map(|p| p[1] - p[0]).collect();
-        assert!(d.iter().all(|x| *x < 0.0) && d.iter().cloned().fold(f64::MIN, f64::max) - d.iter().cloned().fold(f64::MAX, f64::min) < 0.005, "{d:?}");
+        assert!(
+            d.iter().all(|x| *x < 0.0) && d.iter().cloned().fold(f64::MIN, f64::max) - d.iter().cloned().fold(f64::MAX, f64::min) < 0.005,
+            "{d:?}"
+        );
         for i in (0..20).rev() {
             let (n, nf) = g.turned(i as f64 * 0.15, f, w, h);
             (g, f) = (n, Some(nf));
@@ -511,5 +575,47 @@ mod tests {
         let t = c.output_to_source(100.0, 100.0, 50.0, 50.0);
         let p = t.apply(Point::new(0.0, 0.0));
         assert!((p.x - 25.0).abs() < 1e-9 && (p.y - 25.0).abs() < 1e-9);
+    }
+    /// The aspect strip's crop: the largest of the shape, kept on its centre where the photo allows
+    /// and slid along an axis only as far as it must, never outside the rotated photo.
+    #[test]
+    fn the_largest_crop_of_a_shape_sits_on_the_centre_the_photo_allows() {
+        let (w, h) = (600.0, 400.0);
+        let near = |a: f64, aspect: f64, cx: f64, cy: f64| largest_crop_near(a, aspect, Point::new(cx, cy), w, h);
+        // a centre the shape fits around is kept; the crop is the biggest of its shape
+        let c = near(0.0, 1.0, 0.5, 0.5);
+        assert!((c.rect.width() * w - 400.0).abs() < 1e-6 && (c.rect.height() * h - 400.0).abs() < 1e-6, "{c:?}");
+        let c = near(0.0, 1.0, 0.6, 0.5);
+        assert!((c.rect.center().x - 0.6).abs() < 1e-9, "{c:?}");
+        // a square full height off to the left slides in only along x (to its own half width), y stays
+        let c = near(0.0, 1.0, 0.1, 0.3);
+        assert!((c.rect.x0).abs() < 1e-6 && (c.rect.center().y - 0.5).abs() < 1e-6, "{c:?}");
+        // a 3:1 strip full width keeps its height position where it can
+        let c = near(0.0, 3.0, 0.5, 0.3);
+        assert!((c.rect.width() - 1.0).abs() < 1e-6 && (c.rect.center().x - 0.5).abs() < 1e-6, "{c:?}");
+        assert!(c.rect.y0 >= -1e-9 && (c.rect.center().y - 0.3).abs() < 1e-9, "{c:?}");
+        // turned: inside the rotated photo for every shape and centre, and never non-finite
+        for angle in [-12.0, 3.0, 30.0] {
+            for aspect in [1.0, 0.8, 1.25, 16.0 / 9.0, 9.0 / 16.0, 1.5, 21.0 / 9.0] {
+                for (cx, cy) in [(0.5, 0.5), (0.2, 0.3), (0.9, 0.9), (0.0, 1.0)] {
+                    let c = near(angle, aspect, cx, cy);
+                    assert!(c.is_within_image(w, h), "{angle} {aspect} {cx},{cy}: {c:?}");
+                    let r = c.rect_px(w, h);
+                    assert!((r.width() / r.height() / aspect - 1.0).abs() < 1e-6, "shape {angle} {aspect}: {c:?}");
+                }
+            }
+        }
+        // bad input is the whole frame
+        assert_eq!(largest_crop_near(0.0, f64::NAN, Point::new(0.5, 0.5), w, h), CropGeometry::default());
+        assert_eq!(largest_crop_near(0.0, 1.0, Point::new(0.5, 0.5), 0.0, h), CropGeometry::default());
+    }
+
+    #[test]
+    fn aspect_ids_are_read_literally() {
+        assert_eq!(parse_aspect("4x5"), Some((4.0, 5.0)));
+        assert_eq!(parse_aspect("8.5x11"), Some((8.5, 11.0)));
+        for bad in ["original", "4", "0x3", "x", "3x-1", "NaNx2", "100x1", ""] {
+            assert_eq!(parse_aspect(bad), None, "{bad}");
+        }
     }
 }

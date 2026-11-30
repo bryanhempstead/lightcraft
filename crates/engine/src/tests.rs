@@ -537,6 +537,166 @@ fn crop_drag_stops_at_the_image_edge_and_keeps_the_anchor() {
 }
 
 #[test]
+fn crop_drag_from_the_centre_keeps_the_centre() {
+    let mut s = demo();
+    s.execute("crop.set", &json!({"rect": [0.3, 0.3, 0.7, 0.7]})).unwrap();
+    s.execute("crop.drag", &json!({"handle": "bottomRight", "from": [0.7, 0.7], "to": [0.8, 0.75], "centre": true})).unwrap();
+    let r = active_dev(&s).crop.geometry.rect;
+    assert!((r.center().x - 0.5).abs() < 1e-6 && (r.center().y - 0.5).abs() < 1e-6, "{r:?}");
+    assert!((r.x1 - 0.8).abs() < 1e-6 && (r.y1 - 0.75).abs() < 1e-6, "{r:?}");
+    // without `centre` the opposite corner stays
+    s.execute("crop.set", &json!({"rect": [0.3, 0.3, 0.7, 0.7]})).unwrap();
+    s.execute("crop.drag", &json!({"handle": "bottomRight", "from": [0.7, 0.7], "to": [0.8, 0.75]})).unwrap();
+    let r = active_dev(&s).crop.geometry.rect;
+    assert!((r.x0 - 0.3).abs() < 1e-6 && (r.y0 - 0.3).abs() < 1e-6, "{r:?}");
+}
+
+/// ⇧ on a handle holds the frame's shape for that drag (`lock`), without storing a lock.
+#[test]
+fn crop_drag_with_lock_keeps_the_shape_for_that_drag_only() {
+    let mut s = demo();
+    s.execute("crop.set", &json!({"rect": [0.2, 0.3, 0.6, 0.5]})).unwrap();
+    let shape = |s: &Session| {
+        let r = active_dev(s).crop.geometry.rect;
+        r.width() / r.height()
+    };
+    let before = shape(&s);
+    for handle in ["bottomRight", "topLeft", "right", "bottom"] {
+        s.execute("crop.set", &json!({"rect": [0.2, 0.3, 0.6, 0.5]})).unwrap();
+        s.execute("crop.drag", &json!({"handle": handle, "from": [0.5, 0.5], "to": [0.62, 0.58], "lock": true})).unwrap();
+        assert!((shape(&s) - before).abs() < 1e-6, "{handle}: {} vs {before}", shape(&s));
+        assert!(active_dev(&s).crop.aspect.is_none(), "{handle}: no stored lock");
+    }
+    // …and without it the same drag changes the shape
+    s.execute("crop.set", &json!({"rect": [0.2, 0.3, 0.6, 0.5]})).unwrap();
+    s.execute("crop.drag", &json!({"handle": "bottomRight", "from": [0.6, 0.5], "to": [0.62, 0.58]})).unwrap();
+    assert!((shape(&s) - before).abs() > 1e-3);
+}
+
+/// The Crop panel's aspect button: starts on the photo's own crop (a cropped one remembers its shape,
+/// an uncropped one goes to the last ratio picked), one click is Original, the next goes back.
+#[test]
+fn crop_aspect_toggle_goes_original_and_back_on_a_cropped_and_an_uncropped_photo() {
+    let ratio = |s: &Session| {
+        let id = s.active().unwrap();
+        let (w, h) = (f64::from(s.catalog.photo(id).unwrap().width), f64::from(s.catalog.photo(id).unwrap().height));
+        let r = active_dev(s).crop.geometry.rect_px(w, h);
+        r.width() / r.height()
+    };
+    let original = |s: &Session| {
+        let p = s.catalog.photo(s.active().unwrap()).unwrap();
+        f64::from(p.width) / f64::from(p.height)
+    };
+    // a cropped photo: 1:1 …
+    let mut s = demo();
+    s.execute("crop.aspect", &json!({"aspect": "1x1"})).unwrap();
+    assert!((ratio(&s) - 1.0).abs() < 1e-3, "{}", ratio(&s));
+    let r = s.execute("crop.aspectToggle", &json!({})).unwrap();
+    assert_eq!(r["aspect"], "original", "{r}");
+    assert!((ratio(&s) - original(&s)).abs() < 2e-3, "{} vs {}", ratio(&s), original(&s));
+    let r = s.execute("crop.aspectToggle", &json!({})).unwrap();
+    assert!(r["aspect"].is_array(), "{r}");
+    assert!((ratio(&s) - 1.0).abs() < 1e-3, "back on 1:1: {}", ratio(&s));
+    s.execute("crop.aspectToggle", &json!({})).unwrap();
+    assert!((ratio(&s) - original(&s)).abs() < 2e-3, "and original again");
+    // a free crop of some odd shape (not locked) goes to Original and returns to that shape
+    let mut s = demo();
+    s.execute("crop.set", &json!({"rect": [0.1, 0.1, 0.9, 0.5]})).unwrap();
+    let odd = ratio(&s);
+    s.execute("crop.aspectToggle", &json!({})).unwrap();
+    assert!((ratio(&s) - original(&s)).abs() < 2e-3);
+    s.execute("crop.aspectToggle", &json!({})).unwrap();
+    assert!((ratio(&s) - odd).abs() < 0.02 * odd, "{} vs {odd}", ratio(&s));
+    // an uncropped photo is on Original already: the first click goes to the last ratio picked
+    let mut s = demo();
+    s.execute("crop.aspect", &json!({"aspect": "16x9"})).unwrap();
+    s.execute("crop.reset", &json!({})).unwrap();
+    assert!((ratio(&s) - original(&s)).abs() < 2e-3);
+    s.execute("crop.aspectToggle", &json!({})).unwrap();
+    assert!((ratio(&s) - 16.0 / 9.0).abs() < 0.02 || (ratio(&s) - 9.0 / 16.0).abs() < 0.02, "{}", ratio(&s));
+    s.execute("crop.aspectToggle", &json!({})).unwrap();
+    assert!((ratio(&s) - original(&s)).abs() < 2e-3, "second click: Original");
+    // with nothing picked yet, an uncropped photo toggles to 4×5 (or 1×1 when that is its own shape)
+    let mut s = demo();
+    s.execute("crop.aspectToggle", &json!({})).unwrap();
+    assert!((ratio(&s) - original(&s)).abs() > 0.01 || ((ratio(&s) - 1.0).abs() < 1e-3), "{}", ratio(&s));
+}
+
+/// A click on the Crop tool's aspect strip (`crop.applyPreview`): the largest crop of that shape at the
+/// crop's angle, on the present crop's centre (slid only as far as the rotated photo needs), the ratio
+/// locked, inside the rotated photo; the shape is read literally (4x5 is portrait on a landscape photo);
+/// every click of a crop session folds into the one undo step.
+#[test]
+fn crop_apply_preview_is_the_largest_crop_of_the_shape_on_the_present_centre() {
+    let mut s = demo();
+    let id = s.active().unwrap();
+    let (w, h) = (f64::from(s.catalog.photo(id).unwrap().width), f64::from(s.catalog.photo(id).unwrap().height));
+    s.execute("crop.set", &json!({"rect": [0.4, 0.3, 0.6, 0.5], "angle": 4.0})).unwrap();
+    let n0 = s.undo.len();
+    for aspect in ["1x1", "4x5", "5x4", "16x9", "9x16", "21x9", "original"] {
+        let centre0 = active_dev(&s).crop.geometry.rect.center();
+        s.execute("crop.applyPreview", &json!({"aspect": aspect})).unwrap();
+        let d = active_dev(&s);
+        let g = d.crop.geometry;
+        let want = if aspect == "original" { w / h } else { lightcraft_geom::parse_aspect(aspect).map(|(x, y)| x / y).unwrap() };
+        let r = g.rect_px(w, h);
+        assert!((r.width() / r.height() / want - 1.0).abs() < 2e-3, "{aspect}: {} vs {want}", r.width() / r.height());
+        assert_eq!(g.angle, 4.0, "{aspect}: the angle is kept");
+        assert!(g.is_within_image(w, h), "{aspect}: inside the rotated photo: {g:?}");
+        assert!(d.crop.aspect.is_some(), "{aspect}: ratio locked");
+        // the largest: the same shape 2 % bigger about its centre no longer fits
+        let big = lightcraft_geom::CropGeometry {
+            rect: lightcraft_geom::Rect::from_center(g.rect.center(), g.rect.width() * 1.02, g.rect.height() * 1.02),
+            angle: g.angle,
+        };
+        assert!(!big.is_within_image(w, h), "{aspect}: not the largest: {g:?}");
+        // …and equal to what the strip draws (the same function)
+        let drawn = lightcraft_geom::largest_crop_near(4.0, want, centre0, w, h);
+        assert!((drawn.rect.x0 - g.rect.x0).abs() < 1e-6 && (drawn.rect.y1 - g.rect.y1).abs() < 1e-6, "{aspect}: {drawn:?} vs {g:?}");
+    }
+    assert_eq!(s.undo.len(), n0, "no undo step of its own: it is part of the crop session");
+    // a bad shape is an error and changes nothing
+    let before = active_dev(&s).crop.geometry;
+    for bad in [json!({"aspect": "wide"}), json!({"aspect": [0, 3]}), json!({})] {
+        assert!(s.execute("crop.applyPreview", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(active_dev(&s).crop.geometry, before);
+    // the photo's own shape on an unturned whole frame is no crop at all
+    s.execute("crop.reset", &json!({})).unwrap();
+    s.execute("crop.applyPreview", &json!({"aspect": "original"})).unwrap();
+    assert!(active_dev(&s).crop.geometry.is_identity() && active_dev(&s).crop.aspect.is_none());
+}
+
+/// Turning the photo shrinks the crop just as far as the rotated photo needs: no empty corner, on a
+/// full frame and a punched-in one, at every angle (Bryan, 2026-11-29).
+#[test]
+fn crop_straighten_shrinks_the_crop_so_no_corner_is_empty() {
+    for rect in [[0.0, 0.0, 1.0, 1.0], [0.2, 0.2, 0.8, 0.8], [0.0, 0.1, 1.0, 0.9]] {
+        let mut s = demo();
+        s.execute("crop.set", &json!({"rect": rect})).unwrap();
+        let id = s.active().unwrap();
+        let (w, h) = (f64::from(s.catalog.photo(id).unwrap().width), f64::from(s.catalog.photo(id).unwrap().height));
+        let start = active_dev(&s).crop.geometry.rect_px(w, h);
+        let mut last_area = start.width() * start.height();
+        for angle in [2.0, 8.0, 15.0, 30.0, 45.0, 8.0, 0.0] {
+            s.execute("crop.straighten", &json!({"angle": angle})).unwrap();
+            let g = active_dev(&s).crop.geometry;
+            assert!(g.is_within_image(w, h), "{rect:?} at {angle}°: {g:?}");
+            assert_eq!(g.angle, angle);
+            let r = g.rect_px(w, h);
+            assert!((r.width() / r.height() - start.width() / start.height()).abs() < 1e-3 * (start.width() / start.height()), "shape kept");
+            if angle > 0.0 && angle <= 8.0 {
+                // small turns shrink it only a little
+                assert!(r.width() * r.height() <= start.width() * start.height() + 1e-6);
+            }
+            last_area = r.width() * r.height();
+        }
+        // back at 0° it grew back to what it was
+        assert!((last_area - start.width() * start.height()).abs() < 1e-3 * last_area, "{rect:?}");
+    }
+}
+
+#[test]
 fn crop_drag_keeps_a_locked_ratio_on_every_handle() {
     let mut s = demo();
     s.execute("crop.aspect", &json!({"aspect": "16x9"})).unwrap();

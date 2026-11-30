@@ -2091,7 +2091,9 @@ fn shoot_menu(app: &mut LightcraftApp, resp: &egui::Response, r: &lightcraft_eng
             ui.close();
         }
         ui.menu_button("color.", |ui| {
-            for (key, label) in [("red", "red."), ("yellow", "yellow."), ("green", "green."), ("blue", "blue."), ("purple", "purple."), ("none", "none.")] {
+            for (key, label) in
+                [("red", "red."), ("yellow", "yellow."), ("green", "green."), ("blue", "blue."), ("purple", "purple."), ("none", "none.")]
+            {
                 if ui.button(label).on_hover_text("A band of this color behind the shoot (none.: no band)").clicked() {
                     let _ = app.run("folder.label", json!({"path": path, "label": if key == "none" { serde_json::Value::Null } else { json!(key) }}));
                     ui.close();
@@ -2099,9 +2101,12 @@ fn shoot_menu(app: &mut LightcraftApp, resp: &egui::Response, r: &lightcraft_eng
             }
         });
         // merges.: look for merges in this shoot (and its folders); looked at before → look again
-        let scanned = app.session.catalog.record(lightcraft_engine::merge_find::SCANNED).and_then(|v| v.as_object()).is_some_and(|m| {
-            m.keys().any(|k| same_folder(k, path) || lightcraft_catalog::query::folder_within(k, path))
-        });
+        let scanned = app
+            .session
+            .catalog
+            .record(lightcraft_engine::merge_find::SCANNED)
+            .and_then(|v| v.as_object())
+            .is_some_and(|m| m.keys().any(|k| same_folder(k, path) || lightcraft_catalog::query::folder_within(k, path)));
         let (cmd, label, tip) = if scanned {
             ("merge.recheck", "recheck.merges.", "Look again for panoramas, brackets and focus stacks here (groups you haven't touched are replaced)")
         } else {
@@ -2252,7 +2257,12 @@ fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, tree: &[FolderNode], 
                     .flatten()
                     .map(|(tot, av)| lightcraft_engine::disks::space_label(tot, av))
             };
-            (Icon::Disk, name, RowExtra { dim: gone, badge, dot: Some(disk_color(tree, &n.path)), accent: false, reserve: 0.0, fill: None }, Some(n.count))
+            (
+                Icon::Disk,
+                name,
+                RowExtra { dim: gone, badge, dot: Some(disk_color(tree, &n.path)), accent: false, reserve: 0.0, fill: None },
+                Some(n.count),
+            )
         } else {
             // a root folder (right under its disk) named only by its camera carries its shoot's name
             let first = if indent <= 16.0 { lightcraft_catalog::shoots::context_label(&n.path, &n.name) } else { n.name.clone() };

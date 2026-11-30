@@ -67,6 +67,35 @@ fn hdr_merge_command_creates_and_imports_a_dng() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `keep`: a source named there stays visible and out of the stack; the others are stacked under the
+/// result.
+#[test]
+fn a_kept_source_stays_visible_and_unstacked() {
+    let dir = temp_dir("keep");
+    let mut paths = Vec::new();
+    for (i, b) in lightcraft_merge::synth::bracket_dngs(240, 160, &[-2.0, 0.0, 2.0]).unwrap().into_iter().enumerate() {
+        let p = dir.join(format!("IMG_{i}.dng"));
+        std::fs::write(&p, b).unwrap();
+        paths.push(p.to_string_lossy().to_string());
+    }
+    let mut s = Session::new().with_fs();
+    let ids = import(&mut s, paths);
+    let r = s.execute("merge.hdr", &json!({"ids": ids, "stack": true, "keep": [ids[1]]})).unwrap();
+    let id = lightcraft_catalog::PhotoId(r["id"].as_u64().unwrap());
+    let st = s.catalog.stack_of(id).expect("the unchecked sources are stacked under the result").clone();
+    assert_eq!(st.top(), id);
+    assert_eq!(st.photos[1..].iter().map(|p| p.0).collect::<Vec<_>>(), vec![ids[0], ids[2]]);
+    assert!(s.catalog.stack_of(lightcraft_catalog::PhotoId(ids[1])).is_none(), "the kept source is in no stack");
+    let visible: Vec<u64> = s.visible_cloned().iter().map(|p| p.0).collect();
+    assert!(visible.contains(&ids[1]) && visible.contains(&id.0), "{visible:?}");
+    assert!(!visible.contains(&ids[0]) && !visible.contains(&ids[2]), "{visible:?}");
+    // everything kept: nothing stacked at all (another pair, so the file isn't a byte-identical duplicate)
+    let pair = [ids[1], ids[2]];
+    let r = s.execute("merge.hdr", &json!({"ids": pair, "stack": true, "keep": pair})).unwrap();
+    assert!(s.catalog.stack_of(lightcraft_catalog::PhotoId(r["id"].as_u64().unwrap())).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn panorama_command_with_auto_crop() {
     let dir = temp_dir("pano");
@@ -111,7 +140,10 @@ fn panorama_merge_with_a_given_crop_uses_it() {
     // (a different projection the second time: the same pixels would be skipped as a duplicate)
     for (auto, projection) in [(true, "cylindrical"), (false, "spherical")] {
         let r = s
-            .execute("merge.panorama", &json!({"ids": ids, "projection": projection, "autoCrop": auto, "autoSettings": false, "crop": [0.1, 0.2, 0.8, 0.9]}))
+            .execute(
+                "merge.panorama",
+                &json!({"ids": ids, "projection": projection, "autoCrop": auto, "autoSettings": false, "crop": [0.1, 0.2, 0.8, 0.9]}),
+            )
             .unwrap();
         let id = lightcraft_catalog::PhotoId(r["id"].as_u64().unwrap());
         let rect = s.develop_of(id).unwrap().crop.geometry.rect;
@@ -119,7 +151,14 @@ fn panorama_merge_with_a_given_crop_uses_it() {
         assert!(near(rect.x0, 0.1) && near(rect.y0, 0.2) && near(rect.x1, 0.8) && near(rect.y1, 0.9), "auto {auto}: {rect:?}");
     }
     // hostile values are errors
-    for bad in [json!([0.5, 0.5, 0.5, 0.9]), json!([0.8, 0.2, 0.1, 0.9]), json!([0.1, 0.2, 0.8]), json!("crop"), json!([0.1, "x", 0.8, 0.9]), json!([0.1, 0.2, 0.8, null])] {
+    for bad in [
+        json!([0.5, 0.5, 0.5, 0.9]),
+        json!([0.8, 0.2, 0.1, 0.9]),
+        json!([0.1, 0.2, 0.8]),
+        json!("crop"),
+        json!([0.1, "x", 0.8, 0.9]),
+        json!([0.1, 0.2, 0.8, null]),
+    ] {
         assert!(crate::merge::parse("merge.panorama", &json!({"crop": bad})).is_err(), "{bad}");
     }
     // null / missing: none; out-of-range numbers are kept inside the picture

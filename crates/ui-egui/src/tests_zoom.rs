@@ -481,3 +481,57 @@ fn missing_original_banner_locates_the_file_or_its_folder() {
     assert!(h.step_until(T, |h| widget(h, "notice:missing:loupe").is_none()), "located: no banner");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Bryan 11-29 ("make sure the zoom works the same as Lightroom Classic, there is a bug"): side by
+/// side, a click on the Before half zoomed to the After half's edge (the click was measured
+/// against the After half). Now a click on either half zooms both to the clicked point, and the
+/// two halves show the same part of the photo at the same size, also mid-animation.
+#[test]
+fn before_after_click_on_either_half_zooms_both_to_that_point() {
+    use crate::state::{BeforeAfter, Zoom};
+    for mode in [BeforeAfter::SideBySide, BeforeAfter::TopBottom] {
+        for on_before in [true, false] {
+            let mut h = demo();
+            loupe(&mut h);
+            h.request("ui.set", json!({"module": "develop"}), T);
+            h.app.ui.before_after = mode;
+            h.settle(T);
+            assert_eq!(h.app.ui.zoom, Zoom::Fit);
+            let img = h.app.image_rect.expect("photo on screen");
+            let shift = h.view.ctx.data(|m| m.get_temp::<Option<(egui::Rect, egui::Vec2)>>(egui::Id::new("loupe_before_shift"))).flatten();
+            let (_, shift) = shift.expect("two halves");
+            // the point (0.75, 0.25) of the photo, on the chosen half
+            let (mut x, mut y) = (0.75, 0.25);
+            if on_before {
+                x -= shift.x / img.width();
+                y -= shift.y / img.height();
+            }
+            h.request("ui.pointer", json!({"events": [{"kind": "down", "x": x, "y": y}, {"kind": "up", "x": x, "y": y}]}), T);
+            h.step();
+            h.step();
+            assert_ne!(h.app.ui.zoom, Zoom::Fit, "{mode:?} before={on_before}: the click zooms");
+            let (u, v) = h.app.ui.pan;
+            assert!(
+                (u - 0.75).abs() < 0.02 && (v - 0.25).abs() < 0.02,
+                "{mode:?} before={on_before}: zoomed to the clicked point, got {:?}",
+                h.app.ui.pan
+            );
+        }
+    }
+}
+
+/// Y from the Library opens Develop in Before/After (Lightroom Classic); in Develop Y toggles it.
+#[test]
+fn y_from_library_opens_develop_in_before_after() {
+    use crate::state::{BeforeAfter, Module};
+    let mut h = demo();
+    loupe(&mut h);
+    h.request("ui.set", json!({"module": "library"}), T);
+    h.step();
+    h.request("ui.key", json!({"key": "y"}), T);
+    h.step();
+    assert_eq!((h.app.ui.module, h.app.ui.before_after), (Module::Develop, BeforeAfter::SideBySide));
+    h.request("ui.key", json!({"key": "y"}), T);
+    h.step();
+    assert_eq!(h.app.ui.before_after, BeforeAfter::Off, "Y again in Develop turns it off");
+}

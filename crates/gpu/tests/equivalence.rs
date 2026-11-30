@@ -182,7 +182,15 @@ fn cases() -> Vec<(&'static str, Edit)> {
             let pick = |rgb: [f32; 3]| Some(lightcraft_pipeline::point_color_cr::picked(rgb));
             s.point_colors = vec![
                 PointColor { hue_shift: 70.0, lr: pick([0.12, 0.2, 0.5]), ..Default::default() },
-                PointColor { sat_shift: -50.0, lum_shift: 30.0, hue_range: 85.0, lum_range: 20.0, range: 65.0, lr: pick([0.5, 0.3, 0.1]), ..Default::default() },
+                PointColor {
+                    sat_shift: -50.0,
+                    lum_shift: 30.0,
+                    hue_range: 85.0,
+                    lum_range: 20.0,
+                    range: 65.0,
+                    lr: pick([0.5, 0.3, 0.1]),
+                    ..Default::default()
+                },
             ];
         }),
         ("color grading", |s| {

@@ -827,7 +827,15 @@ impl Keymap {
     /// Nudge step for a control: `[small, large]`.
     pub fn steps(&self, control: &str) -> [f64; 2] {
         if let Some(s) = self.file.steps.get(control) {
-            return *s;
+            // (a saved dump of the old stock crop steps is not a choice: the stock ones follow Lightroom's)
+            let old_stock = match control {
+                "crop.angle" => Some([0.15, 0.5]),
+                "crop.scale" => Some([0.5, 2.5]),
+                _ => None,
+            };
+            if old_stock != Some(*s) {
+                return *s;
+            }
         }
         default_steps(control)
     }
@@ -839,8 +847,11 @@ pub fn default_steps(control: &str) -> [f64; 2] {
     match control {
         "light.exposure" => [0.05, 0.33],
         "wb.temp" => [25.0, 125.0],
-        "crop.angle" => [0.15, 0.5],
-        "crop.x" | "crop.y" | "crop.scale" => [0.5, 2.5],
+        // what one stock detent does in Lightroom with the Monogram console: the angle 0.1 degrees
+        // (straightenAngle's step) and the scale 1 percent (the plugin's `nudge / 100`)
+        "crop.angle" => [0.1, 0.5],
+        "crop.scale" => [1.0, 5.0],
+        "crop.x" | "crop.y" => [0.5, 2.5],
         c => lightcraft_develop::controls::find(c).map(|s| [s.step, s.step * 5.0]).unwrap_or([1.0, 5.0]),
     }
 }
@@ -1675,7 +1686,45 @@ pub fn console_tick(app: &mut crate::LightcraftApp, ctx: &egui::Context) {
     }
 }
 
+/// Two nudges of one control as one: deltas add, except the crop's scale, which is a factor per
+/// tick (`crop.nudge`: the crop's size × (1 − percent / 100)), so its ticks multiply.
+fn combine_nudges(control: &str, a: f64, b: f64) -> f64 {
+    if control == "crop.scale" { 100.0 * (1.0 - (1.0 - a / 100.0) * (1.0 - b / 100.0)) } else { a + b }
+}
+
+/// Move a control by `delta` (a dial tick, a key's step). The first nudge of a frame is applied at
+/// once; a burst after it (a dial spun fast, a MIDI controller's backlog) is summed and applied
+/// once at the end of that frame's logic ([`flush_nudges`]) — one edit and one draft a frame
+/// however many ticks came in, ending exactly where the ticks one by one would have.
 pub fn nudge(app: &mut crate::LightcraftApp, control: &str, delta: f64) -> Result<Value, String> {
+    if app.nudge_pass != app.logic_pass {
+        app.nudge_pass = app.logic_pass;
+        return apply_nudge(app, control, delta);
+    }
+    // another control's ticks first (in the order they came)
+    if app.nudge_pending.iter().any(|(c, _)| c != control) {
+        flush_nudges(app);
+    }
+    // (the drag's clock: the dial is still turning)
+    console_begin(app, control);
+    match app.nudge_pending.iter_mut().find(|(c, _)| c == control) {
+        Some((_, sum)) => *sum = combine_nudges(control, *sum, delta),
+        None => app.nudge_pending.push((control.to_string(), delta)),
+    }
+    Ok(json!({"queued": true}))
+}
+
+/// Apply the nudges [`nudge`] summed up since the first of this frame (once a frame, and before any
+/// other command runs, so nothing reads a value that is a tick behind).
+pub fn flush_nudges(app: &mut crate::LightcraftApp) {
+    for (control, delta) in std::mem::take(&mut app.nudge_pending) {
+        if let Err(e) = apply_nudge(app, &control, delta) {
+            log::warn!("nudge {control}: {e}");
+        }
+    }
+}
+
+fn apply_nudge(app: &mut crate::LightcraftApp, control: &str, delta: f64) -> Result<Value, String> {
     // every dial turn (the crop's move / scale too: Bryan, 2026-11-23 "super laggy") is one drag
     console_begin(app, control);
     // the Crop tool shows the whole photo unstraightened with the crop as a tilted frame: move it
@@ -1988,9 +2037,11 @@ pub fn lr_input(app: &mut crate::LightcraftApp, line: &str) -> Result<Value, Str
         // `lc_set_<id> = 0.5`: the value itself, in the control's own units
         (None, [v]) if name.starts_with(LC_SET) => set_control(app, control, *v),
         // the crop's pseudo controls move in LightCraft's own units
-        (Some((sign, _)), [_, ..]) if control.starts_with("crop.") => {
-            nudge(app, control, sign * app.keymap.steps(control)[0].abs())
-        }
+        // …except the angle (degrees) and the scale (percent): Lightroom's plugin turns / zooms by the
+        // amount the console sent, 0.1 degrees or 1 percent a stock detent and more for a fast turn
+        // (Monogram's acceleration), so a quick spin goes as far here as it does there
+        (Some((sign, _)), [d, ..]) if matches!(control, "crop.angle" | "crop.scale") && d.abs() > 0.0 => nudge(app, control, sign * d.abs()),
+        (Some((sign, _)), [_, ..]) if control.starts_with("crop.") => nudge(app, control, sign * app.keymap.steps(control)[0].abs()),
         (Some((sign, _)), [d, line @ ..]) => {
             let cur = current_value(app, control).ok_or_else(|| format!("{name}: no value to turn (no photo, or no such element)"))?;
             set_control(app, control, dial_value(control, cur, sign * d.abs(), line_range(line)))

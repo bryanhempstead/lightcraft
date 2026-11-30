@@ -207,7 +207,10 @@ fn high_iso_raw_offers_denoise_in_a_corner() {
     }
     let canvas = h.app.canvas_rect.unwrap();
     let r = widget(&h, "notice:denoiseHint");
-    assert!(r.right() <= canvas.right() - 15.0 && r.bottom() <= canvas.bottom() - 15.0 && r.left() > canvas.center().x, "bottom right: {r:?} in {canvas:?}");
+    assert!(
+        r.right() <= canvas.right() - 15.0 && r.bottom() <= canvas.bottom() - 15.0 && r.left() > canvas.center().x,
+        "bottom right: {r:?} in {canvas:?}"
+    );
     let faults = layout_faults(&h, r.expand(2.0));
     assert!(faults.is_empty(), "{faults:?}");
     shot(&mut h, "denoise-hint.png");

@@ -483,7 +483,7 @@ pub fn missing_message(models_root: &Path) -> String {
 /// What to tell the user when a gen.ai. spot is filled by LaMa because the diffusion model is missing.
 pub fn diffusion_missing_message(models_root: &Path) -> String {
     format!(
-        "gen.ai. fills with LaMa (quick.) until the diffusion model is there, then remakes the fill: {}",
+        "Filled with LaMa, the fast model: the bigger diffusion model isn't downloaded (it remakes the fill once it is). {}",
         lightcraft_enhance::models::missing_message(models_root, lightcraft_enhance::models::ModelId::GenFill)
     )
 }
@@ -746,7 +746,9 @@ fn make_diffusion(job: &GenJob) -> (Vec<String>, Option<String>) {
     let lama = model::get(&job.models_root).ok();
     let (sd, mut notice) = match model::diffusion(&job.models_root) {
         Ok(m) => (Some(m), None),
-        Err(e) if !diffusion_installed(&job.models_root) => (None, Some(e)),
+        // not downloaded: LaMa's fill is the expected result (spot.add said so once; remove.status marks it
+        // "missing"), not an error to toast after every spot
+        Err(_) if !diffusion_installed(&job.models_root) => (None, None),
         Err(e) => (None, Some(format!("gen.ai. could not load its model ({e}); LaMa (quick.) filled the spot"))),
     };
     let why = if diffusion_installed(&job.models_root) { Fallback::Failed } else { Fallback::Missing };

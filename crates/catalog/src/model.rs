@@ -526,7 +526,8 @@ pub fn fnv64(bytes: &[u8]) -> u64 {
 /// version rarely changes, so the stamp carries a decoder generation too: **bump it whenever a
 /// raw decoder starts reading files it refused before**, so photos imported as preview-only are
 /// rechecked on the next library open.
-pub const PREVIEW_STAMP: &str = concat!(env!("CARGO_PKG_VERSION"), "+raw.1");
+/// raw.2 (2026-11-29): JPEG XL compressed DNGs (Lightroom panorama merges) decode natively.
+pub const PREVIEW_STAMP: &str = concat!(env!("CARGO_PKG_VERSION"), "+raw.2");
 
 /// The [`Photo::preview_checked`] stamp for a `preview_only` this build decided.
 pub fn preview_stamp(preview_only: &Option<String>) -> String {
@@ -811,5 +812,17 @@ mod aperture_tests {
         assert_eq!(trusted_aperture("Leica Camera AG LEICA M10", "not selected", Some(2.0)), None);
         assert_eq!(trusted_aperture("Canon Canon EOS R6", "", Some(1.2)), Some(1.2), "other cameras untouched");
         assert_eq!(trusted_aperture("LEICA Q2", "SUMMILUX 1:1.7/28 ASPH.", Some(1.7)), Some(1.7), "a Q reads its own lens");
+    }
+
+    /// Lightroom panorama DNGs (JPEG XL) were flagged under `+raw.1`, before JXL DNGs decoded: the stamp moved on,
+    /// so they are rechecked (they stayed "Decoded by macOS" while it hadn't).
+    #[test]
+    fn flags_from_before_jpeg_xl_dngs_are_stale() {
+        let mut p = super::Photo::new(super::PhotoId(1), super::Source::Demo { scene: 0 }, "L1001104-Pano.dng", "DNG", 1, 1, "");
+        p.preview_only = Some("decoded by macOS (no native decoder for this raw: unsupported raw variant: JPEG XL DNG)".into());
+        p.preview_checked = concat!(env!("CARGO_PKG_VERSION"), "+raw.1").into();
+        assert!(p.preview_only_stale());
+        p.set_preview_only(p.preview_only.clone());
+        assert!(!p.preview_only_stale());
     }
 }

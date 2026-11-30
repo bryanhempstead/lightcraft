@@ -553,7 +553,10 @@ fn the_merge_tab_opens_every_merge() {
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert!(matches!(h.app.session.source, lightcraft_engine::LibrarySource::Merges));
-    assert_eq!(h.app.session.merges_scope.clone().unwrap_or_default(), lightcraft_engine::merge_find::Scope::Folder { path: folder.clone(), deep: true });
+    assert_eq!(
+        h.app.session.merges_scope.clone().unwrap_or_default(),
+        lightcraft_engine::merge_find::Scope::Folder { path: folder.clone(), deep: true }
+    );
     assert!(has(h, "merges:bar"), "the merges. view");
     // another pick in the sidebar while on merge.: its merges (All Photographs → all)
     h.app.run("library.source", json!({"kind": "all"})).unwrap();

@@ -628,3 +628,30 @@ fn a_wheel_dial_turns_the_wheel_in_x_and_y() {
     line(&mut h, "GlobalWheelY = ^10,0,360").unwrap();
     assert_eq!((dev(&h).grading.global.hue, dev(&h).grading.global.sat), (90.0, 10.0));
 }
+
+/// Bryan's Monogram mask button sends ⇧M (Radial Gradient on the classic keys, through
+/// `keys.send`). The first press opens Masking with a new radial; the second puts Masking away
+/// again (and drops that untouched radial), the third opens it again — like Lightroom Classic.
+#[test]
+fn monogram_mask_button_toggles_masking() {
+    use crate::state::RightPanel;
+    let mut h = demo();
+    h.step();
+    exec(&mut h, "keys.set", json!({"profile": "classic"}));
+    exec(&mut h, "view.develop", json!({}));
+    let masks = |h: &Headless| dev(h).masks.len();
+    let before = masks(&h);
+    exec(&mut h, "keys.send", json!({"keys": "Shift+M"}));
+    assert_eq!((h.app.ui.right, h.app.ui.tool.as_str()), (RightPanel::Masking, "radial"));
+    assert_eq!(masks(&h), before + 1);
+    exec(&mut h, "keys.send", json!({"keys": "Shift+M"}));
+    assert_eq!((h.app.ui.right, h.app.ui.tool.as_str()), (RightPanel::Edit, ""), "second press: back to the Edit panels");
+    assert_eq!(masks(&h), before, "the untouched radial is gone");
+    exec(&mut h, "keys.send", json!({"keys": "Shift+M"}));
+    assert_eq!(h.app.ui.right, RightPanel::Masking, "third press opens it again");
+    // a radial that was used stays when Masking is put away
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": 0.5}}));
+    exec(&mut h, "keys.send", json!({"keys": "Shift+M"}));
+    assert_eq!(h.app.ui.right, RightPanel::Edit);
+    assert_eq!(masks(&h), before + 1, "the adjusted radial is kept");
+}

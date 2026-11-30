@@ -777,8 +777,9 @@ impl FinishParams {
         let key = m.dark + ev;
         let from = if mode == b::Mode::Shift { key } else { b::RAMP_KEY + ev };
         let Some(c) = b::correction(key + shift, from, b::remaining((s.light.blacks / 100.0) as f32)) else { return };
-        self.tone = ToneMap::adobe_lr_black(&a.base, s.light.exposure, s.light.contrast, s.light.whites, s.light.blacks, self.tone_stats, Some(&c[..]))
-            .with_hdr_view(s.hdr.peak(), self.peak, hdr_sliders(s));
+        self.tone =
+            ToneMap::adobe_lr_black(&a.base, s.light.exposure, s.light.contrast, s.light.whites, s.light.blacks, self.tone_stats, Some(&c[..]))
+                .with_hdr_view(s.hdr.peak(), self.peak, hdr_sliders(s));
     }
 }
 

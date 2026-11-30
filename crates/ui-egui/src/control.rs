@@ -73,6 +73,13 @@ fn rect_json(r: egui::Rect) -> Value {
 }
 
 pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
+    inspect_with(app, ctx, true)
+}
+
+/// [`inspect`]; `with_memory` off leaves out the cache byte counts (`memory`: null). Counting the
+/// GPU stages waits for a render that holds their lock, so a script polling `perf` mid-render must
+/// not (it stalled the very frame it was timing).
+pub fn inspect_with(app: &LightcraftApp, ctx: &egui::Context, with_memory: bool) -> Value {
     let r = ctx.content_rect();
     json!({
         "ui": serde_json::to_value(&app.ui).unwrap_or_default(),
@@ -101,7 +108,7 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "export": {"running": app.export.as_ref().map(crate::export_task::ExportTask::status), "last": app.last_export_result},
         "import": app.import.as_ref().map(crate::import::ImportTask::status),
         "tasks": app.tasks.labels(),
-        "memory": memory(app),
+        "memory": if with_memory { memory(app) } else { Value::Null },
     })
 }
 
@@ -170,7 +177,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             ok(Value::Array(crate::menubar::menu_bar(app).into_iter().map(|(title, items)| json!({"label": title, "children": items})).collect()))
         }
         "ui.inspect" => {
-            let v = inspect(app, ctx);
+            // `memory: false`: without the cache byte counts (a script polling `perf` during renders)
+            let v = inspect_with(app, ctx, p.get("memory").and_then(Value::as_bool) != Some(false));
             // `resetPerf`: start a new measuring window (`perf.window`) after this report
             if p.get("resetPerf").and_then(Value::as_bool) == Some(true) {
                 app.perf.window = crate::PerfWindow::default();

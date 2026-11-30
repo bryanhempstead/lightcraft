@@ -308,7 +308,7 @@ fn exclusive_slots_run_one_job_at_a_time() {
     p.submit(8, 4, 1, job(4, false));
     let mut got = Vec::new();
     let t0 = std::time::Instant::now();
-    while got.len() < 1 && t0.elapsed().as_secs() < 30 {
+    while got.is_empty() && t0.elapsed().as_secs() < 30 {
         if let Some(d) = p.try_recv() {
             got.push(d.result);
         }

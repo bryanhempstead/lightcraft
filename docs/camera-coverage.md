@@ -75,6 +75,9 @@ his media, catalogs or previews is in the repository.
 - **JPEG XL DNG** (DNG 1.7, Compression 52546): 3,745 of Lightroom's smart previews (and Lightroom's
   JPEG XL DNG exports) were "unsupported raw variant". Decoded natively now with `jxl-oxide`; a
   smart preview's render matches its CR3 original within ΔE 0.64.
+  Lightroom panorama merges (`*-Pano.dng`: 16-bit LinearRaw, 3 samples, 416×400 JXL tiles) decode the same way;
+  20 of Bryan's stayed "Decoded by macOS" until 2026-11-29 because the decoder stamp (`PREVIEW_STAMP`) wasn't
+  bumped with the decoder, so nothing rechecked them (now `+raw.2`).
 - **LibRaw fallback dropped the file's own tags**: a DNG or RAF that only LibRaw could unpack lost
   `BaselineExposure`, forward matrices, profile tables, the ProRAW gain table map, opcode lists
   (Leica Q2's `FixBadPixelsConstant` and `WarpRectilinear`) and Fujifilm's DR exposure bias, and

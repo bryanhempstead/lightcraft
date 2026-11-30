@@ -50,7 +50,8 @@ fn point_color_pick_and_adjust() {
     // a hue shift on the pick turns the picked colour and leaves a far-off one alone
     s.execute("develop.set", &json!({"values": {"pointColor.0.satShift": 0, "pointColor.0.hueShift": 100}})).unwrap();
     let turned = s.render_now(id, 384, 384).unwrap().image;
-    let at = |img: &lightcraft_raster::Rgba8, x: f64, y: f64| img.data[(y * img.height as f64) as usize * img.width + (x * img.width as f64) as usize];
+    let at =
+        |img: &lightcraft_raster::Rgba8, x: f64, y: f64| img.data[(y * img.height as f64) as usize * img.width + (x * img.width as f64) as usize];
     let (p0, p1) = (at(&before, 0.5, 0.08), at(&turned, 0.5, 0.08));
     assert!((0..3).map(|k| p0[k].abs_diff(p1[k]) as u32).sum::<u32>() > 30, "{p0:?} -> {p1:?}");
     s.execute("develop.set", &json!({"control": "pointColor.0.satShift", "value": -100})).unwrap();

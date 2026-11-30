@@ -82,6 +82,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.maskOverlayMode", "Cycle Mask Overlay Mode", None, "View"),
     ("view.maskOverlayColor", "Cycle Mask Overlay Color", None, "View"),
     ("view.maskPins", "Show Mask Pins", None, "View"),
+    // pins. in the toolbar under the photo: auto. / always. / selected. / never.; ovl. keeps the stroke overlay on
+    ("view.pinsMode", "Pins on the Photo", None, ""),
+    ("view.overlayKeep", "Keep Tool Overlay", None, ""),
     ("view.visualizeSpots", "Visualize Spots", Some("A"), "View"),
     ("view.cropOverlay", "Cycle Crop Overlay", Some("Shift+O"), "View"),
     ("view.cropOverlayOrientation", "Cycle Crop Overlay Orientation", None, "View"),
@@ -90,6 +93,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("app.viewSpace", "Photo Color Space", None, ""),
     ("app.identityPlate", "Identity Plate", None, ""),
     ("app.accents", "Accent Colors", None, ""),
+    // the Crop tool's aspect strip: what it shows / the aspects ticked in Settings ▸ crop.
+    ("crop.aspectPreviews", "Crop Aspect Previews", None, ""),
+    ("app.cropAspects", "Crop Strip Aspects", None, ""),
     ("app.identityPlateSetup", "Identity Plate Setup…", None, "Edit"),
     // LC-UI-FIXNOTES: notes about what isn't working, sent to the Claude session that builds LightCraft
     ("notes.toggle", "Fix Notes", Some("Cmd+Alt+Shift+N"), "Window"),
@@ -107,6 +113,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("curve.pasteChannel", "Paste Point Curve Channel", None, ""),
     ("view.back", "Back to Grid", Some("Escape"), ""),
     ("tool.done", "Done", Some("Enter"), ""),
+    // Esc runs it through "view.back" (the one Esc binding): any Develop tool back to the plain Develop view
+    ("tool.exit", "Leave Tool", None, ""),
     ("view.filterBar", "Filter Bar", Some("Shift+F"), "View"),
     ("local.addRoot", "Add Folder to Local", None, ""),
     ("local.hide", "Remove from Local", None, ""),
@@ -317,6 +325,17 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("keys.learn", "MIDI Learn", None, ""),
 ];
 
+/// Y (and ⇧Y, ⌥Y, ⌥⇧Y): Before/After in that layout, or off when it already shows. Outside
+/// Develop it opens Develop in that layout, like Lightroom Classic.
+fn before_after(app: &mut LightcraftApp, mode: BeforeAfter) {
+    if app.ui.module != Module::Develop {
+        enter_develop(app);
+        app.ui.before_after = mode;
+    } else {
+        app.ui.before_after = if app.ui.before_after == mode { BeforeAfter::Off } else { mode };
+    }
+}
+
 /// Lightroom Classic's Develop module: the active photo in the loupe with the develop panels
 /// (the reference view stays). The Library view it came from is remembered for G / E.
 pub fn enter_develop(app: &mut LightcraftApp) {
@@ -410,28 +429,115 @@ fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str
     let _ = app.session.end_interaction();
 }
 
-/// `[` / `]` (size ×`k`) and ⇧`[` / ⇧`]` (feather +`df`) for the brush in use: the Remove tool's
-/// (and its selected spot's) or the Masking brush's.
-fn adjust_brush(app: &mut LightcraftApp, k: f32, df: f32) -> Value {
+/// Which brush is in use on the photo (and so what `[` / `]` and the wheel size).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BrushKind {
+    /// The Masking brush (`tool == "brush"`).
+    Masking,
+    /// The Remove tool (Remove, Fill, Heal, Clone and their selected spot).
+    Remove,
+    /// Lens Blur's Refine brushes (`tool == "lensBrush:*"`); no feather.
+    LensBlur,
+}
+
+/// The brush the photo is painting with right now, if any.
+pub(crate) fn brush_in_use(app: &LightcraftApp) -> Option<BrushKind> {
     if app.ui.right == RightPanel::Remove {
-        app.ui.remove_size = (app.ui.remove_size * k).clamp(0.001, 0.25);
-        app.ui.remove_feather = (app.ui.remove_feather + df).clamp(0.0, 100.0);
-        if app.session.active_spot.is_some() {
-            let mut p = json!({});
-            if k != 1.0 {
-                p["size"] = json!(app.ui.remove_size);
-            }
-            if df != 0.0 {
-                p["feather"] = json!(app.ui.remove_feather);
-            }
-            let _ = app.run("spot.update", p);
-        }
-        json!({"size": app.ui.remove_size, "feather": app.ui.remove_feather})
+        Some(BrushKind::Remove)
+    } else if app.ui.tool.starts_with("lensBrush:") {
+        Some(BrushKind::LensBlur)
+    } else if app.ui.tool == "brush" && app.ui.right == RightPanel::Masking {
+        Some(BrushKind::Masking)
     } else {
-        app.ui.brush_size = (app.ui.brush_size * k).clamp(0.002, 0.5);
-        app.ui.brush_feather = (app.ui.brush_feather + df).clamp(0.0, 100.0);
-        json!({"size": app.ui.brush_size, "feather": app.ui.brush_feather})
+        None
     }
+}
+
+/// `[` / `]` (size ×`k`) and ⇧`[` / ⇧`]` (feather +`df`) for the brush in use: the Remove tool's
+/// (and its selected spot's), Lens Blur's Refine brush (size only) or the Masking brush's.
+pub(crate) fn adjust_brush(app: &mut LightcraftApp, k: f32, df: f32) -> Value {
+    match brush_in_use(app) {
+        Some(BrushKind::Remove) => {
+            // the brush and a selected spot each change by the same step (the brush never takes the spot's size)
+            app.ui.remove_size = (app.ui.remove_size * k).clamp(0.001, 0.25);
+            app.ui.remove_feather = (app.ui.remove_feather + df).clamp(0.0, 100.0);
+            let spot = app.session.active_spot.and_then(|i| {
+                let id = app.session.active()?;
+                app.session.develop_of(id)?.spots.get(i).map(|sp| (sp.size as f32, sp.feather as f32))
+            });
+            if let Some((size, feather)) = spot {
+                let (size, feather) = ((size * k).clamp(0.001, 0.25), (feather + df).clamp(0.0, 100.0));
+                let mut p = json!({});
+                if k != 1.0 {
+                    p["size"] = json!(size);
+                }
+                if df != 0.0 {
+                    p["feather"] = json!(feather);
+                }
+                let _ = app.run("spot.update", p);
+                return json!({"size": size, "feather": feather});
+            }
+            json!({"size": app.ui.remove_size, "feather": app.ui.remove_feather})
+        }
+        Some(BrushKind::LensBlur) => {
+            // ‰ of the long edge, the slider's range
+            app.enhance.brush_size = (app.enhance.brush_size * f64::from(k)).clamp(5.0, 200.0);
+            json!({"size": app.enhance.brush_size})
+        }
+        // `[` / `]` size the Masking brush even while another Masking tool is picked
+        Some(BrushKind::Masking) | None => {
+            app.ui.brush_size = (app.ui.brush_size * k).clamp(0.002, 0.5);
+            app.ui.brush_feather = (app.ui.brush_feather + df).clamp(0.0, 100.0);
+            json!({"size": app.ui.brush_size, "feather": app.ui.brush_feather})
+        }
+    }
+}
+
+/// Points of scrolling one mouse-wheel notch is (egui's `line_scroll_speed`).
+const BRUSH_NOTCH: f32 = 40.0;
+
+/// The wheel / two-finger scroll over the photo while a brush is in use (Lightroom): up makes the
+/// brush bigger (×1.2 a notch, like `]`), ⇧-scroll its feather (5 a notch). The scroll is consumed
+/// so nothing under it zooms, pans or steps a photo; pinch and ⌘-scroll (zoom) and ⌥-scroll are
+/// left alone. Returns whether it took the scroll.
+pub(crate) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response) -> bool {
+    if !resp.hovered() || brush_in_use(app).is_none() {
+        return false;
+    }
+    let (scroll, zoom, shift, other_mods) = ui.input(|i| {
+        // (a scroll event carries the modifiers it was made with, the held ones can lag it)
+        let mut m = i.modifiers;
+        for e in &i.events {
+            if let egui::Event::MouseWheel { modifiers, .. } = e {
+                m.shift |= modifiers.shift;
+                m.alt |= modifiers.alt;
+                m.command |= modifiers.command;
+            }
+        }
+        (i.smooth_scroll_delta, i.zoom_delta(), m.shift, m.alt || m.command)
+    });
+    if zoom != 1.0 || other_mods || !scroll.is_finite() {
+        return false;
+    }
+    // egui turns ⇧-vertical scroll into horizontal: take whichever axis moved
+    let d = if shift { scroll.x + scroll.y } else { scroll.y };
+    if d == 0.0 {
+        // a sideways scroll over the photo must not pan it either
+        if scroll != egui::Vec2::ZERO {
+            ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+        }
+        return false;
+    }
+    let notches = (d / BRUSH_NOTCH).clamp(-3.0, 3.0);
+    if shift {
+        // the Lens Blur brush has no feather: the scroll is still swallowed
+        let _ = adjust_brush(app, 1.0, notches * 5.0);
+    } else {
+        let _ = adjust_brush(app, 1.2_f32.powf(notches), 0.0);
+    }
+    ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+    ui.ctx().request_repaint();
+    true
 }
 
 /// An sRGB colour from `"#rrggbb"` or `[r, g, b]` (0..255).
@@ -853,13 +959,18 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
             } else if app.ui.fullscreen {
                 app.ui.fullscreen = false;
                 app.ui.slideshow = None;
-            } else if !app.ui.tool.is_empty() {
-                app.ui.tool.clear();
-            } else if app.ui.right == RightPanel::Crop && app.ui.module == Module::Develop {
-                // Esc in the Crop tool cancels the whole crop session (every drag, dial turn and
-                // ratio since it began) and leaves the tool; Return keeps it as one undo step
-                let _ = app.run("crop.cancel", json!({}));
-                app.ui.right = RightPanel::Edit;
+            } else if app.ui.module == Module::Develop
+                && app.ui.tool.is_empty()
+                && matches!(app.ui.right, RightPanel::Masking | RightPanel::Remove)
+                && (app.session.active_mask.is_some() || app.session.active_spot.is_some())
+            {
+                // in the Masking / Remove panel (no drawing tool picked) the first Esc lets go of
+                // the selected mask / spot, the next one leaves the panel
+                app.session.active_mask = None;
+                app.session.active_spot = None;
+            } else if tool_active(app) {
+                // Esc leaves any Develop tool (a crop session is cancelled); Return keeps it
+                leave_tool(app);
             } else if app.ui.lights_out != crate::state::LightsOut::On {
                 app.ui.lights_out = crate::state::LightsOut::On;
             } else if app.ui.module == Module::Develop {
@@ -988,19 +1099,19 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
             Ok(json!({"show": app.ui.left_panel}))
         }
         "view.beforeAfter" => {
-            app.ui.before_after = if app.ui.before_after == BeforeAfter::SideBySide { BeforeAfter::Off } else { BeforeAfter::SideBySide };
+            before_after(app, BeforeAfter::SideBySide);
             Ok(Value::Null)
         }
         "view.beforeAfterSplit" => {
-            app.ui.before_after = if app.ui.before_after == BeforeAfter::Split { BeforeAfter::Off } else { BeforeAfter::Split };
+            before_after(app, BeforeAfter::Split);
             Ok(Value::Null)
         }
         "view.beforeAfterTopBottom" => {
-            app.ui.before_after = if app.ui.before_after == BeforeAfter::TopBottom { BeforeAfter::Off } else { BeforeAfter::TopBottom };
+            before_after(app, BeforeAfter::TopBottom);
             Ok(Value::Null)
         }
         "view.beforeAfterSplitTopBottom" => {
-            app.ui.before_after = if app.ui.before_after == BeforeAfter::SplitTopBottom { BeforeAfter::Off } else { BeforeAfter::SplitTopBottom };
+            before_after(app, BeforeAfter::SplitTopBottom);
             Ok(Value::Null)
         }
         "view.showOriginal" => {
@@ -1210,8 +1321,33 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
             Ok(adjust_brush(app, k, df))
         }
         "view.maskPins" => {
-            app.ui.mask_pins = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.mask_pins);
-            Ok(json!({"maskPins": app.ui.mask_pins}))
+            // H: pins always ⇄ never (`show` picks one)
+            use crate::overlay_pins::PinsMode;
+            app.ui.pins_mode = match p.get("show").and_then(Value::as_bool) {
+                Some(true) => PinsMode::Always,
+                Some(false) => PinsMode::Never,
+                None => app.ui.pins_mode.toggled(),
+            };
+            Ok(json!({"maskPins": app.ui.pins_mode != PinsMode::Never, "mode": app.ui.pins_mode.id()}))
+        }
+        "view.pinsMode" => {
+            use crate::overlay_pins::PinsMode;
+            if let Some(m) = p.get("mode") {
+                let Some(mode) = m.as_str().and_then(PinsMode::parse) else {
+                    let names: Vec<&str> = PinsMode::ALL.iter().map(|m| m.id()).collect();
+                    return Some(Err(format!("view.pinsMode: `mode` is one of {}", names.join("|"))));
+                };
+                app.ui.pins_mode = mode;
+            }
+            Ok(json!({"mode": app.ui.pins_mode.id()}))
+        }
+        "view.overlayKeep" => {
+            app.ui.overlay_keep = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.overlay_keep);
+            if app.ui.overlay_keep {
+                // keeping the overlay also shows the rendered mask overlay
+                app.ui.mask_overlay = true;
+            }
+            Ok(json!({"overlayKeep": app.ui.overlay_keep}))
         }
         "view.visualizeSpots" => {
             // like Lightroom's A: opens the Remove tool with the view on, or toggles it there
@@ -1285,6 +1421,8 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         }
         "app.identityPlate" => crate::identity::command(app, p),
         "app.accents" => crate::accents::command(app, p),
+        "crop.aspectPreviews" => crate::crop_strip::previews_command(app),
+        "app.cropAspects" => crate::crop_strip::settings_command(app, p),
         "app.identityPlateSetup" => {
             // Lightroom Classic's Edit ▸ Identity Plate Setup…: Settings ▸ identity.
             app.ui.dialog = Some(Dialog::Settings { tab: "identity".into() });
@@ -1423,6 +1561,11 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
             app.ui.presets = open;
             Ok(json!({"open": open}))
         }
+        "tool.exit" => {
+            // Esc: any Develop tool (a crop session is cancelled) back to the plain Develop view
+            let left = leave_tool(app);
+            Ok(json!({"left": left}))
+        }
         "tool.done" => {
             // Return commits a tool panel (crop, remove, red eye, masking): back to Edit
             use RightPanel::*;
@@ -1464,6 +1607,12 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
                     }
                     app.ui.tool = "guidedUpright".into();
                 }
+                // the same mask tool's key again (B, ⇧M radial on the classic keys — Bryan's Monogram
+                // mask button) puts Masking away, like Lightroom Classic; a mask that press made and
+                // never used goes with it
+                "brush" | "linear" | "radial" if app.ui.right == RightPanel::Masking && app.ui.tool == tool => {
+                    leave_mask_tool(app);
+                }
                 "brush" => {
                     enter_develop(app);
                     app.ui.right = RightPanel::Masking;
@@ -1473,7 +1622,9 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
                     enter_develop(app);
                     app.ui.right = RightPanel::Masking;
                     app.ui.tool = tool.into();
-                    return Some(app.session.execute("mask.add", &json!({"kind": tool})).map_err(|e| e.to_string()));
+                    let r = app.session.execute("mask.add", &json!({"kind": tool})).map_err(|e| e.to_string());
+                    app.ui.fresh_mask = active_mask_now(app);
+                    return Some(r);
                 }
                 // W again puts it away (Bryan, 2026-11-23)
                 "wbPicker" if app.ui.tool == "wbPicker" => app.ui.tool.clear(),
@@ -1645,7 +1796,7 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         "remove.dust" => {
             // dust.: the Remove tool, with the sensor dust it finds listed to apply (all. / one by one)
             let _ = app.run("panel.remove", json!({}));
-            app.run("remove.detect", json!({"people": false, "wires": false, "dust": true}))
+            app.run("remove.detect", json!({"people": false, "wires": false, "dust": true, "sensitivity": app.ui.remove_sens}))
         }
         "app.lenses" => {
             // {lenses?: [{name, focal}]} → the list Set Lens offers
@@ -2658,4 +2809,58 @@ pub fn default_center_mask() -> Value {
         "shape": {"kind": "radial", "center": {"x": 0.5, "y": 0.5}, "rx": 0.38, "ry": 0.30, "angle": 0.0, "feather": 85.0, "invert": true},
         "adjust": {"exposure": -0.6}
     })
+}
+
+/// The selected mask of the active photo as it is now.
+fn active_mask_now(app: &LightcraftApp) -> Option<lightcraft_develop::Mask> {
+    let id = app.session.active_mask?;
+    app.session.develop_of(app.session.active()?)?.masks.iter().find(|m| m.id == id).cloned()
+}
+
+/// Back from a mask tool to the Edit panels. A mask the tool's first press made and nothing has
+/// touched since (same shape, sliders, everything) is deleted, so a press-press leaves the photo
+/// as it was.
+/// Is a Develop tool in use: an on-canvas tool, or Crop / Remove / Red Eye / Masking open?
+pub(crate) fn tool_active(app: &LightcraftApp) -> bool {
+    !app.ui.tool.is_empty()
+        || (app.ui.module == Module::Develop
+            && matches!(app.ui.right, RightPanel::Crop | RightPanel::Remove | RightPanel::RedEye | RightPanel::Masking))
+}
+
+/// Esc: leave whatever Develop tool is active for the plain Develop view (right panel = Edit,
+/// no tool). Crop cancels its whole uncommitted session first; Masking drops a mask the tool key
+/// just made and never used; Remove lets go of its picked candidates. Returns what was left.
+pub(crate) fn leave_tool(app: &mut LightcraftApp) -> Option<String> {
+    if !tool_active(app) {
+        return None;
+    }
+    let left = if !app.ui.tool.is_empty() { app.ui.tool.clone() } else { format!("{:?}", app.ui.right).to_lowercase() };
+    if app.ui.right == RightPanel::Crop {
+        // Esc in the Crop tool cancels the whole crop session (every drag, dial turn and ratio
+        // since it began, no undo step left); Return keeps it as one undo step
+        let _ = app.run("crop.cancel", json!({}));
+    }
+    let _ = app.session.end_interaction();
+    if app.ui.right == RightPanel::Masking {
+        leave_mask_tool(app);
+    }
+    if app.ui.right == RightPanel::Remove {
+        app.ui.remove_picked.clear();
+        app.ui.remove_pick_anchor = None;
+        app.ui.remove_hover_chip = None;
+    }
+    app.ui.tool.clear();
+    if app.ui.module == Module::Develop {
+        app.ui.right = RightPanel::Edit;
+    }
+    Some(left)
+}
+
+fn leave_mask_tool(app: &mut LightcraftApp) {
+    let fresh = app.ui.fresh_mask.take();
+    if fresh.is_some() && fresh == active_mask_now(app) {
+        let _ = app.run("mask.delete", json!({}));
+    }
+    app.ui.tool.clear();
+    app.ui.right = RightPanel::Edit;
 }
