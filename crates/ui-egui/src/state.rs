@@ -921,7 +921,13 @@ pub struct UiState {
     pub mask_overlay_mode: String,
     pub mask_overlay_color: [u8; 3],
     pub mask_overlay_opacity: f32,
-    pub mask_pins: bool,
+    /// How pins show on the photo (`pins.` in the toolbar; H: always ⇄ never). An old ui.json's
+    /// `maskPins` true / false reads as always / never.
+    #[serde(alias = "maskPins")]
+    pub pins_mode: crate::overlay_pins::PinsMode,
+    /// `ovl.` in the toolbar: the stroke overlay stays on the photo instead of fading ~0.6 s after
+    /// a stroke (and the rendered mask overlay is on).
+    pub overlay_keep: bool,
     /// The overlay (on, mode) to go back to when Show Luminance Map is turned off.
     #[serde(skip)]
     pub luminance_map_restore: Option<(bool, String)>,
@@ -1067,6 +1073,9 @@ pub struct UiState {
     /// Remove ▸ Detect: the picked candidates, the last one clicked (⇧-click runs from it) and the one whose
     /// chip the pointer is over (highlighted on the photo).
     pub remove_picked: Vec<usize>,
+    /// The mask a Linear/Radial tool key just made, as it was made: pressing the key again deletes
+    /// it only while it is still untouched.
+    pub fresh_mask: Option<lightcraft_develop::Mask>,
     pub remove_pick_anchor: Option<usize>,
     pub remove_hover_chip: Option<usize>,
     /// Selected Point Color sample.
@@ -1538,7 +1547,8 @@ impl Default for UiState {
             mask_overlay_mode: "color".into(),
             mask_overlay_color: [230, 30, 40],
             mask_overlay_opacity: 50.0,
-            mask_pins: true,
+            pins_mode: crate::overlay_pins::PinsMode::default(),
+            overlay_keep: false,
             crop_overlay: CropOverlay::Thirds,
             crop_overlay_cycle: Vec::new(),
             curve_snap: false,
@@ -1597,6 +1607,7 @@ impl Default for UiState {
             remove_generative: false,
             remove_quick: false,
             remove_picked: Vec::new(),
+            fresh_mask: None,
             remove_pick_anchor: None,
             remove_hover_chip: None,
             point_color: 0,

@@ -63,12 +63,12 @@ fn lightroom_desktop_keys() {
     exec(&mut h, "panel.masking", json!({}));
     h.step();
     assert_eq!(h.app.ui.right, RightPanel::Masking);
-    assert!(h.app.ui.mask_pins);
+    assert!(h.app.ui.pins_mode != crate::overlay_pins::PinsMode::Never);
     hold_h(&mut h);
-    assert!(!h.app.ui.mask_pins, "H hides the pins");
+    assert_eq!(h.app.ui.pins_mode, crate::overlay_pins::PinsMode::Never, "H hides the pins");
     assert_eq!(h.app.ui.right, RightPanel::Masking, "and stays in Masking");
     hold_h(&mut h);
-    assert!(h.app.ui.mask_pins);
+    assert!(h.app.ui.pins_mode != crate::overlay_pins::PinsMode::Never);
     exec(&mut h, "panel.edit", json!({}));
     h.step();
     hold_h(&mut h);

@@ -507,7 +507,7 @@ fn overlay_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if let Some(v) = out.value {
         app.ui.mask_overlay_opacity = v as f32;
     }
-    let mut pins = app.ui.mask_pins;
+    let mut pins = app.ui.pins_mode != crate::overlay_pins::PinsMode::Never;
     if ui.checkbox(&mut pins, crate::i18n::tr("Show Pins")).changed() {
         let _ = app.run("view.maskPins", json!({"show": pins}));
     }

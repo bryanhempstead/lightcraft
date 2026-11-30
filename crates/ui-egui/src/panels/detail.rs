@@ -269,7 +269,7 @@ pub(crate) fn navigate_gesture(app: &mut LightcraftApp, ui: &mut egui::Ui, resp:
     });
     // Photos mode: each mouse-wheel notch over the photo steps a photo (down / towards you = next);
     // ⌘-scroll still zooms (egui makes it a zoom), a trackpad still pans
-    if app.ui.wheel == crate::state::WheelMode::Photos && !touch && app.ui.wheel_mouse && factor == 1.0 {
+    if app.ui.wheel == crate::state::WheelMode::Photos && !touch && app.ui.wheel_mouse && factor == 1.0 && crate::menus::brush_in_use(app).is_none() {
         let notches: Vec<f32> = ui.input(|i| {
             i.events
                 .iter()
@@ -389,6 +389,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         _ => vec![area],
     };
     let main_area = *areas.last().unwrap_or(&area);
+    // a click on the before half acts on the same point of the photo as on the after half
+    let before_shift = (areas.len() > 1).then(|| (areas[0], main_area.min - areas[0].min));
+    ui.ctx().data_mut(|m| m.insert_temp(egui::Id::new(BEFORE_SHIFT), before_shift));
     // (a crop dial's uncropped draft is drawn cut to the crop: its own aspect says nothing about the
     // frame it is drawn into, and following it stretched the crop out of shape)
     let main_is_cut = app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == id && app.reframe_shows(t.key));
@@ -410,9 +413,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let mut img_rect = animated_rect(ui.ctx(), &mut app.ui.zoom_anim, target_rect);
     // the Crop tool's wheel punches the crop in and out (before the loupe's own wheel zoom sees it)
     crop_wheel(app, ui, &resp, crop_tool);
+    // a brush in use takes the wheel: size (⇧: feather), no zoom, pan or next photo
+    crate::menus::brush_wheel(app, ui, &resp);
     let mut navigating = false;
     for &view_area in &areas {
-        let view_img = if view_area == main_area { img_rect } else { fit_rect(view_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan) };
+        // the before half is the after half moved over: one zoom, one position, one animation
+        let view_img = img_rect.translate(view_area.min - main_area.min);
         if navigate_gesture(app, ui, &resp, view_area, view_img, native) {
             navigating = true;
             target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
@@ -525,7 +531,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let hdr_shown = std::cell::RefCell::new(app.hdr_view.take());
     // what a view slot shows: its own render of this photo, else the stand-ins (no blank frame
     // between photos, and the full render replaces them in place)
-    let draw = |slot: Slot, r: Rect| -> &'static str {
+    // `clip`: side by side / stacked, each view stays inside its own half (zoomed in, the
+    // after's base image used to spill over the gap and the before half)
+    let draw = |slot: Slot, r: Rect, clip: Rect| -> &'static str {
+        let p = p.with_clip_rect(clip);
         let mine = |s: Slot| app.renderer.textures.get(&s).filter(|t| t.photo == id);
         let (tex, what) = if let Some(t) = mine(slot) {
             (t, "render")
@@ -560,13 +569,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     let shown;
     if split {
-        let br = fit_rect(areas[0], aspect, app.ui.zoom, native, ppp, app.ui.pan);
-        draw(Slot::Before, br);
-        shown = draw(Slot::Main, img_rect);
+        let br = img_rect.translate(areas[0].min - main_area.min);
+        draw(Slot::Before, br, areas[0].intersect(canvas));
+        shown = draw(Slot::Main, img_rect, main_area.intersect(canvas));
         p.text(pos2(br.left(), br.bottom() + 14.0), Align2::LEFT_CENTER, crate::i18n::tr("Before"), t.font(12.0), t.text_dim);
         p.text(pos2(img_rect.left(), img_rect.bottom() + 14.0), Align2::LEFT_CENTER, crate::i18n::tr("After"), t.font(12.0), t.text_dim);
     } else if show_before {
-        shown = draw(Slot::Before, img_rect);
+        shown = draw(Slot::Before, img_rect, canvas);
         p.text(pos2(img_rect.left() + 8.0, img_rect.top() + 14.0), Align2::LEFT_CENTER, crate::i18n::tr("Before"), t.font(12.0), t.text);
     } else if let Some((_key, label)) = &hover_key
         && let Some(tex) = app.renderer.textures.get(&Slot::Hover).filter(|t| t.photo == id)
@@ -579,7 +588,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         p.galley(bg.min + vec2(8.0, 4.0), g, Color32::WHITE);
         shown = "hover";
     } else {
-        shown = draw(Slot::Main, img_rect);
+        shown = draw(Slot::Main, img_rect, canvas);
         if shown == "none" {
             match app.renderer.failure(Slot::Main) {
                 Some(e) => {
@@ -638,9 +647,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
         // side by side / stacked: the before view in its own half
         if split {
-            let before_img = fit_rect(areas[0], aspect, app.ui.zoom, native, ppp, app.ui.pan);
+            let shift = areas[0].min - main_area.min;
             let none = lightcraft_pipeline::Overlay::None;
-            if detail_layer(app, &p, &at, (3, true), before_img, before_img, areas[0].intersect(canvas), none, None) {
+            if detail_layer(app, &p, &at, (3, true), target_rect.translate(shift), img_rect.translate(shift), areas[0].intersect(canvas), none, None)
+            {
                 used.push(3);
             }
         }
@@ -754,6 +764,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             _ => general_interaction(app, ui, &resp, &map, img_rect, main_area, native, aspect),
         }
     }
+    // a picker's pointer: the pipette (tip = the sampled point) and the WB selector's loupe
+    crate::eyedropper::overlay(app, ui, &resp, img_rect, main_area, id);
     // drawn and hit-tested above the loupe and its tools: clicks on it pan
     navigator(app, ui, canvas, img_rect, id);
     denoise_hint(app, ui, canvas, img_rect, &photo);
@@ -1538,8 +1550,8 @@ fn general_cursor(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Response, img
     }
     let cursor = match app.ui.tool.as_str() {
         // the White Balance Selector draws its own dropper at the pointer (general_interaction)
-        "wbPicker" => egui::CursorIcon::None,
-        "fringePicker" | "colorRange" | "pointColor" | "lensFocus" => egui::CursorIcon::Crosshair,
+        // (every picker's pipette is drawn by `crate::eyedropper::overlay`, tip on the pointer)
+        "wbPicker" | "fringePicker" | "colorRange" | "pointColor" | "lensFocus" => egui::CursorIcon::None,
         tool if tool.starts_with("lensBrush:") => egui::CursorIcon::Crosshair,
         tool if tool.starts_with("tat:") => egui::CursorIcon::ResizeVertical,
         _ if img.width() > canvas.width() + 1.0 || img.height() > canvas.height() + 1.0 => {
@@ -1554,6 +1566,18 @@ fn general_cursor(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Response, img
     ui.ctx().set_cursor_icon(cursor);
 }
 
+/// Where the side-by-side / stacked before half sits relative to the after half (ctx temp data).
+const BEFORE_SHIFT: &str = "loupe_before_shift";
+
+/// A pointer position on the before half, moved to the same spot of the after half (both halves
+/// always show the same part of the photo at the same zoom, like Lightroom Classic).
+fn after_point(ctx: &egui::Context, q: Pos2) -> Pos2 {
+    match ctx.data(|m| m.get_temp::<Option<(Rect, egui::Vec2)>>(egui::Id::new(BEFORE_SHIFT))).flatten() {
+        Some((before, shift)) if before.contains(q) => q + shift,
+        _ => q,
+    }
+}
+
 fn general_interaction(
     app: &mut LightcraftApp,
     ui: &mut egui::Ui,
@@ -1564,6 +1588,14 @@ fn general_interaction(
     native: [usize; 2],
     aspect: f32,
 ) {
+    if app.ui.tool.starts_with("lensBrush:")
+        && let Some(h) = resp.hover_pos()
+    {
+        // the Refine brush's size ring (‰ of the long edge, like the Masking brush's)
+        let r = (app.enhance.brush_size / 1000.0 * f64::from(map.rect.width().max(map.rect.height()))) as f32;
+        let p = ui.painter_at(canvas);
+        p.circle_stroke(h, r, Stroke::new(1.0, Color32::WHITE));
+    }
     if crate::panels::lens_blur::canvas(app, resp, |q| map.norm(q)) {
         return;
     }
@@ -1576,21 +1608,8 @@ fn general_interaction(
         let pill = Rect::from_center_size(egui::pos2(img.center().x, img.top() + 26.0), g.size() + vec2(28.0, 14.0));
         p.rect_filled(pill, pill.height() / 2.0, egui::Color32::from_black_alpha(175));
         p.galley(pill.center() - g.size() / 2.0, g, egui::Color32::WHITE);
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            app.ui.tool.clear();
-            return;
-        }
-        // the pointer is a dropper, its tip on the spot it samples (outlined to show on any photo)
-        if let Some(pos) = resp.hover_pos() {
-            let s = 26.0;
-            let k = s / 20.0;
-            let r = Rect::from_min_size(pos - vec2(4.0 * k, 16.0 * k), vec2(s, s));
-            let fg = ui.painter().clone().with_layer_id(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("wbDropper")));
-            for d in [vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, -1.0), vec2(0.0, 1.0)] {
-                crate::icons::paint(&fg, r.translate(d), crate::icons::Icon::Picker, egui::Color32::from_black_alpha(200));
-            }
-            crate::icons::paint(&fg, r, crate::icons::Icon::Picker, egui::Color32::WHITE);
-        }
+        // (Esc leaves it with every other tool: "tool.exit" through view.back)
+        // (the pointer is a pipette with a loupe: `crate::eyedropper::overlay`, drawn after the tools)
         if resp.clicked()
             && let Some(q) = resp.interact_pointer_pos()
         {
@@ -1679,7 +1698,7 @@ fn general_interaction(
         let target = crate::state::click_zoom_target(app.ui.click_zoom);
         let zoom_in = app.ui.zoom == Zoom::Fit || (!zoomed && !app.ui.zoom_anim && app.ui.zoom != target);
         if zoom_in {
-            if let Some(q) = resp.interact_pointer_pos() {
+            if let Some(q) = resp.interact_pointer_pos().map(|q| after_point(ui.ctx(), q)) {
                 let u = ((q.x - img.left()) / img.width()).clamp(0.0, 1.0);
                 let v = ((q.y - img.top()) / img.height()).clamp(0.0, 1.0);
                 app.ui.pan = (u, v);
@@ -2054,21 +2073,33 @@ fn moved_shape(shape: &MaskShape, handle: u8, dn: Point, at: Point, map: &Canvas
 /// component (click selects its mask, drag moves the component), and brush painting. The mask
 /// itself shows as a rendered overlay ([`view_overlay`]).
 fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, d: &DevelopSettings) {
-    let tint = {
-        let [r, g, b] = app.ui.mask_overlay_color;
-        Color32::from_rgba_unmultiplied(r, g, b, 110)
-    };
     let long = (map.rect.width().max(map.rect.height())) as f64;
     let active = app.session.active_mask;
     let clip = app.canvas_rect.unwrap_or(map.rect);
     let p = &ui.painter_at(clip);
+    // pins follow `pins.` (auto.: only while the pointer is over the photo); hovering a pin shows
+    // that mask's outline
+    let mode = app.ui.pins_mode;
+    let on_photo = resp.contains_pointer() || resp.dragged();
+    let pin_vis = crate::overlay_pins::pins_visibility(ui.ctx(), mode, on_photo);
+    let hover_mask = resp.hover_pos().and_then(|q| {
+        d.masks
+            .iter()
+            .flat_map(|m| m.components.iter().filter_map(|c| component_pin(&c.shape)).map(move |at| (m.id, at)))
+            .filter(|(id, at)| mode.shows(Some(*id) == active, on_photo) && map.screen(*at).distance(q) < 10.0)
+            .map(|(id, _)| id)
+            .next()
+    });
     // (mask, component, handle, screen position) of everything that can be grabbed
     let mut grips: Vec<(u32, usize, u8, Pos2)> = Vec::new();
     for m in &d.masks {
         let sel = Some(m.id) == active;
+        let hov = !sel && hover_mask == Some(m.id);
+        let show_shape = sel || hov;
+        let shape_alpha = if hov { 0.5 } else { crate::overlay_pins::LINE_ALPHA };
         for (ci, c) in m.components.iter().enumerate() {
             match &c.shape {
-                MaskShape::Radial { center, rx, ry, angle, .. } if sel => {
+                MaskShape::Radial { center, rx, ry, angle, .. } if show_shape => {
                     let pts: Vec<Pos2> = (0..64)
                         .map(|i| {
                             let a = i as f64 / 64.0 * std::f64::consts::TAU;
@@ -2078,7 +2109,7 @@ fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respons
                             map.screen(Point::new(center.x + (x * co - y * s) * l.0, center.y + (x * s + y * co) * l.1))
                         })
                         .collect();
-                    p.add(egui::Shape::closed_line(pts, Stroke::new(1.5, Color32::from_white_alpha(230))));
+                    crate::overlay_pins::outline(p, pts, 1.5, shape_alpha);
 
                     let l = frame_long_norm(map);
                     for (i, a_deg) in [0.0_f64, 90.0_f64, 180.0_f64, 270.0_f64].into_iter().enumerate() {
@@ -2086,42 +2117,51 @@ fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respons
                         let (s, co) = angle.to_radians().sin_cos();
                         let (x, y) = (rx * a_local.cos(), ry * a_local.sin());
                         let q = map.screen(Point::new(center.x + (x * co - y * s) * l.0, center.y + (x * s + y * co) * l.1));
-                        p.circle_stroke(q, 5.0, Stroke::new(1.5, Color32::WHITE));
-                        register(ui.ctx(), format!("maskHandle:{}:{ci}:{}", m.id, i + 1), Rect::from_center_size(q, vec2(14.0, 14.0)));
-                        grips.push((m.id, ci, i as u8 + 1, q));
+                        crate::overlay_pins::ring(p, q, 5.0, 1.5, shape_alpha);
+                        if sel {
+                            register(ui.ctx(), format!("maskHandle:{}:{ci}:{}", m.id, i + 1), Rect::from_center_size(q, vec2(14.0, 14.0)));
+                            grips.push((m.id, ci, i as u8 + 1, q));
+                        }
                     }
 
                     let (s, co) = angle.to_radians().sin_cos();
                     let rot_r = rx + 0.08;
                     let rot_q = map.screen(Point::new(center.x + (rot_r * co) * l.0, center.y + (rot_r * s) * l.1));
                     let h1_q = map.screen(Point::new(center.x + (rx * co) * l.0, center.y + (rx * s) * l.1));
-                    p.line_segment([h1_q, rot_q], Stroke::new(1.0, Color32::from_white_alpha(200)));
-                    p.circle_stroke(rot_q, 4.0, Stroke::new(1.5, Color32::WHITE));
-                    register(ui.ctx(), format!("maskHandle:{}:{ci}:5", m.id), Rect::from_center_size(rot_q, vec2(14.0, 14.0)));
-                    grips.push((m.id, ci, 5, rot_q));
+                    crate::overlay_pins::line(p, h1_q, rot_q, 1.0, shape_alpha);
+                    crate::overlay_pins::ring(p, rot_q, 4.0, 1.5, shape_alpha);
+                    if sel {
+                        register(ui.ctx(), format!("maskHandle:{}:{ci}:5", m.id), Rect::from_center_size(rot_q, vec2(14.0, 14.0)));
+                        grips.push((m.id, ci, 5, rot_q));
+                    }
                 }
-                MaskShape::Linear { start, end } if sel => {
+                MaskShape::Linear { start, end } if show_shape => {
                     let (a, b) = (map.screen(*start), map.screen(*end));
                     let dir = (b - a).normalized();
                     let perp = vec2(-dir.y, dir.x) * 3000.0;
-                    for (q, alpha) in [(a, 230), (b, 110)] {
-                        p.line_segment([q - perp, q + perp], Stroke::new(1.0, Color32::from_white_alpha(alpha)));
+                    for (q, k) in [(a, 1.0), (b, 0.5)] {
+                        crate::overlay_pins::line(p, q - perp, q + perp, 1.0, shape_alpha * k);
                     }
                     for (i, q) in [a, b].iter().enumerate() {
-                        p.circle_stroke(*q, 5.0, Stroke::new(1.5, Color32::WHITE));
-                        register(ui.ctx(), format!("maskHandle:{}:{ci}:{i}", m.id), Rect::from_center_size(*q, vec2(14.0, 14.0)));
-                        grips.push((m.id, ci, i as u8 + 1, *q));
+                        crate::overlay_pins::ring(p, *q, 5.0, 1.5, shape_alpha);
+                        if sel {
+                            register(ui.ctx(), format!("maskHandle:{}:{ci}:{i}", m.id), Rect::from_center_size(*q, vec2(14.0, 14.0)));
+                            grips.push((m.id, ci, i as u8 + 1, *q));
+                        }
                     }
                 }
                 _ => {}
             }
-            if app.ui.mask_pins
+            if crate::overlay_pins::pin_drawn(mode, sel, pin_vis)
                 && let Some(at) = component_pin(&c.shape)
             {
                 let q = map.screen(at);
-                pin(p, q, sel);
-                register(ui.ctx(), format!("maskPin:{}:{ci}", m.id), Rect::from_center_size(q, vec2(14.0, 14.0)));
-                grips.push((m.id, ci, 0, q));
+                crate::overlay_pins::pin(p, q, sel, pin_vis);
+                // grabbable only while it is meant to show (a fading one isn't)
+                if mode.shows(sel, on_photo) {
+                    register(ui.ctx(), format!("maskPin:{}:{ci}", m.id), Rect::from_center_size(q, vec2(14.0, 14.0)));
+                    grips.push((m.id, ci, 0, q));
+                }
             }
         }
     }
@@ -2171,8 +2211,8 @@ fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respons
         let r = (app.ui.brush_size as f64 * long) as f32;
         if let Some(h) = resp.hover_pos() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-            p.circle_stroke(h, r, Stroke::new(1.0, Color32::WHITE));
-            p.circle_stroke(h, r * (1.0 - app.ui.brush_feather / 100.0).max(0.05), Stroke::new(1.0, Color32::from_white_alpha(120)));
+            crate::overlay_pins::ring(p, h, r, 1.0, crate::overlay_pins::LINE_ALPHA);
+            crate::overlay_pins::ring(p, h, r * (1.0 - app.ui.brush_feather / 100.0).max(0.05), 1.0, 0.45);
         }
         if let Some(q) = resp.interact_pointer_pos()
             && (resp.drag_started() || resp.dragged() || resp.clicked())
@@ -2183,15 +2223,26 @@ fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respons
                 _ => app.gesture = Some(Gesture::Brush { points: vec![n] }),
             }
         }
+        // the last stroke fades out after the pointer is released (`ovl.` keeps it)
+        crate::overlay_pins::draw_ghost(ui.ctx(), p, "brush", app.session.active(), app.ui.overlay_keep, long, |q| map.screen(q));
         // the stroke being painted (the render shows it once it's committed)
         if let Some(Gesture::Brush { points }) = &app.gesture {
-            for q in points {
-                p.circle_filled(map.screen(*q), r, tint);
-            }
+            let pts: Vec<Pos2> = points.iter().map(|q| map.screen(*q)).collect();
+            crate::overlay_pins::paint_stroke(ui.ctx(), p, &pts, r, 1.0);
         }
         if (resp.drag_stopped() || resp.clicked())
             && let Some(Gesture::Brush { points }) = app.gesture.take()
         {
+            crate::overlay_pins::set_ghost(
+                ui.ctx(),
+                crate::overlay_pins::Ghost {
+                    tool: "brush".into(),
+                    photo: app.session.active(),
+                    points: points.clone(),
+                    size: app.ui.brush_size as f64,
+                    ended: ui.input(|i| i.time),
+                },
+            );
             let pts: Vec<[f64; 2]> = points.iter().map(|q| [q.x, q.y]).collect();
             // holding ⌥ (Alt) paints with the other mode: Erase while adding, Add while erasing
             let erase = app.ui.brush_erase != resp.ctx.input(|i| i.modifiers.alt);
@@ -2265,11 +2316,6 @@ fn frame_long_norm(map: &CanvasMap) -> (f64, f64) {
     (l / x.max(1e-9), l / y.max(1e-9))
 }
 
-fn pin(p: &egui::Painter, c: Pos2, sel: bool) {
-    p.circle_filled(c, 6.0, if sel { Color32::from_rgb(1, 101, 221) } else { Color32::from_gray(200) });
-    p.circle_stroke(c, 6.0, Stroke::new(1.5, Color32::WHITE));
-}
-
 // ------------------------------------------------------------------------ remove
 
 /// The Remove tool on the photo: every spot's outline and pin (the selected one with its source),
@@ -2278,42 +2324,73 @@ fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respo
     let long = (map.rect.width().max(map.rect.height())) as f64;
     let p = ui.painter_at(app.canvas_rect.unwrap_or(map.rect));
     let active = app.session.active_spot.filter(|i| *i < d.spots.len());
+    // the spots' outlines and pins follow `pins.` (auto.: only while the pointer is over the photo);
+    // the one whose pin is hovered is outlined stronger
+    let mode = app.ui.pins_mode;
+    let on_photo = resp.contains_pointer() || resp.dragged();
+    let pin_vis = crate::overlay_pins::pins_visibility(ui.ctx(), mode, on_photo);
+    let hover_spot = resp.hover_pos().and_then(|q| {
+        d.spots
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| mode.shows(Some(*i) == active, on_photo) && s.points.first().is_some_and(|t| map.screen(*t).distance(q) < 10.0))
+            .map(|(i, _)| i)
+            .next()
+    });
     // (spot, is source, screen centre, radius) of everything that can be grabbed
     let mut grips: Vec<(usize, bool, Pos2, f32)> = Vec::new();
     for (i, s) in d.spots.iter().enumerate() {
         let r = (s.size * long) as f32;
         let sel = Some(i) == active;
+        let drawn = crate::overlay_pins::pin_drawn(mode, sel, pin_vis);
+        let grab = mode.shows(sel, on_photo);
+        let a = pin_vis;
         // a spot over a whole detected object has hundreds of points: draw it quieter unless selected
-        let col = Color32::from_white_alpha(if sel {
-            230
+        let alpha = a * if sel {
+            crate::overlay_pins::LINE_ALPHA
+        } else if hover_spot == Some(i) {
+            0.8
         } else if s.points.len() > 24 {
-            60
+            0.3
         } else {
-            150
-        });
-        for q in &s.points {
-            p.circle_stroke(map.screen(*q), r, Stroke::new(if sel { 1.5 } else { 1.0 }, col));
+            0.6
+        };
+        if drawn {
+            for q in &s.points {
+                crate::overlay_pins::ring(&p, map.screen(*q), r, if sel { 1.5 } else { 1.0 }, alpha);
+            }
         }
         let Some(&t) = s.points.first() else { continue };
         let tq = map.screen(t);
-        if let Some(o) = s.source_offset.filter(|_| sel) {
+        if let Some(o) = s.source_offset.filter(|_| sel && drawn) {
             let sq = map.screen(Point::new(t.x + o.x, t.y + o.y));
             for q in &s.points {
-                p.circle_stroke(map.screen(Point::new(q.x + o.x, q.y + o.y)), r, Stroke::new(1.0, Color32::from_white_alpha(170)));
+                crate::overlay_pins::ring(&p, map.screen(Point::new(q.x + o.x, q.y + o.y)), r, 1.0, alpha * 0.8);
             }
             let dir = (tq - sq).normalized();
-            p.arrow(sq + dir * r, (tq - sq) - dir * (2.0 * r).min((tq - sq).length()), Stroke::new(1.0, Color32::from_white_alpha(200)));
-            register(ui.ctx(), format!("spotSource:{i}"), Rect::from_center_size(sq, vec2(14.0, 14.0)));
-            grips.push((i, true, sq, r));
+            let tail = sq + dir * r;
+            let vec = (tq - sq) - dir * (2.0 * r).min((tq - sq).length());
+            p.arrow(tail, vec, Stroke::new(2.5, Color32::from_black_alpha((70.0 * alpha) as u8)));
+            p.arrow(tail, vec, Stroke::new(1.0, crate::overlay_pins::lime(alpha)));
+            if grab {
+                register(ui.ctx(), format!("spotSource:{i}"), Rect::from_center_size(sq, vec2(14.0, 14.0)));
+                grips.push((i, true, sq, r));
+            }
         }
-        pin(&p, tq, sel);
-        register(ui.ctx(), format!("spotPin:{i}"), Rect::from_center_size(tq, vec2(14.0, 14.0)));
-        grips.push((i, false, tq, r));
+        if drawn {
+            crate::overlay_pins::pin(&p, tq, sel, a);
+        }
+        if grab {
+            register(ui.ctx(), format!("spotPin:{i}"), Rect::from_center_size(tq, vec2(14.0, 14.0)));
+            grips.push((i, false, tq, r));
+        }
     }
+    // the last stroke fades out after the pointer is released (`ovl.` keeps it)
+    let spot_tool = app.ui.tool.clone();
+    crate::overlay_pins::draw_ghost(ui.ctx(), &p, &spot_tool, app.session.active(), app.ui.overlay_keep, long, |q| map.screen(q));
     // Remove ▸ Detect: the candidates, highlighted when hovered (here or on their chip) and when picked
     let photo_hover = resp.hover_pos().and_then(|q| candidate_at(app, map, q, long));
     if app.session.remove_found.photo == app.session.active() {
-        let accent = Tokens::get(ui.ctx()).accent;
         for (i, c) in app.session.remove_found.items.iter().enumerate() {
             let picked = app.ui.remove_picked.contains(&i);
             let hot = photo_hover == Some(i) || app.ui.remove_hover_chip == Some(i);
@@ -2321,7 +2398,7 @@ fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respo
             let b = map.screen(Point::new(c.rect[2], c.rect[3]));
             let rect = Rect::from_two_pos(a, b);
             if picked || hot {
-                let fill = if picked { accent.gamma_multiply(0.22) } else { Color32::from_white_alpha(28) };
+                let fill = crate::overlay_pins::lime(if picked { 0.25 } else { 0.12 });
                 for s in &c.spots {
                     let r = (s.size * long) as f32;
                     for q in &s.points {
@@ -2329,17 +2406,18 @@ fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respo
                     }
                 }
             }
-            let col = if picked {
-                accent
+            let col = crate::overlay_pins::lime(if picked {
+                0.95
             } else if hot {
-                Color32::WHITE
+                0.85
             } else {
-                Color32::from_white_alpha(140)
-            };
+                0.45
+            });
             if c.kind == lightcraft_engine::remove_detect::Kind::Dust {
                 // dust is scattered: a ring on each speck, no box
                 for s in &c.spots {
                     for q in &s.points {
+                        p.circle_stroke(map.screen(*q), ((s.size * long) as f32).max(4.0) + 0.5, Stroke::new(2.5, Color32::from_black_alpha(50)));
                         p.circle_stroke(map.screen(*q), ((s.size * long) as f32).max(4.0), Stroke::new(1.0, col));
                     }
                 }
@@ -2367,8 +2445,8 @@ fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respo
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         } else {
             ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-            p.circle_stroke(h, r, Stroke::new(1.0, Color32::WHITE));
-            p.circle_stroke(h, r * (1.0 - app.ui.remove_feather / 100.0).max(0.05), Stroke::new(1.0, Color32::from_white_alpha(110)));
+            crate::overlay_pins::ring(&p, h, r, 1.0, crate::overlay_pins::LINE_ALPHA);
+            crate::overlay_pins::ring(&p, h, r * (1.0 - app.ui.remove_feather / 100.0).max(0.05), 1.0, 0.45);
         }
     }
     let press = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
@@ -2444,13 +2522,22 @@ fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respo
         }
     }
     if let Some(Gesture::Spot { points }) = &app.gesture {
-        for q in points {
-            p.circle_filled(map.screen(*q), r, Color32::from_white_alpha(60));
-        }
+        let pts: Vec<Pos2> = points.iter().map(|q| map.screen(*q)).collect();
+        crate::overlay_pins::paint_stroke(ui.ctx(), &p, &pts, r, 1.0);
     }
     if (resp.drag_stopped() || resp.clicked())
         && let Some(Gesture::Spot { points }) = app.gesture.take()
     {
+        crate::overlay_pins::set_ghost(
+            ui.ctx(),
+            crate::overlay_pins::Ghost {
+                tool: app.ui.tool.clone(),
+                photo: app.session.active(),
+                points: points.clone(),
+                size: app.ui.remove_size as f64,
+                ended: ui.input(|i| i.time),
+            },
+        );
         let mode = match app.ui.tool.as_str() {
             "heal" => "heal",
             "clone" => "clone",

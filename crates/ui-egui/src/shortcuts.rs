@@ -502,6 +502,7 @@ fn run_fired(app: &mut LightcraftApp, ctx: &egui::Context, f: String) {
         let _ = if app.ui.view == crate::state::ViewMode::Compare { compare::compare_step(app, d) } else { compare::survey_step(app, d) };
     } else if matches!(f.as_str(), "brush.smaller" | "brush.larger")
         && !matches!(app.ui.right, crate::state::RightPanel::Masking | crate::state::RightPanel::Remove)
+        && crate::menus::brush_in_use(app).is_none()
     {
         // Lightroom: [ / ] size the brush while brushing, step the rating everywhere else
         let id = if f == "brush.larger" { "photo.increaseRating" } else { "photo.decreaseRating" };
@@ -535,24 +536,24 @@ fn run_fired(app: &mut LightcraftApp, ctx: &egui::Context, f: String) {
             let _ = app.run("view.infoOverlay", json!({}));
             return;
         }
-        // Delete acts on what's being edited: the active mask in the Masking panel; never the
-        // photo while retouching (spots are removed from their own panel).
+        // Delete acts on what's being edited: the selected mask (Masking) or spot (Remove); with
+        // nothing selected there it deletes the photo, like Lightroom Classic (Bryan 11-29: ⌫ did
+        // nothing while the Remove panel was open).
         if f == "photo.delete" {
             use crate::state::RightPanel as R;
+            // the editing panels own ⌫ only while they're on screen: a Masking / Remove panel
+            // remembered under the Library grid never eats it
+            let editing = app.ui.view == crate::state::ViewMode::Detail;
             match app.ui.right {
-                R::Masking => {
-                    if app.session.active_mask.is_some() {
-                        let _ = app.run("mask.delete", json!({}));
-                    }
+                R::Masking if editing && app.session.active_mask.is_some() => {
+                    let _ = app.run("mask.delete", json!({}));
                     return;
                 }
-                R::Remove => {
-                    if app.session.active_spot.is_some() {
-                        let _ = app.run("spot.delete", json!({}));
-                    }
+                R::Remove if editing && app.session.active_spot.is_some() => {
+                    let _ = app.run("spot.delete", json!({}));
                     return;
                 }
-                R::RedEye => return,
+                R::RedEye if editing => return,
                 _ => {}
             }
             if crate::menus::delete_key(app) {

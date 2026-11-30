@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
-use crate::state::{BeforeAfter, ViewMode, Zoom};
+use crate::state::{BeforeAfter, RightPanel, ViewMode, Zoom};
 use crate::theme::Tokens;
 use crate::widgets::{icon_button, register, stars};
 
@@ -172,9 +172,11 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
 /// The right-hand group (zoom, view toggles or thumbnail size); returns its left edge.
 fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect) -> f32 {
     let t = Tokens::get(ui.ctx());
+    // Masking and Remove add pins. and ovl. to the row
+    let tool_row = app.ui.view == ViewMode::Detail && matches!(app.ui.right, RightPanel::Masking | RightPanel::Remove);
     let mut child = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(Rect::from_min_max(pos2(full.right() - 470.0, full.top()), full.right_bottom()))
+            .max_rect(Rect::from_min_max(pos2(full.right() - if tool_row { 640.0 } else { 470.0 }, full.top()), full.right_bottom()))
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
     child.spacing_mut().item_spacing.x = 6.0;
@@ -271,6 +273,9 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect) -> f32 {
             egui::Popup::menu(&ovl)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| super::crop_overlay::overlay_menu(app, ui));
+            if tool_row {
+                tool_overlay_row(app, &mut child);
+            }
         }
     } else {
         // thumbnail size slider
@@ -289,6 +294,35 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect) -> f32 {
         }
     }
     if child.min_rect().width() > 0.0 { child.min_rect().left() } else { full.right() }
+}
+
+/// Masking and Remove: `pins.` (auto. / always. / selected. / never.) and `ovl.` (keep the stroke
+/// overlay on the photo instead of letting it fade), Lightroom Classic's Tool Overlay and Show
+/// Overlay. Laid out right to left, after the overlays. menu.
+fn tool_overlay_row(app: &mut LightcraftApp, child: &mut egui::Ui) {
+    use crate::overlay_pins::PinsMode;
+    child.add_space(6.0);
+    let label = format!("pins. {}", app.ui.pins_mode.label());
+    let chip = crate::widgets::text_button(child, "pinsMode", &label, app.ui.pins_mode != PinsMode::Never)
+        .on_hover_text(crate::i18n::tr("Pins on the photo: auto. while the pointer is over it, always., only the selected one, or never. (H)"));
+    egui::Popup::menu(&chip).close_behavior(egui::PopupCloseBehavior::CloseOnClick).show(|ui| {
+        ui.set_min_width(110.0);
+        for m in PinsMode::ALL {
+            let r = ui.selectable_label(app.ui.pins_mode == m, m.label());
+            register(ui.ctx(), format!("button:pinsMode-{}", m.id()), r.rect);
+            if r.clicked() {
+                let _ = app.run("view.pinsMode", json!({"mode": m.id()}));
+            }
+        }
+    });
+    child.add_space(6.0);
+    let keep = app.ui.overlay_keep;
+    if crate::widgets::text_button(child, "overlayKeep", "ovl.", keep)
+        .on_hover_text(crate::i18n::tr("Keep the stroke overlay on the photo instead of fading it out after a stroke"))
+        .clicked()
+    {
+        let _ = app.run("view.overlayKeep", json!({"show": !keep}));
+    }
 }
 
 /// The click. menu: the level a click zooms to, what the scroll wheel does and how far a notch

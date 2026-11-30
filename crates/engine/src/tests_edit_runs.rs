@@ -140,3 +140,17 @@ fn escape_cancels_the_whole_crop_session() {
     assert_eq!(r["changed"], false);
     assert_eq!(s.undo.len(), n + 1);
 }
+
+/// The scroll wheel sizes a selected spot one `spot.update` per frame: a run of those is one
+/// undo step, like a run of one slider.
+#[test]
+fn a_run_of_spot_size_changes_is_one_undo_step() {
+    let mut s = Session::with_demo();
+    s.execute("spot.add", &json!({"points": [[0.5, 0.5]], "size": 0.05})).unwrap();
+    s.execute("develop.endRun", &json!({})).unwrap();
+    let n = s.undo.len();
+    for size in [0.06, 0.07, 0.08, 0.09] {
+        s.execute("spot.update", &json!({"size": size})).unwrap();
+    }
+    assert_eq!(s.undo.len(), n + 1, "one step for the whole run");
+}
