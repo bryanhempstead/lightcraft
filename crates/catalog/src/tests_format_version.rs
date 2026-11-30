@@ -280,3 +280,86 @@ fn an_upgrade_keeps_the_older_files() {
     assert_eq!(m.get("catalog.snap.v8.bak"), Some(old.into_bytes()));
     assert_eq!(snapshot_version(&m), VERSION as u64);
 }
+
+/// v13: the camera body's serial and the capture time a photo had before its first change survive
+/// a snapshot round trip; the original is set once, kept, forgotten when the time goes back to it
+/// (so undo restores the state exactly); v12 photos read with neither.
+#[test]
+fn v13_camera_serial_and_original_capture_time() {
+    let mut c = Catalog::new();
+    let id = c.alloc_photo_id();
+    let mut p = Photo::new(id, Source::File { path: "/p/a.jpg".into() }, "a.jpg", "JPEG", 400, 300, "2026-11-30");
+    p.captured = Some("2026-06-13T13:34:12".into());
+    p.meta.serial = "12345".into();
+    c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let t = |s: &str| Op::SetCaptured { id, captured: Some(s.into()) };
+    let orig = |c: &Catalog| c.photo(id).unwrap().captured_original.clone();
+    assert_eq!(orig(&c), None);
+    let undo1 = c.apply(t("2026-06-13T14:34:12")).unwrap();
+    assert_eq!(orig(&c).as_deref(), Some("2026-06-13T13:34:12"));
+    let undo2 = c.apply(t("2026-06-13T15:34:12")).unwrap();
+    assert_eq!(orig(&c).as_deref(), Some("2026-06-13T13:34:12"), "never overwritten");
+    let back: Catalog = serde_json::from_str(&c.to_snapshot()).unwrap();
+    assert_eq!(back.photo(id).unwrap().captured_original.as_deref(), Some("2026-06-13T13:34:12"));
+    assert_eq!(back.photo(id).unwrap().meta.serial, "12345");
+    c.apply(undo2).unwrap();
+    assert_eq!(orig(&c).as_deref(), Some("2026-06-13T13:34:12"));
+    let redo1 = c.apply(undo1).unwrap();
+    assert_eq!(orig(&c), None, "back at the original: forgotten");
+    c.apply(redo1).unwrap();
+    assert_eq!(orig(&c).as_deref(), Some("2026-06-13T13:34:12"));
+    // a photo without a time has no original to keep
+    let id2 = c.alloc_photo_id();
+    c.apply(Op::AddPhoto { photo: Box::new(Photo::new(id2, Source::File { path: "/p/b.jpg".into() }, "b.jpg", "JPEG", 4, 3, "2026-11-30")) })
+        .unwrap();
+    c.apply(Op::SetCaptured { id: id2, captured: Some("2026-01-01T00:00:00".into()) }).unwrap();
+    assert_eq!(c.photo(id2).unwrap().captured_original, None);
+    // v12 data: neither field
+    let p: Photo =
+        serde_json::from_str(&serde_json::to_string(&Photo::new(id2, Source::File { path: "/p/b.jpg".into() }, "b.jpg", "JPEG", 4, 3, "x")).unwrap())
+            .unwrap();
+    assert_eq!((p.captured_original, p.meta.serial.as_str()), (None, ""));
+}
+
+/// A photo that had no capture time keeps no "original": setting its first time and undoing leaves
+/// `captured_original` empty, and a second change must not record the first time as the original.
+#[test]
+fn captured_original_is_only_a_time_the_photo_had() {
+    let mut c = Catalog::new();
+    let id = c.alloc_photo_id();
+    c.apply(Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: "/p/n.jpg".into() }, "n.jpg", "JPEG", 4, 3, "2026-11-30")) }).unwrap();
+    let t = |s: &str| Op::SetCaptured { id, captured: Some(s.into()) };
+    let state = |c: &Catalog| {
+        let p = c.photo(id).unwrap();
+        (p.captured.clone(), p.captured_original.clone(), p.captured_changed)
+    };
+    let start = state(&c);
+    // None → X, then undo
+    let undo_x = c.apply(t("2026-06-13T10:00:00")).unwrap();
+    assert_eq!(c.photo(id).unwrap().captured_original, None, "None → X records nothing");
+    c.apply(undo_x).unwrap();
+    assert_eq!(state(&c), start, "undo restores exactly");
+    // None → X → Y: X is not an original
+    let undo_x = c.apply(t("2026-06-13T10:00:00")).unwrap();
+    let undo_y = c.apply(t("2026-06-13T11:00:00")).unwrap();
+    assert_eq!(c.photo(id).unwrap().captured_original, None, "None → X → Y must not record X");
+    let back: Catalog = serde_json::from_str(&c.to_snapshot()).unwrap();
+    assert_eq!(back.photo(id).unwrap().captured_original, None);
+    assert!(back.photo(id).unwrap().captured_changed, "the change is kept through a snapshot");
+    c.apply(undo_y).unwrap();
+    assert_eq!(c.photo(id).unwrap().captured.as_deref(), Some("2026-06-13T10:00:00"));
+    c.apply(undo_x).unwrap();
+    assert_eq!(state(&c), start);
+    // a photo that had a time still records it at its first change (and only then)
+    let id2 = c.alloc_photo_id();
+    let mut p = Photo::new(id2, Source::File { path: "/p/h.jpg".into() }, "h.jpg", "JPEG", 4, 3, "2026-11-30");
+    p.captured = Some("2026-06-13T09:00:00".into());
+    c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let u1 = c.apply(Op::SetCaptured { id: id2, captured: Some("2026-06-13T09:30:00".into()) }).unwrap();
+    c.apply(Op::SetCaptured { id: id2, captured: None }).unwrap();
+    assert_eq!(c.photo(id2).unwrap().captured_original.as_deref(), Some("2026-06-13T09:00:00"));
+    c.apply(Op::SetCaptured { id: id2, captured: Some("2026-06-13T09:00:00".into()) }).unwrap();
+    assert_eq!(c.photo(id2).unwrap().captured_original, None, "back at the original");
+    assert!(!c.photo(id2).unwrap().captured_changed);
+    drop(u1);
+}

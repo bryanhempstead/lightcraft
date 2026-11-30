@@ -22,6 +22,7 @@ fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
     let lens = lightcraft_catalog::clean_lens(&camera, m.lens_model.as_deref().unwrap_or_default());
     let meta = Meta {
         camera,
+        serial: m.serial_number.as_deref().map(str::trim).unwrap_or_default().to_string(),
         lens: lens.clone(),
         focal_mm: m.focal_length.map(|f| f as f32),
         // a Leica M's estimate is left off when the lens can't give it (catalog::trusted_aperture)

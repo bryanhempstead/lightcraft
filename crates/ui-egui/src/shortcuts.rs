@@ -638,7 +638,10 @@ fn run_fired(app: &mut LightcraftApp, ctx: &egui::Context, f: String) {
                 let msg = result.as_ref().map(crate::menus::undo_message).unwrap_or_else(|_| crate::i18n::tr("Undo").to_string());
                 app.toast(ctx, msg);
             }
-            "edit.redo" => app.toast(ctx, crate::i18n::tr("Redo")),
+            "edit.redo" => {
+                let msg = result.as_ref().map(crate::menus::redo_message).unwrap_or_else(|_| crate::i18n::tr("Redo").to_string());
+                app.toast(ctx, msg);
+            }
             _ => {}
         }
     }

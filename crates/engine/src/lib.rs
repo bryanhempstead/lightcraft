@@ -69,6 +69,7 @@ pub mod sb_pipeline;
 pub mod segment;
 pub mod sidecar;
 pub mod smart;
+pub mod time_files;
 pub mod trash;
 pub mod video;
 mod view;
@@ -121,6 +122,10 @@ pub struct UndoEntry {
     /// them back to their original paths before the photos return; in a redo step they are at
     /// their originals and redo moves them to the Trash again.
     pub trashed: Vec<trash::TrashedFile>,
+    /// Capture times written into files (camera time sync, [`time_files`]), in the direction this
+    /// step runs: undo / redo write them (after the photos change) and the step they leave on the
+    /// other stack carries them reversed.
+    pub files: Vec<time_files::FilePatch>,
 }
 
 /// The one photo an undo step changes, when it changes exactly one through its edit, rating, flag,
@@ -304,6 +309,12 @@ pub struct Session {
     /// Files the last undo couldn't bring back from the Trash (emptied, or their path taken):
     /// `edit.undo` reports them.
     pub not_back: Vec<String>,
+    /// Capture times the last undo / redo could not write back into their files (the photo's
+    /// time did change): `edit.undo` / `edit.redo` report them.
+    pub file_notes: Vec<String>,
+    /// Camera serial numbers read from file headers, by path (`""`: the file records none), so
+    /// repeated camera time sync plans don't read the files again ([`capture_time`]).
+    pub(crate) serials: std::sync::Mutex<std::collections::HashMap<String, String>>,
     /// Copied metadata (`photo.copyMetadata`): photo.setMeta params.
     pub meta_clipboard: Option<Value>,
     /// The photo that was active before the current one (Paste Settings from Previous).
@@ -508,6 +519,8 @@ impl Session {
             second_brain_dir: None,
             last_delete: None,
             not_back: Vec::new(),
+            file_notes: Vec::new(),
+            serials: Default::default(),
             previous_active: None,
             copy_groups: lightcraft_develop::SettingsGroup::default_copy(),
             copy_subsets: Vec::new(),
@@ -687,7 +700,7 @@ impl Session {
         let inv = self.catalog.apply(op)?;
         self.pending_log.push(fwd);
         self.edit_seq = self.edit_seq.wrapping_add(1);
-        self.undo.push(UndoEntry { label: label.to_string(), op: inv, folder: None, trashed: Vec::new() });
+        self.undo.push(UndoEntry { label: label.to_string(), op: inv, folder: None, trashed: Vec::new(), files: Vec::new() });
         if self.undo.len() > 1000 {
             self.undo.remove(0);
         }
@@ -785,7 +798,7 @@ impl Session {
         self.edit_seq = self.edit_seq.wrapping_add(1);
         let tail = self.undo.split_off(self.undo.len() - n);
         let ops = tail.into_iter().rev().map(|e| e.op).collect();
-        self.undo.push(UndoEntry { label: label.to_string(), op: Op::Batch { ops }, folder: None, trashed: Vec::new() });
+        self.undo.push(UndoEntry { label: label.to_string(), op: Op::Batch { ops }, folder: None, trashed: Vec::new(), files: Vec::new() });
     }
 
     /// Apply without recording undo (interactive previews).
@@ -794,7 +807,24 @@ impl Session {
         Ok(())
     }
 
+    /// Counts every commit, undo and redo: a step whose number is still this one is the newest
+    /// thing that happened to the library (the capture. panel's undo. is live only then).
+    pub fn edit_seq(&self) -> u64 {
+        self.edit_seq
+    }
+
+    /// Write capture times into files for an undo / redo step ([`UndoEntry::files`]); a file
+    /// that can't be written is a note in [`Session::file_notes`], the photos' times still change.
+    fn write_time_files(&mut self, patches: &[time_files::FilePatch]) {
+        for p in patches {
+            if let Err(e) = p.apply() {
+                self.file_notes.push(format!("{}: {e}", p.path));
+            }
+        }
+    }
+
     pub fn undo_step(&mut self) -> Result<String> {
+        self.file_notes.clear();
         let e = self.undo.pop().ok_or_else(|| EngineError::Other("nothing to undo".into()))?;
         self.edit_seq = self.edit_seq.wrapping_add(1);
         // a delete that moved files to the Trash: they come back first (each one that can: an
@@ -820,12 +850,15 @@ impl Session {
             cmd::delete::forget_last_delete_if_back(self);
         }
         self.show_undone(&e.op);
+        self.write_time_files(&e.files);
         self.pending_log.push(e.op);
-        self.redo.push(UndoEntry { label: e.label.clone(), op: redo, folder: e.folder.as_ref().map(FolderMove::reversed), trashed: back });
+        let files = e.files.iter().map(time_files::FilePatch::reversed).collect();
+        self.redo.push(UndoEntry { label: e.label.clone(), op: redo, folder: e.folder.as_ref().map(FolderMove::reversed), trashed: back, files });
         Ok(e.label)
     }
 
     pub fn redo_step(&mut self) -> Result<String> {
+        self.file_notes.clear();
         let e = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
         self.edit_seq = self.edit_seq.wrapping_add(1);
         // a delete's files go to the Trash again (all of them, or the redo doesn't happen)
@@ -851,8 +884,10 @@ impl Session {
             cmd::delete::remember_last_delete(self, Some(gone));
         }
         self.show_undone(&e.op);
+        self.write_time_files(&e.files);
         self.pending_log.push(e.op);
-        self.undo.push(UndoEntry { label: e.label.clone(), op: undo, folder: e.folder.as_ref().map(FolderMove::reversed), trashed: again });
+        let files = e.files.iter().map(time_files::FilePatch::reversed).collect();
+        self.undo.push(UndoEntry { label: e.label.clone(), op: undo, folder: e.folder.as_ref().map(FolderMove::reversed), trashed: again, files });
         Ok(e.label)
     }
 

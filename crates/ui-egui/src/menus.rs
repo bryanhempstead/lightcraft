@@ -269,6 +269,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("dialog.rename", "Rename Photos…", Some("F2"), "Photo"),
     ("dialog.labelNames", "Edit Color Label Names…", None, ""),
     ("dialog.captureTime", "Edit Capture Time…", None, "Photo"),
+    ("photo.syncTime", "Sync Camera Time…", None, "Photo"),
+    ("photo.syncTimeUndo", "Undo Camera Sync", None, ""),
     ("photo.tagFromTracklog", "Auto-Tag from Tracklog…", None, "Photo"),
     ("app.exportPrevious", "Export with Previous", Some("Cmd+Alt+Shift+E"), "File"),
     // Lightroom Classic modules and "super keys" (Settings ▸ shrt.; see keymap.rs)
@@ -577,6 +579,9 @@ pub fn paste_meets_masks(app: &LightcraftApp, p: &Value) -> bool {
 
 pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if let Some(r) = crate::device_cmds::run(app, id, p) {
+        return Some(r);
+    }
+    if let Some(r) = crate::time_sync::run(app, id, p) {
         return Some(r);
     }
     // another module tab: the merge. tab is left, and Library shows the folder / collection the
@@ -2453,6 +2458,8 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
             app.session.active().is_some()
         }
         "photo.tagFromTracklog" => app.session.active().is_some() && app.services.pick_tracklog.is_some(),
+        "photo.syncTime" => app.session.active().is_some() || app.ui.time_sync.is_some(),
+        "photo.syncTimeUndo" => crate::time_sync::undo_available(app),
         "app.exportPrevious" => app.session.active().is_some() && app.session.last_export.is_some(),
         "dialog.pasteSettings" => app.session.active().is_some() && app.session.clipboard.is_some(),
         "app.showInFinder" => {
@@ -2721,9 +2728,10 @@ pub fn delete_toast(app: &mut LightcraftApp, r: &Value, text: String) {
     app.ui.toast_undo = changed.then_some(text);
 }
 
-/// The toast after an undo: "Undo", or which files couldn't come back from the Trash.
+/// The toast after an undo: "Undo", or which files couldn't come back from the Trash, or which
+/// files couldn't get their capture time back (the photos did).
 pub fn undo_message(r: &Value) -> String {
-    match r["notBack"].as_array().filter(|a| !a.is_empty()) {
+    let mut text = match r["notBack"].as_array().filter(|a| !a.is_empty()) {
         Some(a) => format!(
             "Undo · {n} file{s} couldn't come back from the Trash: {e}",
             n = a.len(),
@@ -2731,7 +2739,29 @@ pub fn undo_message(r: &Value) -> String {
             e = a[0].as_str().unwrap_or("")
         ),
         None => crate::i18n::tr("Undo").to_string(),
+    };
+    text.push_str(&files_not_written_note(r));
+    text
+}
+
+/// The toast after a redo (see [`undo_message`]).
+pub fn redo_message(r: &Value) -> String {
+    format!("{}{}", crate::i18n::tr("Redo"), files_not_written_note(r))
+}
+
+/// ` · 2 files not written (changed since import)`: the capture-time files an undo / redo could
+/// not write (`filesNotWritten`: `path: reason`); empty when there are none.
+pub fn files_not_written_note(r: &Value) -> String {
+    let Some(a) = r["filesNotWritten"].as_array().filter(|a| !a.is_empty()) else { return String::new() };
+    let mut why: Vec<(String, usize)> = Vec::new();
+    for n in a.iter().filter_map(Value::as_str) {
+        let w = crate::time_sync::plain_reason(n.rsplit_once(": ").map_or(n, |(_, w)| w));
+        match why.iter_mut().find(|(x, _)| *x == w) {
+            Some(e) => e.1 += 1,
+            None => why.push((w, 1)),
+        }
     }
+    format!(" · {}", crate::time_sync::not_written_text(&why))
 }
 
 /// One Painter click on photo `id` (L12): apply `mode`'s `value`; a label or album the photo

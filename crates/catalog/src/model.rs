@@ -230,6 +230,10 @@ pub fn clean_lens(camera: &str, lens: &str) -> String {
 #[serde(default)]
 pub struct Meta {
     pub camera: String,
+    /// The camera body's serial number (EXIF BodySerialNumber / DNG CameraSerialNumber), so two
+    /// bodies of one model keep apart (camera time sync). Empty when the file records none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub serial: String,
     pub lens: String,
     pub focal_mm: Option<f32>,
     pub aperture: Option<f32>,
@@ -382,6 +386,17 @@ pub struct Photo {
     /// photo imported before this field existed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_name: Option<String>,
+    /// The capture time the photo had before its first change (Edit Capture Time, camera time
+    /// sync): set when `captured` first changes *from a time*, kept while it changes again,
+    /// cleared when the time goes back to it (so undo restores it too). `None`: the capture time
+    /// is the file's own, or the photo had none. Format version 13.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_original: Option<String>,
+    /// `captured` has changed since the photo's first state, which may be "no capture time": what
+    /// tells a photo that had none (its first time is no original) from one never changed. Cleared
+    /// with `captured_original` when the time goes back. Format version 13.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub captured_changed: bool,
     /// A video's trim and poster frame (non-destructive; the file is never changed). `None`: the
     /// whole clip, poster at its first frame. Format version 8.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -605,6 +620,8 @@ impl Photo {
             local_baseline: None,
             xmp_sync: None,
             original_name: None,
+            captured_original: None,
+            captured_changed: false,
             video: None,
             merge: None,
         }

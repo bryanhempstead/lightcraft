@@ -8,12 +8,23 @@ pub fn specs() -> Vec<CommandSpec> {
             s.end_interaction()?;
             let undone = s.undo_step()?;
             // a delete's files that couldn't come back from the Trash (emptied, path taken)
-            if s.not_back.is_empty() {
-                Ok(json!({"undone": undone}))
-            } else {
-                Ok(json!({"undone": undone, "notBack": std::mem::take(&mut s.not_back)}))
+            let mut r = json!({"undone": undone});
+            if !s.not_back.is_empty() {
+                r["notBack"] = json!(std::mem::take(&mut s.not_back));
             }
+            // capture times that couldn't be written back into their files (the photos' did change)
+            if !s.file_notes.is_empty() {
+                r["filesNotWritten"] = json!(std::mem::take(&mut s.file_notes));
+            }
+            Ok(r)
         }),
-        cmd!("edit.redo", "Redo", ["Edit"], Some("Cmd+Shift+Z"), "{}", can_redo, |s, _| Ok(json!({"redone": s.redo_step()?}))),
+        cmd!("edit.redo", "Redo", ["Edit"], Some("Cmd+Shift+Z"), "{}", can_redo, |s, _| {
+            let redone = s.redo_step()?;
+            let mut r = json!({"redone": redone});
+            if !s.file_notes.is_empty() {
+                r["filesNotWritten"] = json!(std::mem::take(&mut s.file_notes));
+            }
+            Ok(r)
+        }),
     ]
 }

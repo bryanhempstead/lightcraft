@@ -13,7 +13,9 @@ use crate::theme::Tokens;
 use crate::widgets::register;
 
 /// The panel's sections in Classic's order: (id, title).
-pub const SECTIONS: [(&str, &str); 6] = [
+pub const SECTIONS: [(&str, &str); 7] = [
+    // camera clock sync: date, time, camera, lens and file name, editable (time_sync.rs)
+    ("capture", "capture."),
     ("histogram", "Histogram"),
     ("quickDevelop", "Quick Develop"),
     ("keywording", "Keywording"),
@@ -45,6 +47,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     continue;
                 }
                 match (id, active) {
+                    ("capture", Some(p)) => crate::time_sync::capture_section(app, ui, p),
                     ("histogram", Some(p)) => super::edit::histogram(app, ui, p),
                     ("quickDevelop", Some(_)) => quick_develop(app, ui),
                     ("keywording", Some(p)) => super::right::without_headers(ui, |ui| super::right::keywords(app, ui, p)),

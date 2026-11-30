@@ -455,6 +455,9 @@ pub struct AppSettings {
     /// Buttons; Show Image Info Tooltips.
     pub grid_flags: bool,
     pub grid_edit_badge: bool,
+    /// info.: every cell shows its camera, date and time ("X-T2 · 14 Jun · 3:42:07 pm") with a
+    /// colour dot per camera (camera clock sync, the checkbox at the left of the grid header).
+    pub grid_capture_info: bool,
     pub grid_tint: bool,
     pub grid_rotate: bool,
     pub grid_tooltips: bool,
@@ -555,6 +558,7 @@ impl Default for AppSettings {
             grid_expanded: false,
             grid_flags: true,
             grid_edit_badge: true,
+            grid_capture_info: true,
             grid_tint: true,
             grid_rotate: true,
             grid_tooltips: false,
@@ -836,6 +840,33 @@ impl Default for MapUi {
     }
 }
 
+/// sync.time.: pick the photo from the other camera against `reference` (a banner over the grid).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TimeSync {
+    /// The photo whose clock is right (photo A).
+    pub reference: u64,
+    /// Shown in the banner when the pick was refused (same camera, no time…).
+    pub notice: Option<String>,
+    /// After an apply: the banner offers next.cam. and done.
+    pub done: bool,
+}
+
+/// What one camera sync moved: the camera, the amount, the photos (for undo.).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LastTimeSync {
+    pub camera: String,
+    /// Seconds every photo moved by.
+    pub delta: i64,
+    pub ids: Vec<u64>,
+    /// The photo from the reference camera the clocks were matched against.
+    pub reference: u64,
+    /// [`Session::edit_seq`](lightcraft_engine::Session::edit_seq) right after the apply: while it
+    /// is still the session's, the sync is the newest undo step and undo. may run `edit.undo`.
+    pub seq: u64,
+    /// Files whose time was not written, by plain reason: (why, how many).
+    pub not_written: Vec<(String, usize)>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiState {
@@ -1052,6 +1083,13 @@ pub struct UiState {
     /// Photos being dragged from the grid (dropped on an album to add them).
     #[serde(skip)]
     pub dragging_photos: Option<Vec<u64>>,
+    /// sync.time.: the reference photo while the next click picks the photo from the other
+    /// camera, and what the last sync did (the banner's next.cam. / done.).
+    #[serde(skip)]
+    pub time_sync: Option<TimeSync>,
+    /// The last camera sync (the capture. section's "last sync." line with undo.).
+    #[serde(skip)]
+    pub last_time_sync: Option<LastTimeSync>,
     /// Selected curve channel in the Curve flyout.
     pub curve_channel: String,
     /// Selected mixer mode: "hue" | "saturation" | "luminance" | "all".
@@ -1525,7 +1563,7 @@ impl Default for UiState {
             toolbar: true,
             film_height: FILM_HEIGHT.default,
             lights_out: LightsOut::On,
-            library_sections: vec!["histogram".into(), "quickDevelop".into(), "keywording".into(), "metadata".into()],
+            library_sections: vec!["capture".into(), "histogram".into(), "quickDevelop".into(), "keywording".into(), "metadata".into()],
             develop_left_sections: vec!["navigator".into(), "presets".into(), "history".into()],
             solo_left: false,
             import_prefs: Default::default(),
@@ -1604,6 +1642,8 @@ impl Default for UiState {
             renaming_component: None,
             quit: false,
             dragging_photos: None,
+            time_sync: None,
+            last_time_sync: None,
             curve_channel: "parametric".into(),
             mixer_mode: "hue".into(),
             left_off: Default::default(),

@@ -53,6 +53,7 @@ pub mod suggest;
 pub mod tasks;
 pub mod theme;
 pub mod tiles;
+pub mod time_sync;
 pub mod video_ui;
 pub mod widgets;
 
@@ -646,6 +647,15 @@ impl LightcraftApp {
         if r.is_ok() && id == "library.select" {
             // a photo picked (left off.: this one is work, not a default)
             self.left_off.user_select = true;
+        }
+        // an undo / redo that couldn't write a capture time back into a file says so, whichever
+        // way it was asked for (menu, shortcut, toast, the capture. panel)
+        if let Ok(v) = &r
+            && matches!(id, "edit.undo" | "edit.redo")
+            && v["filesNotWritten"].as_array().is_some_and(|a| !a.is_empty())
+        {
+            let text = if id == "edit.undo" { menus::undo_message(v) } else { menus::redo_message(v) };
+            self.toast_soon(text, 8.0);
         }
         if r.is_ok() && id == "photo.label" {
             let label = params.get("label").and_then(Value::as_str).and_then(lightcraft_catalog::ColorLabel::parse);

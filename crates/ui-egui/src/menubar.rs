@@ -220,6 +220,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "app.showInFinder",
             "dialog.rename",
             "dialog.captureTime",
+            "photo.syncTime",
             "photo.tagFromTracklog",
             "---",
             "photo.delete",

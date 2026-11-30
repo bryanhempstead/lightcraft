@@ -152,11 +152,22 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         None => {
             let full = crate::i18n::source_title(&app.session);
             let count_w = ui.painter().layout_no_wrap(cnt.clone(), t.font(12.5), t.text_dim).size().x;
+            // info.: the camera / date / time line on every thumbnail (camera clock sync), top left
+            let title_x = if app.session.source == lightcraft_engine::LibrarySource::Merges {
+                hr.left() + 20.0
+            } else {
+                let mut c = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(Rect::from_min_size(hr.left_top() + vec2(16.0, 0.0), vec2(96.0, hr.height())))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                crate::time_sync::info_checkbox(app, &mut c).right() + 16.0
+            };
             // the title gives way to the count: a long album or folder name is trimmed, in full on hover
-            let room = (hr.width() - 20.0 - count_w - 36.0).max(0.0);
+            let room = (hr.width() - (title_x - hr.left()) - count_w - 36.0).max(0.0);
             let font = t.semibold(17.0);
             let title = crate::widgets::elide_head(&full, room, |s| ui.painter().layout_no_wrap(s.to_string(), font.clone(), t.text).size().x);
-            let title_rect = ui.painter().text(pos2(hr.left() + 20.0, hr.center().y), Align2::LEFT_CENTER, &title, font, t.text);
+            let title_rect = ui.painter().text(pos2(title_x, hr.center().y), Align2::LEFT_CENTER, &title, font, t.text);
             let count_rect = ui.painter().text(pos2(hr.right() - 20.0, hr.center().y), Align2::RIGHT_CENTER, cnt, t.font(12.5), t.text_dim);
             crate::widgets::register(ui.ctx(), "grid:title", title_rect);
             crate::widgets::register(ui.ctx(), "grid:count", count_rect);
@@ -165,6 +176,8 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
         }
     }
+    // sync.time.: pick the photo from the other camera / what the sync moved (a banner)
+    crate::time_sync::banner(app, ui);
     if app.session.source == lightcraft_engine::LibrarySource::Merges {
         // merges.: its own bar (with its kind. / confidence. / camera. drop-downs) and its own view
         // (each group a tile, a stacked wave of its frames); the filter bar doesn't apply to it
@@ -644,6 +657,14 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
             p.text(ph.center(), Align2::CENTER_CENTER, "!", t.semibold(18.0), t.text_dim);
         }
     }
+    // info.: camera, date and time along the bottom edge (camera clock sync); the badge bar and
+    // the pills above it make room
+    let show_info = app.ui.settings.grid_capture_info && crate::time_sync::info_shown(&photo, img_rect);
+    let info_h = if show_info { crate::time_sync::INFO_H } else { 0.0 };
+    let info_rect = if show_info { crate::time_sync::paint_cell_info(p, &t, &photo, img_rect) } else { None };
+    if let Some(r) = info_rect {
+        register(ui.ctx(), format!("info:{}", id.0), r);
+    }
     // labels and badges
     if square && app.ui.show_filenames {
         let m = &photo.meta;
@@ -703,7 +724,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
         crate::state::GridBadges::Always => true,
         crate::state::GridBadges::Never => false,
     };
-    let badge_bar = Rect::from_min_max(pos2(img_rect.left(), img_rect.bottom() - 24.0), img_rect.right_bottom());
+    let badge_bar = Rect::from_min_max(pos2(img_rect.left(), img_rect.bottom() - info_h - 24.0), pos2(img_rect.right(), img_rect.bottom() - info_h));
     if !square && photo.label.is_some() && app.ui.settings.grid_tint {
         // Justified photos fill the whole cell, so the label shows as a translucent tinted footer
         // over the photo's bottom edge (opaque, it would hide 24 px of every labelled photo).
@@ -792,7 +813,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
     if let Some(len) = crate::video_ui::badge(&photo) {
         // a video: its length at the image's bottom right, above the badge bar (Classic's)
         let g = p.layout_no_wrap(format!("▶ {len}"), t.semibold(9.5), Color32::WHITE);
-        let at = pos2(img_rect.right() - g.size().x - 18.0, img_rect.bottom() - 30.0 - 16.0);
+        let at = pos2(img_rect.right() - g.size().x - 18.0, img_rect.bottom() - 30.0 - 16.0 - info_h);
         let br = Rect::from_min_size(at, vec2(g.size().x + 12.0, 16.0));
         p.rect_filled(br, 8.0, Color32::from_black_alpha(170));
         p.galley(pos2(br.left() + 6.0, br.center().y - g.size().y / 2.0), g, Color32::WHITE);
@@ -802,7 +823,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
         // a raw shown from its embedded JPEG: a small amber "Preview" pill at the image's bottom
         // left, above the badge bar (always shown: it changes what editing does)
         let g = p.layout_no_wrap(crate::i18n::tr("Preview").into(), t.semibold(9.5), Color32::WHITE);
-        let at = pos2(img_rect.left() + 6.0, img_rect.bottom() - 30.0 - 16.0);
+        let at = pos2(img_rect.left() + 6.0, img_rect.bottom() - 30.0 - 16.0 - info_h);
         let br = Rect::from_min_size(at, vec2(g.size().x + 24.0, 16.0));
         p.rect_filled(br, 8.0, Color32::from_black_alpha(170));
         paint(p, Rect::from_center_size(pos2(br.left() + 9.0, br.center().y), vec2(12.0, 12.0)), Icon::Info, t.caution);
@@ -848,6 +869,10 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
     if photo.flag == Flag::Reject {
         p.rect_filled(img_rect, 0.0, Color32::from_black_alpha(110));
     }
+    // sync.time.: the reference photo (the one with the right clock)
+    if app.ui.time_sync.as_ref().is_some_and(|s| s.reference == id.0) {
+        p.rect_stroke(img_rect, 0.0, Stroke::new(3.0, t.accent), StrokeKind::Inside);
+    }
     // interaction
     if let Some((mode, value)) = app.ui.painter.clone() {
         if resp.hovered() {
@@ -872,6 +897,16 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
         }
         return;
     }
+    // sync.time.: this click picks the photo from the other camera
+    if app.ui.time_sync.as_ref().is_some_and(|s| !s.done) {
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            let _ = app.run("photo.syncTime", json!({"pick": id.0}));
+        }
+        return;
+    }
     if resp.clicked() {
         let m = ui.input(|i| i.modifiers);
         let mode = if m.shift {
@@ -884,8 +919,14 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
         let _ = app.run("library.select", json!({"ids": [id.0], "mode": mode}));
     }
     if resp.double_clicked() {
+        // a double-click on the time line edits the time; anywhere else opens the photo
+        let on_time = info_rect.zip(ui.input(|i| i.pointer.interact_pos())).is_some_and(|(r, at)| r.contains(at));
         let _ = app.run("library.select", json!({"ids": [id.0]}));
-        let _ = app.run("view.detail", json!({}));
+        if on_time {
+            let _ = app.run("dialog.captureTime", json!({"anchor": id.0}));
+        } else {
+            let _ = app.run("view.detail", json!({}));
+        }
     }
     // drag the selection (this photo joins it, or replaces it when it wasn't selected)
     if resp.drag_started() {
@@ -904,6 +945,8 @@ fn folder_header(app: &mut LightcraftApp, ui: &mut egui::Ui, hr: Rect, b: &light
     let mut child =
         ui.new_child(egui::UiBuilder::new().max_rect(hr.shrink2(vec2(16.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     child.spacing_mut().item_spacing.x = 4.0;
+    crate::time_sync::info_checkbox(app, &mut child);
+    child.add_space(8.0);
     let parts: Vec<&str> = b.path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
     // the last few parts (the root side is elided)
     let skip = parts.len().saturating_sub(4);
@@ -1117,6 +1160,14 @@ pub fn context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     crate::widgets::register(ui.ctx(), "menu:adjustTime", r.rect);
     if r.clicked() {
         let _ = app.run("dialog.captureTime", json!({"anchor": id.0}));
+    }
+    // sync.time.: this photo's clock is right; pick a photo from the other camera next
+    let r = ui.button(crate::i18n::tr("sync.time."));
+    crate::widgets::register(ui.ctx(), "menu:syncTime", r.rect);
+    if r.clicked()
+        && let Err(e) = app.run("photo.syncTime", json!({"reference": id.0}))
+    {
+        app.toast(ui.ctx(), e);
     }
     if ui.button(crate::i18n::tr("Reload from Disk")).clicked() {
         let _ = app.run("photo.reload", json!({}));

@@ -638,7 +638,20 @@ impl Catalog {
                     return Err(CatalogError::Invalid(format!("not a date: {c}")));
                 }
                 let p = self.photo_mut(id)?;
-                Op::SetCaptured { id, captured: std::mem::replace(&mut p.captured, captured) }
+                let old = std::mem::replace(&mut p.captured, captured);
+                // the first change remembers the time the photo started with (none when it had no
+                // time: then the first time set is no "original"); going back to it forgets it
+                // again, so undo of the first change restores exactly the old state
+                if !p.captured_changed {
+                    if old != p.captured {
+                        p.captured_changed = true;
+                        p.captured_original = old.clone();
+                    }
+                } else if p.captured == p.captured_original {
+                    p.captured_changed = false;
+                    p.captured_original = None;
+                }
+                Op::SetCaptured { id, captured: old }
             }
             Op::Relink { id, file_name, source, format } => {
                 let p = self.photo_mut(id)?;

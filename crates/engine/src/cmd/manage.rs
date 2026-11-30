@@ -153,19 +153,34 @@ fn auto_tag_tracklog(s: &mut crate::Session, p: &Value) -> Result<Value> {
 }
 
 /// Edit Capture Time ▸ Revert to Original / Change to File's Creation Date (L16): each photo's time
-/// from its file (the metadata it records, or the file system's creation date). Photos without a
-/// readable file are skipped. One undo step.
-fn capture_time_from_files(s: &mut crate::Session, targets: &[lightcraft_catalog::PhotoId], file_date: bool) -> Result<Value> {
+/// back to the one it had before its first change (`Photo::captured_original`), else from its
+/// file (the metadata it records, or the file system's creation date). Photos without a readable
+/// file are skipped. A time reverted from the kept original is written back into DNG / TIFF / JPEG
+/// files that were given the changed one; the file's creation date goes into the catalog and the
+/// sidecar only, never into the original file. One undo step.
+fn capture_time_from_files(s: &mut crate::Session, targets: &[lightcraft_catalog::PhotoId], file_date: bool, write_files: bool) -> Result<Value> {
     let mut ops = Vec::new();
     let mut skipped = Vec::new();
+    // path → the patch that moves its file's time (copies share their master's file)
+    let mut patches: Vec<crate::time_files::FilePatch> = Vec::new();
+    let mut patch_skipped = Vec::new();
     for id in targets {
         let Some(ph) = s.catalog.photo(*id) else { continue };
-        let lightcraft_catalog::Source::File { path } = &ph.source else {
-            skipped.push(json!({"id": id.0, "reason": "no file"}));
-            continue;
+        let kept = (!file_date).then(|| ph.captured_original.clone()).flatten();
+        let path = match &ph.source {
+            lightcraft_catalog::Source::File { path } => path.clone(),
+            // a photo without a file can only go back to the original the catalog kept
+            lightcraft_catalog::Source::Demo { .. } if kept.is_some() => String::new(),
+            lightcraft_catalog::Source::Demo { .. } => {
+                skipped.push(json!({"id": id.0, "reason": "no file"}));
+                continue;
+            }
         };
-        let path = path.clone();
-        let new = if file_date {
+        // the original the catalog kept: the file holds the changed time (written there) or the
+        // sidecar does, so there is nothing to read
+        let new = if let Some(k) = kept.clone() {
+            Some(k)
+        } else if file_date {
             std::fs::metadata(&path)
                 .and_then(|m| m.created().or_else(|_| m.modified()))
                 .ok()
@@ -176,6 +191,16 @@ fn capture_time_from_files(s: &mut crate::Session, targets: &[lightcraft_catalog
         };
         match new {
             Some(t) if s.catalog.photo(*id).and_then(|p| p.captured.as_deref()) != Some(t.as_str()) => {
+                // the file holds the photo's current time when it was written there; the original
+                // goes back into it, the file's date never does
+                let from = s.catalog.photo(*id).and_then(|p| p.captured.clone());
+                if write_files && !path.is_empty() && kept.is_some() && !patches.iter().any(|p| p.path == path) {
+                    match from.as_deref().map(|f| crate::time_files::plan_patch(&path, f, &t)) {
+                        Some(Ok(patch)) => patches.push(patch),
+                        Some(Err(e)) => patch_skipped.push(json!({"id": id.0, "reason": e})),
+                        None => patch_skipped.push(json!({"id": id.0, "reason": "the photo had no capture time to replace"})),
+                    }
+                }
                 ops.push(Op::SetCaptured { id: *id, captured: Some(t) })
             }
             Some(_) => {}
@@ -185,10 +210,14 @@ fn capture_time_from_files(s: &mut crate::Session, targets: &[lightcraft_catalog
         }
     }
     let n = ops.len();
+    let mut written = 0;
     if n > 0 {
         s.commit(if file_date { "Change Capture Time to File Date" } else { "Revert Capture Time" }, Op::Batch { ops })?;
+        let (w, failed) = crate::capture_time::write_patches(s, &patches);
+        written = w;
+        patch_skipped.extend(failed.into_iter().map(|(path, why)| json!({"path": path, "reason": why})));
     }
-    Ok(json!({"changed": n, "skipped": skipped}))
+    Ok(json!({"changed": n, "skipped": skipped, "filesWritten": written, "fileSkipped": patch_skipped}))
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -219,7 +248,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Capture Time",
             [],
             None,
-            "{ids?, anchor?: id (the photo `time` is for: default the active photo), time?: `2026-09-30 14:05:00`, `3:34 pm`, `15:34`, `2026-06-14 3:34 pm`, or a step `+1h` `-30m` `+1d` `+1h30m` (the anchor gets it, the others shift by the same amount; seconds not typed are kept), each?: bool (every photo gets `time`), shift?: seconds, hours?: time-zone shift in hours, match?: id (match camera clocks: the anchor takes this photo's time — one from another camera taken at the same moment — and the selected photos from the anchor's camera move by the difference), revert?: bool (each photo back to the time its file records — Lightroom's Revert Capture Time to Original), fileDate?: bool (each photo to its file's creation date, UTC), dryRun?: bool (only the plan)} → {changed, captured: [..], anchor, delta, photos: [{id, from, to, follows}], skipped: [{id, reason}], copies, stacked} — virtual copies and originals move with the photo, photos in a collapsed stack with its top; photos without a capture time stay as they are when the others shift; one undo step",
+            "{ids?, anchor?: id (the photo `time` is for: default the active photo), time?: `2026-09-30 14:05:00`, `3:34 pm`, `15:34`, `2026-06-14 3:34 pm`, or a step `+1h` `-30m` `+1d` `+1h30m` (the anchor gets it, the others shift by the same amount; seconds not typed are kept), each?: bool (every photo gets `time`), shift?: seconds, hours?: time-zone shift in hours, match?: id (match camera clocks: the anchor takes this photo's time — one from another camera taken at the same moment — and the selected photos from the anchor's camera body move by the difference; two bodies of one model are told apart by serial number), scope?: `shoot` (with match: camera time sync — every photo of the anchor's camera body in the anchor's shoot moves, selected or not; the anchor needn't be selected), writeFiles?: bool (default true: also write the time into DNG / TIFF / JPEG files, EXIF DateTimeOriginal, and DateTimeDigitized when it was the same; proprietary raws and other formats get the XMP sidecar only), revert?: bool (each photo back to the time it had before its first change, else the time its file records — Lightroom's Revert Capture Time to Original), fileDate?: bool (each photo to its file's creation date, UTC: the catalog and the sidecar only, the file itself is not written), dryRun?: bool (only the plan)} → {changed, captured: [..], anchor, delta, photos: [{id, from, to, follows, write: file|sidecar, why?}], skipped: [{id, reason}], copies, stacked, reference, camera (`FUJIFILM X-T2 · #12345`), cameraKey, shoot, count (photos whose time changes), fileWrites, sidecarOnly (photos by where the time is written), files (files written), sidecarWhy: [{reason, count}], filesWritten, fileSkipped: [{path, reason}]} — virtual copies and originals move with the photo, photos in a collapsed stack with its top; photos without a capture time stay as they are when the others shift; one undo step",
             has_selection,
             |s, p| {
                 let c = "photo.setCaptureTime";
@@ -229,7 +258,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         return Err(bad(c, "no photos"));
                     }
                     let all: Vec<_> = crate::capture_time::with_followers(s, &targets).into_iter().map(|(id, _)| id).collect();
-                    return capture_time_from_files(s, &all, bool_or(p, "fileDate", false));
+                    return capture_time_from_files(s, &all, bool_or(p, "fileDate", false), bool_or(p, "writeFiles", true));
                 }
                 let plan = crate::capture_time::plan(s, p)?;
                 let mut out = plan.to_json();
@@ -239,10 +268,16 @@ pub fn specs() -> Vec<CommandSpec> {
                 out["changed"] = json!(n);
                 if n > 0 && !bool_or(p, "dryRun", false) {
                     s.commit("Edit Capture Time", Op::Batch { ops })?;
+                    let (written, failed) = crate::capture_time::write_patches(s, &plan.patches);
+                    out["filesWritten"] = json!(written);
+                    out["fileSkipped"] = json!(failed.into_iter().map(|(path, why)| json!({"path": path, "reason": why})).collect::<Vec<_>>());
                 }
                 Ok(out)
             }
         ),
+        cmd!(query "library.shootCameras", "Shoot Cameras", [], None, "{anchor: photo id (default the active photo)} → {shoot, anchor, anchorKey, cameras: [{key, label, camera, serial, count, first, last}]} — the camera bodies (model + serial number, read from the files when the catalog has none) that took the photos of the anchor's shoot, with their photo counts (virtual copies not counted) and first / last capture time; for camera time sync (photo.setCaptureTime {scope: shoot, match})", always, |s, p| {
+            crate::capture_time::shoot_cameras(s, p)
+        }),
         cmd!(
             "photo.autoTagTracklog",
             "Auto-Tag Photos from Tracklog",

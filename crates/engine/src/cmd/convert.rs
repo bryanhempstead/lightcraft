@@ -213,6 +213,9 @@ fn fill_missing_meta(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::P
     if m.camera.is_empty() {
         m.camera = src.camera.clone();
     }
+    if m.serial.is_empty() {
+        m.serial = src.serial.clone();
+    }
     if m.lens.is_empty() {
         m.lens = src.lens.clone();
     }

@@ -132,6 +132,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         Dialog::Rename { .. } => "Rename Photos",
         Dialog::Import { .. } => "Import Photos",
         Dialog::LabelNames { .. } => "Edit Color Label Names",
+        Dialog::CaptureTime { mode, .. } if mode == crate::capture_time_dialog::SYNC => "sync.time.",
         Dialog::CaptureTime { .. } => "Edit Capture Time",
         Dialog::RenameKeyword { .. } => "Rename Keyword",
         Dialog::EditKeyword(_) => "Edit Keyword Tag",
@@ -196,13 +197,14 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         .resize(|r| if import { r.default_height(crate::import::DIALOG_SIZE[1]) } else { r })
         .frame(frame)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(match dlg {
+        .default_width(match &dlg {
             Dialog::Import { .. } => crate::import::DIALOG_SIZE[0],
             Dialog::SmartRules { .. } => 680.0,
             Dialog::AllMetadata { .. } => 620.0,
             Dialog::CreatePreset { .. } | Dialog::CopySettings { .. } | Dialog::SyncSettings { .. } | Dialog::PasteSettings { .. } => 640.0,
             Dialog::Export { .. } => crate::export_dialog::DIALOG_W,
             Dialog::ExportExisting { .. } => 460.0,
+            Dialog::CaptureTime { mode, .. } if mode == crate::capture_time_dialog::SYNC => 480.0,
             Dialog::CaptureTime { .. } => 520.0,
             Dialog::Merge { .. } => crate::merge::dialog_width(ctx),
             _ => 380.0,
@@ -853,6 +855,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                     Dialog::SamModel { .. } if sam_running || sam_installed || sam_nowhere => "Close",
                     Dialog::SamModel { .. } => "Not Now",
                     Dialog::SendToPipeline { .. } | Dialog::Merge { .. } => "cancel.",
+                    Dialog::CaptureTime { mode, .. } if mode == crate::capture_time_dialog::SYNC => "cancel.",
                     _ => "Cancel",
                 };
                 if !informational {
@@ -922,7 +925,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 let accent = matches!(
                     dlg,
                     Dialog::SendToPipeline { .. } | Dialog::SyncSettings { .. } | Dialog::PasteSettings { .. } | Dialog::CopySettings { .. }
-                );
+                ) || matches!(&dlg, Dialog::CaptureTime { mode, .. } if mode == crate::capture_time_dialog::SYNC);
                 let r = (!ok.is_empty()).then(|| {
                     if accent {
                         ui.add(egui::Button::new(egui::RichText::new(crate::i18n::tr(ok)).color(crate::theme::text_on(t.accent))).fill(t.accent))
@@ -979,6 +982,8 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             // does Export (e.g. no folder chosen) so the choices aren't lost, and Enhance (nothing
             // chosen yet)
             Err(e) if matches!(dlg, Dialog::Import { .. } | Dialog::Export { .. } | Dialog::Enhance { .. }) => app.toast(ctx, e),
+            // sync.time. stays open with the reason (the time didn't parse, the photos moved…)
+            Err(e) if matches!(&dlg, Dialog::CaptureTime { mode, .. } if mode == crate::capture_time_dialog::SYNC) => app.toast_error(ctx, e),
             // the SAM 3 dialog stays open to show the download (or why it can't start)
             Err(e) if matches!(dlg, Dialog::SamModel { .. }) => {
                 if let Dialog::SamModel { error, .. } = &mut dlg {
@@ -1159,8 +1164,17 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             p[key.as_str()] = json!(value.trim());
             app.run(command, p)
         }
-        Dialog::CaptureTime { .. } => match crate::capture_time_dialog::request(dlg) {
-            Some(r) => app.run("photo.setCaptureTime", r),
+        Dialog::CaptureTime { mode, reference, .. } => match crate::capture_time_dialog::request_with(app, dlg) {
+            Some(r) => {
+                let res = app.run("photo.setCaptureTime", r);
+                if mode == crate::capture_time_dialog::SYNC
+                    && let Ok(v) = &res
+                {
+                    crate::time_sync::applied(app, *reference, v);
+                }
+                res
+            }
+            None if mode == crate::capture_time_dialog::SYNC => Err(crate::i18n::tr("Type a time like 3:42:07 pm").to_string()),
             None => Ok(serde_json::Value::Null),
         },
         Dialog::LabelNames { names, save_as } => {
