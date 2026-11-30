@@ -12,6 +12,7 @@ pub mod edit;
 pub mod filmstrip;
 pub mod filterbar;
 pub mod galleries;
+pub mod gallery_page;
 pub mod grid;
 pub mod hdr_histogram;
 pub mod left;

@@ -77,13 +77,26 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
     let id = id_param(p, C)?.to_string();
     let a = api(s, C)?;
     let mut patch = serde_json::Map::new();
-    for k in ["name", "clientName", "clientEmail", "password", "expires", "allowDownload", "allowPrints", "layout", "cover"] {
+    for k in ["name", "clientName", "clientEmail", "password", "expires", "allowDownload", "allowPrints", "layout", "cover", "highlights"] {
         if let Some(v) = p.get(k) {
             patch.insert(k.into(), v.clone());
         }
     }
+    if let Some(l) = patch.get("layout").and_then(Value::as_str)
+        && !matches!(l, "editorial" | "classic" | "single")
+    {
+        return Err(bad(C, format!("layout is editorial | classic | single, not “{l}”")));
+    }
+    if let Some(h) = patch.get("highlights")
+        && !h.as_array().is_some_and(|a| a.len() <= 5000 && a.iter().all(Value::is_string))
+    {
+        return Err(bad(C, "`highlights` is a list of file names"));
+    }
     if patch.is_empty() {
-        return Err(bad(C, "nothing to change (name, clientName, clientEmail, password, expires, allowDownload, allowPrints, layout, cover)"));
+        return Err(bad(
+            C,
+            "nothing to change (name, clientName, clientEmail, password, expires, allowDownload, allowPrints, layout, cover, highlights)",
+        ));
     }
     let v = a.call("PATCH", &format!("/v1/galleries/{}", enc(&id)), Some(&Value::Object(patch.clone()))).map_err(|e| fail(C, e))?;
     if let Some(name) = patch.get("name").and_then(Value::as_str)
@@ -231,7 +244,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Client Gallery",
             [],
             None,
-            "{name?, source?: selection|view|album, album?, ids?, folder?: absolute (default <shoot>/gallery/<name>), clientName?, clientEmail?, password?, expires?: ms, allowDownload?, allowPrints?, watermark?: text | {…} | a watermark preset's name, export?: app.export overrides (default JPEG 2048 px sRGB, screen sharpening), exportOnly?: true (no Second Brain: just the files)} — exports the photos with their edits into the gallery folder and registers the gallery → {gallery, folder, exported, errors, registered}",
+            "{name?: may hold {album} {client} {date} {count} {camera}, source?: selection|view|album, album?, ids?, folder?: absolute (default <shoot>/gallery/<name>), clientName?, clientEmail?, password?, expires?: ms, allowDownload?, allowPrints?, watermark?: text | {…} | a watermark preset's name, export?: app.export overrides (default JPEG 2048 px sRGB, screen sharpening), exportOnly?: true (no Second Brain: just the files)} — exports the photos with their edits into the gallery folder and registers the gallery → {gallery, folder, exported, errors, registered}",
             always,
             create
         ),
@@ -249,7 +262,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Gallery Settings",
             [],
             None,
-            "{id, name?, clientName?, clientEmail?, password?, expires?: ms (0 = never), allowDownload?, allowPrints?, layout?, cover?}",
+            "{id, name?, clientName?, clientEmail?, password?, expires?: ms (0 = never), allowDownload?, allowPrints?, layout?: editorial|classic|single, cover?: file name, highlights?: [file names] (the ★ photos of the editorial layout)}",
             always,
             update
         ),

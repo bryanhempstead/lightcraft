@@ -12,6 +12,13 @@
 //!   print store), its link (`copy.` / `open.`), `pub.` / `unpub.`, re-export (`re.exp.`), client
 //!   picks → flags (`flag.`, `star.`, the picks collection `show.`) and a slideshow (`slide.`).
 //!
+//! - **Page look** (right): `layout.` editorial / classic / single, `cover.` (the picked photo) and
+//!   `feat.` (★ the picked photos); `prev.` in the header draws the client page from the loaded
+//!   thumbnails (`gallery_page.rs`), following the unsaved form, with `light.` / `dark.` / `clear.`;
+//!   `client.` opens the real page. **Mail** (right): the `{link} {gallery} {name} {password}
+//!   {prints}` tokens and the draft email (`copy.` / `open.`). The new-gallery name takes
+//!   `{album} {client} {date} {count} {camera}` (`gallery_names.rs`).
+//!
 //! Second Brain owns the galleries; everything here goes through the `gallery.*` commands
 //! (`lightcraft_engine::galleries`). Network and disk work runs on worker threads
 //! ([`crate::tasks`]); the panel only draws what came back. Without Second Brain the galleries
@@ -26,6 +33,8 @@ use crate::LightcraftApp;
 use crate::state::ViewMode;
 use crate::theme::Tokens;
 use crate::widgets::{register, text_button};
+
+use super::gallery_page::{self, PageTheme};
 
 const PAD: f32 = 20.0;
 const HEADER_H: f32 = 48.0;
@@ -42,6 +51,7 @@ pub const LISTING: &str = "galleries";
 pub const MAKING: &str = "gallery export";
 pub const THUMB: &str = "gallery thumb";
 pub const PUBLISHING: &str = "gallery publish";
+pub const MAILING: &str = "gallery mail";
 
 enum Thumb {
     Loading,
@@ -60,6 +70,12 @@ pub struct Form {
     pub expires: String,
     pub downloads: bool,
     pub prints: bool,
+    /// `editorial` | `classic` | `single` (empty until the gallery is read).
+    pub layout: String,
+    /// The cover photo's file name (empty: the first photo).
+    pub cover: String,
+    /// The ★ photos (file names, sorted).
+    pub highlights: Vec<String>,
 }
 
 /// The new-gallery fields in the left panel.
@@ -86,6 +102,11 @@ pub struct GalleriesRuntime {
     pub picked: Vec<String>,
     pub anchor: Option<String>,
     pub link: Option<String>,
+    /// `prev.`: the centre shows the client page instead of the photo grid, in this page theme.
+    pub preview: bool,
+    pub theme: PageTheme,
+    /// The email draft of the open gallery (`gallery.mailDraft`), or why there is none.
+    pub mail: Option<Result<Value, String>>,
     pub clients: Option<Value>,
     /// A slideshow being made: (render id, last status).
     pub show: Option<(String, Value)>,
@@ -95,24 +116,34 @@ pub struct GalleriesRuntime {
 }
 
 impl GalleriesRuntime {
-    fn gallery(&self) -> Option<&Value> {
+    pub fn gallery(&self) -> Option<&Value> {
         self.detail.as_ref().and_then(|d| d.get("gallery"))
     }
-    fn photos(&self) -> Vec<Value> {
+    pub fn photos(&self) -> Vec<Value> {
         self.detail.as_ref().and_then(|d| d.get("photos")).and_then(Value::as_array).cloned().unwrap_or_default()
     }
     fn read_only(&self) -> bool {
         !self.online
     }
+    /// A loaded thumbnail's width / height (None until it is loaded).
+    pub(super) fn thumb_aspect(&self, gallery: &str, name: &str) -> Option<f32> {
+        match self.thumbs.get(&format!("{gallery}/{name}")) {
+            Some(Thumb::Ready(t)) => {
+                let [w, h] = t.size();
+                (w > 0 && h > 0).then(|| w as f32 / h as f32)
+            }
+            _ => None,
+        }
+    }
 }
 
-fn s(v: &Value, k: &str) -> String {
+pub(super) fn s(v: &Value, k: &str) -> String {
     v.get(k).and_then(Value::as_str).unwrap_or("").to_string()
 }
 fn n(v: &Value, k: &str) -> u64 {
     v.get(k).and_then(Value::as_u64).unwrap_or(0)
 }
-fn b(v: &Value, k: &str) -> bool {
+pub(super) fn b(v: &Value, k: &str) -> bool {
     v.get(k).and_then(Value::as_bool).unwrap_or(false)
 }
 
@@ -163,7 +194,21 @@ fn form_of(g: &Value) -> Form {
         expires: ms_to_date(n(g, "expires")),
         downloads: g.get("allowDownload").and_then(Value::as_bool).unwrap_or(true),
         prints: b(g, "allowPrints"),
+        layout: match s(g, "layout").as_str() {
+            l @ ("editorial" | "single") => l.to_string(),
+            _ => "classic".to_string(),
+        },
+        cover: s(g, "cover"),
+        highlights: sorted_names(g.get("highlights")),
     }
+}
+
+fn sorted_names(v: Option<&Value>) -> Vec<String> {
+    let mut l: Vec<String> =
+        v.and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    l.sort();
+    l.dedup();
+    l
 }
 
 // ---------- background work
@@ -228,6 +273,32 @@ pub fn refresh(app: &mut LightcraftApp) {
                     None => {}
                 }
             }
+            if rt.online && rt.open.is_some() {
+                fetch_mail(app);
+            }
+        },
+    );
+}
+
+/// The email draft for the open gallery, on a worker (it asks Second Brain for the link).
+fn fetch_mail(app: &mut LightcraftApp) {
+    let Some(id) = app.galleries.open.clone() else { return };
+    if app.tasks.is_running(MAILING) {
+        return;
+    }
+    let dir = app.session.second_brain_dir.clone();
+    let want = id.clone();
+    let _ = crate::tasks::spawn(
+        app,
+        MAILING,
+        move || {
+            let a = lightcraft_engine::galleries::connect(dir.as_deref()).map_err(|e| e.to_string())?;
+            a.post(&format!("/v1/galleries/{}/mail-draft", lightcraft_engine::galleries::enc(&id)), &json!({})).map_err(|e| e.to_string())
+        },
+        move |app, _ctx, r| {
+            if app.galleries.open.as_deref() == Some(want.as_str()) {
+                app.galleries.mail = Some(r);
+            }
         },
     );
 }
@@ -238,6 +309,7 @@ fn open_gallery(app: &mut LightcraftApp, id: Option<String>) {
         rt.picked.clear();
         rt.anchor = None;
         rt.link = None;
+        rt.mail = None;
         rt.show = None;
         rt.detail = None;
         rt.form = Form::default();
@@ -542,6 +614,79 @@ pub fn run_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Resul
             app.galleries.show = Some((rid, json!({"state": "running"})));
             Ok(r)
         })(),
+        "galleries.preview" => (|| {
+            let rt = &mut app.galleries;
+            if let Some(on) = p.get("on").and_then(Value::as_bool) {
+                rt.preview = on;
+            }
+            if let Some(t) = p.get("theme").and_then(Value::as_str) {
+                rt.theme = PageTheme::parse(t).ok_or("theme is light | dark | clear")?;
+                rt.preview = true;
+            }
+            Ok(json!({"preview": rt.preview, "theme": rt.theme.name()}))
+        })(),
+        "galleries.layout" => (|| {
+            let l = p.get("layout").and_then(Value::as_str).ok_or("layout is editorial | classic | single")?;
+            if !gallery_page::LAYOUTS.iter().any(|(v, _, _)| *v == l) {
+                return Err("layout is editorial | classic | single".to_string());
+            }
+            open_id(app, p)?;
+            app.galleries.form.layout = l.to_string();
+            Ok(json!({"layout": l, "saved": false}))
+        })(),
+        "galleries.cover" => (|| {
+            open_id(app, p)?;
+            let name = match p.get("name").and_then(Value::as_str) {
+                Some(n) => n.to_string(),
+                None => match app.galleries.picked.as_slice() {
+                    [one] => one.clone(),
+                    [] => return Err("pick the photo to use as the cover".to_string()),
+                    _ => return Err("pick just one photo to use as the cover".to_string()),
+                },
+            };
+            if !app.galleries.photos().iter().any(|x| s(x, "name") == name) {
+                return Err(format!("no photo {name} in this gallery"));
+            }
+            app.galleries.form.cover = name.clone();
+            Ok(json!({"cover": name, "saved": false}))
+        })(),
+        "galleries.feature" => (|| {
+            open_id(app, p)?;
+            let names: Vec<String> = match p.get("names").and_then(Value::as_array) {
+                Some(l) => l.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+                None => app.galleries.picked.clone(),
+            };
+            if names.is_empty() {
+                return Err("pick the photos to feature (★)".to_string());
+            }
+            let f = &mut app.galleries.form;
+            // on = all of them ★; off when they all are already (the toggle), or when asked
+            let on = p.get("on").and_then(Value::as_bool).unwrap_or_else(|| !names.iter().all(|n| f.highlights.contains(n)));
+            if on {
+                f.highlights.extend(names.iter().cloned());
+                f.highlights.sort();
+                f.highlights.dedup();
+            } else {
+                f.highlights.retain(|h| !names.contains(h));
+            }
+            Ok(json!({"featured": f.highlights, "saved": false}))
+        })(),
+        "galleries.mailCopy" | "galleries.mailOpen" => (|| {
+            let Some(Ok(m)) = app.galleries.mail.clone() else { return Err("no email draft yet".to_string()) };
+            let (to, subject, body) = (s(&m, "to"), s(&m, "subject"), s(&m, "body"));
+            if id == "galleries.mailCopy" {
+                if let Some(ctx) = app.tasks.repaint.clone() {
+                    ctx.copy_text(format!("{subject}\n\n{body}"));
+                }
+                app.toast_soon("Email draft copied", 3.0);
+                Ok(json!({"subject": subject, "body": body}))
+            } else {
+                let url = lightcraft_engine::galleries::mailto_url(&to, &subject, &body);
+                let open = app.services.open_with.as_mut().ok_or("can't open the mail app here")?;
+                open(&url, "")?;
+                Ok(json!({"url": url}))
+            }
+        })(),
         "galleries.start" => (|| {
             let app_path = second_brain_app().ok_or("Second Brain isn't in /Applications")?;
             let open = app.services.open_with.as_mut().ok_or("can't start apps here")?;
@@ -558,19 +703,24 @@ fn save(app: &mut LightcraftApp) -> Result<Value, String> {
     let g = app.galleries.open.clone().ok_or("open a gallery first")?;
     let f = app.galleries.form.clone();
     let expires = date_to_ms(&f.expires).ok_or("the expiry is a date like 2027-01-31 (or empty: never)")?;
-    let r = app.run(
-        "gallery.update",
-        json!({
-            "id": g,
-            "name": f.name.trim(),
-            "clientName": f.client.trim(),
-            "clientEmail": f.email.trim(),
-            "password": f.password,
-            "expires": expires,
-            "allowDownload": f.downloads,
-            "allowPrints": f.prints,
-        }),
-    )?;
+    let mut body = json!({
+        "id": g,
+        "name": f.name.trim(),
+        "clientName": f.client.trim(),
+        "clientEmail": f.email.trim(),
+        "password": f.password,
+        "expires": expires,
+        "allowDownload": f.downloads,
+        "allowPrints": f.prints,
+        "layout": if f.layout.is_empty() { "classic" } else { f.layout.as_str() },
+        "highlights": f.highlights,
+    });
+    if !f.cover.is_empty()
+        && let Some(o) = body.as_object_mut()
+    {
+        o.insert("cover".into(), json!(f.cover));
+    }
+    let r = app.run("gallery.update", body)?;
     app.toast_soon("Gallery saved", 3.0);
     refresh(app);
     Ok(r)
@@ -597,7 +747,7 @@ pub fn keys(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
 }
 
 /// Click / ⌘-click / ⇧-click on photo `i`.
-fn pick(app: &mut LightcraftApp, names: &[String], i: usize, m: egui::Modifiers) {
+pub(super) fn pick(app: &mut LightcraftApp, names: &[String], i: usize, m: egui::Modifiers) {
     let Some(k) = names.get(i).cloned() else { return };
     let rt = &mut app.galleries;
     let anchor = rt.anchor.as_ref().and_then(|a| names.iter().position(|x| x == a));
@@ -662,7 +812,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     header(app, ui);
     notice(app, ui);
     if app.galleries.open.is_some() {
-        photos(app, ui);
+        if app.galleries.preview {
+            gallery_page::show(app, ui);
+        } else {
+            photos(app, ui);
+        }
     } else {
         cards(app, ui);
     }
@@ -672,8 +826,24 @@ fn header(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
     ui.painter().hline(head.x_range(), head.bottom(), Stroke::new(1.0, t.divider));
-    let mut child =
-        ui.new_child(egui::UiBuilder::new().max_rect(head.shrink2(vec2(PAD, 10.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    let inner = head.shrink2(vec2(PAD, 10.0));
+    // the buttons first, from the right; the title takes what they leave (cut with … when short)
+    let mut right = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    right.spacing_mut().item_spacing.x = 8.0;
+    if text_button(&mut right, "galleriesRefresh", "refresh.", false).on_hover_text(crate::i18n::tr("Read the galleries again")).clicked() {
+        refresh(app);
+    }
+    let busy = app.tasks.is_running(LISTING) || app.tasks.is_running(MAKING) || app.tasks.is_running(PUBLISHING);
+    if busy {
+        right.label(egui::RichText::new("…").font(t.font(13.0)).color(t.text_dim));
+        right.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+    }
+    if app.galleries.open.is_some() {
+        page_chips(app, &mut right);
+    }
+    let left_edge = right.min_rect().left();
+    let room = Rect::from_min_max(inner.min, pos2((left_edge - 12.0).max(inner.left()), inner.max.y));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(egui::Layout::left_to_right(egui::Align::Center)));
     child.spacing_mut().item_spacing.x = 8.0;
     let open = app.galleries.gallery().cloned();
     if app.galleries.open.is_some()
@@ -686,7 +856,6 @@ fn header(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         Some(g) => s(g, "name"),
         None => crate::i18n::tr("Client Galleries").to_string(),
     };
-    child.label(egui::RichText::new(title).font(t.semibold(15.0)).color(t.text));
     let sub = match &open {
         Some(g) => {
             let mut parts = vec![];
@@ -704,21 +873,52 @@ fn header(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             format!("{k} galler{} · ♥ {picks}", if k == 1 { "y" } else { "ies" })
         }
     };
-    child.label(egui::RichText::new(sub).font(t.font(12.0)).color(t.text_dim));
-    child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        if text_button(ui, "galleriesRefresh", "refresh.", false).on_hover_text(crate::i18n::tr("Read the galleries again")).clicked() {
-            refresh(app);
+    let w = child.available_width();
+    if w > 40.0 {
+        // the title keeps what it needs up to half the room; the facts take the rest
+        let title_w = child.painter().layout_no_wrap(title.clone(), t.semibold(15.0), t.text).size().x.min(w * 0.6);
+        child.add_sized(vec2(title_w, 20.0), egui::Label::new(egui::RichText::new(title).font(t.semibold(15.0)).color(t.text)).truncate());
+        let rest = child.available_width();
+        if rest > 40.0 {
+            child.add_sized(vec2(rest, 20.0), egui::Label::new(egui::RichText::new(sub).font(t.font(12.0)).color(t.text_dim)).truncate());
         }
-        let busy = app.tasks.is_running(LISTING) || app.tasks.is_running(MAKING) || app.tasks.is_running(PUBLISHING);
-        if busy {
-            ui.label(egui::RichText::new("…").font(t.font(13.0)).color(t.text_dim));
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+    }
+}
+
+/// `photos.` / `prev.`, the page themes in preview, `client.` (the real page); in the grid, all. /
+/// none. and what to do with the picked photos. (Drawn right to left.)
+fn page_chips(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    if !app.galleries.read_only()
+        && text_button(ui, "galleriesClient", "client.", false).on_hover_text(crate::i18n::tr("Open the client's page in the browser")).clicked()
+    {
+        let r = app.run("galleries.openLink", json!({}));
+        toast_err(app, &ctx, r);
+    }
+    if app.galleries.preview {
+        for (theme, id) in
+            [(PageTheme::Clear, "galleriesThemeClear"), (PageTheme::Dark, "galleriesThemeDark"), (PageTheme::Light, "galleriesThemeLight")]
+        {
+            let on = app.galleries.theme == theme;
+            let label = format!("{}.", theme.name());
+            if text_button(ui, id, &label, on).on_hover_text(crate::i18n::tr("The page's colours (preview only)")).clicked() {
+                app.galleries.theme = theme;
+            }
         }
-        if app.galleries.open.is_some() {
-            grid_actions(app, ui);
-        }
-    });
+    }
+    let prev = app.galleries.preview;
+    if text_button(ui, "galleriesPreview", "prev.", prev)
+        .on_hover_text(crate::i18n::tr("The client's page as it looks with the settings on the right"))
+        .clicked()
+    {
+        app.galleries.preview = true;
+    }
+    if text_button(ui, "galleriesPhotos", "photos.", !prev).on_hover_text(crate::i18n::tr("The gallery's photos")).clicked() {
+        app.galleries.preview = false;
+    }
+    if !prev {
+        grid_actions(app, ui);
+    }
 }
 
 /// all. / none. and what to do with the picked photos.
@@ -834,7 +1034,7 @@ fn draw_tex(ui: &egui::Ui, tex: &egui::TextureHandle, r: Rect, cover: bool) {
     ui.painter().image(tex.id(), dest, uv, Color32::WHITE);
 }
 
-fn thumb_at(app: &mut LightcraftApp, ui: &egui::Ui, gid: &str, folder: &str, name: &str, r: Rect, cover: bool) {
+pub(super) fn thumb_at(app: &mut LightcraftApp, ui: &egui::Ui, gid: &str, folder: &str, name: &str, r: Rect, cover: bool) {
     let t = Tokens::get(ui.ctx());
     if name.is_empty() {
         return;
@@ -1002,6 +1202,24 @@ fn field(ui: &mut egui::Ui, id: &str, label: &str, value: &mut String, hint: &st
     register(ui.ctx(), format!("field:{id}"), r.rect);
 }
 
+/// What the new gallery's name will be, shown under the field while it holds a `{token}`: the
+/// selection if there is one, else what the grid shows.
+fn new_name_preview(app: &mut LightcraftApp) -> Option<String> {
+    let name = app.galleries.new.name.trim().to_string();
+    if !name.contains('{') {
+        return None;
+    }
+    let client = app.galleries.new.client.clone();
+    let mut ids = app.session.selection.ids.clone();
+    if ids.is_empty() {
+        ids.extend(app.session.selection.active);
+    }
+    let ids: std::sync::Arc<[lightcraft_catalog::PhotoId]> = if ids.is_empty() { app.session.visible_shared().1 } else { ids.into() };
+    let ctx = lightcraft_engine::gallery_names::context_for(&app.session, &ids, &client);
+    let out = lightcraft_engine::gallery_names::expand(&name, &ctx);
+    Some(if out.is_empty() { "(the name comes out empty: the collection's or shoot's name is used)".to_string() } else { out })
+}
+
 /// Left: new gallery from… and the client book.
 pub fn left(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
@@ -1015,7 +1233,13 @@ pub fn left(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             egui::Frame::NONE.inner_margin(egui::Margin::symmetric(18, 4)).show(ui, |ui| {
                 let online = app.galleries.online;
                 let nf = &mut app.galleries.new;
-                field(ui, "galleryNewName", "Name", &mut nf.name, "the collection's name", false, online);
+                field(ui, "galleryNewName", "Name", &mut nf.name, "{album} · {date}", false, online);
+                if let Some(line) = new_name_preview(app) {
+                    ui.add_space(8.0);
+                    let r = ui.add(egui::Label::new(egui::RichText::new(format!("→ {line}")).font(t.font(11.5)).color(t.text_label)).wrap());
+                    register(ui.ctx(), "label:galleryNewNamePreview", r.rect);
+                }
+                let nf = &mut app.galleries.new;
                 field(ui, "galleryNewClient", "Client", &mut nf.client, "who it's for", false, online);
                 field(ui, "galleryNewWatermark", "Watermark", &mut nf.watermark, "none (text or a watermark preset)", false, online);
                 ui.add_space(12.0);
@@ -1052,7 +1276,9 @@ pub fn left(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 });
                 ui.add_space(8.0);
                 let how = if online {
-                    format!("{sel} selected · {view} in view. Exported as web JPEGs (2048 px, sRGB) into <shoot>/gallery/<name>.")
+                    format!(
+                        "{sel} selected · {view} in view. Exported as web JPEGs (2048 px, sRGB) into <shoot>/gallery/<name>. The name takes {{album}} {{client}} {{date}} {{count}} {{camera}}."
+                    )
                 } else {
                     "Second Brain isn't running: galleries can't be made now.".to_string()
                 };
@@ -1100,6 +1326,136 @@ pub fn left(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if let Some(w) = resized {
         app.ui.left_width = w;
     }
+}
+
+/// A small dim caption.
+fn caption(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    ui.add(egui::Label::new(egui::RichText::new(text).font(t.font(12.0)).color(color)).wrap())
+}
+
+/// The right panel's page look: layout, cover and ★ (the preview follows them unsaved; save. in
+/// Settings keeps them).
+fn page_look(app: &mut LightcraftApp, ui: &mut egui::Ui, g: &Value, ro: bool) {
+    let t = Tokens::get(ui.ctx());
+    let ctx = ui.ctx().clone();
+    ui.label(egui::RichText::new(crate::i18n::tr("Layout")).font(t.font(11.5)).color(t.text_dim));
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        for (value, label, tip) in gallery_page::LAYOUTS {
+            let on = app.galleries.form.layout == *value;
+            let id = format!("galleryLayout-{value}");
+            if text_button(ui, &id, label, on).on_hover_text(crate::i18n::tr(tip)).clicked() && !ro {
+                let r = app.run("galleries.layout", json!({"layout": value}));
+                toast_err(app, &ctx, r);
+            }
+        }
+    });
+    ui.add_space(12.0);
+    let hint = gallery_page::LAYOUTS.iter().find(|(v, _, _)| *v == app.galleries.form.layout).map_or("", |(_, _, tip)| *tip);
+    caption(ui, hint, t.text_dim);
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if text_button(ui, "galleryCover", "cover.", false).on_hover_text(crate::i18n::tr("Use the picked photo as the gallery's cover")).clicked()
+            && !ro
+        {
+            let r = app.run("galleries.cover", json!({}));
+            toast_err(app, &ctx, r);
+        }
+        if text_button(ui, "galleryFeature", "feat.", false)
+            .on_hover_text(crate::i18n::tr("Put ★ on the picked photos (they run full width in the editorial layout), or take it off"))
+            .clicked()
+            && !ro
+        {
+            let r = app.run("galleries.feature", json!({}));
+            toast_err(app, &ctx, r);
+        }
+    });
+    ui.add_space(12.0);
+    let f = &app.galleries.form;
+    let cover = if f.cover.is_empty() { s(g, "cover") } else { f.cover.clone() };
+    let msg = format!(
+        "cover: {} · ★ {} featured. Pick photos, then cover. / feat.; save. in Settings keeps it, prev. shows it now.",
+        if cover.is_empty() { "the first photo".to_string() } else { cover },
+        f.highlights.len()
+    );
+    caption(ui, &msg, t.text_dim);
+    ui.add_space(4.0);
+}
+
+/// What each email token fills to for this gallery (Second Brain's `fillMail`).
+pub fn mail_tokens(g: &Value, form: &Form, url: &str) -> Vec<(&'static str, String)> {
+    let none = || "nothing".to_string();
+    vec![
+        ("{link}", if url.is_empty() { "the client's link".to_string() } else { url.to_string() }),
+        ("{gallery}", if form.name.trim().is_empty() { s(g, "name") } else { form.name.trim().to_string() }),
+        ("{name}", if form.client.trim().is_empty() { "nothing (the recipient's name)".to_string() } else { form.client.trim().to_string() }),
+        ("{password}", if form.password.is_empty() { none() } else { format!("(password: {})", form.password) }),
+        ("{prints}", if form.prints { "the line about ordering prints".to_string() } else { none() }),
+    ]
+}
+
+/// The email draft of the open gallery: the tokens and what they fill to, the subject and body
+/// (`copy.`, `open.` in the mail app: nothing is sent from here).
+fn mail_section(app: &mut LightcraftApp, ui: &mut egui::Ui, g: &Value) {
+    let t = Tokens::get(ui.ctx());
+    let ctx = ui.ctx().clone();
+    let draft = app.galleries.mail.clone();
+    let url = match &draft {
+        Some(Ok(m)) => s(m, "url"),
+        _ => app.galleries.link.clone().unwrap_or_default(),
+    };
+    for (token, fills) in mail_tokens(g, &app.galleries.form, &url) {
+        ui.label(egui::RichText::new(token).font(t.semibold(11.5)).color(t.text_label));
+        ui.add_space(2.0);
+        let r = ui.add(egui::Label::new(egui::RichText::new(fills).font(t.font(11.5)).color(t.text_dim)).truncate());
+        register(ui.ctx(), format!("label:mail{token}"), r.rect);
+        ui.add_space(12.0);
+    }
+    ui.add_space(4.0);
+    match draft {
+        None => {
+            caption(ui, "Reading the draft…", t.text_dim);
+        }
+        Some(Err(e)) => {
+            caption(ui, &format!("⚠ {e}"), t.caution);
+        }
+        Some(Ok(m)) => {
+            let frame =
+                egui::Frame::NONE.fill(t.inset).stroke(Stroke::new(1.0, t.divider)).corner_radius(4.0).inner_margin(egui::Margin::symmetric(10, 8));
+            let r = frame
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if !s(&m, "to").is_empty() {
+                        caption(ui, &format!("to: {}", s(&m, "to")), t.text_dim);
+                        ui.add_space(6.0);
+                    }
+                    ui.add(egui::Label::new(egui::RichText::new(s(&m, "subject")).font(t.semibold(12.0)).color(t.text)).wrap());
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new(egui::RichText::new(s(&m, "body")).font(t.font(11.5)).color(t.text_label)).wrap());
+                })
+                .response;
+            register(ui.ctx(), "mail:draft", r.rect);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if text_button(ui, "galleryMailCopy", "copy.", false).on_hover_text(crate::i18n::tr("Copy the email draft")).clicked() {
+                    let r = app.run("galleries.mailCopy", json!({}));
+                    toast_err(app, &ctx, r);
+                }
+                if text_button(ui, "galleryMailOpen", "open.", false)
+                    .on_hover_text(crate::i18n::tr("Open the draft in the mail app (nothing is sent)"))
+                    .clicked()
+                {
+                    let r = app.run("galleries.mailOpen", json!({}));
+                    toast_err(app, &ctx, r);
+                }
+            });
+        }
+    }
+    ui.add_space(4.0);
 }
 
 /// Right: the open gallery's settings, link, publishing, picks and slideshow.
@@ -1165,6 +1521,10 @@ pub fn right(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     ui.add_space(12.0);
                 });
             }
+            let open = side_title(ui, "Page", &t);
+            if open {
+                egui::Frame::NONE.inner_margin(egui::Margin::symmetric(18, 10)).show(ui, |ui| page_look(app, ui, &g, ro));
+            }
             let open = side_title(ui, "Link", &t);
             if open {
                 egui::Frame::NONE.inner_margin(egui::Margin::symmetric(18, 10)).show(ui, |ui| {
@@ -1204,6 +1564,12 @@ pub fn right(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     });
                     ui.add_space(4.0);
                 });
+            }
+            if !ro {
+                let open = side_title(ui, "Mail", &t);
+                if open {
+                    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(18, 10)).show(ui, |ui| mail_section(app, ui, &g));
+                }
             }
             let open = side_title(ui, "Client Picks", &t);
             if open {
@@ -1302,6 +1668,8 @@ pub fn right(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     });
                 }
             }
+            // automation (ui.clickWidget) scrolls a control that is out of sight into view
+            crate::widgets::reveal_in_scroll(ui);
         });
     });
     if let Some(w) = resized {

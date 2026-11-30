@@ -36,6 +36,7 @@ pub mod fav_keep;
 pub mod files;
 pub mod fonts;
 pub mod galleries;
+pub mod gallery_names;
 pub mod genremove;
 pub mod guard;
 pub mod imageio;
