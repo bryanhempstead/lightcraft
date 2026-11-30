@@ -21,13 +21,15 @@ use crate::widgets::register;
 pub const SLOTS: usize = 4;
 /// Most saved swatches kept.
 pub const MAX_SAVED: usize = 24;
-/// The classic accent (the app's blue).
-pub const CLASSIC: &str = "#0165dd";
+/// The classic accent: the lime of the crop and tool overlays ([`crate::theme::CROP`], #AACC00).
+pub const CLASSIC: &str = "#aacc00";
+/// The app's former default accent (blue); the wheel of an older `ui.json` may still hold it.
+const OLD_BLUE: &str = "#0165dd";
 
-/// Presets offered next to the wheel: the app's blue, the lime of the "Lr" app icon and a few more.
+/// Presets offered next to the wheel: the app's lime (the default), the old blue and a few more.
 pub const PRESETS: [(&str, &str); 10] = [
-    ("blue", CLASSIC),
-    ("lime", "#aacc00"),
+    ("lime", CLASSIC),
+    ("blue", OLD_BLUE),
     ("teal", "#14b8a6"),
     ("mint", "#3ecf8e"),
     ("sky", "#38a8f0"),
@@ -159,6 +161,10 @@ impl Accents {
         saved.drain(..extra);
         self.saved = saved;
         self.wheel = norm(&self.wheel).unwrap_or_else(|| CLASSIC.into());
+        // the wheel's old default (the app's former blue) saved by an earlier version: the new default
+        if self.wheel == OLD_BLUE && self.slots.iter().all(Option::is_none) {
+            self.wheel = CLASSIC.into();
+        }
     }
 
     /// A slot's colour (0-based), when it holds one.
@@ -549,7 +555,7 @@ fn hint(ui: &mut egui::Ui, t: &Tokens, text: &str) {
 /// The hue / saturation wheel (the identity plate's, `panels::edit::paint_hue_wheel`), with a
 /// brightness slider, the hex field, a chip of the color, use. (into the target slot) and save.
 fn wheel(ui: &mut egui::Ui, t: &Tokens, a: &mut Accents, put: &mut Option<String>) {
-    let cur = parse_hex(&a.wheel).unwrap_or([1, 101, 221]);
+    let cur = parse_hex(&a.wheel).unwrap_or([170, 204, 0]);
     let [h, s, v] = lightcraft_color::perceptual::rgb_to_hsv([f32::from(cur[0]) / 255.0, f32::from(cur[1]) / 255.0, f32::from(cur[2]) / 255.0]);
     let hex_of = |h: f32, s: f32, v: f32| {
         let c = lightcraft_color::perceptual::hsv_to_rgb(h, s.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
@@ -685,7 +691,7 @@ mod tests {
         assert_eq!(t.tab_accent, Some(pink));
         // readable text on the fills
         assert_eq!(text_on(lime), Color32::BLACK);
-        assert_eq!(text_on(Color32::from_rgb(1, 101, 221)), Color32::WHITE);
+        assert_eq!(text_on(Color32::from_rgb(0x01, 0x65, 0xdd)), Color32::WHITE);
     }
 
     #[test]
@@ -701,6 +707,12 @@ mod tests {
         assert_eq!(a.roles.len(), 1);
         assert_eq!(a.saved, vec!["#aacc00".to_string()]);
         assert_eq!(a.wheel, CLASSIC);
+        let mut old = Accents { wheel: "#0165DD".into(), ..Default::default() };
+        old.sanitize();
+        assert_eq!(old.wheel, CLASSIC, "an older file's default wheel follows the new default");
+        let mut picked = Accents { wheel: "#0165dd".into(), slots: vec![Some("#0165dd".into()), None, None, None], ..Default::default() };
+        picked.sanitize();
+        assert_eq!(picked.wheel, OLD_BLUE, "a blue the owner picked stays");
         let mut many = Accents { saved: (0..40).map(|i| format!("#0000{i:02x}")).collect(), ..Default::default() };
         many.sanitize();
         assert_eq!(many.saved.len(), MAX_SAVED);

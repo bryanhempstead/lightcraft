@@ -10,7 +10,7 @@
 //! Commands: `panel.order {side, order?}` (no `order`: the current one), `panel.defaultOpen
 //! {side?, id, open?}`, `panel.resetOrder {side?}`.
 
-use egui::{Color32, CursorIcon, Rect, Response, Stroke, pos2, vec2};
+use egui::{CursorIcon, Rect, Response, Stroke, pos2, vec2};
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
@@ -339,7 +339,7 @@ pub fn finish(app: &mut LightcraftApp, ui: &mut egui::Ui, side: &str) {
         ui.ctx(),
         |ui| {
             egui::Frame::NONE.fill(t.accent).corner_radius(4.0).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(&drag.title).font(t.semibold(12.0)).color(Color32::WHITE)).extend());
+                ui.add(egui::Label::new(egui::RichText::new(&drag.title).font(t.semibold(12.0)).color(crate::theme::text_on(t.accent))).extend());
             });
         },
     );
