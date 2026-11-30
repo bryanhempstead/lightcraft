@@ -414,17 +414,24 @@ fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str
 /// (and its selected spot's) or the Masking brush's.
 fn adjust_brush(app: &mut LightcraftApp, k: f32, df: f32) -> Value {
     if app.ui.right == RightPanel::Remove {
+        // the brush and a selected spot each change by the same step (the brush never takes the spot's size)
         app.ui.remove_size = (app.ui.remove_size * k).clamp(0.001, 0.25);
         app.ui.remove_feather = (app.ui.remove_feather + df).clamp(0.0, 100.0);
-        if app.session.active_spot.is_some() {
+        let spot = app.session.active_spot.and_then(|i| {
+            let id = app.session.active()?;
+            app.session.develop_of(id)?.spots.get(i).map(|sp| (sp.size as f32, sp.feather as f32))
+        });
+        if let Some((size, feather)) = spot {
+            let (size, feather) = ((size * k).clamp(0.001, 0.25), (feather + df).clamp(0.0, 100.0));
             let mut p = json!({});
             if k != 1.0 {
-                p["size"] = json!(app.ui.remove_size);
+                p["size"] = json!(size);
             }
             if df != 0.0 {
-                p["feather"] = json!(app.ui.remove_feather);
+                p["feather"] = json!(feather);
             }
             let _ = app.run("spot.update", p);
+            return json!({"size": size, "feather": feather});
         }
         json!({"size": app.ui.remove_size, "feather": app.ui.remove_feather})
     } else {

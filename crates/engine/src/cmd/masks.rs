@@ -1121,6 +1121,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut out = json!({"index": n - 1, "status": s.gen_status(id)});
                 if let Some(e) = errors.first() {
                     out["notice"] = json!(e);
+                } else if !bool_or(p, "quick", false) && !crate::genremove::diffusion_installed(&s.enhancer.models_root) {
+                    out["notice"] = json!(crate::genremove::diffusion_missing_message(&s.enhancer.models_root));
                 }
                 Ok(out)
             }
