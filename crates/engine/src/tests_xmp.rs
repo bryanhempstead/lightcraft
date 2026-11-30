@@ -596,7 +596,8 @@ fn external_edit_holds_grain_back_and_puts_it_on_the_copy() {
     assert_eq!(s.develop_of(new).unwrap().grain, grain, "the same grain on the copy");
     assert_eq!(s.develop_of(orig).unwrap().grain, grain, "the original keeps its grain");
     // holdGrain off: grain baked into the copy, none added on top
-    let r = s.execute("library.select", &json!({"ids": [orig.0]})).and_then(|_| s.execute("photo.editExternal", &json!({"holdGrain": false}))).unwrap();
+    let r =
+        s.execute("library.select", &json!({"ids": [orig.0]})).and_then(|_| s.execute("photo.editExternal", &json!({"holdGrain": false}))).unwrap();
     assert_eq!(r["grainHeld"], false);
     let new2 = lightcraft_catalog::PhotoId(r["id"].as_u64().unwrap());
     assert_eq!(s.develop_of(new2).unwrap().grain.amount, 0.0);

@@ -150,12 +150,8 @@ mod tests {
     #[test]
     fn the_crops_framing_memory_is_not_an_edit() {
         let mut s = DevelopSettings::default();
-        s.crop.framing = Some(lightcraft_geom::Framing {
-            result: s.crop.geometry,
-            punch: 0.5,
-            centre: lightcraft_geom::Point::new(0.3, 0.3),
-            width: 0.5,
-        });
+        s.crop.framing =
+            Some(lightcraft_geom::Framing { result: s.crop.geometry, punch: 0.5, centre: lightcraft_geom::Point::new(0.3, 0.3), width: 0.5 });
         assert_eq!(s, DevelopSettings::default());
         assert_eq!(s.crop, Crop::default());
         assert!(s.is_unedited());

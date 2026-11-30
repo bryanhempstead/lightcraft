@@ -455,7 +455,9 @@ pub(crate) fn prepare(
     let scene_map = if need_map {
         planes
             .scene_map
-            .get_or_insert_with(|| timed("scene map", || crate::scene_cr::MapBase::of(&img).map(|m| Arc::new(if uncropped { m.whole_photo() } else { m }))))
+            .get_or_insert_with(|| {
+                timed("scene map", || crate::scene_cr::MapBase::of(&img).map(|m| Arc::new(if uncropped { m.whole_photo() } else { m })))
+            })
             .clone()
     } else {
         None

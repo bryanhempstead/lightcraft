@@ -164,7 +164,10 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
     let to = crate::export::Destination { dir, exact: None };
     crate::export::export_batch(s, &[id], &opts, &to, &mut write, &|path| Path::new(path).exists()).map_err(|e| bad(C, e))?;
     let ext = if tiff { ".tif" } else { ".psd" };
-    let out = written.into_iter().find(|w| w.to_lowercase().ends_with(ext) || w.to_lowercase().ends_with(".psb")).ok_or_else(|| bad(C, "nothing was written"))?;
+    let out = written
+        .into_iter()
+        .find(|w| w.to_lowercase().ends_with(ext) || w.to_lowercase().ends_with(".psb"))
+        .ok_or_else(|| bad(C, "nothing was written"))?;
     let r = s.execute("library.import", &json!({"paths": [out]}))?;
     let new = r["imported"].get(0).and_then(Value::as_u64).ok_or_else(|| bad(C, "the edit copy could not be added"))?;
     // stack: the edit on top of the original, expanded so both show

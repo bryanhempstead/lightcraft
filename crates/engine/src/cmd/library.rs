@@ -851,8 +851,11 @@ pub fn specs() -> Vec<CommandSpec> {
         // fav. — a heart apart from stars and flags (Bryan, 2026-11-23); the app's tap of H
         cmd!("photo.favorite", "Set Favorite", ["Photo", "Favorite"], None, "{favorite: bool, ids?}", has_selection, |s, p| {
             let on = bool_or(p, "favorite", true);
-            let cur: std::collections::HashMap<PhotoId, bool> = s.targets(p).iter().filter_map(|id| s.catalog.photo(*id).map(|ph| (*id, ph.favorite))).collect();
-            let v = for_targets(s, p, if on { "Favorite" } else { "Unfavorite" }, |id| (cur.get(&id).copied()? != on).then_some(Op::SetFavorite { id, favorite: on }))?;
+            let cur: std::collections::HashMap<PhotoId, bool> =
+                s.targets(p).iter().filter_map(|id| s.catalog.photo(*id).map(|ph| (*id, ph.favorite))).collect();
+            let v = for_targets(s, p, if on { "Favorite" } else { "Unfavorite" }, |id| {
+                (cur.get(&id).copied()? != on).then_some(Op::SetFavorite { id, favorite: on })
+            })?;
             Ok(json!({"changed": v["changed"], "favorite": on}))
         }),
         cmd!(
@@ -865,8 +868,11 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let targets = s.targets(p);
                 let all = !targets.is_empty() && targets.iter().all(|id| s.catalog.photo(*id).is_some_and(|ph| ph.favorite));
-                let cur: std::collections::HashMap<PhotoId, bool> = targets.iter().filter_map(|id| s.catalog.photo(*id).map(|ph| (*id, ph.favorite))).collect();
-                let v = for_targets(s, p, if all { "Unfavorite" } else { "Favorite" }, |id| (cur.get(&id).copied()? == all).then_some(Op::SetFavorite { id, favorite: !all }))?;
+                let cur: std::collections::HashMap<PhotoId, bool> =
+                    targets.iter().filter_map(|id| s.catalog.photo(*id).map(|ph| (*id, ph.favorite))).collect();
+                let v = for_targets(s, p, if all { "Unfavorite" } else { "Favorite" }, |id| {
+                    (cur.get(&id).copied()? == all).then_some(Op::SetFavorite { id, favorite: !all })
+                })?;
                 Ok(json!({"changed": v["changed"], "favorite": !all}))
             }
         ),

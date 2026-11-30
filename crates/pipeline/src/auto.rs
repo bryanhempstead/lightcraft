@@ -36,13 +36,7 @@ pub fn auto_tone(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> AutoTo
     let mut base = DevelopSettings { wb: s.wb, ..DevelopSettings::default() };
     base.light.exposure = 0.0;
     crate::local::scene_linear_pre(&mut img, info, &base);
-    let mut ev: Vec<f32> = img
-        .data
-        .iter()
-        .zip(&empty)
-        .filter(|(_, e)| !**e)
-        .map(|(c, _)| (luminance_2020(*c).max(1e-6) / 0.18).log2())
-        .collect();
+    let mut ev: Vec<f32> = img.data.iter().zip(&empty).filter(|(_, e)| !**e).map(|(c, _)| (luminance_2020(*c).max(1e-6) / 0.18).log2()).collect();
     ev.sort_by(|a, b| a.total_cmp(b));
     let median = percentile(&ev, 0.5);
     let exposure = (-median * 0.85 - 0.1).clamp(-4.0, 4.0);

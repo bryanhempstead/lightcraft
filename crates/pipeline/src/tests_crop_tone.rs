@@ -101,21 +101,27 @@ fn edits(f: impl Fn(&mut DevelopSettings)) -> DevelopSettings {
 
 fn variants() -> Vec<(&'static str, DevelopSettings)> {
     vec![
-        ("highlights / shadows", edits(|s| {
-            s.light.highlights = -60.0;
-            s.light.shadows = 50.0;
-            s.light.exposure = 0.3;
-        })),
+        (
+            "highlights / shadows",
+            edits(|s| {
+                s.light.highlights = -60.0;
+                s.light.shadows = 50.0;
+                s.light.exposure = 0.3;
+            }),
+        ),
         ("clarity", edits(|s| s.effects.clarity = 40.0)),
         ("positive dehaze", edits(|s| s.effects.dehaze = 30.0)),
         ("negative dehaze", edits(|s| s.effects.dehaze = -40.0)),
-        ("all together", edits(|s| {
-            s.light.highlights = -40.0;
-            s.light.shadows = 30.0;
-            s.light.contrast = 12.0;
-            s.effects.clarity = 15.0;
-            s.effects.dehaze = 12.0;
-        })),
+        (
+            "all together",
+            edits(|s| {
+                s.light.highlights = -40.0;
+                s.light.shadows = 30.0;
+                s.light.contrast = 12.0;
+                s.effects.clarity = 15.0;
+                s.effects.dehaze = 12.0;
+            }),
+        ),
     ]
 }
 
@@ -368,7 +374,10 @@ fn generated_pixels_arriving_later_measure_the_photo_again() {
     assert!(Arc::ptr_eq(&before, &crate::analysis(&src, &info, &s, &req, Some(&cache)).expect("kept")), "kept while nothing changes");
     // the pixels arrive (the settings are the same)
     let image = Rgb32f::from_fn(40, 40, |_, _| [0.01; 3]);
-    crate::spots::test_fill("00000000000000cd-0", crate::spots::GenFill { geometry: crate::spots::gen_geometry(&spot), rect: [0.7, 0.0, 0.9, 0.2], image });
+    crate::spots::test_fill(
+        "00000000000000cd-0",
+        crate::spots::GenFill { geometry: crate::spots::gen_geometry(&spot), rect: [0.7, 0.0, 0.9, 0.2], image },
+    );
     let after = crate::analysis(&src, &info, &s, &req, Some(&cache)).expect("tone settings read statistics");
     assert!(!Arc::ptr_eq(&before, &after), "measured again");
 }

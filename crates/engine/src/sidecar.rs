@@ -621,9 +621,9 @@ impl StemOwners {
             .map(|path| stem_key(path).strip_suffix(".xmp").filter(|s| s.is_ascii()).map(str::to_string))
             .collect();
         match stems {
-            Some(stems) if ids.len() <= 32 => Self::among(cat, |path| {
-                stems.iter().any(|s| path.as_bytes().get(..s.len()).is_some_and(|b| b.eq_ignore_ascii_case(s.as_bytes())))
-            }),
+            Some(stems) if ids.len() <= 32 => {
+                Self::among(cat, |path| stems.iter().any(|s| path.as_bytes().get(..s.len()).is_some_and(|b| b.eq_ignore_ascii_case(s.as_bytes()))))
+            }
             _ => Self::of(cat),
         }
     }

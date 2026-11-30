@@ -659,7 +659,14 @@ pub fn analysis(src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, req: 
     analyse(src, Some(src), info, s, req, cache)
 }
 
-fn analyse(src: &Rgb32f, shared: Option<&Arc<Rgb32f>>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, cache: Option<&StageCache>) -> Option<Arc<Globals>> {
+fn analyse(
+    src: &Rgb32f,
+    shared: Option<&Arc<Rgb32f>>,
+    info: &SourceInfo,
+    s: &DevelopSettings,
+    req: &RenderRequest,
+    cache: Option<&StageCache>,
+) -> Option<Arc<Globals>> {
     if !needs_globals(s, info.adobe.is_some()) {
         return None;
     }

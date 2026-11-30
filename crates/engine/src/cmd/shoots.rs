@@ -311,7 +311,16 @@ mod tests {
     use super::*;
 
     fn shoot(name: &str, path: &str, latest: &str) -> Shoot {
-        Shoot { name: name.into(), path: path.into(), deep: true, disk: "/Volumes/X".into(), disk_name: "X".into(), count: 1, latest: latest.into(), taken: String::new() }
+        Shoot {
+            name: name.into(),
+            path: path.into(),
+            deep: true,
+            disk: "/Volumes/X".into(),
+            disk_name: "X".into(),
+            count: 1,
+            latest: latest.into(),
+            taken: String::new(),
+        }
     }
 
     fn names(v: &[ShootRow]) -> Vec<&str> {

@@ -515,7 +515,8 @@ pub(crate) fn build(props: &Props, values: &crate::crs_masks::Values, name: Stri
     let uuid = props.get("crs:UUID").and_then(|v| v.first()).map(|u| u.to_ascii_lowercase());
     let id = format!("user.xmp.{}", uuid.unwrap_or_else(|| crate::presets::slug(&format!("{group}-{name}"))));
     let first = |k: &str| props.get(k).and_then(|v| v.first()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let look = first("crs:Look/crs:Name").map(|n| (n, first("crs:Look/crs:Amount").and_then(|a| a.parse::<f64>().ok()).filter(|a| a.is_finite()).unwrap_or(1.0)));
+    let look = first("crs:Look/crs:Name")
+        .map(|n| (n, first("crs:Look/crs:Amount").and_then(|a| a.parse::<f64>().ok()).filter(|a| a.is_finite()).unwrap_or(1.0)));
     Some(Imported { preset: Preset { id, name, group, settings, favorite: false, builtin: false }, unmapped, look })
 }
 

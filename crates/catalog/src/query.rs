@@ -374,7 +374,11 @@ impl Filter {
                 return false;
             }
         }
-        if (self.favorite && !p.favorite) || self.flag.is_some_and(|f| f != p.flag) || self.label.is_some_and(|l| Some(l) != p.label) || self.kind.is_some_and(|k| k != p.kind) {
+        if (self.favorite && !p.favorite)
+            || self.flag.is_some_and(|f| f != p.flag)
+            || self.label.is_some_and(|l| Some(l) != p.label)
+            || self.kind.is_some_and(|k| k != p.kind)
+        {
             return false;
         }
         if self.edited.is_some_and(|e| e != p.is_edited()) {
