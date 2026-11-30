@@ -339,6 +339,8 @@ pub struct Session {
     pub genremove: genremove::GenRemover,
     /// Remove ▸ Detect: what was found in the active photo, to pick from.
     pub remove_found: remove_detect::Found,
+    /// The rendered photo Remove ▸ Detect's dust search reads (a new sensitivity searches it again, no render).
+    pub dust_view: remove_detect::DustView,
     /// People, AI culling and AI search: models, indexes, background runs.
     pub vision: vision::Vision,
     /// The People view's caches (face clusters, the last view).
@@ -524,6 +526,7 @@ impl Session {
             enhancer: enhance::Enhancer::default(),
             genremove: genremove::GenRemover::default(),
             remove_found: remove_detect::Found::default(),
+            dust_view: remove_detect::DustView::default(),
             vision: vision::Vision::default(),
             people_cache: people::PeopleCache::default(),
             active_spot: None,
@@ -1358,6 +1361,8 @@ mod tests_control_catalog;
 mod tests_delete;
 #[cfg(test)]
 mod tests_dng_export;
+#[cfg(test)]
+mod tests_dust;
 #[cfg(test)]
 mod tests_edit_runs;
 #[cfg(test)]

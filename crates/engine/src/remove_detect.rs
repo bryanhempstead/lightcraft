@@ -39,6 +39,20 @@ pub struct Found {
     pub pending: usize,
 }
 
+/// The rendered photo the dust search looks at, kept by photo and settings.
+#[derive(Clone, Debug, Default)]
+pub struct DustView {
+    pub photo: Option<PhotoId>,
+    pub key: u64,
+    pub image: Option<std::sync::Arc<lightcraft_raster::Rgba8>>,
+    /// How many renders and searches there were (tests check a new sensitivity doesn't render).
+    pub renders: usize,
+    pub searches: usize,
+    /// The photo whose list shows the dust review (a dust search ran for it and the list wasn't cleared), even
+    /// when it found nothing.
+    pub reviewed: Option<PhotoId>,
+}
+
 /// Most points one merged (generative) object spot keeps.
 const MAX_POINTS: usize = 4000;
 
@@ -70,9 +84,16 @@ impl Session {
         if d.orientation.swaps_axes() { ph / pw } else { pw / ph }
     }
 
+    /// Photo `id`'s size as shown (width, height after its orientation), when known.
+    fn oriented_size(&self, id: PhotoId) -> Option<(u32, u32)> {
+        let (p, d) = (self.catalog.photo(id)?, self.develop_of(id)?);
+        Some(if d.orientation.swaps_axes() { (p.height, p.width) } else { (p.width, p.height) })
+    }
+
     /// Start a new list of candidates for photo `id`.
     pub(crate) fn remove_found_reset(&mut self, id: PhotoId) {
         self.remove_found = Found { photo: Some(id), items: Vec::new(), pending: 0 };
+        self.dust_view.reviewed = None;
     }
 
     /// Add detected objects (people, or the wires and cables) as candidates.
@@ -97,16 +118,42 @@ impl Session {
         n
     }
 
-    /// Add the dust spots found as one candidate.
-    pub(crate) fn remove_found_dust(&mut self, id: PhotoId, spots: Vec<Spot>) {
+    /// Put the dust specks found (one heal spot each) in the list, first, one candidate per speck; what was there
+    /// of dust before goes (a new search replaces it), people and wires stay. → candidates added.
+    pub(crate) fn remove_found_dust(&mut self, id: PhotoId, spots: Vec<Spot>) -> usize {
         if self.remove_found.photo != Some(id) {
             self.remove_found_reset(id);
         }
         let aspect = self.photo_aspect(id);
-        if let Some(rect) = bounds(&spots, aspect) {
-            let label = format!("dust.{}", spots.len());
-            self.remove_found.items.push(Candidate { kind: Kind::Dust, label, spots, rect });
+        let mut items: Vec<Candidate> = Vec::new();
+        for spot in spots.into_iter().take(lightcraft_pipeline::dust::MAX_SPOTS) {
+            let spots = vec![spot];
+            if let Some(rect) = bounds(&spots, aspect) {
+                items.push(Candidate { kind: Kind::Dust, label: format!("dust.{}", items.len() + 1), spots, rect });
+            }
         }
+        let n = items.len();
+        self.dust_view.reviewed = Some(id);
+        items.extend(self.remove_found.items.drain(..).filter(|c| c.kind != Kind::Dust));
+        self.remove_found.items = items;
+        n
+    }
+
+    /// Dust specks in photo `id` as heal spots (the rendered photo is kept: a new `sensitivity` only searches again).
+    pub(crate) fn dust_spots(&mut self, id: PhotoId, sensitivity: f32) -> Result<Vec<lightcraft_pipeline::dust::DustSpot>, String> {
+        let key = self.develop_of(id).ok_or("no such photo")?.hash64();
+        if self.dust_view.image.is_none() || self.dust_view.photo != Some(id) || self.dust_view.key != key {
+            // the uncropped photo, so positions are the spots' own coordinates
+            let job = self.render_job(id, 1600, 1600, false, false).ok_or("no photo")?;
+            let image = job.run().rendered.map_err(|e| e.to_string())?.image;
+            self.dust_view.photo = Some(id);
+            self.dust_view.key = key;
+            self.dust_view.image = Some(std::sync::Arc::new(image));
+            self.dust_view.renders += 1;
+        }
+        let image = self.dust_view.image.clone().ok_or("no photo")?;
+        self.dust_view.searches += 1;
+        Ok(lightcraft_pipeline::dust::detect(&image, sensitivity))
     }
 
     /// The candidates of photo `id` as JSON.
@@ -130,8 +177,10 @@ impl Session {
     }
 
     /// Remove candidates `indices` of the active photo (one undo step): generatively (one spot per object) or with
-    /// content-aware rows; dust with heal spots. They leave the list. → spots added.
-    pub fn remove_apply(&mut self, indices: &[usize], generative: bool) -> Result<usize, String> {
+    /// content-aware rows; dust with heal spots. They leave the list. With `sync`, the dust specks picked also go
+    /// onto the other selected photos (same places and sizes, a source of their own), all in the one undo step.
+    /// → (spots added to the active photo, other photos that got the dust).
+    pub fn remove_apply(&mut self, indices: &[usize], generative: bool, sync: bool) -> Result<(usize, usize), String> {
         let id = self.active().ok_or("no active photo")?;
         if self.remove_found.photo != Some(id) {
             return Err("nothing was detected in this photo: run remove.detect first".into());
@@ -145,11 +194,13 @@ impl Session {
         let mut d = (*self.develop_of(id).ok_or("no such photo")?).clone();
         let mut added = 0;
         let mut gen_spots = Vec::new();
+        let mut dust: Vec<Spot> = Vec::new();
         for &i in &picked {
             let Some(c) = self.remove_found.items.get(i).cloned() else { continue };
             match c.kind {
                 Kind::Dust => {
                     for mut s in c.spots {
+                        dust.push(s.clone());
                         s.source_offset = crate::cmd::spot_source(self, id, &d, &s);
                         d.spots.push(s);
                         added += 1;
@@ -178,7 +229,26 @@ impl Session {
         if generative {
             self.gen_schedule(id);
         }
-        Ok(added)
+        let mut synced = 0;
+        if sync && !dust.is_empty() {
+            // dust sits at the same place on the sensor: only photos framed like this one (same oriented size)
+            let frame = self.oriented_size(id);
+            let others: Vec<PhotoId> =
+                self.selection.ids.iter().copied().filter(|o| *o != id && frame.is_some() && self.oriented_size(*o) == frame).collect();
+            for other in others {
+                let Some(mut od) = self.develop_of(other).map(|d| (*d).clone()) else { continue };
+                for mut s in dust.iter().cloned() {
+                    s.source_offset = crate::cmd::spot_source(self, other, &od, &s);
+                    od.spots.push(s);
+                }
+                if self.set_develop(other, od, "Remove Detected").is_ok() {
+                    synced += 1;
+                }
+            }
+            // one step: this photo's and each synced one's (counted, not measured: history stops growing at its cap)
+            self.merge_undo(1 + synced, "Remove Detected");
+        }
+        Ok((added, synced))
     }
 }
 

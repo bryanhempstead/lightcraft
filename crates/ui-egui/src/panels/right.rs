@@ -10,6 +10,7 @@ use crate::icons::{Icon, paint};
 use crate::state::RightPanel;
 use crate::theme::Tokens;
 use crate::widgets::{divider, register, slider, text_button};
+use lightcraft_engine::remove_detect::Kind;
 
 /// Height of the Previous / Reset row at the bottom of the Develop right panel.
 const FOOTER_H: f32 = 40.0;
@@ -554,8 +555,110 @@ pub(crate) fn transform(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcra
     }
 }
 
+/// The dust specks Remove ▸ Detect found are all picked when a new search ran (the list's first run of candidates);
+/// people / wires picks keep their place (the list's dust run changed length).
+fn pick_new_dust(app: &mut LightcraftApp) {
+    let seen = app.session.dust_view.searches;
+    if seen == app.ui.remove_dust_seen {
+        return;
+    }
+    app.ui.remove_dust_seen = seen;
+    let items = &app.session.remove_found.items;
+    let dust_n = items.iter().filter(|c| c.kind == Kind::Dust).count();
+    let old_n = app.ui.remove_dust_n;
+    app.ui.remove_picked = (0..dust_n).chain(app.ui.remove_picked.iter().filter(|p| **p >= old_n).map(|p| p - old_n + dust_n)).collect();
+    app.ui.remove_pick_anchor = None;
+}
+
+/// A filled accent-green button (the crop tool's #AACC00, dark label) as tall as a [`text_button`].
+fn green_button(ui: &mut egui::Ui, id: &str, label: &str) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    let label = crate::i18n::tr(label);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), t.semibold(11.5), egui::Color32::from_rgb(24, 28, 0));
+    let (r, resp) = ui.allocate_exact_size(vec2((galley.size().x + 24.0).max(56.0), 24.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    register(ui.ctx(), format!("button:{id}"), r);
+    let fill = if resp.is_pointer_button_down_on() {
+        crate::theme::CROP.gamma_multiply(0.85)
+    } else if resp.hovered() {
+        crate::widgets::lerp(crate::theme::CROP, egui::Color32::WHITE, 0.15)
+    } else {
+        crate::theme::CROP
+    };
+    let p = ui.painter();
+    p.rect(r, egui::CornerRadius::same(4), fill, egui::Stroke::NONE, egui::StrokeKind::Inside);
+    p.galley(r.center() - galley.size() / 2.0, galley, egui::Color32::from_rgb(24, 28, 0));
+    resp
+}
+
+/// Remove ▸ Detect ▸ dust review (Lightroom's Detect ▸ Dust): every speck found is a ring on the photo (picked = accent,
+/// unpicked = dim; click, ⌘-click, ⇧-click to pick), the count, `all.` / `none.`, the `sens.` slider that searches
+/// again live, and `apply.` heals the picked ones (on every selected photo when several are selected).
+fn dust_review(app: &mut LightcraftApp, ui: &mut egui::Ui, has_others: bool) {
+    let t = Tokens::get(ui.ctx());
+    let dust: Vec<usize> = app.session.remove_found.items.iter().enumerate().filter(|(_, c)| c.kind == Kind::Dust).map(|(i, _)| i).collect();
+    app.ui.remove_dust_n = dust.len();
+    let picked: Vec<usize> = app.ui.remove_picked.iter().copied().filter(|p| dust.contains(p)).collect();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+        let count = format!("{} spot{}", dust.len(), if dust.len() == 1 { "" } else { "s" });
+        ui.label(egui::RichText::new(count).size(12.0).color(if dust.is_empty() { t.text_dim } else { t.text }));
+        if text_button(ui, "dustPickAll", "all.", false).clicked() {
+            app.ui.remove_picked.retain(|p| !dust.contains(p));
+            app.ui.remove_picked.extend(&dust);
+        }
+        if text_button(ui, "dustPickNone", "none.", false).clicked() {
+            app.ui.remove_picked.retain(|p| !dust.contains(p));
+        }
+    });
+    ui.add_space(12.0);
+    let spec = lightcraft_develop::ControlSpec {
+        id: "ui.removeSens",
+        label: "sens.",
+        section: lightcraft_develop::Section::Detail,
+        min: 0.0,
+        max: 100.0,
+        default: 50.0,
+        step: 1.0,
+        decimals: 0,
+        track: lightcraft_develop::Track::Plain,
+    };
+    let out = slider(ui, &spec, app.ui.remove_sens as f64, true, None);
+    if let Some(v) = out.value {
+        app.ui.remove_sens = v as f32;
+        let _ = app.run("remove.detect", json!({"people": false, "wires": false, "dust": true, "sensitivity": v}));
+    }
+    ui.add_space(12.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+        let k = picked.len();
+        let r = green_button(ui, "dustApply", &format!("apply.{k}")).on_hover_text(if app.session.selection.ids.len() > 1 {
+            crate::i18n::tr("Heal the picked spots on every selected photo")
+        } else {
+            crate::i18n::tr("Heal the picked spots")
+        });
+        if r.clicked() && k > 0 {
+            let sync = app.session.selection.ids.len() > 1;
+            match app.run("remove.apply", json!({"indices": picked, "sync": sync, "generative": false})) {
+                Ok(_) => {
+                    app.ui.remove_picked.retain(|p| !dust.contains(p));
+                    let left = dust.len().saturating_sub(k);
+                    app.ui.remove_picked = app.ui.remove_picked.iter().map(|p| p.saturating_sub(k)).collect();
+                    app.ui.remove_dust_n = left;
+                }
+                Err(e) => app.toast(ui.ctx(), e.to_string()),
+            }
+        }
+        if !has_others && text_button(ui, "removeClearFound", "clear.", false).on_hover_text(crate::i18n::tr("Forget what was detected")).clicked() {
+            app.ui.remove_picked.clear();
+            let _ = app.run("remove.clearCandidates", json!({}));
+        }
+    });
+}
+
 /// Remove ▸ Detect (⌥⇧O, `det.`): what was found, as chips to pick (click, ⌘-click, ⇧-click, `all.` / `none.`),
 /// hovered ones highlighted on the photo; `remove.` removes the picked ones (generatively when the model is there).
+/// Sensor dust has its own review below (every speck a ring on the photo, `sens.`, `apply.`).
 fn detect_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     app.ui.remove_hover_chip = None;
     let t = Tokens::get(ui.ctx());
@@ -568,7 +671,8 @@ fn detect_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         if r.clicked() {
             app.ui.remove_picked.clear();
             app.ui.remove_pick_anchor = None;
-            match app.run("remove.detect", json!({})) {
+            app.ui.remove_dust_n = 0;
+            match app.run("remove.detect", json!({"sensitivity": app.ui.remove_sens})) {
                 Ok(v) => {
                     if let Some(e) = v["errors"][0].as_str() {
                         app.toast(ui.ctx(), e.to_string());
@@ -584,50 +688,63 @@ fn detect_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
         }
     });
-    if !mine || app.session.remove_found.items.is_empty() {
+    let reviewing = app.session.dust_view.reviewed == Some(id) && mine;
+    if !mine || (app.session.remove_found.items.is_empty() && !reviewing) {
         return;
     }
-    let labels: Vec<String> = app.session.remove_found.items.iter().map(|c| c.label.clone()).collect();
+    pick_new_dust(app);
+    let items = &app.session.remove_found.items;
+    let others: Vec<usize> = items.iter().enumerate().filter(|(_, c)| c.kind != Kind::Dust).map(|(i, _)| i).collect();
+    let labels: Vec<String> = items.iter().map(|c| c.label.clone()).collect();
     let n = labels.len();
     app.ui.remove_picked.retain(|p| *p < n);
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
-        for (i, label) in labels.iter().enumerate() {
-            let on = app.ui.remove_picked.contains(&i);
-            let r = text_button(ui, &format!("removeCandidate-{i}"), label, on);
-            if r.hovered() {
-                app.ui.remove_hover_chip = Some(i);
+    if !others.is_empty() {
+        ui.add_space(12.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+            for &i in &others {
+                let on = app.ui.remove_picked.contains(&i);
+                let r = text_button(ui, &format!("removeCandidate-{i}"), &labels[i], on);
+                if r.hovered() {
+                    app.ui.remove_hover_chip = Some(i);
+                }
+                if r.clicked() {
+                    let m = ui.input(|i| i.modifiers);
+                    super::detail::pick_candidate(app, i, n, m.command, m.shift);
+                }
             }
-            if r.clicked() {
-                let m = ui.input(|i| i.modifiers);
-                super::detail::pick_candidate(app, i, n, m.command, m.shift);
+        });
+        ui.add_space(12.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+            if text_button(ui, "removePickAll", "all.", false).clicked() {
+                app.ui.remove_picked.retain(|p| !others.contains(p));
+                app.ui.remove_picked.extend(&others);
             }
-        }
-    });
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
-        if text_button(ui, "removePickAll", "all.", false).clicked() {
-            app.ui.remove_picked = (0..n).collect();
-        }
-        if text_button(ui, "removePickNone", "none.", false).clicked() {
-            app.ui.remove_picked.clear();
-        }
-        let k = app.ui.remove_picked.len();
-        let r = text_button(ui, "removeApply", &format!("remove.{k}"), false)
-            .on_hover_text(crate::i18n::tr("Remove the picked objects (generatively when the model is installed)"));
-        if r.clicked() && k > 0 {
-            let picked = std::mem::take(&mut app.ui.remove_picked);
-            if let Err(e) = app.run("remove.apply", json!({"indices": picked})) {
-                app.toast(ui.ctx(), e.to_string());
+            if text_button(ui, "removePickNone", "none.", false).clicked() {
+                app.ui.remove_picked.retain(|p| !others.contains(p));
             }
-        }
-        if text_button(ui, "removeClearFound", "clear.", false).on_hover_text(crate::i18n::tr("Forget what was detected")).clicked() {
-            app.ui.remove_picked.clear();
-            let _ = app.run("remove.clearCandidates", json!({}));
-        }
-    });
+            let picked: Vec<usize> = app.ui.remove_picked.iter().copied().filter(|p| others.contains(p)).collect();
+            let k = picked.len();
+            let r = text_button(ui, "removeApply", &format!("remove.{k}"), false)
+                .on_hover_text(crate::i18n::tr("Remove the picked objects (generatively when the model is installed)"));
+            if r.clicked() && k > 0 {
+                app.ui.remove_picked.retain(|p| !others.contains(p));
+                if let Err(e) = app.run("remove.apply", json!({"indices": picked})) {
+                    app.toast(ui.ctx(), e.to_string());
+                }
+            }
+            if text_button(ui, "removeClearFound", "clear.", false).on_hover_text(crate::i18n::tr("Forget what was detected")).clicked()
+            {
+                app.ui.remove_picked.clear();
+                let _ = app.run("remove.clearCandidates", json!({}));
+            }
+        });
+    }
+    if reviewing {
+        ui.add_space(12.0);
+        dust_review(app, ui, !others.is_empty());
+    }
 }
 
 /// Remove Reflections (`refl.`): on / off, Remove (`rmv.`) or Keep (`keep.`), the models' downloads; the Amount
@@ -819,31 +936,25 @@ fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         generative_row(app, ui);
         ui.add_space(8.0);
         detect_rows(app, ui, id);
-        ui.add_space(8.0);
+        ui.add_space(12.0);
         reflection_rows(app, ui, id);
         ui.add_space(8.0);
         ui.label(crate::i18n::tr_format!("{} spot(s) on this photo", d.spots.len()));
-        ui.add_space(4.0);
-        if text_button(ui, "findDust", crate::i18n::tr("Find Dust Spots"), false)
-            .on_hover_text(crate::i18n::tr("Heal the small, soft dark spots sensor dust leaves on smooth areas"))
+        ui.add_space(8.0);
+        if text_button(ui, "findDust", crate::i18n::tr("find.dust."), false)
+            .on_hover_text(crate::i18n::tr("Find the small, soft dark spots sensor dust leaves on smooth areas, to review and apply"))
             .clicked()
         {
-            match app.run("spot.findDust", json!({})) {
+            match app.run("remove.detect", json!({"people": false, "wires": false, "dust": true, "sensitivity": app.ui.remove_sens})) {
                 Ok(r) => {
-                    let n = r["added"].as_u64().unwrap_or(0);
-                    app.toast(
-                        ui.ctx(),
-                        if n == 0 {
-                            "No dust spots found".to_string()
-                        } else {
-                            crate::i18n::tr_format!("Healed {n} dust spot{}", if n == 1 { "" } else { "s" }, n = n)
-                        },
-                    );
+                    if let Some(e) = r["errors"][0].as_str() {
+                        app.toast(ui.ctx(), e.to_string());
+                    }
                 }
                 Err(e) => app.toast(ui.ctx(), e),
             }
         }
-        ui.add_space(4.0);
+        ui.add_space(12.0);
         ui.label(egui::RichText::new(crate::i18n::tr("Paint over a distraction on the photo to remove it.")).color(Tokens::get(ui.ctx()).text_dim));
         ui.label(egui::RichText::new(crate::i18n::tr("⌥-drag a rectangle to delete the spots inside it.")).color(Tokens::get(ui.ctx()).text_dim));
     });

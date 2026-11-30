@@ -664,7 +664,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Detect Objects to Remove",
             [],
             Some("Alt+Shift+O"),
-            "{people?: bool (true), wires?: bool (true when SAM 3 is installed), dust?: bool (true), add?: bool (false)} — Lightroom's Remove ▸ Detect: finds people (SAM 3 or the Scene model), wires and cables (SAM 3) and sensor dust and lists them as candidates to pick (remove.candidates, remove.apply) → {candidates: [{index, kind, label, rect}], pending?} (in the app people and wires come in the background); with `add` every object at once becomes content-aware Remove spots → {objects, dust}",
+            "{people?: bool (true), wires?: bool (true when SAM 3 is installed), dust?: bool (true), sensitivity?: 0..100 (50, dust: higher finds fainter specks), add?: bool (false)} — Lightroom's Remove ▸ Detect: finds people (SAM 3 or the Scene model), wires and cables (SAM 3) and sensor dust and lists them as candidates to pick (remove.candidates, remove.apply) → {candidates: [{index, kind, label, rect}], pending?} (one candidate per dust speck, `dust.N`; in the app people and wires come in the background; a dust-only search, people and wires off, keeps what was found of them and only redoes the dust: the rendered photo is kept, so a new sensitivity is quick); with `add` every object at once becomes content-aware Remove spots → {objects, dust}",
             has_active,
             |s, p| {
                 let c = "remove.detect";
@@ -673,33 +673,28 @@ pub fn specs() -> Vec<CommandSpec> {
                 let wires = p.get("wires").and_then(Value::as_bool).unwrap_or(s.segmenter.installed());
                 let dust = bool_or(p, "dust", true);
                 if !bool_or(p, "add", false) {
-                    s.remove_found_reset(id);
+                    // a dust-only search (a new sensitivity) keeps the people and wires already found
+                    if people || wires || s.remove_found.photo != Some(id) {
+                        s.remove_found_reset(id);
+                    }
                     let mut errors = Vec::new();
                     if dust {
-                        match s.execute("spot.findDust", &json!({"add": false})) {
-                            Ok(r) => {
+                        match s.dust_spots(id, f64_or(p, "sensitivity", 50.0).clamp(0.0, 100.0) as f32) {
+                            Ok(found) => {
                                 let base = Spot::default();
-                                let spots: Vec<Spot> = r["spots"]
-                                    .as_array()
-                                    .map(|a| {
-                                        a.iter()
-                                            .filter_map(|d| {
-                                                Some(Spot {
-                                                    mode: SpotMode::Heal,
-                                                    points: vec![Point::new(d["x"].as_f64()?, d["y"].as_f64()?)],
-                                                    size: d["size"].as_f64()?.clamp(SPOT_SIZE.0, SPOT_SIZE.1),
-                                                    feather: base.feather,
-                                                    ..Default::default()
-                                                })
-                                            })
-                                            .collect()
+                                let spots: Vec<Spot> = found
+                                    .iter()
+                                    .map(|d| Spot {
+                                        mode: SpotMode::Heal,
+                                        points: vec![Point::new(d.x, d.y)],
+                                        size: d.radius.clamp(SPOT_SIZE.0, SPOT_SIZE.1),
+                                        feather: base.feather,
+                                        ..Default::default()
                                     })
-                                    .unwrap_or_default();
-                                if !spots.is_empty() {
-                                    s.remove_found_dust(id, spots);
-                                }
+                                    .collect();
+                                s.remove_found_dust(id, spots);
                             }
-                            Err(e) => errors.push(e.to_string()),
+                            Err(e) => errors.push(e),
                         }
                     }
                     if (people || wires) && s.segmenter.any_auto_model() {
@@ -755,7 +750,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Detected Objects",
             [],
             None,
-            "{indices: [n,…] | all: true, generative?: bool (default: when the inpainting model is installed)} — remove the picked candidates in one undo step: one Generative Remove spot per object (else content-aware Fill spots), heal spots on dust → {added, remaining}",
+            "{indices: [n,…] | all: true, generative?: bool (default: when the inpainting model is installed), sync?: bool (false)} — remove the picked candidates in one undo step: one Generative Remove spot per object (else content-aware Fill spots), heal spots on dust; with `sync` the picked dust spots also go onto the other selected photos (same places, a source of their own; still one undo step) → {added, remaining, synced: other photos}",
             has_active,
             |s, p| {
                 let c = "remove.apply";
@@ -771,8 +766,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 let generative =
                     p.get("generative").and_then(Value::as_bool).unwrap_or_else(|| crate::genremove::model_installed(&s.enhancer.models_root));
-                let added = s.remove_apply(&indices, generative).map_err(|e| bad(c, e))?;
-                Ok(json!({"added": added, "remaining": s.remove_found.items.len()}))
+                let (added, synced) = s.remove_apply(&indices, generative, bool_or(p, "sync", false)).map_err(|e| bad(c, e))?;
+                Ok(json!({"added": added, "remaining": s.remove_found.items.len(), "synced": synced}))
             }
         ),
         cmd!(
@@ -784,6 +779,7 @@ pub fn specs() -> Vec<CommandSpec> {
             super::always,
             |s, _| {
                 s.remove_found = crate::remove_detect::Found::default();
+                s.dust_view.reviewed = None;
                 ok()
             }
         ),
@@ -1045,10 +1041,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let c = "spot.findDust";
                 let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
-                // the uncropped photo, so positions are the spots' own coordinates
-                let job = s.render_job(id, 1600, 1600, false, false).ok_or_else(|| bad(c, "no photo"))?;
-                let img = job.run().rendered.map_err(|e| bad(c, e))?.image;
-                let found = lightcraft_pipeline::dust::detect(&img, f64_or(p, "sensitivity", 50.0) as f32);
+                let found = s.dust_spots(id, f64_or(p, "sensitivity", 50.0) as f32).map_err(|e| bad(c, e))?;
                 let out: Vec<Value> = found.iter().map(|d| json!({"x": d.x, "y": d.y, "size": d.radius})).collect();
                 if !p.get("add").and_then(Value::as_bool).unwrap_or(true) || found.is_empty() {
                     return Ok(json!({"spots": out, "added": 0}));
