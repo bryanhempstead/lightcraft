@@ -365,7 +365,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.sdrPreview" => Some(u.hdr_sdr_preview),
         "view.softProof" => Some(u.soft_proof),
         "view.maskOverlay" => Some(u.mask_overlay),
-        "view.maskPins" => Some(u.mask_pins),
+        "view.maskPins" => Some(u.pins_mode != crate::overlay_pins::PinsMode::Never),
         "view.showOriginal" => Some(u.before_after == crate::state::BeforeAfter::Original),
         "view.beforeAfter" => Some(u.before_after == crate::state::BeforeAfter::SideBySide),
         "view.beforeAfterSplit" => Some(u.before_after == crate::state::BeforeAfter::Split),

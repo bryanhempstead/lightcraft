@@ -179,8 +179,9 @@ fn remove_spots_by_pointer_and_keyboard() {
     h.request("ui.key", json!({"key": "delete"}), T);
     assert_eq!((spots(&h).len(), h.app.session.active_spot), (1, None));
     assert_eq!(h.app.session.visible_cloned().len(), photos);
+    // with no spot selected ⌫ deletes the photo, like Lightroom Classic (Bryan, 11-29)
     h.request("ui.key", json!({"key": "delete"}), T);
-    assert_eq!(spots(&h).len(), 1, "nothing selected: nothing deleted");
+    assert_eq!(h.app.session.visible_cloned().len(), photos - 1, "nothing selected: the photo goes");
     h.settle(SETTLE);
 }
 

@@ -1143,7 +1143,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(m) => Some(serde_json::from_value(m.clone()).map_err(|e| bad(c, e.to_string()))?),
                     None => None,
                 };
-                spots_edit(s, c, "Edit Spot", |spots| {
+                // only size / feather / opacity: a run of those on one spot is one undo step
+                let tweaks: Vec<&str> = ["size", "feather", "opacity"].into_iter().filter(|k| p.get(*k).is_some()).collect();
+                let plain = p.as_object().is_some_and(|o| o.keys().all(|k| k == "index" || tweaks.contains(&k.as_str())));
+                let key = (plain && !tweaks.is_empty()).then(|| format!("spot{i}:{}", tweaks.join("+")));
+                spots_edit_keyed(s, c, "Edit Spot", key.as_deref(), |spots| {
                     let sp = &mut spots[i];
                     if let Some(d) = point(p, "move") {
                         sp.points.iter_mut().for_each(|q| *q = Point::new(q.x + d.x, q.y + d.y));
@@ -1565,13 +1569,19 @@ fn spot_index(s: &Session, p: &Value, c: &str) -> Result<usize> {
 }
 
 fn spots_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Spot>) -> Result<()>) -> Result<()> {
+    spots_edit_keyed(s, c, label, None, f)
+}
+
+/// [`spots_edit`] that may merge into the previous edit with the same `key` (one undo step for a
+/// run, e.g. the scroll wheel sizing the selected spot).
+fn spots_edit_keyed(s: &mut Session, c: &str, label: &str, key: Option<&str>, f: impl FnOnce(&mut Vec<Spot>) -> Result<()>) -> Result<()> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
     f(&mut d.spots)?;
     let generative = d.spots.iter().any(|sp| sp.generative.is_some());
     // a moved or resized generative spot (or one after it) needs its pixels made again
     s.gen_rekey(id, &mut d);
-    s.set_develop(id, d, label)?;
+    s.set_develop_keyed(id, d, label, key)?;
     if generative {
         s.gen_schedule(id);
     }

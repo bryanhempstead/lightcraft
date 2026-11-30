@@ -714,7 +714,8 @@ impl Renderer {
                 _ => Pixels::of(&img.as_bytes(), [img.width, img.height], self.display_p3),
             };
             // screenshots / pixel probes keep the sRGB values; the screen gets the display's
-            let pixels = self.keep_pixels.then(|| srgb.clone());
+            // (the loupe's own render is always kept: the White Balance Selector's loupe reads it)
+            let pixels = (self.keep_pixels || slot == Slot::Main).then(|| srgb.clone());
             let name = format!("{slot:?}");
             // the HDR histogram's render is binned, not shown
             let (hdr, hdr_histogram) = if slot == Slot::HdrMaster {

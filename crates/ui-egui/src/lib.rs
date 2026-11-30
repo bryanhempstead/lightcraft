@@ -18,6 +18,7 @@ pub mod display_p3;
 pub mod enhance;
 pub mod export_dialog;
 pub mod export_task;
+pub mod eyedropper;
 pub mod fav_keep_ui;
 pub mod fixnotes;
 pub mod folds;
@@ -38,6 +39,7 @@ pub mod menus;
 pub mod merge;
 pub mod merge_page;
 pub mod merges;
+pub mod overlay_pins;
 pub mod pan_zoom;
 pub mod panels;
 pub mod publish_ui;
@@ -58,6 +60,8 @@ mod tests_alt_preview;
 #[cfg(test)]
 mod tests_backup_delete;
 #[cfg(test)]
+mod tests_brush_wheel;
+#[cfg(test)]
 mod tests_cameras;
 #[cfg(test)]
 mod tests_capture_time;
@@ -74,7 +78,11 @@ mod tests_device_cmds;
 #[cfg(test)]
 mod tests_enhance_view;
 #[cfg(test)]
+mod tests_esc_tools;
+#[cfg(test)]
 mod tests_export_dialog;
+#[cfg(test)]
+mod tests_eyedropper;
 #[cfg(test)]
 mod tests_fav_keep;
 #[cfg(test)]
@@ -123,6 +131,8 @@ mod tests_metadata_views;
 mod tests_monogram;
 #[cfg(test)]
 mod tests_offline;
+#[cfg(test)]
+mod tests_overlay_pins;
 #[cfg(test)]
 mod tests_panels;
 #[cfg(test)]

@@ -439,3 +439,36 @@ fn catalog_favorites_row_shows_the_hearted_photos() {
     click(&mut h, &all_row);
     assert_eq!(h.app.session.visible_cloned().len(), all.len(), "All Photographs: every photo again");
 }
+
+/// Bryan 11-29: ⌫ did nothing in Develop while the Remove (or Masking) panel was open with no spot
+/// or mask selected. Like Lightroom Classic, it now deletes the photo then; with a spot selected it
+/// still deletes just that spot.
+#[test]
+fn delete_key_in_remove_or_masking_with_nothing_selected_deletes_the_photo() {
+    use crate::state::RightPanel;
+    let dir = temp("delete-tools");
+    let mut h = headless(import_pngs(&dir.0, 3));
+    let ids: Vec<_> = h.app.session.visible_cloned();
+    for (panel, id) in [(RightPanel::Remove, ids[0]), (RightPanel::Masking, ids[1])] {
+        h.app.session.selection = lightcraft_engine::Selection::single(id);
+        h.app.ui.right = panel;
+        h.app.session.active_spot = None;
+        h.app.session.active_mask = None;
+        h.request("ui.key", json!({"key": "backspace"}), T);
+        assert!(h.app.session.catalog.photo(id).is_none(), "{panel:?}: ⌫ with nothing selected deletes the photo");
+    }
+    // a selected spot is deleted instead of the photo
+    let id = ids[2];
+    h.app.session.selection = lightcraft_engine::Selection::single(id);
+    h.app.ui.right = RightPanel::Remove;
+    h.app.session.execute("spot.add", &json!({"points": [[0.5, 0.5]], "size": 0.05})).unwrap();
+    assert!(h.app.session.active_spot.is_some(), "spot.add selects the new spot");
+    h.request("ui.key", json!({"key": "backspace"}), T);
+    assert!(h.app.session.catalog.photo(id).is_some(), "the photo stays");
+    assert!(h.app.session.active_spot.is_none(), "the spot is gone");
+    // back in the Library grid, a Remove panel remembered from Develop doesn't take ⌫
+    h.app.session.execute("spot.add", &json!({"points": [[0.5, 0.5]], "size": 0.05})).unwrap();
+    h.app.ui.view = crate::state::ViewMode::PhotoGrid;
+    h.request("ui.key", json!({"key": "backspace"}), T);
+    assert!(h.app.session.catalog.photo(id).is_none(), "in the grid ⌫ deletes the photo");
+}
