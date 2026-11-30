@@ -358,7 +358,7 @@ IEC61966-2.1" and "Adobe RGB (1998)", v4 Display P3); no Exif `ColorSpace` tag.
 
 **Display**: the window's Metal layer is untagged (egui-wgpu asks wgpu for `Srgb`, which wgpu-hal
 maps to a nil `colorspace`), so macOS does not colour-match it: a window capture on the Studio
-Display shows the theme's sRGB accent (1, 101, 221) unchanged in display space, where a managed
+Display shows a theme sRGB colour such as the old blue accent (1, 101, 221) unchanged in display space, where a managed
 sRGB value would be (41, 100, 213). The Develop view's sRGB render is therefore shown as display
 (≈ P3) values: more saturated than the export. Fix needs a P3-tagged surface (egui-wgpu has no
 option) + rendering the view in Display P3.

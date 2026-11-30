@@ -172,7 +172,7 @@ pub fn to_hex(c: [u8; 3]) -> String {
 }
 
 /// Swatches offered next to the color wheel: white, the warm tan, light grey, black, the accent.
-pub const SWATCHES: [(&str, &str); 5] = [("white", "#ffffff"), ("tan", "#d8c8a8"), ("grey", "#9a9a9a"), ("black", "#000000"), ("blue", "#0165dd")];
+pub const SWATCHES: [(&str, &str); 5] = [("white", "#ffffff"), ("tan", "#d8c8a8"), ("grey", "#9a9a9a"), ("black", "#000000"), ("lime", "#aacc00")];
 
 // ------------------------------------------------------------------------------ decoding
 

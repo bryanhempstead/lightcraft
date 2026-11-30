@@ -105,7 +105,11 @@ fn enhance_previews_pan_and_zoom_together_and_ok_sits_under_the_options() {
     let img = h.snapshot(T);
     let at = |p: egui::Pos2| img.pixels[(p.y.round() as usize) * img.width() + p.x.round() as usize];
     let fill = at(ok.left_center() + egui::vec2(3.0, 0.0));
-    assert!(fill.b() > 150 && fill.b() > fill.r() + 100, "accent fill, got {fill:?}");
+    let lime = crate::theme::CROP;
+    assert!(
+        fill.r().abs_diff(lime.r()) < 8 && fill.g().abs_diff(lime.g()) < 8 && fill.b().abs_diff(lime.b()) < 8,
+        "accent (lime) fill, got {fill:?}"
+    );
     shot(&mut h, "enhance-dialog.png");
     // a grab hand over either preview
     assert_eq!(cursor_at(&mut h, after.center()), egui::CursorIcon::Grab);

@@ -721,7 +721,7 @@ pub fn top_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if let Some(b) = badge {
         let br = Rect::from_min_size(pos2(r.right() - badge_w + 0.0, r.center().y - 8.0), vec2(badge_w - 6.0, 16.0));
         p.rect_filled(br, CornerRadius::same(8), t.accent);
-        p.galley(br.center() - b.size() / 2.0, b, egui::Color32::WHITE);
+        p.galley(br.center() - b.size() / 2.0, b, crate::theme::text_on(t.accent));
     }
     let tip = if open == 0 {
         crate::i18n::tr("Notes about what isn't working (⌘⌥⇧N); fix. sends them to Claude").to_string()
@@ -735,7 +735,7 @@ pub fn top_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 
 fn status_colors(t: &Tokens, s: Status) -> (egui::Color32, egui::Color32) {
     match s {
-        Status::Open => (t.accent, egui::Color32::WHITE),
+        Status::Open => (t.accent, crate::theme::text_on(t.accent)),
         Status::Sent => (t.caution, egui::Color32::BLACK),
         Status::Fixed => (egui::Color32::from_rgb(0x3d, 0x8b, 0x4f), egui::Color32::WHITE),
     }
@@ -897,12 +897,12 @@ fn body(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let n = app.fix_notes.to_send().len();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let label = if n == 0 { "fix.".to_string() } else { format!("fix. {n}") };
-            let galley = ui.painter().layout_no_wrap(label, t.semibold(12.0), egui::Color32::WHITE);
+            let galley = ui.painter().layout_no_wrap(label, t.semibold(12.0), egui::Color32::PLACEHOLDER);
             let (r, resp) = ui.allocate_exact_size(vec2((galley.size().x + 24.0).max(64.0), 24.0), Sense::click());
             register(ui.ctx(), "button:fixNotesSend", r);
             let fill = if resp.hovered() { t.accent.gamma_multiply(1.15) } else { t.accent };
             ui.painter().rect_filled(r, 4.0, fill);
-            ui.painter().galley(r.center() - galley.size() / 2.0, galley, egui::Color32::WHITE);
+            ui.painter().galley(r.center() - galley.size() / 2.0, galley, crate::theme::text_on(fill));
             let tip = if app.fix_notes.picked.is_empty() { "Send every open note to Claude" } else { "Send the picked open notes to Claude" };
             if resp.on_hover_text(crate::i18n::tr(tip)).clicked() {
                 match app.run("notes.send", json!({})) {

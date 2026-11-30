@@ -117,7 +117,7 @@ impl Default for Tokens {
             track: Color32::from_rgb(0x5a, 0x5a, 0x5a),
             thumb: Color32::from_rgb(0xa0, 0xa0, 0xa0),
             thumb_hover: Color32::from_rgb(0xe0, 0xe0, 0xe0),
-            accent: Color32::from_rgb(0x01, 0x65, 0xdd),
+            accent: CROP,
             tools_accent: None,
             slider_accent: None,
             badge_accent: None,
@@ -275,6 +275,7 @@ pub fn apply_with(ctx: &egui::Context, accents: &crate::accents::Accents) {
     v.menu_corner_radius = CornerRadius::same(6);
     v.selection.bg_fill = t.accent.gamma_multiply(0.6);
     v.selection.stroke = Stroke::new(1.0, t.accent);
+    v.hyperlink_color = legible(t.accent);
     v.override_text_color = Some(t.text_label);
     v.popup_shadow = egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(140) };
     v.window_shadow = egui::epaint::Shadow { offset: [0, 8], blur: 30, spread: 0, color: Color32::from_black_alpha(160) };

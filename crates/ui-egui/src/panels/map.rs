@@ -365,7 +365,7 @@ fn canvas(app: &mut LightcraftApp, ui: &mut egui::Ui, area: Rect, pins: &[(u64, 
         painter.circle(k.pos + vec2(0.0, 1.5), r + 1.0, Color32::from_black_alpha(90), Stroke::NONE);
         painter.circle(k.pos, r, fill, Stroke::new(if hovered { 2.5 } else { 1.5 }, Color32::WHITE));
         if k.ids.len() > 1 {
-            painter.text(k.pos, Align2::CENTER_CENTER, k.ids.len().to_string(), t.semibold(10.5), Color32::WHITE);
+            painter.text(k.pos, Align2::CENTER_CENTER, k.ids.len().to_string(), t.semibold(10.5), crate::theme::text_on(fill));
         }
         // (named after its lowest photo id: stable whatever the sort order)
         let first = k.ids.iter().min().copied().unwrap_or(0);

@@ -366,7 +366,7 @@ fn named_card(app: &mut LightcraftApp, ui: &mut egui::Ui, person: &lightcraft_en
     if !person.similar.is_empty() {
         let b = Rect::from_min_size(face.right_top() + vec2(-34.0, 6.0), vec2(28.0, 18.0));
         ui.painter().rect_filled(b, 9.0, t.accent);
-        ui.painter().text(b.center(), Align2::CENTER_CENTER, format!("+{}", person.similar.len()), t.semibold(10.5), t.canvas);
+        ui.painter().text(b.center(), Align2::CENTER_CENTER, format!("+{}", person.similar.len()), t.semibold(10.5), crate::theme::text_on(t.accent));
     }
     ui.painter().text(pos2(r.left() + 2.0, face.bottom() + 15.0), Align2::LEFT_CENTER, short(&person.name, 17), t.semibold(13.0), t.text);
     let photos = crate::i18n::tr_format!("{n} photo{}", if person.photos == 1 { "" } else { "s" }, n = person.photos);
@@ -434,10 +434,10 @@ fn stack_card(app: &mut LightcraftApp, ui: &mut egui::Ui, stack: &lightcraft_eng
         let n = app.ui.people_sel.len();
         let label = crate::i18n::tr_format!("{n} stack{}", if n == 1 { "" } else { "s" }, n = n);
         let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("people-drag-layer")));
-        let g = painter.layout_no_wrap(label, t.semibold(12.0), Color32::WHITE);
+        let g = painter.layout_no_wrap(label, t.semibold(12.0), Color32::PLACEHOLDER);
         let br = Rect::from_min_size(pp + vec2(12.0, 12.0), g.size() + vec2(16.0, 10.0));
         painter.rect_filled(br, 4.0, t.accent);
-        painter.galley(br.min + vec2(8.0, 5.0), g, Color32::WHITE);
+        painter.galley(br.min + vec2(8.0, 5.0), g, crate::theme::text_on(t.accent));
     }
     // the name field: the suggestion as a hint ("Ann?"), Enter names the stack (or the picked stacks)
     let field = Rect::from_min_size(pos2(r.left(), face.bottom() + 8.0), vec2(CARD, 26.0));
