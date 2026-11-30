@@ -127,6 +127,8 @@ mod tests_offline;
 #[cfg(test)]
 mod tests_panels;
 #[cfg(test)]
+mod tests_paste_box;
+#[cfg(test)]
 mod tests_people;
 #[cfg(test)]
 mod tests_places;

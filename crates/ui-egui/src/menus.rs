@@ -451,6 +451,18 @@ pub fn parse_rgb(v: &Value) -> Option<[u8; 3]> {
 
 /// Handle UI commands; `None` means "not a UI command — send it to the engine".
 /// Does a paste carry masks onto a photo that has masks of its own?
+/// Paste Selected Settings: ticked, what was picked last time (here or in Sync Settings) among
+/// what was copied.
+fn open_paste_dialog(app: &mut LightcraftApp) {
+    let copied = if app.session.clipboard_groups.is_empty() { &app.session.copy_groups } else { &app.session.clipboard_groups };
+    let all = crate::state::group_ids(copied);
+    let groups = match app.ui.sync_prefs.groups.as_deref().map(crate::state::normalize_groups) {
+        Some(last) if all.iter().any(|g| last.contains(g)) => all.into_iter().filter(|g| last.contains(g)).collect(),
+        _ => all,
+    };
+    app.ui.dialog = Some(Dialog::PasteSettings { groups, merge_masks: false });
+}
+
 pub fn paste_meets_masks(app: &LightcraftApp, p: &Value) -> bool {
     let copied = app.session.clipboard.as_ref().and_then(|c| c.get("masks")).and_then(Value::as_array).is_some_and(|m| !m.is_empty());
     copied && app.session.targets(p).iter().any(|id| app.session.develop_of(*id).is_some_and(|d| !d.masks.is_empty()))
@@ -500,6 +512,19 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     }
     let ctx = egui::Context::default();
     let r: Result<Value, String> = match id {
+        // Bryan (2026-11-29): a paste from the app (button, menu, shortcut) asks which settings,
+        // the same box as Copy / Sync; a paste that names its groups (the box's own, a script's)
+        // or says `dialog: false` goes straight through
+        "develop.paste"
+            if p.get("groups").is_none()
+                && p.get("maskMode").is_none()
+                && p.get("dialog").and_then(Value::as_bool) != Some(false)
+                && app.session.clipboard.is_some()
+                && app.session.active().is_some() =>
+        {
+            open_paste_dialog(app);
+            Ok(json!({"asked": "groups"}))
+        }
         // Lightroom asks whether copied masks merge with the photos' own or replace them
         "develop.paste" if p.get("maskMode").is_none() && paste_meets_masks(app, p) => {
             app.ui.dialog = Some(Dialog::PasteMasks { params: p.clone(), merge: true });
@@ -1527,14 +1552,7 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
             Ok(Value::Null)
         }
         "dialog.pasteSettings" => {
-            // ticked: what was picked last time (here or in Sync Settings), among what was copied
-            let copied = if app.session.clipboard_groups.is_empty() { &app.session.copy_groups } else { &app.session.clipboard_groups };
-            let all = crate::state::group_ids(copied);
-            let groups = match app.ui.sync_prefs.groups.as_deref().map(crate::state::normalize_groups) {
-                Some(last) if all.iter().any(|g| last.contains(g)) => all.into_iter().filter(|g| last.contains(g)).collect(),
-                _ => all,
-            };
-            app.ui.dialog = Some(Dialog::PasteSettings { groups, merge_masks: false });
+            open_paste_dialog(app);
             Ok(Value::Null)
         }
         "view.focusSearch" => {

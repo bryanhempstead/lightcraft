@@ -891,15 +891,21 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                     Dialog::LightroomSync { report: None, .. } | Dialog::LightroomSync { error: Some(_), .. } => "",
                     Dialog::LightroomSync { .. } => "sync.",
                     Dialog::CaptureTime { .. } => "apply.",
+                    Dialog::SyncSettings { .. } => "apply.",
+                    Dialog::PasteSettings { .. } => "paste.",
+                    Dialog::CopySettings { .. } => "copy.",
                     _ if informational => "Close",
                     _ => "OK",
                 };
                 ok_button = (!ok.is_empty(), informational);
                 // the accent ok. (Return presses it)
-                let accent = matches!(dlg, Dialog::SendToPipeline { .. });
+                let accent = matches!(
+                    dlg,
+                    Dialog::SendToPipeline { .. } | Dialog::SyncSettings { .. } | Dialog::PasteSettings { .. } | Dialog::CopySettings { .. }
+                );
                 let r = (!ok.is_empty()).then(|| {
                     if accent {
-                        ui.add(egui::Button::new(egui::RichText::new(crate::i18n::tr(ok)).color(egui::Color32::WHITE)).fill(t.accent))
+                        ui.add(egui::Button::new(egui::RichText::new(crate::i18n::tr(ok)).color(crate::theme::text_on(t.accent))).fill(t.accent))
                     } else {
                         ui.button(crate::i18n::tr(ok))
                     }
