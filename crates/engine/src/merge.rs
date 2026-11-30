@@ -74,6 +74,9 @@ pub struct MergeFinish {
     pub auto_settings: bool,
     /// Stack the result on top of its sources (collapsed); the result's caption also lists them.
     pub stack: bool,
+    /// Sources (photo ids) that stay visible and out of the stack: only the others are stacked
+    /// under the result. Empty: every source is stacked (when `stack` is on).
+    pub keep: Vec<u64>,
     /// Preview only: tint deghosted areas red.
     pub show_overlay: bool,
     /// The merged photo's crop (normalized `[x0, y0, x1, y1]`), replacing the auto-crop one.
@@ -360,6 +363,7 @@ pub fn parse(id: &str, p: &Value) -> Result<(MergeKind, MergeFinish)> {
     let finish = MergeFinish {
         auto_settings: p.get("autoSettings").and_then(Value::as_bool).unwrap_or(false),
         stack: p.get("stack").and_then(Value::as_bool).unwrap_or(false),
+        keep: p.get("keep").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default(),
         show_overlay: p.get("showOverlay").and_then(Value::as_bool).unwrap_or(false),
         crop: parse_crop(p.get("crop")).map_err(|m| bad(format!("crop: {m}")))?,
     };
@@ -412,15 +416,19 @@ impl Session {
             .to_string_lossy()
             .to_string();
         let report = crate::import::import(self, std::slice::from_ref(&path), crate::import::ImportMode::Add)?;
-        let id = report
-            .imported
-            .first()
-            .copied()
-            .map(PhotoId)
-            .ok_or_else(|| EngineError::Other(format!("the merged file {path} could not be imported: {:?}", report.failed)))?;
+        let id = report.imported.first().copied().map(PhotoId).ok_or_else(|| {
+            EngineError::Other(format!(
+                "the merged file {path} could not be imported: {:?}{}",
+                report.failed,
+                if report.duplicates.is_empty() { "" } else { " (the same bytes are already in the library)" }
+            ))
+        })?;
         if job.finish.stack {
-            let sources: Vec<PhotoId> = job.sources.iter().map(|(p, _)| *p).collect();
-            if let Some(op) = self.catalog.stack_with_ops(id, &sources) {
+            // (the ones kept out of it stay where they are, visible)
+            let sources: Vec<PhotoId> = job.sources.iter().map(|(p, _)| *p).filter(|p| !job.finish.keep.contains(&p.0)).collect();
+            if !sources.is_empty()
+                && let Some(op) = self.catalog.stack_with_ops(id, &sources)
+            {
                 self.commit("Stack with Sources", op)?;
             }
         }
@@ -462,9 +470,11 @@ impl Session {
             }
         }
         // the crop the user dragged in the dialog, else the auto-crop one
-        let crop = job.finish.crop.map(|c| (lightcraft_geom::Rect::new(c[0], c[1], c[2], c[3]), "Crop")).or_else(|| {
-            out.crop.map(|c| (lightcraft_geom::Rect::from_xywh(c[0], c[1], c[2], c[3]), "Auto Crop"))
-        });
+        let crop = job
+            .finish
+            .crop
+            .map(|c| (lightcraft_geom::Rect::new(c[0], c[1], c[2], c[3]), "Crop"))
+            .or_else(|| out.crop.map(|c| (lightcraft_geom::Rect::from_xywh(c[0], c[1], c[2], c[3]), "Auto Crop")));
         if let Some((rect, label)) = crop
             && let Some(d) = self.develop_of(id)
         {

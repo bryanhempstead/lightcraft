@@ -419,6 +419,15 @@ fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             if text_button(ui, "cropSwapAspect", "swap.asp.", false).on_hover_text(crate::i18n::tr("Swap Aspect (X)")).clicked() {
                 let _ = app.run("crop.rotateAspect", json!({}));
             }
+            // Original ↔ the shape the photo's crop has (the ratio picked before): lit while on Original
+            let on_original = aspect_label(d.crop.aspect, original) == "Original"
+                || (d.crop.aspect.is_none() && (d.crop.geometry.rect.aspect() - 1.0).abs() < 0.005);
+            if text_button(ui, "cropAspectToggle", "orig.", on_original)
+                .on_hover_text(crate::i18n::tr("Original shape ↔ the crop's own shape"))
+                .clicked()
+            {
+                let _ = app.run("crop.aspectToggle", json!({}));
+            }
             if text_button(ui, "cropReset", "reset.", false).clicked() {
                 let _ = app.run("crop.reset", json!({}));
             }

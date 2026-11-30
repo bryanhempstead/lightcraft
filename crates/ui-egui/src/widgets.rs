@@ -800,12 +800,13 @@ pub fn text_button(ui: &mut Ui, id: &str, label: &str, active: bool) -> Response
     resp
 }
 
-/// The dialog's main button (`ok.`): filled with the accent colour, white label, as tall as a
-/// [`text_button`].
+/// The dialog's main button (`ok.`): filled with the accent colour, a black or white label
+/// (whichever reads on it), as tall as a [`text_button`].
 pub fn accent_button(ui: &mut Ui, id: &str, label: &str) -> Response {
     let label = crate::i18n::tr(label);
     let t = Tokens::get(ui.ctx());
-    let galley = ui.painter().layout_no_wrap(label.to_string(), t.semibold(11.5), Color32::WHITE);
+    // (PLACEHOLDER: the colour is picked against the fill when it is painted)
+    let galley = ui.painter().layout_no_wrap(label.to_string(), t.semibold(11.5), Color32::PLACEHOLDER);
     let size = vec2((galley.size().x + 24.0).max(56.0), 24.0);
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
@@ -818,7 +819,7 @@ pub fn accent_button(ui: &mut Ui, id: &str, label: &str) -> Response {
         t.accent
     };
     ui.painter().rect_filled(r, CornerRadius::same(4), fill);
-    ui.painter().galley(r.center() - galley.size() / 2.0, galley, Color32::WHITE);
+    ui.painter().galley(r.center() - galley.size() / 2.0, galley, crate::theme::text_on(fill));
     resp
 }
 

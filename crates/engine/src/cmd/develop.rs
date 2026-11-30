@@ -2,7 +2,7 @@
 
 use lightcraft_catalog::{Op, PhotoId, Version};
 use lightcraft_develop::{DevelopSettings, Preset, Section, SettingsGroup, Treatment, Upright, WbMode, controls};
-use lightcraft_geom::{CropGeometry, CropHandle, Point, Rect, drag_crop};
+use lightcraft_geom::{CropGeometry, CropHandle, Point, Rect, drag_crop, drag_crop_centred};
 use serde_json::{Value, json};
 
 use super::copy_subsets::{groups_param, masks_param, merge_masks_param, paste_base};
@@ -738,7 +738,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Drag Crop Handle",
             [],
             None,
-            "{handle: topLeft|topRight|bottomRight|bottomLeft|top|right|bottom|left|move | 0..8, from: [x,y], to: [x,y] (normalized, straightened frame), start?: [x0,y0,x1,y1] (default: the current crop)} — drags a crop handle; stops at the image edge, keeps the opposite edges, honours the aspect lock",
+            "{handle: topLeft|topRight|bottomRight|bottomLeft|top|right|bottom|left|move | 0..8, from: [x,y], to: [x,y] (normalized, straightened frame), start?: [x0,y0,x1,y1] (default: the current crop), centre?: bool (grow / shrink about the crop's centre, like ⌥-drag), lock?: bool (keep the frame's present shape for this drag, like ⇧-drag; a locked aspect always does)} — drags a crop handle; stops at the image edge, keeps the opposite edges (or the centre), honours the aspect lock",
             has_active,
             |s, p| {
                 let id = active(s, "crop.drag")?;
@@ -763,12 +763,19 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     _ => return Err(bad("crop.drag", "`start` needs 4 numbers")),
                 };
+                let from_centre = p.get("centre").and_then(Value::as_bool).unwrap_or(false);
+                let keep_shape = p.get("lock").and_then(Value::as_bool).unwrap_or(false);
                 edit_crop(s, "crop.drag", "Crop", |d| {
                     let start = CropGeometry { rect: given.unwrap_or(d.crop.geometry.rect), angle: d.crop.geometry.angle };
                     // A locked crop keeps the shape it has: the lock stores a width:height tuple whose
                     // orientation is reinterpreted per image, so the frame itself is the truth.
-                    let ratio = d.crop.aspect.and(Some(start.rect_px(w, h).aspect())).filter(|a| a.is_finite() && *a > 0.0);
-                    d.crop.geometry = drag_crop(start, handle, from, to, w, h, ratio);
+                    // (`lock`: ⇧ held on a handle holds the shape for this drag only, the stored lock stays off)
+                    let ratio = (d.crop.aspect.is_some() || keep_shape).then(|| start.rect_px(w, h).aspect()).filter(|a| a.is_finite() && *a > 0.0);
+                    d.crop.geometry = if from_centre {
+                        drag_crop_centred(start, handle, from, to, w, h, ratio)
+                    } else {
+                        drag_crop(start, handle, from, to, w, h, ratio)
+                    };
                     Ok(())
                 })
             }
@@ -785,7 +792,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let (w, h) = crop_dims(s, id);
                 let cur = s.develop_of(id).map(|d| d.crop.geometry.angle).unwrap_or(0.0);
                 let angle = match p.get("delta") {
-                    Some(v) if p.get("angle").is_none() => cur + v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| bad("crop.straighten", "`delta` must be a number"))?,
+                    Some(v) if p.get("angle").is_none() => {
+                        cur + v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| bad("crop.straighten", "`delta` must be a number"))?
+                    }
                     _ => f64_req(p, "angle", "crop.straighten")?,
                 }
                 .clamp(-45.0, 45.0);
@@ -858,6 +867,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     _ => return Err(bad("crop.aspect", "missing aspect")),
                 };
                 let own_shape = matches!(p.get("aspect").and_then(Value::as_str), Some("original"));
+                if let Some(t) = aspect.filter(|_| !matches!(p.get("aspect").and_then(Value::as_str), Some("original" | "asShot"))) {
+                    s.last_aspect = Some(t);
+                }
                 edit_crop(s, "crop.aspect", "Crop Aspect", |d| {
                     if aspect.is_none() {
                         d.crop.aspect = None;
@@ -874,6 +886,100 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     Ok(())
                 })
+            }
+        ),
+        cmd!(
+            "crop.applyPreview",
+            "Apply Crop Aspect Preview",
+            [],
+            None,
+            "{aspect: \"original\"|\"WxH\" (read literally, 4x5 is portrait)|[w,h]} — what a click on the Crop tool's aspect strip does: the LARGEST crop of that shape at the crop's present angle, centred on the present crop's centre (slid only as far as the rotated photo needs), the ratio locked; part of the crop session (still one undo step). Returns {aspect, rect, angle}",
+            has_active,
+            |s, p| {
+                let id = active(s, "crop.applyPreview")?;
+                let (w, h) = crop_dims(s, id);
+                let (tuple, ratio) = match p.get("aspect") {
+                    Some(Value::String(a)) if a == "original" || a == "asShot" => (((w * 100.0) as u32, (h * 100.0) as u32), w / h),
+                    Some(Value::String(a)) => {
+                        let (x, y) = lightcraft_geom::parse_aspect(a).ok_or_else(|| bad("crop.applyPreview", "use `original` or WxH"))?;
+                        (aspect_tuple("crop.applyPreview", x, y)?, x / y)
+                    }
+                    Some(v @ Value::Array(_)) => match numbers(Some(v)).as_deref() {
+                        Some(&[x, y]) => (aspect_tuple("crop.applyPreview", x, y)?, x / y),
+                        _ => return Err(bad("crop.applyPreview", "use [w, h] with two numbers")),
+                    },
+                    _ => return Err(bad("crop.applyPreview", "missing aspect")),
+                };
+                let own_shape = matches!(p.get("aspect").and_then(Value::as_str), Some("original" | "asShot"));
+                if !own_shape {
+                    s.last_aspect = Some(tuple);
+                }
+                edit_crop(s, "crop.applyPreview", "Crop Aspect", |d| {
+                    let next = lightcraft_geom::largest_crop_near(d.crop.geometry.angle, ratio, d.crop.geometry.rect.center(), w, h);
+                    d.crop.geometry = next;
+                    d.crop.aspect = Some(tuple);
+                    d.crop.framing = Some(lightcraft_geom::Framing {
+                        result: next,
+                        punch: next.punch(w, h),
+                        centre: next.rect.center(),
+                        width: next.rect.width(),
+                    });
+                    // the photo's own shape on the whole frame is the default state, not an edit
+                    let r = next.rect;
+                    let whole = [r.x0, r.y0, 1.0 - r.x1, 1.0 - r.y1].iter().all(|v| v.abs() < 1e-9);
+                    if own_shape && whole && next.angle == 0.0 {
+                        d.crop.geometry = Default::default();
+                        d.crop.aspect = None;
+                        d.crop.framing = None;
+                    }
+                    Ok(())
+                })?;
+                let g = s.develop_of(id).map(|d| d.crop.geometry).unwrap_or_default();
+                Ok(json!({"aspect": p.get("aspect"), "rect": [g.rect.x0, g.rect.y0, g.rect.x1, g.rect.y1], "angle": g.angle}))
+            }
+        ),
+        cmd!(
+            "crop.aspectToggle",
+            "Toggle Crop Aspect",
+            [],
+            None,
+            "{} — the Crop panel's aspect button, Original ↔ the other shape: it starts on the photo's own crop (the ratio of the frame it has now, else the last ratio picked, else 4×5); one click goes to Original, the next back to that shape. Returns {aspect: \"original\"|[w, h], was: [w, h]|null}",
+            has_active,
+            |s, _| {
+                let id = active(s, "crop.aspectToggle")?;
+                let (w, h) = crop_dims(s, id);
+                let d = s.develop_of(id).unwrap_or_default();
+                let r = d.crop.geometry.rect_px(w, h);
+                let ratio = |a: f64, b: f64| if a > 0.0 && b > 0.0 { a / b } else { f64::NAN };
+                let now = ratio(r.width(), r.height());
+                let on_original = (now / ratio(w, h) - 1.0).abs() < 0.005;
+                let hundredths = |v: f64| (v * 100.0).round().max(1.0) as u32;
+                if !on_original {
+                    // remember the shape the frame has now (as it is, whichever way round), then go to Original
+                    let shape = (hundredths(r.width()), hundredths(r.height()));
+                    s.aspect_toggle = Some((id, shape));
+                    s.execute("crop.aspect", &json!({"aspect": "original"}))?;
+                    return Ok(json!({"aspect": "original", "was": [shape.0, shape.1]}));
+                }
+                // on Original: back to what it was, else the last ratio picked, else 4×5 (1×1 when that is the photo's own)
+                let long_short = |t: (u32, u32)| ratio(f64::from(t.0.max(t.1)), f64::from(t.0.min(t.1)));
+                let is_original = |t: &(u32, u32)| (long_short(*t) / ratio(w.max(h), w.min(h)) - 1.0).abs() < 0.005;
+                let remembered = s.aspect_toggle.filter(|(p, t)| *p == id && !is_original(t)).map(|(_, t)| t);
+                let back = remembered.into_iter().chain(s.last_aspect).find(|t| !is_original(t)).unwrap_or(if is_original(&(400, 500)) {
+                    (100, 100)
+                } else {
+                    (400, 500)
+                });
+                s.aspect_toggle = Some((id, back));
+                s.execute("crop.aspect", &json!({"aspect": [f64::from(back.0) / 100.0, f64::from(back.1) / 100.0]}))?;
+                if remembered.is_some() {
+                    // a ratio locks the way round the photo has; the remembered shape may be the other way
+                    let now = s.develop_of(id).map(|d| d.crop.geometry.rect_px(w, h)).map_or(1.0, |r| ratio(r.width(), r.height()));
+                    if (now >= 1.0) != (back.0 >= back.1) && (now - 1.0).abs() > 1e-3 && back.0 != back.1 {
+                        s.execute("crop.rotateAspect", &json!({}))?;
+                    }
+                }
+                Ok(json!({"aspect": [back.0, back.1], "was": null}))
             }
         ),
         cmd!(
@@ -1624,7 +1730,9 @@ fn link_preset_looks(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 continue;
             }
-            if path.extension().and_then(|x| x.to_str()).is_none_or(|x| !x.eq_ignore_ascii_case("xmp")) || e.metadata().map_or(true, |m| m.len() > 8 << 20) {
+            if path.extension().and_then(|x| x.to_str()).is_none_or(|x| !x.eq_ignore_ascii_case("xmp"))
+                || e.metadata().map_or(true, |m| m.len() > 8 << 20)
+            {
                 continue;
             }
             let Ok(bytes) = std::fs::read(&path) else { continue };

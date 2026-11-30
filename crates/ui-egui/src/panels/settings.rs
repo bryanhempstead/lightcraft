@@ -26,6 +26,7 @@ pub const TABS: &[(&str, &str)] = &[
     ("identity", "identity."),
     ("develop", "develop.view."),
     ("merge", "merge."),
+    ("crop", "crop."),
     ("shortcuts", "shortcuts."),
     ("controllers", "controllers."),
     ("cameras", "cameras."),
@@ -77,6 +78,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String) {
         "interface" => scrolling(ui, "settingsInterface", |ui| interface_tab(app, ui, &t)),
         "identity" => identity_tab(app, ui, &t),
         "develop" => develop_tab(app, ui, &t),
+        "crop" => scrolling(ui, "settingsCrop", |ui| crop_tab(app, ui, &t)),
         "merge" => scrolling(ui, "settingsMerge", |ui| merge_tab(app, ui, &t)),
         "shortcuts" => shortcuts_tab(app, ui, &t),
         "controllers" => controllers_tab(app, ui, &t),
@@ -176,14 +178,20 @@ fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         });
         row(ui, t, "from ISO:", |ui| {
             let mut iso = app.ui.settings.denoise_hint_iso;
-            if choices(ui, "settingsDenoiseIso", &[(800u32, "800."), (1600, "1600."), (3200, "3200."), (6400, "6400."), (12800, "12800.")], &mut iso) {
+            if choices(ui, "settingsDenoiseIso", &[(800u32, "800."), (1600, "1600."), (3200, "3200."), (6400, "6400."), (12800, "12800.")], &mut iso)
+            {
                 app.ui.settings.denoise_hint_iso = iso;
             }
         });
         row(ui, t, "where:", |ui| {
             use crate::state::HintCorner as C;
             let mut c = app.ui.settings.denoise_hint_corner;
-            if choices(ui, "settingsDenoiseCorner", &[(C::TopLeft, "top.left."), (C::TopRight, "top.right."), (C::BottomLeft, "bottom.left."), (C::BottomRight, "bottom.right.")], &mut c) {
+            if choices(
+                ui,
+                "settingsDenoiseCorner",
+                &[(C::TopLeft, "top.left."), (C::TopRight, "top.right."), (C::BottomLeft, "bottom.left."), (C::BottomRight, "bottom.right.")],
+                &mut c,
+            ) {
                 app.ui.settings.denoise_hint_corner = c;
             }
         });
@@ -1286,6 +1294,55 @@ fn develop_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     }
 }
 
+// ------------------------------------------------------------------------------------- crop.
+
+/// Settings ▸ crop. (Bryan, 2026-11-29): which aspects the Crop tool's strip shows previews of, and in
+/// what order ([`crate::crop_strip`]). Ticked ones come first, each with up. / down. to move it; the
+/// rest follow, unticked. Your own ratios from the crop aspect cycle list are listed too.
+fn crop_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    if heading(ui, t, "settings.crop.strip", "aspect strip.") {
+        hint(ui, t, "Crop shows a small preview of the photo at each ticked aspect, down the right side of the photo. Click one to crop to it.");
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if crate::widgets::text_button(ui, "settingsCropAll", "all.", false).clicked() {
+                app.ui.settings.crop_aspects = crate::crop_strip::clean(crate::crop_strip::listed(app));
+            }
+            if crate::widgets::text_button(ui, "settingsCropNone", "none.", false).clicked() {
+                app.ui.settings.crop_aspects.clear();
+            }
+            if crate::widgets::text_button(ui, "settingsCropDefault", "default.", false).clicked() {
+                app.ui.settings.crop_aspects = crate::crop_strip::DEFAULT_ASPECTS.iter().map(|a| a.to_string()).collect();
+            }
+        });
+        ui.add_space(12.0);
+        let ticked = app.ui.settings.crop_aspects.clone();
+        for (i, id) in crate::crop_strip::listed(app).into_iter().enumerate() {
+            let place = ticked.iter().position(|a| *a == id);
+            let mut on = place.is_some();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.allocate_ui_with_layout(egui::vec2(LABEL_W, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_width(LABEL_W);
+                    if check(ui, &format!("settings.cropAspect-{id}"), &mut on, &crate::crop_strip::label(&id)) {
+                        crate::crop_strip::tick(app, &id, on);
+                    }
+                });
+                if let Some(at) = place {
+                    if crate::widgets::text_button(ui, &format!("settingsCropUp-{i}"), "up.", false).clicked() {
+                        crate::crop_strip::move_aspect(app, &id, -1);
+                    }
+                    if crate::widgets::text_button(ui, &format!("settingsCropDown-{i}"), "down.", false).clicked() {
+                        crate::crop_strip::move_aspect(app, &id, 1);
+                    }
+                    ui.label(RichText::new(format!("{}", at + 1)).size(11.0).color(t.text_dim));
+                }
+            });
+            ui.add_space(4.0);
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------- merge.
 
 /// Settings ▸ merge. (Bryan, 2026-11-24: "pick and choose by default for the different types of
@@ -1305,7 +1362,9 @@ fn merge_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             ui,
             t,
             match app.ui.settings.merge_find {
-                F::Auto => "weddings.: brackets, panoramas and focus stacks are found in the background in folders named like a wedding; elsewhere when you click find. or recheck.merges. Nothing is merged until you say so.",
+                F::Auto => {
+                    "weddings.: brackets, panoramas and focus stacks are found in the background in folders named like a wedding; elsewhere when you click find. or recheck.merges. Nothing is merged until you say so."
+                }
                 F::Every => "every.folder.: they are found in the background in every new or changed folder. Nothing is merged until you say so.",
                 F::Manual => "off.: only when you click find. in a merges. view (or recheck.merges. on a shoot).",
             },

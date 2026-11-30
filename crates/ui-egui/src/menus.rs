@@ -90,6 +90,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("app.viewSpace", "Photo Color Space", None, ""),
     ("app.identityPlate", "Identity Plate", None, ""),
     ("app.accents", "Accent Colors", None, ""),
+    // the Crop tool's aspect strip: what it shows / the aspects ticked in Settings ▸ crop.
+    ("crop.aspectPreviews", "Crop Aspect Previews", None, ""),
+    ("app.cropAspects", "Crop Strip Aspects", None, ""),
     ("app.identityPlateSetup", "Identity Plate Setup…", None, "Edit"),
     // LC-UI-FIXNOTES: notes about what isn't working, sent to the Claude session that builds LightCraft
     ("notes.toggle", "Fix Notes", Some("Cmd+Alt+Shift+N"), "Window"),
@@ -1260,6 +1263,8 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         }
         "app.identityPlate" => crate::identity::command(app, p),
         "app.accents" => crate::accents::command(app, p),
+        "crop.aspectPreviews" => crate::crop_strip::previews_command(app),
+        "app.cropAspects" => crate::crop_strip::settings_command(app, p),
         "app.identityPlateSetup" => {
             // Lightroom Classic's Edit ▸ Identity Plate Setup…: Settings ▸ identity.
             app.ui.dialog = Some(Dialog::Settings { tab: "identity".into() });

@@ -10,6 +10,8 @@ pub mod accents;
 pub mod capture_time_dialog;
 pub mod control;
 pub mod credits;
+pub mod crop_cursor;
+pub mod crop_strip;
 pub mod device_cmds;
 pub mod dial;
 pub mod display_p3;
@@ -112,9 +114,9 @@ mod tests_media;
 #[cfg(test)]
 mod tests_merge_dialog;
 #[cfg(test)]
-mod tests_merges;
-#[cfg(test)]
 mod tests_merge_page;
+#[cfg(test)]
+mod tests_merges;
 #[cfg(test)]
 mod tests_metadata_views;
 #[cfg(test)]
@@ -250,11 +252,14 @@ pub struct PerfWindow {
     /// The slowest update in the window, and the logic part of it.
     pub max_ms: f64,
     pub max_logic_ms: f64,
+    /// Sum of every update in the window (`sum_ms / frames` = the mean).
+    pub sum_ms: f64,
 }
 
 impl PerfWindow {
     fn add(&mut self, update_ms: f64, logic_ms: f64) {
         self.frames += 1;
+        self.sum_ms += update_ms;
         self.over16 += u64::from(update_ms > 16.7);
         self.over50 += u64::from(update_ms > 50.0);
         self.over100 += u64::from(update_ms > 100.0);
@@ -344,6 +349,18 @@ pub struct LightcraftApp {
     pub widgets: Vec<(String, egui::Rect)>,
     /// In-progress on-canvas gesture (brush stroke points, gradient drag…).
     pub gesture: Option<panels::detail::Gesture>,
+    /// The Crop tool's cursor this frame ([`crop_cursor::CropCursor::name`]; empty outside the tool).
+    pub crop_cursor: &'static str,
+    /// Where the Crop tool's frame was on screen last frame (and for which photo): leaving the tool
+    /// grows the cropped photo from there ([`panels::detail::CROP_EXIT_SECS`]).
+    pub crop_box_screen: Option<(lightcraft_catalog::PhotoId, egui::Rect)>,
+    /// The Crop tool's aspect strip on screen last frame ([`crop_strip`]); the loupe's crop gestures leave it alone.
+    pub crop_strip_rect: Option<egui::Rect>,
+    /// The aspect last clicked in the strip (and for which photo): the one outlined while the crop has its shape.
+    pub crop_strip_pick: Option<(lightcraft_catalog::PhotoId, String)>,
+    /// The cropped photo growing out of the frame it had in the Crop tool: (frame on screen, when the
+    /// tool closed).
+    pub crop_exit: Option<(egui::Rect, f64)>,
     /// What the loupe drew last frame: photo and source ("render", "cached", "embedded", "small",
     /// "thumb", "none").
     pub loupe_shown: Option<(lightcraft_catalog::PhotoId, &'static str)>,
@@ -382,6 +399,13 @@ pub struct LightcraftApp {
     pub midi_rx: Option<Receiver<Vec<u8>>>,
     /// A console / MIDI slider move in progress: its last tick and control ([`keymap::console_begin`]).
     pub console_drag: Option<(std::time::Instant, String)>,
+    /// Nudges (`keys.nudge`, console and MIDI dial ticks) that came in after the first of this
+    /// frame, summed per control and applied once at the end of the frame's logic
+    /// ([`keymap::flush_nudges`]): a fast spin is one edit and one draft a frame, not one per tick.
+    pub nudge_pending: Vec<(String, f64)>,
+    /// The logic pass the latest nudge was applied in, and the pass counter ([`keymap::nudge`]).
+    pub nudge_pass: u64,
+    pub logic_pass: u64,
     /// The error of the latest [`LightcraftApp::run`] (`None` if it succeeded): what
     /// [`shortcuts::dispatch_checked`] reports for a command that went through the key path.
     pub last_run_error: Option<String>,
@@ -496,10 +520,18 @@ impl LightcraftApp {
             keymap: keymap::Keymap::default(),
             midi_rx: None,
             console_drag: None,
+            nudge_pending: Vec::new(),
+            nudge_pass: 0,
+            logic_pass: 1,
             last_run_error: None,
             h_down: None,
             h_replay: false,
             crop_touch: None,
+            crop_cursor: "",
+            crop_box_screen: None,
+            crop_strip_rect: None,
+            crop_strip_pick: None,
+            crop_exit: None,
             crop_wheel: None,
             crop_was_open: false,
             reframe_key: None,
@@ -528,9 +560,15 @@ impl LightcraftApp {
     /// The loupe asks for the uncropped draft `key` of a crop dial's turn.
     pub fn note_reframe_key(&mut self, key: Option<u64>) {
         self.reframe_key = key;
-        if let Some(k) = key
-            && !self.reframe_keys.contains(&k)
-        {
+        if let Some(k) = key {
+            self.note_uncropped_key(k);
+        }
+    }
+
+    /// The loupe asks for the whole uncropped photo `key` (the Crop tool's render): a Main texture
+    /// with it is an uncropped render ([`Self::reframe_shows`]), though no crop dial is turning.
+    pub fn note_uncropped_key(&mut self, k: u64) {
+        if !self.reframe_keys.contains(&k) {
             if self.reframe_keys.len() >= 6 {
                 self.reframe_keys.remove(0);
             }
@@ -553,6 +591,10 @@ impl LightcraftApp {
     }
 
     fn run_command(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        // dial ticks queued earlier in this frame land first: nothing reads a value a tick behind
+        if !self.nudge_pending.is_empty() {
+            keymap::flush_nudges(self);
+        }
         // merges.: the finder and merges in the background, the find mode setting
         if let Some(r) = merges::run_ui(self, id, &params) {
             if let Err(e) = &r {
@@ -1019,6 +1061,7 @@ impl LightcraftApp {
     pub fn logic(&mut self, ctx: &egui::Context) {
         theme::sync_accents(ctx, &self.ui.settings.accents);
         let t0 = now_ms();
+        self.logic_pass = self.logic_pass.wrapping_add(1);
         panels::library_problem::logic(self);
         self.logic_inner(ctx);
         self.perf.logic_ms = now_ms() - t0;
@@ -1132,6 +1175,8 @@ impl LightcraftApp {
         if self.fonts_ready {
             shortcuts::handle(self, ctx);
         }
+        // dial ticks that came in after the first of this pass: one edit for the lot, before layout
+        keymap::flush_nudges(self);
         #[cfg(not(target_arch = "wasm32"))]
         {
             let dropped: Vec<String> =

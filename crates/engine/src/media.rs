@@ -51,6 +51,9 @@ impl SettingsHashes {
         s.crop.geometry = lightcraft_geom::CropGeometry::default();
         s.crop.flip_h = false;
         s.crop.flip_v = false;
+        // (the locked ratio only limits what the Crop tool lets the frame do: no pixel depends on it,
+        // and picking another one used to render the whole uncropped photo again)
+        s.crop.aspect = None;
         s.geometry.constrain_crop = false;
         let hash = s.hash64();
         self.uncropped = Some((id, Arc::downgrade(settings), hash));
@@ -1362,6 +1365,7 @@ impl crate::Session {
         s.crop.geometry = lightcraft_geom::CropGeometry::default();
         s.crop.flip_h = false;
         s.crop.flip_v = false;
+        s.crop.aspect = None;
         s.geometry.constrain_crop = false;
         let kept = pin.filter(|k| k.photo == id);
         let edge = match kept {

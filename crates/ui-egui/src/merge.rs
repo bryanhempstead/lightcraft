@@ -46,6 +46,12 @@ pub struct MergeDialog {
     /// is an overlay: changing it never re-renders the preview ([`same_render`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crop: Option<[f64; 4]>,
+    /// The sources (photo ids) ticked keep. under the preview: they stay visible and out of the
+    /// stack, the others are stacked under the merged photo. `None`: untouched — every source
+    /// follows `stack` (stacked when it is on, kept when it is off). Like the crop, it never
+    /// re-renders the preview ([`same_render`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep: Option<Vec<u64>>,
 }
 
 /// One person in a best take.
@@ -88,13 +94,15 @@ impl Default for MergeDialog {
             base: 0,
             people: Vec::new(),
             crop: None,
+            keep: None,
         }
     }
 }
 
 /// Do two sets of options render the same preview? (The crop frame is drawn over it by the dialog.)
 pub fn same_render(a: &MergeDialog, b: &MergeDialog) -> bool {
-    MergeDialog { crop: b.crop, ..a.clone() } == *b
+    // (neither the crop frame nor which sources are stacked changes the picture)
+    MergeDialog { crop: b.crop, keep: b.keep.clone(), stack: b.stack, ..a.clone() } == *b
 }
 
 impl MergeDialog {
@@ -227,6 +235,8 @@ pub struct MergeState {
     /// The Merge box opened for merges. groups: their ids (the first is the one it shows; the
     /// rest are merged the same way when it is confirmed).
     pub dialog_groups: Vec<String>,
+    /// The keep. thumbnails: the one last clicked (⇧-click extends a run from it).
+    pub keep_anchor: Option<usize>,
 }
 
 /// The kinds the Merge… dialog switches between: (command, button label, hover text).
@@ -423,7 +433,9 @@ fn guess_kind(s: &lightcraft_engine::Session, ids: &[lightcraft_catalog::PhotoId
     let ev: Vec<f64> = ids
         .iter()
         .filter_map(|i| s.catalog.photo(*i))
-        .filter_map(|p| lightcraft_engine::merge_find::shutter_secs(&p.meta.shutter).map(|t| t.log2() + f64::from(p.meta.exposure_bias.unwrap_or(0.0))))
+        .filter_map(|p| {
+            lightcraft_engine::merge_find::shutter_secs(&p.meta.shutter).map(|t| t.log2() + f64::from(p.meta.exposure_bias.unwrap_or(0.0)))
+        })
         .collect();
     if ev.len() < 2 {
         return None;
@@ -452,7 +464,7 @@ pub fn set_view(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
 /// Keep a started merge's options for Merge with Last Settings: all but the crop frame, which
 /// belongs to the photos it was dragged on.
 pub(crate) fn remember_last(app: &mut LightcraftApp, opts: &MergeDialog) {
-    app.merge.last.insert(opts.command.clone(), MergeDialog { crop: None, ..opts.clone() });
+    app.merge.last.insert(opts.command.clone(), MergeDialog { crop: None, keep: None, ..opts.clone() });
     app.merge.last_kind = Some(opts.command.clone());
 }
 
@@ -468,7 +480,8 @@ pub fn start_final(app: &mut LightcraftApp, opts: &MergeDialog) -> Result<Value,
     let groups = std::mem::take(&mut app.merge.dialog_groups);
     if let (false, Some(kind)) = (groups.is_empty(), kind_of_command(&opts.command)) {
         // (one crop frame doesn't fit several groups)
-        let options = serde_json::to_value(MergeDialog { crop: opts.crop.filter(|_| groups.len() == 1), ..opts.clone() }).map_err(|e| e.to_string())?;
+        let options = serde_json::to_value(MergeDialog { crop: opts.crop.filter(|_| groups.len() == 1), keep: None, ..opts.clone() })
+            .map_err(|e| e.to_string())?;
         let r = app.run("merge.mergeGroups", json!({"ids": groups, "kind": kind.id(), "options": options}))?;
         remember_last(app, opts);
         crate::merge_page::after_merge(app, &groups);
@@ -857,6 +870,9 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
                 ui.spacing_mut().item_spacing.y = 10.0;
                 ui.add(egui::Label::new(egui::RichText::new(txt).color(t.text_dim)).wrap());
             }
+            // the source photos: which stay visible after the merge
+            ui.add_space(12.0);
+            keep_strip(app, ui, opts, pbox.x);
         });
         ui.add_space(GAP);
         // options
@@ -871,7 +887,13 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
                         crate::widgets::text_button(ui, &format!("mergeKind-{cmd}"), label, opts.command == cmd).on_hover_text(crate::i18n::tr(tip));
                     if r.clicked() && opts.command != cmd {
                         // this kind's defaults (Settings ▸ merge.)
+                        let keep = opts.keep.take();
                         *opts = MergeDialog::from_prefs(cmd, &app.ui.settings.merge);
+                        // (the keep. ticks stay as they were)
+                        if let Some(k) = keep {
+                            opts.stack = k.len() < app.merge.ids.len();
+                            opts.keep = Some(k);
+                        }
                         app.merge.crop_aspect = None;
                         if cmd == "merge.take" {
                             opts.people.clear();
@@ -884,8 +906,12 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
             if opts.command == "merge.take" {
                 take_picker(app, ui, opts);
             }
-            let auto_crop = opts.auto_crop;
+            let (auto_crop, stack) = (opts.auto_crop, opts.stack);
             options(ui, opts, "merge");
+            // stack. again: every source follows it again (the keep. ticks start over)
+            if opts.stack != stack {
+                opts.keep = None;
+            }
             // auto.crop. again: back to the frame it computes (or the whole picture)
             if opts.auto_crop != auto_crop {
                 opts.crop = None;
@@ -901,9 +927,123 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
             let more = app.merge.dialog_groups.len().saturating_sub(1);
             if more > 0 && kind_of_command(&opts.command).is_some() {
                 let r = ui.label(
-                    egui::RichText::new(format!("and {more} more group{} of this kind, the same way", if more == 1 { "" } else { "s" })).color(t.text_dim),
+                    egui::RichText::new(format!("and {more} more group{} of this kind, the same way", if more == 1 { "" } else { "s" }))
+                        .color(t.text_dim),
                 );
                 crate::widgets::register(ui.ctx(), "label:mergeMoreGroups", r.rect);
+            }
+        });
+    });
+}
+
+/// Is source `id` ticked keep. (stays visible, out of the stack)? Untouched: it follows `stack.`.
+pub fn is_kept(opts: &MergeDialog, id: u64) -> bool {
+    match &opts.keep {
+        Some(k) => k.contains(&id),
+        None => !opts.stack,
+    }
+}
+
+/// Tick (or untick) the sources at `range` of `ids`; any unticked one is stacked under the result,
+/// so `stack` follows: on when something is unticked, off when everything is kept.
+fn set_kept(opts: &mut MergeDialog, ids: &[PhotoId], range: std::ops::RangeInclusive<usize>, on: bool) {
+    let mut kept: Vec<u64> = ids.iter().map(|p| p.0).filter(|id| is_kept(opts, *id)).collect();
+    for id in ids.get(range).unwrap_or_default().iter().map(|p| p.0) {
+        kept.retain(|k| *k != id);
+        if on {
+            kept.push(id);
+        }
+    }
+    opts.stack = kept.len() < ids.len();
+    opts.keep = Some(kept);
+}
+
+/// keep.: a row of the source photos as small thumbnails, each ticked when it stays visible after
+/// the merge (unticked: stacked under the merged photo). Click ticks one, ⌘-click too, ⇧-click the
+/// run from the last click; all. / none.; hover for a larger look.
+fn keep_strip(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog, width: f32) {
+    let t = crate::theme::Tokens::get(ui.ctx());
+    let ids = app.merge.ids.clone();
+    if ids.is_empty() {
+        return;
+    }
+    ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+    // the head: the label and the all. / none. buttons, one control height
+    ui.allocate_ui_with_layout(egui::vec2(width, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let r = ui.label(egui::RichText::new(crate::i18n::tr("keep.")).color(t.text_label));
+        crate::widgets::register(ui.ctx(), "label:mergeKeep", r.rect);
+        let all = crate::widgets::text_button(ui, "mergeKeepAll", "all.", false).on_hover_text(crate::i18n::tr("Keep every source visible"));
+        let none = crate::widgets::text_button(ui, "mergeKeepNone", "none.", false)
+            .on_hover_text(crate::i18n::tr("Stack every source under the merged photo"));
+        if all.clicked() {
+            set_kept(opts, &ids, 0..=ids.len() - 1, true);
+        }
+        if none.clicked() {
+            set_kept(opts, &ids, 0..=ids.len() - 1, false);
+        }
+    });
+    let side = 44.0;
+    // two rows show; more scroll inside (the dialog never grows with the pile)
+    egui::ScrollArea::vertical().id_salt("mergeKeep").max_height(side * 2.0 + 10.0 + 4.0).auto_shrink([false, true]).show(ui, |ui| {
+        ui.set_width(width);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+            for (i, id) in ids.iter().enumerate() {
+                super_thumb_request(app, *id);
+                let kept = is_kept(opts, id.0);
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
+                crate::widgets::register(ui.ctx(), format!("mergeKeep-{i}"), rect);
+                let p = ui.painter();
+                p.rect_filled(rect, 4.0, t.canvas);
+                if let Some(tex) = app.renderer.thumb(*id) {
+                    let s = tex.tex.size_vec2();
+                    let fit = if s.x > 0.0 && s.y > 0.0 { (rect.width() - 4.0) / s.x.max(s.y) } else { 0.0 };
+                    let img = egui::Rect::from_center_size(rect.center(), s * fit);
+                    let tint = if kept { egui::Color32::WHITE } else { egui::Color32::from_white_alpha(110) };
+                    p.image(tex.tex.id(), img, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), tint);
+                }
+                if kept {
+                    p.rect_stroke(rect, 4.0, egui::Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
+                }
+                // the tick: a filled accent disc with a check, or an empty ring
+                let c = egui::pos2(rect.right() - 11.0, rect.top() + 11.0);
+                if kept {
+                    p.circle_filled(c, 7.0, t.accent);
+                    let ink = crate::theme::text_on(t.accent);
+                    p.add(egui::Shape::line(
+                        vec![c + egui::vec2(-3.0, 0.0), c + egui::vec2(-1.0, 2.5), c + egui::vec2(3.0, -2.5)],
+                        egui::Stroke::new(1.6, ink),
+                    ));
+                } else {
+                    p.circle_filled(c, 7.0, egui::Color32::from_black_alpha(140));
+                    p.circle_stroke(c, 7.0, egui::Stroke::new(1.0, egui::Color32::from_white_alpha(200)));
+                }
+                if resp.clicked() {
+                    let mods = ui.input(|i| i.modifiers);
+                    let to = !kept;
+                    match app.merge.keep_anchor.filter(|a| mods.shift && *a < ids.len()) {
+                        // ⇧-click: the whole run from the last click takes this one's new state
+                        Some(a) => set_kept(opts, &ids, a.min(i)..=a.max(i), to),
+                        // click and ⌘-click: this one
+                        None => set_kept(opts, &ids, i..=i, to),
+                    }
+                    app.merge.keep_anchor = Some(i);
+                }
+                // hover: the photo larger (about 320 px on its long edge), above the dialog so its
+                // edge never clips it
+                let tip = if kept { "stays visible" } else { "stacked under the merged photo" };
+                let name = app.session.catalog.photo(*id).map(|p| p.file_name.clone()).unwrap_or_default();
+                let big = app.renderer.thumb(*id).map(|tex| (tex.tex.id(), tex.tex.size_vec2()));
+                resp.on_hover_ui(|ui| {
+                    if let Some((tid, s)) = big
+                        && s.x > 0.0
+                        && s.y > 0.0
+                    {
+                        ui.image(egui::load::SizedTexture::new(tid, s * (320.0 / s.x.max(s.y))));
+                    }
+                    ui.label(egui::RichText::new(format!("{name} · {}", crate::i18n::tr(tip))).color(t.text_dim));
+                });
             }
         });
     });
@@ -1017,7 +1157,8 @@ pub fn options(ui: &mut egui::Ui, opts: &mut MergeDialog, pre: &str) -> bool {
             opts.boundary_warp = bw.round();
         }
         check(ui, "fillEdges", &mut opts.fill_edges, "fill.edges.").on_hover_text(crate::i18n::tr("Fill the empty edges of the stitched picture"));
-        check(ui, "autoCrop", &mut opts.auto_crop, "auto.crop.").on_hover_text(crate::i18n::tr("Crop to the largest frame with no empty edges (again: back to it)"));
+        check(ui, "autoCrop", &mut opts.auto_crop, "auto.crop.")
+            .on_hover_text(crate::i18n::tr("Crop to the largest frame with no empty edges (again: back to it)"));
     }
     if opts.is_hdr() {
         check(ui, "align", &mut opts.align, "auto.align.");
@@ -1053,6 +1194,7 @@ fn take_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialo
         for (i, id) in ids.iter().enumerate() {
             let name = app.session.catalog.photo(*id).map(|p| p.file_name.clone()).unwrap_or_default();
             let r = crate::widgets::text_button(ui, &format!("takeBase-{i}"), &format!("{}.", i + 1), opts.base == i).on_hover_text(name);
+            crate::widgets::register(ui.ctx(), format!("takeBase-{i}"), r.rect);
             if r.clicked() && opts.base != i {
                 // people still on the old start photo move with it
                 for p in opts.people.iter_mut().filter(|p| p.from == opts.base) {
@@ -1075,15 +1217,18 @@ fn take_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialo
         for (pi, person) in opts.people.iter_mut().enumerate() {
             ui.label(egui::RichText::new(&person.name).color(t.text));
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+                // faces 8 px apart across, 12 px down
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 12.0);
                 for (fi, id) in ids.iter().enumerate() {
                     let Some(b) = person.box_at(fi) else { continue };
                     let found = person.boxes.get(fi).is_some_and(Option::is_some);
                     super_thumb_request(app, *id);
-                    let size = egui::vec2(44.0, 44.0);
+                    let size = egui::vec2(72.0, 72.0);
                     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
                     crate::widgets::register(ui.ctx(), format!("takeFace-{pi}-{fi}"), rect);
                     ui.painter().rect_filled(rect, 4.0, t.canvas);
+                    // the face's crop (for the hover), when the photo's thumbnail is there
+                    let mut big = None;
                     if let Some(tex) = app.renderer.thumb(*id) {
                         // the face, a little loose, from the photo's (cropped) thumbnail
                         let crop = app.session.develop_of(*id).map(|d| d.crop.geometry.rect);
@@ -1099,6 +1244,7 @@ fn take_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialo
                         if uv.width() > 0.0 && uv.height() > 0.0 {
                             let tint = if found { egui::Color32::WHITE } else { egui::Color32::from_white_alpha(170) };
                             ui.painter().image(tex.tex.id(), rect.shrink(2.0), uv, tint);
+                            big = Some((tex.tex.id(), uv));
                         }
                     }
                     let picked = person.from == fi;
@@ -1112,7 +1258,17 @@ fn take_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialo
                             crate::i18n::tr("photo {n}: use this face (not found there: taken from the same spot as in the nearest photo)")
                         }
                     };
-                    if resp.on_hover_text(tip.replace("{n}", &(fi + 1).to_string())).clicked() {
+                    let tip = tip.replace("{n}", &(fi + 1).to_string());
+                    // hover: the face about 200 px on its long edge, in a tooltip that stays on screen
+                    let resp = resp.on_hover_ui(|ui| {
+                        if let Some((tid, uv)) = big {
+                            let aspect = (uv.width() / uv.height().max(f32::EPSILON)).max(f32::EPSILON);
+                            let s = if aspect >= 1.0 { egui::vec2(200.0, 200.0 / aspect) } else { egui::vec2(200.0 * aspect, 200.0) };
+                            ui.add(egui::Image::new(egui::load::SizedTexture::new(tid, s)).uv(uv));
+                        }
+                        ui.label(egui::RichText::new(tip).color(t.text_dim));
+                    });
+                    if resp.clicked() {
                         person.from = fi;
                     }
                 }
@@ -1155,7 +1311,8 @@ fn num(ui: &mut egui::Ui, spec: &lightcraft_develop::ControlSpec, v: &mut f64) -
     let (pad_l, pad_r) = if crate::widgets::classic_rows(ui.ctx()) { (12.0, 20.0) } else { (24.0, 22.0) };
     let at = ui.cursor().min;
     let w = ui.available_width();
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(at - egui::vec2(pad_l, 0.0), egui::vec2(w + pad_l + pad_r, 1000.0))));
+    let mut child =
+        ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(at - egui::vec2(pad_l, 0.0), egui::vec2(w + pad_l + pad_r, 1000.0))));
     let out = crate::widgets::slider(&mut child, spec, *v, true, None);
     ui.allocate_space(egui::vec2(w, child.min_rect().height()));
     match out.value {

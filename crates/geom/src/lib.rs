@@ -10,8 +10,8 @@ mod crop_drag;
 mod homography;
 mod real;
 
-pub use crop::{CropGeometry, Framing, crop_fit_angle, max_inscribed_scale};
-pub use crop_drag::{CropHandle, MAX_RATIO, MIN_CROP_FRACTION, drag_crop};
+pub use crop::{CropGeometry, Framing, crop_fit_angle, largest_crop_near, max_inscribed_scale, parse_aspect};
+pub use crop_drag::{CropHandle, MAX_RATIO, MIN_CROP_FRACTION, drag_crop, drag_crop_centred};
 pub use homography::Homography;
 pub use real::{Interval, Real};
 

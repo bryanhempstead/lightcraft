@@ -366,6 +366,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     } else {
         24.0
     });
+    // the Crop tool's aspect strip takes a column at the photo area's right edge; the photo keeps clear of it
+    let strip = crop_tool && crate::crop_strip::wanted(app, fullscreen);
+    let area = if strip { crate::crop_strip::photo_area(area, canvas) } else { area };
+    if !strip {
+        app.crop_strip_rect = None;
+    }
     let max_edge = app.ui.settings.preview_edge.clamp(512, 8192) as f32;
     let native = [photo.width.max(1) as usize, photo.height.max(1) as usize];
     // two views (before, after): side by side or stacked
@@ -420,9 +426,20 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             break;
         }
     }
+    // the Crop tool fits the whole photo as it is turned (its corners swing out as the angle grows)
+    if crop_tool && !navigating && app.ui.zoom == Zoom::Fit {
+        img_rect = crop_fit_turned(img_rect, main_area, d.crop.geometry.angle);
+    }
+    // leaving the Crop tool: the cropped photo grows out of the frame it had
+    if !navigating {
+        crop_exit_glide(app, ui, &mut img_rect, crop_tool, id, fullscreen);
+    }
     app.image_rect = Some(img_rect);
     // request renders: the loupe at display resolution (drafts during drags)
-    let interacting = app.session.interaction.is_some();
+    // (a crop gesture in the Crop tool — a handle, the hand, a turn, the Straighten slider, a dial — only
+    // moves the frame and the turn drawn over the one uncropped photo: nothing in the photo changes, so
+    // it is no drag for the renders: no draft of it when the gesture starts, no sharp one when it ends)
+    let interacting = app.session.interaction.is_some() && !(crop_tool && app.session.crop_interaction());
     // a crop / straighten dial changes the geometry: every draft is a whole-pipeline render (no
     // stage can be kept), so it is made smaller to keep up with the detents
     let legacy = app.renderer.legacy();
@@ -460,6 +477,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             Some(h) if !app.ui.soft_proof => job.with_hdr_view(h),
             _ => job,
         };
+        // the Crop tool's render is the whole uncropped photo: the loupe knows it by its key, so that
+        // (a) a Main texture that is not one is the cropped photo, drawn in the frame until the whole one is in,
+        // and (b) when the tool closes the crop is cut out of it at once, until the cropped render lands
+        if crop_tool {
+            app.note_uncropped_key(job.key);
+        }
         app.renderer.request(Slot::Main, job, 100);
     }
     // hovering a preset or profile: the photo with that look, shown instead of the loupe render
@@ -474,8 +497,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     };
     // the sharp render is on screen: get the draft size's stages ready for the next drag / dial
     // turn ([`crate::render::Renderer::warm`])
+    // (not in the Crop tool: nothing there is dragged through the render, so no draft stages to keep)
     if !interacting
         && !legacy
+        && !crop_tool
         && !app.renderer.is_pending(Slot::Main)
         && app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == id && t.quick.is_none())
     {
@@ -488,7 +513,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     // once this photo is on screen: prepare its neighbours in filmstrip order (source decoded and
     // kept, view render cached) so stepping to them is instant
-    if !interacting && !app.renderer.is_pending(Slot::Main) && app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == id) {
+    // (not in the Crop tool: nobody steps to the next photo from there, and their crops aren't what it shows)
+    if !interacting && !crop_tool && !app.renderer.is_pending(Slot::Main) && app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == id) {
         let ids = app.session.visible_cloned();
         if let Some(i) = ids.iter().position(|p| *p == id) {
             let next = ids.get(i + 1).copied();
@@ -520,6 +546,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         app.renderer.request(Slot::Before, job, 90);
     }
     let p = ui.painter_at(canvas);
+    // the Crop tool shows the whole photo turned by the crop's angle under an upright frame
+    let crop_view = crop_tool.then(|| crop_view_of(app, ui.ctx(), img_rect, &d));
+    if let Some(cv) = &crop_view {
+        register(ui.ctx(), "cropPhoto", Rect::from_min_max(cv.screen(Point::new(0.0, 0.0)), cv.screen(Point::new(1.0, 1.0))));
+        for (i, c) in cv.photo_corners().into_iter().enumerate() {
+            register(ui.ctx(), format!("cropPhotoCorner:{i}"), Rect::from_center_size(c, vec2(2.0, 2.0)));
+        }
+    }
     // the window's HDR output, lent to `draw` (which borrows the rest of `app` immutably)
     app.reframe_drawn.set(None);
     let hdr_shown = std::cell::RefCell::new(app.hdr_view.take());
@@ -542,8 +576,20 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             (Some(px), Some(view)) => view.texture(&format!("{slot:?}"), px).unwrap_or(tex.tex.id()),
             _ => tex.tex.id(),
         };
-        if slot == Slot::Main && app.reframe_shows(tex.key) {
-            // a crop dial's uncropped draft: this detent's crop out of it
+        // an uncropped render of the photo: a crop dial's draft, or the Crop tool's
+        let uncropped = slot == Slot::Main && app.reframe_shows(tex.key);
+        if let Some(cv) = crop_view {
+            let cv = CropView { rect: r, ..cv };
+            if what == "render" && slot == Slot::Main && !uncropped {
+                // the render on hand is the cropped photo (the whole one is on its way): in its frame
+                paint_cropped_in_frame(&p, id, tex.size, &cv, d.crop.geometry.rect);
+            } else {
+                paint_crop_view(&p, id, image_rect, &cv, d.crop.geometry.rect);
+            }
+            return what;
+        }
+        if uncropped {
+            // this detent's crop (or, the Crop tool just closed, the crop) out of the uncropped render
             let mesh = crop_mesh(id, r, &frame);
             app.reframe_drawn.set(Some((r, [0, 1, 2, 3].map(|i| mesh.vertices[i].uv), tex.size)));
             p.add(egui::Shape::mesh(mesh));
@@ -616,7 +662,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // the after view (or the before view while it is shown alone), and the before half of a
     // two-view or split Before/After (view 3); not over an HDR rendition
     let hdr_view = d.hdr.enabled && hdr_headroom(app).is_some();
-    let detail_ok = !hdr_view && hover_key.is_none() && matches!(shown, "render" | "preview" | "thumb");
+    // (the crop tool's turned photo is drawn as a mesh the detail tiles can't follow)
+    let turned = crop_view.is_some_and(|v| v.angle != 0.0 || v.off != (0.0, 0.0));
+    let detail_ok = !hdr_view && !turned && hover_key.is_none() && matches!(shown, "render" | "preview" | "thumb");
     let at = DetailAt { photo: id, ppp, max_edge, apply_crop: !crop_tool, interacting, now: ui.input(|i| i.time) };
     let mut used: Vec<u8> = Vec::new();
     if detail_ok {
@@ -740,7 +788,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     if !navigating && !guide_drag {
         match right {
-            RightPanel::Crop => crop_overlay(app, ui, &resp, &map, &frame, &d, id),
+            RightPanel::Crop => {
+                if let Some(cv) = crop_view {
+                    crop_overlay(app, ui, &resp, &map, &frame, &cv, &d, id);
+                }
+            }
             RightPanel::Masking => mask_overlay(app, ui, &resp, &map, &d),
             RightPanel::Remove => remove_overlay(app, ui, &resp, &map, &d),
             RightPanel::RedEye => eye_overlay(app, ui, &resp, &map, &d),
@@ -753,6 +805,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
             _ => general_interaction(app, ui, &resp, &map, img_rect, main_area, native, aspect),
         }
+    }
+    if strip {
+        crate::crop_strip::show(app, ui, canvas, id, (frame.ow, frame.oh));
     }
     // drawn and hit-tested above the loupe and its tools: clicks on it pan
     navigator(app, ui, canvas, img_rect, id);
@@ -1353,10 +1408,16 @@ fn denoise_hint(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, img: R
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(egui::RichText::new(format!("ISO {iso}")).color(Color32::WHITE).font(t.font(12.0)));
-                if crate::widgets::text_button(ui, "denoiseHint", "denoise.", true).on_hover_text(crate::i18n::tr("Shot at a high ISO: open Enhance with Denoise to clean it up")).clicked() {
+                if crate::widgets::text_button(ui, "denoiseHint", "denoise.", true)
+                    .on_hover_text(crate::i18n::tr("Shot at a high ISO: open Enhance with Denoise to clean it up"))
+                    .clicked()
+                {
                     act = Some(("dialog.enhance", json!({"denoise": true})));
                 }
-                if crate::widgets::text_button(ui, "denoiseHintHide", "hide.", false).on_hover_text(crate::i18n::tr("Not for this photo (Settings ▸ General ▸ denoise: turns it off)")).clicked() {
+                if crate::widgets::text_button(ui, "denoiseHintHide", "hide.", false)
+                    .on_hover_text(crate::i18n::tr("Not for this photo (Settings ▸ General ▸ denoise: turns it off)"))
+                    .clicked()
+                {
                     act = Some(("view.hideDenoiseHint", json!({"id": photo.id.0})));
                 }
             });
@@ -1417,15 +1478,167 @@ const DRAFT_SCALE: f32 = 0.6;
 /// … and while a console dial moves the crop (every draft re-renders the whole pipeline).
 const DRAFT_SCALE_REFRAME: f32 = 0.35;
 
+/// How long the photo takes to glide back to its place after a hand drag in the Crop tool.
+const CROP_VIEW_GLIDE: f32 = 0.22;
+
+/// How long the cropped photo takes to grow out of the Crop tool's frame when the tool closes.
+pub(crate) const CROP_EXIT_SECS: f64 = 0.2;
+
+/// The photo's rect `img` (fitted to `area` unturned) scaled about its centre so the photo turned by
+/// `angle` degrees still fits `area` whole: the Crop tool shows all of the turned photo.
+fn crop_fit_turned(img: Rect, area: Rect, angle: f64) -> Rect {
+    let (s, c) = (angle.to_radians().sin().abs() as f32, angle.to_radians().cos().abs() as f32);
+    let (bw, bh) = (img.width() * c + img.height() * s, img.width() * s + img.height() * c);
+    let k = (area.width() / bw).min(area.height() / bh).min(1.0);
+    if k.is_finite() && k > 0.0 { Rect::from_center_size(img.center(), img.size() * k) } else { img }
+}
+
+/// After the Crop tool closes the cropped photo grows from where the frame stood to its fitted place
+/// ([`CROP_EXIT_SECS`], eased).
+fn crop_exit_glide(app: &mut LightcraftApp, ui: &egui::Ui, img_rect: &mut Rect, crop_tool: bool, id: PhotoId, fullscreen: bool) {
+    let now = ui.input(|i| i.time);
+    if crop_tool {
+        app.crop_exit = None;
+        return;
+    }
+    if let Some((pid, frame)) = app.crop_box_screen.take()
+        && pid == id
+        && !fullscreen
+        && app.ui.zoom == Zoom::Fit
+        && frame.is_positive()
+    {
+        app.crop_exit = Some((frame, now));
+    }
+    let Some((from, began)) = app.crop_exit else { return };
+    let t = ((now - began) / CROP_EXIT_SECS) as f32;
+    if t >= 1.0 || app.ui.zoom != Zoom::Fit {
+        app.crop_exit = None;
+        return;
+    }
+    let e = t.max(0.0) * t.max(0.0) * (3.0 - 2.0 * t.max(0.0));
+    let to = *img_rect;
+    let mix = |a: Pos2, b: Pos2| a + (b - a) * e;
+    *img_rect = Rect::from_min_max(mix(from.min, to.min), mix(from.max, to.max));
+    ui.ctx().request_repaint();
+}
+
+/// How the Crop tool shows the photo: the whole photo turned by the crop's angle about its centre,
+/// under an upright frame (as Lightroom does), so the frame's rectangle is where its own
+/// coordinates (the straightened frame's, `0..=1` across the photo's `rect`) put it, shifted by `off`.
+/// `off` is how far a hand drag has moved the photo under the frame (the frame itself stays where
+/// it was on screen while the photo goes with the pointer); it glides back to zero afterwards.
+#[derive(Clone, Copy)]
+pub(crate) struct CropView {
+    /// Where the unturned photo is on screen.
+    pub rect: Rect,
+    /// The crop's angle in degrees.
+    pub angle: f64,
+    /// The photo's shift under the frame, in the straightened frame's units.
+    pub off: (f32, f32),
+}
+
+impl CropView {
+    /// A point of the straightened frame (normalized) on screen.
+    pub fn screen(&self, s: Point) -> Pos2 {
+        pos2(self.rect.left() + (s.x as f32 - self.off.0) * self.rect.width(), self.rect.top() + (s.y as f32 - self.off.1) * self.rect.height())
+    }
+
+    /// A screen point in the straightened frame (normalized).
+    pub fn straight(&self, q: Pos2) -> Point {
+        let (w, h) = (self.rect.width().max(1.0), self.rect.height().max(1.0));
+        Point::new(((q.x - self.rect.left()) / w + self.off.0) as f64, ((q.y - self.rect.top()) / h + self.off.1) as f64)
+    }
+
+    /// The photo's four corners on screen (top left, top right, bottom right, bottom left): the
+    /// unturned photo's, turned by the angle about its centre.
+    pub fn photo_corners(&self) -> [Pos2; 4] {
+        let (s, c) = (self.angle as f32).to_radians().sin_cos();
+        let mid = self.rect.center();
+        let shift = vec2(self.off.0 * self.rect.width(), self.off.1 * self.rect.height());
+        [self.rect.left_top(), self.rect.right_top(), self.rect.right_bottom(), self.rect.left_bottom()].map(|q| {
+            let r = q - mid;
+            mid + vec2(c * r.x - s * r.y, s * r.x + c * r.y) - shift
+        })
+    }
+
+    fn mesh(&self, tex: egui::TextureId, tint: Color32) -> egui::Mesh {
+        let mut mesh = egui::Mesh::with_texture(tex);
+        for (pos, uv) in self.photo_corners().into_iter().zip([pos2(0.0, 0.0), pos2(1.0, 0.0), pos2(1.0, 1.0), pos2(0.0, 1.0)]) {
+            mesh.vertices.push(egui::epaint::Vertex { pos, uv, color: tint });
+        }
+        mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+        mesh
+    }
+}
+
+/// The Crop tool's view of the photo on `img` (and where a hand drag has taken it, gliding back
+/// afterwards).
+fn crop_view_of(app: &LightcraftApp, ctx: &egui::Context, img: Rect, d: &DevelopSettings) -> CropView {
+    let held = match &app.gesture {
+        Some(Gesture::CropPan { start, .. }) => Some(start.center()),
+        _ => None,
+    };
+    let c = d.crop.geometry.rect.center();
+    let target = held.map(|s| ((c.x - s.x) as f32, (c.y - s.y) as f32)).filter(|t| t.0.is_finite() && t.1.is_finite()).unwrap_or((0.0, 0.0));
+    // while the photo is held it follows the crop at once; let go and it glides home
+    let time = if held.is_some() { 0.0 } else { CROP_VIEW_GLIDE };
+    let key = egui::Id::new("crop-view-off");
+    let off = (ctx.animate_value_with_time(key.with("x"), target.0, time), ctx.animate_value_with_time(key.with("y"), target.1, time));
+    CropView { rect: img, angle: d.crop.geometry.angle, off }
+}
+
+/// The photo as the Crop tool shows it: all of it, turned by the crop's angle, dimmed (as much as
+/// the crop overlay always dimmed what the crop cuts away) except inside the upright frame.
+fn paint_crop_view(p: &egui::Painter, tex: egui::TextureId, image_rect: Rect, cv: &CropView, crop: lightcraft_geom::Rect) {
+    // black at alpha 150 over the photo leaves 1 - 150/255 of it
+    let dim = Color32::from_gray(105);
+    let frame = Rect::from_two_pos(cv.screen(Point::new(crop.x0, crop.y0)), cv.screen(Point::new(crop.x1, crop.y1)));
+    let inside = p.with_clip_rect(frame.intersect(p.clip_rect()));
+    if cv.angle == 0.0 && cv.off == (0.0, 0.0) {
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        p.image(tex, image_rect, uv, dim);
+        inside.image(tex, image_rect, uv, Color32::WHITE);
+    } else {
+        p.add(cv.mesh(tex, dim));
+        inside.add(cv.mesh(tex, Color32::WHITE));
+    }
+}
+
+/// The Crop tool before the whole photo has been rendered: the render on hand is the cropped photo
+/// (what the loupe showed a moment ago), so it goes where that crop is, in the frame, over a dark
+/// place for the rest of the photo — not stretched over all of it, which jumped when the real one came.
+fn paint_cropped_in_frame(p: &egui::Painter, tex: egui::TextureId, size: [usize; 2], cv: &CropView, crop: lightcraft_geom::Rect) {
+    p.add(egui::Shape::convex_polygon(cv.photo_corners().to_vec(), Color32::from_gray(26), Stroke::NONE));
+    let frame = Rect::from_two_pos(cv.screen(Point::new(crop.x0, crop.y0)), cv.screen(Point::new(crop.x1, crop.y1)));
+    p.image(tex, fit_texture_rect(frame, size), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+}
+
 /// The crop of `frame` drawn into `r` out of a texture of the whole uncropped frame
 /// ([`lightcraft_engine::Session::reframe_draft_job`]): each corner of `r` takes the texture
 /// coordinate of the crop corner it shows (straighten, flips and Constrain Crop included).
 fn crop_mesh(tex: egui::TextureId, r: Rect, frame: &Frame) -> egui::Mesh {
-    let to_src = frame.crop.output_to_source(frame.ow, frame.oh, 1.0, 1.0);
-    let (ow, oh) = (frame.ow.max(1.0), frame.oh.max(1.0));
+    crop_mesh_flipped(tex, r, frame.crop, frame.ow, frame.oh, (frame.flip_h, frame.flip_v))
+}
+
+/// The crop `crop` of a photo `ow × oh` (oriented, in pixels) drawn into `r` out of a texture of the whole
+/// photo: the aspect strip's previews ([`crate::crop_strip`]).
+pub(crate) fn crop_mesh_of(tex: egui::TextureId, r: Rect, crop: lightcraft_geom::CropGeometry, ow: f64, oh: f64) -> egui::Mesh {
+    crop_mesh_flipped(tex, r, crop, ow, oh, (false, false))
+}
+
+fn crop_mesh_flipped(
+    tex: egui::TextureId,
+    r: Rect,
+    crop: lightcraft_geom::CropGeometry,
+    fw: f64,
+    fh: f64,
+    (flip_h, flip_v): (bool, bool),
+) -> egui::Mesh {
+    let to_src = crop.output_to_source(fw, fh, 1.0, 1.0);
+    let (ow, oh) = (fw.max(1.0), fh.max(1.0));
     let uv = |u: f64, v: f64| {
-        let u = if frame.flip_h { 1.0 - u } else { u };
-        let v = if frame.flip_v { 1.0 - v } else { v };
+        let u = if flip_h { 1.0 - u } else { u };
+        let v = if flip_v { 1.0 - v } else { v };
         let q = to_src.apply(lightcraft_geom::Point::new(u, v));
         pos2((q.x / ow) as f32, (q.y / oh) as f32)
     };
@@ -1757,7 +1970,19 @@ pub(crate) fn crop_wheel_tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
 }
 
-fn crop_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, frame: &Frame, d: &DevelopSettings, id: PhotoId) {
+#[allow(clippy::too_many_arguments)]
+fn crop_overlay(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    resp: &egui::Response,
+    map: &CanvasMap,
+    frame: &Frame,
+    view: &CropView,
+    d: &DevelopSettings,
+    id: PhotoId,
+) {
+    use crate::crop_cursor::{CropCursor, show};
+    app.crop_cursor = "";
     if app.ui.tool == "guidedUpright" {
         guided_overlay(app, ui, resp, map, frame, d);
         return;
@@ -1766,40 +1991,27 @@ fn crop_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respons
         straighten_overlay(app, ui, resp, false);
         return;
     }
-    // hold ⌘ and drag: draw a straighten line without leaving the crop tool
-    let cmd_drag = resp.drag_started() && ui.input(|i| i.modifiers.command);
+    let mods = ui.input(|i| i.modifiers);
+    // hold ⌘ and drag: draw a straighten line without leaving the crop tool (⌘⇧ is the crop's own:
+    // a handle grows from the centre)
+    let level = mods.command && !mods.shift;
+    let cmd_drag = resp.drag_started() && level;
     if cmd_drag || matches!(app.gesture, Some(Gesture::StraightenLine { .. })) {
         straighten_overlay(app, ui, resp, true);
         return;
     }
-    if resp.hovered() && ui.input(|i| i.modifiers.command) {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-    }
-    let quad = frame_crop_quad(d, frame);
-    let pts: Vec<Pos2> = quad.iter().map(|q| map.screen(*q)).collect();
+    let crop = d.crop.geometry.rect;
+    let pts: Vec<Pos2> = [Point::new(crop.x0, crop.y0), Point::new(crop.x1, crop.y0), Point::new(crop.x1, crop.y1), Point::new(crop.x0, crop.y1)]
+        .map(|c| view.screen(c))
+        .to_vec();
     let p = ui.painter();
-    // darken outside the crop
-    let img = map.rect;
-    let shade = Color32::from_black_alpha(150);
-    let mut mesh = egui::epaint::Mesh::default();
-    let outer = [img.left_top(), img.right_top(), img.right_bottom(), img.left_bottom()];
-    for i in 0..4 {
-        let a = outer[i];
-        let b = outer[(i + 1) % 4];
-        let c = pts[(i + 1) % 4];
-        let dd = pts[i];
-        let base = mesh.vertices.len() as u32;
-        for v in [a, b, c, dd] {
-            mesh.vertices.push(egui::epaint::Vertex { pos: v, uv: Pos2::ZERO, color: shade });
-        }
-        mesh.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
-    }
-    p.add(mesh);
+    register(ui.ctx(), "cropBox", Rect::from_min_max(pts[0], pts[2]));
+    app.crop_box_screen = Some((id, Rect::from_min_max(pts[0], pts[2])));
     p.add(egui::Shape::closed_line(pts.clone(), Stroke::new(1.0, crate::theme::CROP)));
     // overlay guides
     let lerp = |a: Pos2, b: Pos2, t: f32| a + (b - a) * t;
     let guide = Stroke::new(0.8, crate::theme::CROP.gamma_multiply(0.6));
-    // (u, v) across / down the (rotated) crop frame
+    // (u, v) across / down the frame
     let at = |(u, v): (f32, f32)| pts[0] + (pts[1] - pts[0]) * u + (pts[3] - pts[0]) * v;
     let (cw, ch) = (pts[0].distance(pts[1]), pts[0].distance(pts[3]));
     // the guides while the crop is being adjusted, gone 0.8 s after (Bryan, 2026-11-23)
@@ -1819,44 +2031,41 @@ fn crop_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respons
         p.rect_filled(Rect::from_center_size(*h, vec2(s, 3.0)), 0.0, crate::theme::CROP);
         p.rect_filled(Rect::from_center_size(*h, vec2(3.0, s)), 0.0, crate::theme::CROP);
     }
-    let inside = |q: Pos2| {
-        let n = map.norm(q);
-        let s = to_straight(n, d.crop.geometry.angle, frame);
-        d.crop.geometry.rect.contains(Point::new(s.x.clamp(-1.0, 2.0), s.y))
-    };
-    // the handle under `q`: a tick first, else anywhere along an edge (as in Lightroom)
-    let pick = |q: Pos2| {
-        handles.iter().position(|h| h.distance(q) < 12.0).or_else(|| {
-            // the nearest edge, so a thin crop's bottom band doesn't resolve to its top edge
-            (0..4)
-                .map(|e| {
-                    let (a, b) = (pts[e], pts[(e + 1) % 4]);
-                    let t = ((q - a).dot(b - a) / (b - a).length_sq().max(1e-6)).clamp(0.0, 1.0);
-                    (e, (a + (b - a) * t).distance(q))
-                })
-                .filter(|&(_, dist)| dist < 8.0)
-                .min_by(|x, y| x.1.total_cmp(&y.1))
-                .map(|(e, _)| e + 4)
-        })
-    };
-    if let Some(hq) = resp.hover_pos() {
-        // ⇧ moves the frame itself (even from an edge); plain drags pan the photo under it
-        let free = ui.input(|i| i.modifiers.shift) && (inside(hq) || pick(hq).is_some());
-        let panning = matches!(app.gesture, Some(Gesture::CropPan { .. }));
-        ui.ctx().set_cursor_icon(match pick(hq) {
-            _ if free => egui::CursorIcon::Move,
-            Some(0 | 2) => egui::CursorIcon::ResizeNwSe,
-            Some(1 | 3) => egui::CursorIcon::ResizeNeSw,
-            Some(4 | 6) => egui::CursorIcon::ResizeVertical,
-            Some(_) => egui::CursorIcon::ResizeHorizontal,
-            None if inside(hq) && panning => egui::CursorIcon::Grabbing,
-            None if inside(hq) => egui::CursorIcon::Grab,
-            None => egui::CursorIcon::Alias,
-        });
+    let inside = |q: Pos2| crop.contains(view.straight(q));
+    // the handle under `q`: a corner or midpoint zone first, else anywhere along an edge (as in
+    // Lightroom); the zones never overlap and leave the middle of the frame to the hand
+    let corners = [pts[0], pts[1], pts[2], pts[3]];
+    let pick = |q: Pos2| crate::crop_cursor::pick_handle(corners, q).map(usize::from);
+    // ⌥ (or ⌘⇧) grows the frame about its centre; ⇧ on a handle holds the frame's shape for that drag
+    // (⌥⇧: both); ⇧ inside the frame moves the frame itself, plain drags there pan the photo under it
+    let centre_held = mods.alt || (mods.command && mods.shift);
+    let shift_moves = mods.shift && !mods.command && !mods.alt;
+    let shape_held = mods.shift && !mods.command;
+    let frame_centre = view.rect.center();
+    // (the aspect strip beside the photo is not the photo: no crop cursor, drag or double-click starts there)
+    let strip_rect = app.crop_strip_rect;
+    let in_strip = move |q: Pos2| strip_rect.is_some_and(|r| r.contains(q));
+    if let Some(hq) = resp.hover_pos().filter(|q| !in_strip(*q)) {
+        let free = shift_moves && inside(hq) && pick(hq).is_none();
+        let cursor = match &app.gesture {
+            Some(Gesture::CropHandle { handle: 8, .. }) => CropCursor::Move,
+            Some(Gesture::CropHandle { handle, .. }) => CropCursor::Resize(*handle),
+            Some(Gesture::CropPan { .. }) => CropCursor::Grabbing,
+            Some(Gesture::CropRotate { .. }) => CropCursor::Rotate { centre: frame_centre },
+            _ if level => CropCursor::Level,
+            _ if free => CropCursor::Move,
+            _ => match pick(hq) {
+                Some(h) => CropCursor::Resize(h as u8),
+                None if inside(hq) => CropCursor::Grab,
+                None => CropCursor::Rotate { centre: frame_centre },
+            },
+        };
+        app.crop_cursor = cursor.name();
+        show(ui.ctx(), hq, cursor, app.headless_host);
     }
     // double-click inside the crop box applies the crop (same as Return / Done)
     if resp.double_clicked()
-        && let Some(q) = resp.interact_pointer_pos()
+        && let Some(q) = resp.interact_pointer_pos().filter(|q| !in_strip(*q))
         && inside(q)
         && pick(q).is_none()
     {
@@ -1864,7 +2073,7 @@ fn crop_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respons
         return;
     }
     if resp.drag_started()
-        && let Some(q) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
+        && let Some(q) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()).filter(|q| !in_strip(*q))
     {
         // Pick by where the button went DOWN: by `drag_started` the pointer has already moved, so a
         // quick drag on the bottom edge used to land inside the frame and move the whole crop
@@ -1873,47 +2082,52 @@ fn crop_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respons
         app.crop_wheel = None;
         let _ = app.run("develop.beginInteraction", json!({"label": "Crop"}));
         let (start, angle) = (d.crop.geometry.rect, d.crop.geometry.angle);
-        // ⇧ held where the button went down on the frame (inside it, or on an edge or corner): move the
-        // whole crop freely, following the pointer, with no edge resize and no ratio in the way
-        let free_move = ui.input(|i| i.modifiers.shift) && (inside(q) || pick(q).is_some());
+        // ⇧ held where the button went down inside the frame (not on a handle): move the whole crop
+        // freely, following the pointer, with no ratio in the way
+        let free_move = shift_moves && inside(q) && pick(q).is_none();
         app.gesture = Some(match pick(q) {
             _ if free_move => Gesture::CropHandle { handle: 8, start, angle },
             Some(h) => Gesture::CropHandle { handle: h as u8, start, angle },
             None if inside(q) => Gesture::CropPan { start, angle },
-            None => {
-                let c = map.screen(Point::new(0.5, 0.5));
-                Gesture::CropRotate { start_angle: d.crop.geometry.angle, a0: (q - c).angle() }
-            }
+            None => Gesture::CropRotate { start_angle: d.crop.geometry.angle, a0: (q - frame_centre).angle() },
         });
     }
     if resp.dragged()
         && let Some(q) = resp.interact_pointer_pos()
     {
         match app.gesture.clone() {
-            Some(Gesture::CropHandle { handle, start, angle }) => {
+            Some(Gesture::CropHandle { handle, start, .. }) => {
                 // The crop model decides what the drag does (anchor, aspect lock, image bounds): see
                 // `lightcraft_geom::drag_crop`; the UI only reports where the pointer started and is.
-                let n = to_straight(map.norm(q), angle, frame);
-                let orig = ui.input(|i| i.pointer.press_origin()).map(|q0| to_straight(map.norm(q0), angle, frame)).unwrap_or(n);
+                // ⌥ (or ⌘⇧), held at any moment of the drag, grows or shrinks the frame about its centre.
+                let n = view.straight(q);
+                let orig = ui.input(|i| i.pointer.press_origin()).map(|q0| view.straight(q0)).unwrap_or(n);
                 let _ = app.run(
                     "crop.drag",
-                    json!({"handle": handle, "from": [orig.x, orig.y], "to": [n.x, n.y], "start": [start.x0, start.y0, start.x1, start.y1]}),
+                    json!({
+                        "handle": handle,
+                        "from": [orig.x, orig.y],
+                        "to": [n.x, n.y],
+                        "start": [start.x0, start.y0, start.x1, start.y1],
+                        "centre": centre_held && handle != 8,
+                        "lock": shape_held && handle != 8,
+                    }),
                 );
             }
-            Some(Gesture::CropPan { start, angle }) => {
-                // The photo follows the pointer under the frame: the frame moves by the opposite
-                // amount, as a pure translation (`crop.drag` ▸ move keeps the size and the angle).
-                let n = to_straight(map.norm(q), angle, frame);
-                let orig = ui.input(|i| i.pointer.press_origin()).map(|q0| to_straight(map.norm(q0), angle, frame)).unwrap_or(n);
-                let to = [2.0 * orig.x - n.x, 2.0 * orig.y - n.y];
+            Some(Gesture::CropPan { start, .. }) => {
+                // The photo goes with the pointer under the frame, like a hand on it (Lightroom): the
+                // frame moves by the opposite amount, as a pure translation (`crop.drag` ▸ move keeps the
+                // size and the angle), and the view carries the photo along ([`crop_view_of`]).
+                let q0 = ui.input(|i| i.pointer.press_origin()).unwrap_or(q);
+                let (dx, dy) = (((q.x - q0.x) / view.rect.width().max(1.0)) as f64, ((q.y - q0.y) / view.rect.height().max(1.0)) as f64);
+                let c = start.center();
                 let _ = app.run(
                     "crop.drag",
-                    json!({"handle": 8, "from": [orig.x, orig.y], "to": to, "start": [start.x0, start.y0, start.x1, start.y1]}),
+                    json!({"handle": 8, "from": [c.x, c.y], "to": [c.x - dx, c.y - dy], "start": [start.x0, start.y0, start.x1, start.y1]}),
                 );
             }
             Some(Gesture::CropRotate { start_angle, a0 }) => {
-                let c = map.screen(Point::new(0.5, 0.5));
-                let a = (q - c).angle();
+                let a = (q - frame_centre).angle();
                 let ang = (start_angle + (a - a0).to_degrees() as f64).clamp(-45.0, 45.0);
                 let _ = app.run("crop.straighten", json!({"angle": (ang * 100.0).round() / 100.0}));
             }
@@ -1964,19 +2178,6 @@ fn guided_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respo
             let _ = app.run("geometry.guides", json!({"guides": [[ca.x, ca.y, cb.x, cb.y]], "add": true}));
         }
     }
-}
-
-/// Normalized oriented coords → the straightened (rotated) frame the crop rect lives in.
-fn to_straight(n: Point, angle: f64, frame: &Frame) -> Point {
-    let (w, h) = (frame.ow, frame.oh);
-    let px = Point::new(n.x * w, n.y * h);
-    let r = Affine::rotate_about(angle.to_radians(), Point::new(w / 2.0, h / 2.0)).apply(px);
-    Point::new(r.x / w, r.y / h)
-}
-
-fn frame_crop_quad(d: &DevelopSettings, frame: &Frame) -> [Point; 4] {
-    let f = Frame { crop: d.crop.geometry, ..frame.clone() };
-    f.crop_quad_norm()
 }
 
 // ------------------------------------------------------------------------ masks
@@ -2583,7 +2784,10 @@ fn eye_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response
 /// The image is shown unrotated in the crop view, so the line's on-screen angle is its image angle.
 /// `held`: drawn with ⌘ held in the crop tool, which stays active afterwards.
 fn straighten_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, held: bool) {
-    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    if let Some(at) = resp.hover_pos().or(resp.interact_pointer_pos()) {
+        crate::crop_cursor::show(ui.ctx(), at, crate::crop_cursor::CropCursor::Level, app.headless_host);
+        app.crop_cursor = crate::crop_cursor::CropCursor::Level.name();
+    }
     if !held && resp.double_clicked() {
         let _ = app.run("crop.autoStraighten", json!({}));
         app.ui.tool.clear();
@@ -2604,7 +2808,9 @@ fn straighten_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
         app.gesture = None;
         let v = b - a;
         if v.length() > 8.0 {
-            let mut deg = v.y.atan2(v.x).to_degrees() as f64;
+            // the photo is shown already turned by the crop's angle: the line is measured on that
+            let turned = app.session.active().and_then(|id| app.session.develop_of(id)).map(|d| d.crop.geometry.angle).unwrap_or(0.0);
+            let mut deg = v.y.atan2(v.x).to_degrees() as f64 - turned;
             // fold to the nearest axis: a line closer to vertical straightens plumb lines
             while deg > 45.0 {
                 deg -= 90.0;

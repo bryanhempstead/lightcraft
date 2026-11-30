@@ -238,6 +238,10 @@ pub struct Session {
     pub interaction: Option<Interaction>,
     /// Where the next keyed develop edit may merge ([`MergeRun`]).
     pub(crate) merge_run: Option<MergeRun>,
+    /// The Crop tool's aspect toggle (`crop.aspectToggle`): the photo it was set up for and the shape
+    /// the next click goes back to, and the last ratio picked (what an uncropped photo toggles to).
+    pub(crate) aspect_toggle: Option<(PhotoId, (u32, u32))>,
+    pub(crate) last_aspect: Option<(u32, u32)>,
     /// Counts every change of the undo stack, so a [`MergeRun`] knows nothing came between.
     pub(crate) edit_seq: u64,
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
@@ -444,13 +448,7 @@ impl Drop for Profiled<'_> {
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
         let total = ms(self.2.elapsed());
         if self.0 && total >= 2.0 {
-            eprintln!(
-                "engine: {} {total:.1} ms (run {:.1}, xmp {:.1}, persist {:.1})",
-                self.1,
-                ms(self.3[0]),
-                ms(self.3[1]),
-                ms(self.4.elapsed())
-            );
+            eprintln!("engine: {} {total:.1} ms (run {:.1}, xmp {:.1}, persist {:.1})", self.1, ms(self.3[0]), ms(self.3[1]), ms(self.4.elapsed()));
         }
     }
 }
@@ -479,6 +477,8 @@ impl Session {
             redo: Vec::new(),
             interaction: None,
             merge_run: None,
+            aspect_toggle: None,
+            last_aspect: None,
             edit_seq: 0,
             skip_auto_write: false,
             clipboard: None,
@@ -1060,6 +1060,12 @@ impl Session {
         let original = self.develop_of(id).unwrap_or_default();
         self.interaction = Some(Interaction { label: label.into(), photo: id, original });
         Ok(())
+    }
+
+    /// Is the interaction in progress one of the crop's (a handle, the hand, a turn, the Straighten
+    /// slider, a crop dial)? It changes where the frame is, never what the uncropped photo looks like.
+    pub fn crop_interaction(&self) -> bool {
+        self.interaction.as_ref().is_some_and(|i| merge_key_of(&i.label).as_deref() == Some(CROP_KEY))
     }
 
     /// Commit the interaction as one undo step (no-op if nothing changed).
