@@ -1372,15 +1372,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 gy += g * f32(dy);
             }
         }
-        var det = l_pre - acc;
-        det = det / (1.0 + abs(det) / pf(F_SHARP_T));
+        let raw = l_pre - acc;
+        let det = raw / (1.0 + abs(raw) / pf(F_SHARP_T));
         // Edge Masking by the smoothed gradient (`finish::Sharpen::mask`)
         var mk = 1.0;
         if (sm > 0.0) {
             let c = SHARPEN_MASK_C0 * exp(SHARPEN_MASK_K * min(sm, 1.0));
             mk = sstep(SHARPEN_MASK_LO * c, SHARPEN_MASK_HI * c, length(vec2<f32>(gx, gy)) / pf(F_SHARP_GN));
         }
-        delta += sp * det * mk;
+        // noise-aware coring in L* at the local base (`finish::Sharpen::core`)
+        let d = sp * raw * mk;
+        let yb = GREY * exp2(clamp(acc, -20.0, 8.0));
+        var per_ev = 626.1 * yb;
+        if (yb > 0.008856) {
+            per_ev = 26.80 * pow(yb, 1.0 / 3.0);
+        }
+        let q = abs(d) * per_ev / SHARPEN_CORE_L;
+        let q4 = min(q * q * q * q, 1e12);
+        delta += sp * det * mk * (q4 / (1.0 + q4));
     }
     // local Noise: smooth (or, negative, boost) small-amplitude detail, keep edges
     if (l_noise != 0.0 && pu(F_HAS_TEX) != 0u) {

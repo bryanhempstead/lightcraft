@@ -437,9 +437,11 @@ mod tests {
         let near = hsv_to_rgb(2.0 / 6.0 * TAU + 0.5, 0.6, 0.4);
         let w = |hue_range: f64| Swatch::selection(&PointColor { hue_range, ..picked_at(green) }).unwrap().weight(near);
         assert!(w(0.0) < w(50.0) && w(50.0) < w(100.0), "{} {} {}", w(0.0), w(50.0), w(100.0));
-        let lum = |lum_range: f64| Swatch::selection(&PointColor { lum_range, ..picked_at(green) }).unwrap().weight(hsv_to_rgb(2.0 / 6.0 * TAU, 0.6, 0.9));
+        let lum =
+            |lum_range: f64| Swatch::selection(&PointColor { lum_range, ..picked_at(green) }).unwrap().weight(hsv_to_rgb(2.0 / 6.0 * TAU, 0.6, 0.9));
         assert!(lum(0.0) < lum(100.0), "{} {}", lum(0.0), lum(100.0));
-        let sat = |sat_range: f64| Swatch::selection(&PointColor { sat_range, ..picked_at(green) }).unwrap().weight(hsv_to_rgb(2.0 / 6.0 * TAU, 0.1, 0.4));
+        let sat =
+            |sat_range: f64| Swatch::selection(&PointColor { sat_range, ..picked_at(green) }).unwrap().weight(hsv_to_rgb(2.0 / 6.0 * TAU, 0.1, 0.4));
         assert!(sat(0.0) < sat(100.0), "{} {}", sat(0.0), sat(100.0));
         // 50 leaves a Lightroom swatch's own ranges alone, and nothing breaks at the ends
         let own = picked_at(green);

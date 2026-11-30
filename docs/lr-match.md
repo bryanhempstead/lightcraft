@@ -1737,3 +1737,25 @@ passes of a 3×3 median of the relative colour differences `(R − G) / max(G, 0
 and skin-to-suit edges show no colour bleed. About +0.3–0.5 s per 24 MP decode (AHD 5.1 s).
 A cropped render already equals the same pixels of the uncropped one; the crop only pushed the
 render onto the full-size source.
+
+## Round 18 (2026-11-29): sharpening leaves flat-area noise alone, like Camera Raw (R07b)
+
+Bryan's L1001822 (Leica M262, ISO 200): at Lightroom's default 40 / 1 / 25 / 0 LightCraft's
+sharpening added ~1.9× Camera Raw's fine noise in flat areas (veil, face, out-of-focus bushes) while
+its edges matched. Measured on 9 raws from 6 cameras (fit: M262, R6, A7S III, GR III; held out:
+another M262, X-T2, R6, A7S III, X100F), full size, Camera Raw renders of 9 settings each
+(`sharpen/` scratch set; flat = the 30 % flattest 20 px blocks of Camera Raw's unsharpened render,
+edge = the 15 % busiest): Camera Raw's added flat noise grows much faster than its edge overshoot
+with Amount (Leica 0.54 → 1.75 → 2.85 L* at 40 / 105 / 150), and Masking 50 leaves flats almost
+untouched (ours kept 0.3–0.8 L*). That is coring: small changes are dropped. A threshold in EV
+(amplitude or gradient) left dark flats noisy and cleaned bright ones; in L* it behaves the same
+in every camera. Now each sharpening change `d` (after Edge Masking, before Detail damping) keeps
+`q⁴ / (1 + q⁴)` of itself, `q = |d| · dL*/dEV(local base) / 0.75` (`Sharpen::core`, CPU and GPU),
+and the amount curve is `9.58 · (Amount/150)^0.946` (same at 40, stronger above: R9 noted strong
+amounts ~20 % under). Total flat fine noise (L* high-pass, LightCraft / Camera Raw, mean |log|
+over the settings): **0.381 → 0.209** — better on all 4 fitting raws and 4 of 5 held out (R6
+held out about even); default 40/1/25/0 Leica 1.68 → 1.38×, R6 2.08 → 1.20×, A7S III 1.66 → 1.30×
+(the remainder is the unsharpened base: 1.1–1.5× Camera Raw's). Edges (added detail in busy
+blocks): 0.387 → 0.401 (strong amounts closer, Detail 0 a little weaker; it was already far
+under). Edge chart (`sharp_ana.py`): 0.416 → 0.439 (Amount 150 / 126 edges now within 5 %;
+Radius 0.5 weaker, it was already ⅓ of Camera Raw's).

@@ -262,6 +262,7 @@ fn constants() -> String {
         ("SHARPEN_MASK_K", lightcraft_pipeline::finish::SHARPEN_MASK_K),
         ("SHARPEN_MASK_LO", lightcraft_pipeline::finish::SHARPEN_MASK_LO),
         ("SHARPEN_MASK_HI", lightcraft_pipeline::finish::SHARPEN_MASK_HI),
+        ("SHARPEN_CORE_L", lightcraft_pipeline::finish::SHARPEN_CORE_L),
     ] {
         s += &format!("const {name}: f32 = {v:?};\n");
     }

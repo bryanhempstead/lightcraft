@@ -211,9 +211,15 @@ fn vignette(s: &DevelopSettings) -> Option<Vig> {
 pub const SHARPEN_GAIN: f32 = 1.0;
 /// Capture sharpening, measured with Camera Raw (R07, `docs/lr-match.md` → Round 8;
 /// `oracle/make_detail.py sharp` + `sharp_ana.py`): gain `SHARPEN_AMOUNT_GAIN · (Amount/150)^SHARPEN_AMOUNT_EXP`
-/// on log luminance at the source's full size.
-pub const SHARPEN_AMOUNT_GAIN: f32 = 8.14;
-pub const SHARPEN_AMOUNT_EXP: f32 = 0.8225;
+/// on log luminance at the source's full size (refitted with the coring below on real raws, R07b:
+/// unchanged at Amount 40, stronger above it).
+pub const SHARPEN_AMOUNT_GAIN: f32 = 9.58;
+pub const SHARPEN_AMOUNT_EXP: f32 = 0.946;
+/// Noise-aware coring (R07b, `docs/lr-match.md` → Sharpening and noise): a change of `d` EV
+/// keeps `q⁴ / (1 + q⁴)` of itself, `q` = its size in L* at the local base brightness /
+/// `SHARPEN_CORE_L`, so the sharpener leaves fine noise in flat areas about as Camera Raw does
+/// (measured on 9 raws from 6 cameras) while edges keep their full overshoot.
+pub const SHARPEN_CORE_L: f32 = 0.75;
 /// Detail: differences beyond about `T0 + T1 · Detail/100` EV are damped.
 pub const SHARPEN_DETAIL_T0: f32 = 0.006;
 pub const SHARPEN_DETAIL_T1: f32 = 0.405;
@@ -292,6 +298,19 @@ impl Sharpen {
         }
         let c = SHARPEN_MASK_C0 * (SHARPEN_MASK_K * masking.min(1.0)).exp();
         smooth(SHARPEN_MASK_LO * c, SHARPEN_MASK_HI * c, grad)
+    }
+
+    /// The share of a sharpening change of `d` EV kept at a base of `blur` (log luminance,
+    /// `tone::GREY` = 0): small changes (fine noise) fade out, measured in L* so dark and bright
+    /// areas core alike. Always finite in 0..=1.
+    #[inline]
+    pub fn core(d: f32, blur: f32) -> f32 {
+        let y = crate::tone::GREY * blur.clamp(-20.0, 8.0).exp2();
+        // dL* per EV at luminance y
+        let per_ev = if y > 0.008856 { 26.80 * y.cbrt() } else { 626.1 * y };
+        let q = d.abs() * per_ev / SHARPEN_CORE_L;
+        let q4 = (q * q * q * q).min(1e12);
+        if q4.is_finite() { q4 / (1.0 + q4) } else { 1.0 }
     }
 
     /// (blurred log luminance, smoothed gradient magnitude in EV per source px — 0 unless
@@ -1063,9 +1082,11 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             let sp = l_sharp * 0.6 * SHARPEN_GAIN + sharpen;
             if sp != 0.0 && fp.sharp.r > 0 {
                 let (blur, grad) = fp.sharp.sample(&p.log_l.data, w, h, x, y, sharpen_mask > 0.0);
-                let det = l_pre - blur;
-                let det = det / (1.0 + det.abs() / fp.sharp.t);
-                delta += sp * det * Sharpen::mask(sharpen_mask, grad);
+                let raw = l_pre - blur;
+                let det = raw / (1.0 + raw.abs() / fp.sharp.t);
+                let m = sp * Sharpen::mask(sharpen_mask, grad);
+                // (noise is judged on the change before Detail tames its halo)
+                delta += m * det * Sharpen::core(m * raw, blur);
             }
             // local Noise: smooth (or, negative, boost) small-amplitude detail, keep edges
             if l_noise != 0.0
@@ -1514,6 +1535,16 @@ mod tests {
         assert_eq!(Sharpen::mask(0.0, 0.0), 1.0);
         assert!(Sharpen::mask(0.94, 1.0) > 0.99 && Sharpen::mask(0.94, 0.0) < 0.05);
         assert!(Sharpen::mask(0.3, 0.1) > 0.99 && Sharpen::mask(f32::NAN, 0.1).is_finite());
+        // coring: fine noise (0.02 EV ≈ 0.4 L* at grey) mostly goes, a 0.3 EV edge stays whole
+        assert!(Sharpen::core(0.02, 0.0) < 0.05 && Sharpen::core(0.3, 0.0) > 0.99);
+        // the same change in L* is cored alike in a shadow and a highlight
+        let l = |ev: f32| 116.0 * (crate::tone::GREY * ev.exp2()).cbrt() - 16.0;
+        let (dark, bright) = (-3.0f32, 1.5f32);
+        let step = |b: f32| 0.8 / ((l(b + 0.01) - l(b)) / 0.01); // 0.8 L* in EV at b
+        assert!((Sharpen::core(step(dark), dark) - Sharpen::core(step(bright), bright)).abs() < 0.03);
+        for v in [f32::NAN, f32::INFINITY, -f32::INFINITY, 1e30] {
+            assert!((0.0..=1.0).contains(&Sharpen::core(v, 0.0)) && (0.0..=1.0).contains(&Sharpen::core(0.1, v)), "{v}");
+        }
         // hostile values: no panic, nothing applied
         for (r, ppl, n) in [(f64::NAN, 6000.0, 6000.0), (1.0, f64::INFINITY, 6000.0), (1.0, 6000.0, f32::NAN), (1.0, -5.0, 0.0)] {
             let k = Sharpen::new(r, f64::NAN, ppl, n);
