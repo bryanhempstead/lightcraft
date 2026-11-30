@@ -809,6 +809,11 @@ fn wb_model(cam: &Arc<Camera>, analog: Option<[f64; 3]>, shot: [f64; 3], matrix:
         let mut h = std::collections::hash_map::DefaultHasher::new();
         cam.key.hash(&mut h);
         analog.map(|a| a.map(f64::to_bits)).hash(&mut h);
+        // the closures below carry this photo's own as-shot white: two photos of one camera
+        // shot under different light must not share them (a GR III photo rendered with the
+        // last-decoded one's as-shot colour flipped warm / cool on a custom white balance)
+        sh.map(f64::to_bits).hash(&mut h);
+        k.to_bits().hash(&mut h);
         h.finish()
     };
     // decoded colour = `matrix` · (wb ⊙ camera) = R · C2P(shot) · camera: back to camera RGB, then
@@ -1101,6 +1106,21 @@ mod tests {
     /// The installed Adobe data on this Mac (skipped where it isn't there).
     fn r6() -> Option<Arc<Camera>> {
         enabled().then(|| standard_for(Some("Canon"), "Canon EOS R6")).flatten()
+    }
+
+    #[test]
+    fn a_custom_white_balance_keeps_each_photos_own_as_shot_colour() {
+        let Some(cam) = r6() else { return };
+        // two photos of one camera shot under different light, decoded one after the other
+        let (warm, cool) = (neutral_for(&cam, None, 3500.0, 5.0).unwrap(), neutral_for(&cam, None, 3900.0, -5.0).unwrap());
+        let a = wb_model(&cam, None, warm, &Mat3::IDENTITY).unwrap();
+        let ma = lightcraft_pipeline::adobe::wb_matrix(a.exact.unwrap(), 3350.0, 0.0).unwrap();
+        let b = wb_model(&cam, None, cool, &Mat3::IDENTITY).unwrap();
+        assert_ne!(a.exact, b.exact, "each photo registers its own white-balance model");
+        // the first photo's custom white is unchanged by decoding the second
+        assert_eq!(lightcraft_pipeline::adobe::wb_matrix(a.exact.unwrap(), 3350.0, 0.0).unwrap(), ma);
+        let mb = lightcraft_pipeline::adobe::wb_matrix(b.exact.unwrap(), 3350.0, 0.0).unwrap();
+        assert_ne!(ma, mb, "the same custom white starts from each photo's own as-shot colour");
     }
 
     #[test]
