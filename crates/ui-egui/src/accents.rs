@@ -708,8 +708,7 @@ mod tests {
 
     #[test]
     fn settings_round_trip() {
-        let mut s = crate::state::AppSettings::default();
-        s.accents = with(&["#aacc00", "#e85a74"]);
+        let mut s = crate::state::AppSettings { accents: with(&["#aacc00", "#e85a74"]), ..Default::default() };
         s.accents.roles.insert("badges".into(), 1);
         s.accents.saved = vec!["#123456".into()];
         let j = serde_json::to_value(&s).unwrap();
