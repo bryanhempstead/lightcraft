@@ -1,5 +1,21 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 11-30 — crop scroll, suggestions corner, filmstrip, {date}, green accent (Claude, side session of the Monogram session)
+- [x] **LR-EDIT-CROP "can't move up and down"**: his library log showed he SCROLLED a full-width 21:9 crop; the Crop
+  tool's wheel punched instead and at the largest crop couldn't punch out → nothing moved. Now scroll = move the photo
+  under the frame, ⇧-scroll = punch (`crop_wheel`, test `scrolling_moves_the_photo_up_and_down_under_a_full_width_crop`).
+  Drags always worked (checked in a test copy + his log).
+- [x] Aspect strip labels always shown; `done.` accent button in the Crop panel; suggestions corner (`suggest.rs`):
+  denoise card (ISO ≥ setting) + background dust count card (`remove.dustCount`), inside the strip in Crop, corner
+  otherwise, stay after edits; fit./100./200. zoom in Enhance and dust review; dust apply. accent (tests_suggest.rs).
+- [x] Filmstrip click never scrolls the strip (`a_click_on_the_filmstrip_never_scrolls_it`). `{date}` = 14.Jan.2026.
+- [x] Accent default = lime #AACC00 (merged from worktree-agent-a8177d1f509ac8e42; text_on() on accent fills).
+- Live: restarted 2× on Bryan's word (backups 2026-11-30 190359 + the green one). Committed on main, NOT pushed.
+- Scheduled tonight (Claude scheduled tasks): 1:00 `lightcraft-brush-size-fix` (brush size must not resize the applied
+  spot, as LrC), 3:30 `lightcraft-hsl-targeted-fix` (HSL panel + targeted tool, deep, vs LrC).
+- Watch: dust detector found 12 "spots" on a patterned-wallpaper ISO 3200 GR shot — may be false hits on real photos.
+  `tests_suggest` skip without the `enhance` feature: run them with `-p lightcraft-ui-egui -p lightcraft`.
+
 ## 11-27 — Omega run sheet (Claude, written 2026-11-24 ~18:40) — the docket items 8 + 9 above as briefs
 Orchestrator reads this first on the 27th. Rust: every brief's Done-when includes `cargo test -p <crate>` + clippy clean for the crate touched.
 - [ ] **9a · merged DNG tint +7 vs frames −7** — engineer. Done when: a regression test on the LinearRaw WB path passes and `lightcraft-cli render` of a merged pano reads the same tint as its frames.

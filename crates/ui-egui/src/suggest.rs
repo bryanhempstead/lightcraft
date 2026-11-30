@@ -141,20 +141,40 @@ pub fn corner(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, img: Rec
                     |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.label(egui::RichText::new(line).color(Color32::WHITE).font(t.font(12.0)));
-                            if is_denoise {
-                                if text_button(ui, "denoiseHint", "denoise.", true).on_hover_text(crate::i18n::tr(TIP_DENOISE)).clicked() {
-                                    act = Some(Act::Denoise);
-                                }
-                                if text_button(ui, "denoiseHintHide", "hide.", false).on_hover_text(crate::i18n::tr(TIP_HIDE_DENOISE)).clicked() {
-                                    act = Some(Act::HideDenoise);
-                                }
-                            } else {
-                                if text_button(ui, "dustHint", "review.", true).on_hover_text(crate::i18n::tr(TIP_REVIEW)).clicked() {
-                                    act = Some(Act::Review);
-                                }
-                                if text_button(ui, "dustHintHide", "hide.", false).on_hover_text(crate::i18n::tr(TIP_HIDE_DUST)).clicked() {
-                                    act = Some(Act::HideDust);
+                            // a right-hand corner lays a row out right to left: add the pieces backwards
+                            // there, so every card reads the line, then its buttons
+                            let mut parts = [0u8, 1, 2];
+                            if ui.layout().prefer_right_to_left() {
+                                parts.reverse();
+                            }
+                            for part in parts {
+                                match (part, is_denoise) {
+                                    (0, _) => {
+                                        ui.label(egui::RichText::new(line.clone()).color(Color32::WHITE).font(t.font(12.0)));
+                                    }
+                                    (1, true) => {
+                                        if text_button(ui, "denoiseHint", "denoise.", true).on_hover_text(crate::i18n::tr(TIP_DENOISE)).clicked() {
+                                            act = Some(Act::Denoise);
+                                        }
+                                    }
+                                    (_, true) => {
+                                        if text_button(ui, "denoiseHintHide", "hide.", false)
+                                            .on_hover_text(crate::i18n::tr(TIP_HIDE_DENOISE))
+                                            .clicked()
+                                        {
+                                            act = Some(Act::HideDenoise);
+                                        }
+                                    }
+                                    (1, false) => {
+                                        if text_button(ui, "dustHint", "review.", true).on_hover_text(crate::i18n::tr(TIP_REVIEW)).clicked() {
+                                            act = Some(Act::Review);
+                                        }
+                                    }
+                                    (_, false) => {
+                                        if text_button(ui, "dustHintHide", "hide.", false).on_hover_text(crate::i18n::tr(TIP_HIDE_DUST)).clicked() {
+                                            act = Some(Act::HideDust);
+                                        }
+                                    }
                                 }
                             }
                         });

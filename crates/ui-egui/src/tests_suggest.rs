@@ -50,7 +50,7 @@ fn demo_with_raw(iso: u32) -> Headless {
     s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
     let mut app = LightcraftApp::new(s, services());
     app.fix_notes = crate::fixnotes::FixNotes::default();
-    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    let mut h = Headless::new(app, [1400.0, 1100.0], 1.0);
     h.request("ui.set", json!({"module": "develop", "view": "detail"}), T);
     h.settle(T);
     h
@@ -178,6 +178,9 @@ fn the_cards_stack_12_pt_apart_in_the_strip_and_in_the_corner() {
     let canvas = h.app.canvas_rect.unwrap();
     let (d, u) = (widget(&h, "notice:denoiseHint"), widget(&h, "notice:dustHint"));
     assert!(d.right() <= canvas.right() - 15.0 && d.bottom() <= canvas.bottom() - 15.0, "bottom right: {d:?}");
+    // each card reads left to right: the line, then its buttons (a right-hand corner once flipped them)
+    let (b, x) = (widget(&h, "button:dustHint"), widget(&h, "button:dustHintHide"));
+    assert!(b.left() > u.left() + 30.0 && x.left() > b.right(), "spots, review., hide.: {u:?} {b:?} {x:?}");
     assert!(d.top() - u.bottom() >= 12.0 - 0.5, "dust. above denoise. in a bottom corner: {u:?} {d:?}");
     assert!((u.right() - d.right()).abs() < 1.0, "both against the same edge");
     // the corner setting moves both
