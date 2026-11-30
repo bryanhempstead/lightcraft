@@ -1722,3 +1722,18 @@ reaches it; a gate low enough to catch it (0.12, spread 2.5: 4.41) makes DSC0164
 DSC00736 (Camera Raw 1.4–1.6× the rule) and the over-lifted photos DSC01642, R0003851, DSC00940, L1002450 (acts like +150) stay. The
 next step is a refit of the first ensemble on many more Camera Raw renders (now 38 raws × 2 values banked here; scratch) rather than
 another correction on its output.
+
+## Round 17 (2026-11-29): false colour on fine cloth after any edit (LR-EDIT-DETAIL-RAWDETAILS)
+
+Bryan: a groomsman's woven tan jacket (Leica M262) looked clean when first opened, then any slider
+nudge or a crop brought a rainbow / green speckle back. The first view is a preview-size source binned
+straight from the mosaic (no false colour); a loupe wider than 2,560 px (his Retina window) or a tight
+crop needs the full-size source, demosaiced with AHD, whose interpolation direction flips on a weave
+near the Nyquist limit and leaves orange / teal speckle that the profile's hue/sat map and the Look
+magnify. Now every full-size Bayer demosaic (not bilinear, binned or X-Trans) is followed by two
+passes of a 3×3 median of the relative colour differences `(R − G) / max(G, 0.005)` and
+`(B − G) / …` (`raw::falsecolour`, dcraw's `-m`), green untouched. Jacket chroma high-pass sd at
+3,000 px (Cb / Cr): 9.4 / 19.0 → 5.3 / 6.9 (the binned preview: 6.4 / 7.8); tie, collar, glasses
+and skin-to-suit edges show no colour bleed. About +0.3–0.5 s per 24 MP decode (AHD 5.1 s).
+A cropped render already equals the same pixels of the uncropped one; the crop only pushed the
+render onto the full-size source.

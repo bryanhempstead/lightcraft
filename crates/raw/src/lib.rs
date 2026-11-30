@@ -31,6 +31,7 @@ pub mod color;
 pub mod demosaic;
 mod dng;
 pub mod dngwrite;
+pub mod falsecolour;
 pub mod gainmap;
 pub mod highlight;
 mod libraw;
@@ -44,6 +45,7 @@ mod vendor;
 
 pub use demosaic::{Method, demosaic};
 pub use dngwrite::{DngCompression, DngWriteOptions, write_dng};
+pub use falsecolour::suppress_false_colour;
 pub use libraw::{Decoder, available as libraw_available};
 pub use lightcraft_color::Mat3;
 pub use lightcraft_geom::Orientation;

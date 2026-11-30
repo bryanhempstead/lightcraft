@@ -235,7 +235,13 @@ fn develop_source(raw: &lightcraft_raw::RawImage, max_edge: usize) -> Result<Rgb
         Some(img) => Ok(img),
         None => {
             let method = if max_edge <= 600 { lightcraft_raw::Method::Bilinear } else { lightcraft_raw::Method::Ahd };
-            raw.develop(method).map_err(|e| e.to_string())
+            let mut img = raw.develop(method).map_err(|e| e.to_string())?;
+            // A full-size Bayer demosaic speckles fine cloth and foliage with false colour (AHD flips its
+            // interpolation direction near the Nyquist limit); a colour-difference median removes it.
+            if method != lightcraft_raw::Method::Bilinear && raw.cfa.as_ref().is_some_and(|c| c.is_bayer()) {
+                lightcraft_raw::suppress_false_colour(&mut img, 2);
+            }
+            Ok(img)
         }
     }
 }
