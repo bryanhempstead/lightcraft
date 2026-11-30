@@ -28,6 +28,12 @@ fn point_color_pick_and_adjust() {
     let d = active_dev(&s);
     assert_eq!(d.point_colors.len(), 1);
     assert!(d.point_colors[0].chroma > 0.01, "the sky has color: {r}");
+    // the pick is Camera Raw's: HSV of linear ProPhoto with Lightroom's fresh-sample ranges
+    let lr = d.point_colors[0].lr.expect("a picked swatch carries Lightroom's sample");
+    assert_eq!(r["hsv"], json!(lr.source));
+    assert!((0.0..6.0).contains(&lr.source[0]) && lr.source[1] > 0.05, "{lr:?}");
+    assert_eq!(lr.hue_range, [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0]);
+    assert!(lr.sat_range[1] <= lr.source[1] && lr.source[1] <= lr.sat_range[2]);
     // the sample's sliders are develop controls (and listed as such)
     s.execute("develop.set", &json!({"control": "pointColor.0.satShift", "value": -100})).unwrap();
     assert_eq!(active_dev(&s).point_colors[0].sat_shift, -100.0);
@@ -41,6 +47,13 @@ fn point_color_pick_and_adjust() {
         chroma_at(&after, 0.5, 0.08),
         chroma_at(&before, 0.5, 0.08)
     );
+    // a hue shift on the pick turns the picked colour and leaves a far-off one alone
+    s.execute("develop.set", &json!({"values": {"pointColor.0.satShift": 0, "pointColor.0.hueShift": 100}})).unwrap();
+    let turned = s.render_now(id, 384, 384).unwrap().image;
+    let at = |img: &lightcraft_raster::Rgba8, x: f64, y: f64| img.data[(y * img.height as f64) as usize * img.width + (x * img.width as f64) as usize];
+    let (p0, p1) = (at(&before, 0.5, 0.08), at(&turned, 0.5, 0.08));
+    assert!((0..3).map(|k| p0[k].abs_diff(p1[k]) as u32).sum::<u32>() > 30, "{p0:?} -> {p1:?}");
+    s.execute("develop.set", &json!({"control": "pointColor.0.satShift", "value": -100})).unwrap();
     // at most 8 samples; delete
     for _ in 0..7 {
         s.execute("pointColor.pick", &json!({"x": 0.3, "y": 0.5})).unwrap();

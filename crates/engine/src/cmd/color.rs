@@ -9,7 +9,7 @@
 use lightcraft_color::perceptual::{lab_to_lch, oklab_from_2020};
 use lightcraft_color::spline::NaturalCurve;
 use lightcraft_color::transfer::srgb_to_linear;
-use lightcraft_color::{REC2020, SRGB};
+use lightcraft_color::{PROPHOTO, REC2020, SRGB};
 use lightcraft_develop::{DevelopSettings, MAX_POINT_COLORS, MIXER_BANDS, PointColor, ToneCurve, Treatment, controls};
 use lightcraft_geom::Point;
 use serde_json::{Value, json};
@@ -53,6 +53,22 @@ pub(crate) fn probe(s: &mut Session, c: &str, x: f64, y: f64, neutral: impl FnOn
 pub(crate) fn encoded_to_oklch(e: [f32; 3]) -> [f32; 3] {
     let lin = SRGB.to_space(&REC2020).apply_f32(e.map(srgb_to_linear));
     lab_to_lch(oklab_from_2020(lin))
+}
+
+/// Linear ProPhoto → OkLCh (lightness, chroma, hue in radians).
+fn pp_to_oklch(p: [f32; 3]) -> [f32; 3] {
+    lab_to_lch(oklab_from_2020(PROPHOTO.to_space(&REC2020).apply_f32(p)))
+}
+
+/// The colour Point Color sees at normalized image point `(x, y)` of the active photo: linear
+/// ProPhoto after the colour mixer, averaged over a small area ([`lightcraft_pipeline::point_color_cr::sample`]).
+fn pick_sample(s: &mut Session, c: &str, x: f64, y: f64) -> Result<[f32; 3]> {
+    let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+    let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad(c, e))?;
+    let info = s.source_info(id);
+    let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
+    after_mixer_neutral(&mut d);
+    lightcraft_pipeline::point_color_cr::sample(&src, &info, &d, x, y).ok_or_else(|| bad(c, "nothing to sample there"))
 }
 
 /// Everything after the colour mixer, neutralized (the colour Point Color sees).
@@ -166,7 +182,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Point Color Sample",
             [],
             None,
-            "{x, y} normalized image coords — samples the color there (max 8); returns {index, lum, chroma, hue}",
+            "{x, y} normalized image coords — samples the color there (max 8); returns {index, lum, chroma, hue, hsv: [hue in sixths of a turn, saturation, value] of the linear ProPhoto colour Camera Raw's Point Color samples}",
             has_active,
             |s, p| {
                 let c = "pointColor.pick";
@@ -175,13 +191,18 @@ pub fn specs() -> Vec<CommandSpec> {
                 if s.develop_of(id).is_some_and(|d| d.point_colors.len() >= MAX_POINT_COLORS) {
                     return Err(bad(c, format!("at most {MAX_POINT_COLORS} point colors")));
                 }
-                let [l, ch, h] = encoded_to_oklch(probe(s, c, x, y, after_mixer_neutral)?);
-                let sample = PointColor { lum: l as f64, chroma: ch as f64, hue: (h as f64).to_degrees().rem_euclid(360.0), ..Default::default() };
+                // Camera Raw's sample: linear ProPhoto at the colour mixer's output, averaged over a
+                // small area; the swatch carries Lightroom's fresh-sample ranges around it
+                let rgb = pick_sample(s, c, x, y)?;
+                let lr = lightcraft_pipeline::point_color_cr::picked(rgb);
+                // (the OkLCh fields only paint the swatch chip)
+                let [l, ch, h] = pp_to_oklch(rgb);
+                let sample = PointColor { lum: l as f64, chroma: ch as f64, hue: (h as f64).to_degrees().rem_euclid(360.0), lr: Some(lr), ..Default::default() };
                 let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
                 d.point_colors.push(sample);
                 let i = d.point_colors.len() - 1;
                 s.set_develop(id, d, "Point Color")?;
-                Ok(json!({"index": i, "lum": sample.lum, "chroma": sample.chroma, "hue": sample.hue}))
+                Ok(json!({"index": i, "lum": sample.lum, "chroma": sample.chroma, "hue": sample.hue, "hsv": lr.source}))
             }
         ),
         cmd!(

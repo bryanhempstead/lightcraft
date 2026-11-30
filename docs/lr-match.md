@@ -1015,9 +1015,22 @@ read neither the XMP form nor the units (`SrcHue` as radians of an sRGB HSL colo
 now keep Lightroom's own sample (`PointColor.lr`) and render it with Camera Raw's model
 (RAWmakase's fit: HSV of linear ProPhoto after the mixer, smoothed trapezoids scaled by Range,
 ±35° at Hue ±100, Saturation ×/÷1.9, Variance spreading around the sample; CPU and GPU).
-Swatches picked in LightCraft keep its own OkLCh model. (Camera Raw ignores swatches written as
-named XMP fields; only the catalog stores them so, and those now render with the Camera Raw
-model too.)
+(Camera Raw ignores swatches written as named XMP fields; only the catalog stores them so, and
+those now render with the Camera Raw model too.)
+
+**Picked swatches use it too (2026-11-29).** `pointColor.pick` used to sample the *final* sRGB
+output and store an OkLCh colour with no `lr`, so a swatch picked in LightCraft rendered with the
+old OkLCh model, which is why Point Color "wasn't working like Lightroom". It now samples what
+Camera Raw samples: linear ProPhoto at the colour mixer's output (everything after it
+neutralized; `point_color_cr::sample`, a 5 × 5 average on a 1,024 px render) and stores Lightroom's
+fresh-sample swatch around it (`point_color_cr::picked`: HSV, hue range 0 / ⅓ / ⅔ / 1, saturation
+and luminance ranges ±0.18 inner and ±0.73 outer, luminance on the sRGB-encoded value). The old
+OkLCh fields are still filled, for the panel's swatch chip only. Range acts as for imported
+swatches; the panel's three per-axis range sliders (50 = as sampled) widen or narrow that axis's
+trapezoid around the sample, up to 4× at 100 and ¼ at 0, our stand-in for Lightroom's range-bar
+handles. Visualize range draws the selection weight Camera Raw's model applies
+(`Swatch::weight`), on the colour as rendered. Swatches saved before this change have no `lr` and
+render as before.
 
 ### B&W (R22)
 

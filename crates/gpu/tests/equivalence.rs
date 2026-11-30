@@ -176,6 +176,15 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 PointColor { lum_shift: -60.0, variance: 50.0, range: 80.0, lr: lr(3.8, 0.4, 0.2), ..Default::default() },
             ];
         }),
+        ("picked point color", |s| {
+            // swatches as the eyedropper makes them (`point_color_cr::picked`), with the range sliders
+            use lightcraft_develop::PointColor;
+            let pick = |rgb: [f32; 3]| Some(lightcraft_pipeline::point_color_cr::picked(rgb));
+            s.point_colors = vec![
+                PointColor { hue_shift: 70.0, lr: pick([0.12, 0.2, 0.5]), ..Default::default() },
+                PointColor { sat_shift: -50.0, lum_shift: 30.0, hue_range: 85.0, lum_range: 20.0, range: 65.0, lr: pick([0.5, 0.3, 0.1]), ..Default::default() },
+            ];
+        }),
         ("color grading", |s| {
             s.grading.shadows = Wheel { hue: 220.0, sat: 40.0, lum: -10.0 };
             s.grading.highlights = Wheel { hue: 40.0, sat: 30.0, lum: 10.0 };

@@ -239,7 +239,15 @@ pub fn apply(img: &mut Rgba8, o: Overlay, plan: &Plan<'_>, mask: Option<&Plane>)
         Overlay::None | Overlay::HdrRange(_) => {}
         Overlay::PointColorRange(i) => {
             if let Some(p) = plan.settings.point_colors.get(i as usize) {
-                point_color_range(img, &PointK::new(p));
+                if p.lr.is_some() && crate::point_color_cr::MEASURED {
+                    // Camera Raw's selection (the swatch's own, whatever it changes); an invalid
+                    // swatch selects nothing and is not drawn
+                    if let Some(k) = crate::point_color_cr::Swatch::selection(p) {
+                        point_color_range_cr(img, &k);
+                    }
+                } else {
+                    point_color_range(img, &PointK::new(p));
+                }
             }
         }
         Overlay::Spots(t) => spots(img, t, plan.px_per_long),
@@ -382,6 +390,25 @@ fn point_color_range(img: &mut Rgba8, k: &PointK) {
             let c = std::array::from_fn(|r| m[r][0] * lin[0] + m[r][1] * lin[1] + m[r][2] * lin[2]);
             let [l, ch, h] = lab_to_lch(oklab_from_2020(c));
             let a = k.weight(l, ch, h);
+            let grey = 0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32;
+            for c in 0..3 {
+                px[c] = (grey + (px[c] as f32 - grey) * a).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    });
+}
+
+/// [`point_color_range`] for a swatch rendered with Camera Raw's model: the weight is the one the
+/// render scales the swatch's adjustment by (on the colour as rendered, linear ProPhoto).
+fn point_color_range_cr(img: &mut Rgba8, k: &crate::point_color_cr::Swatch) {
+    let m = SRGB.to_space(&lightcraft_color::PROPHOTO).to_f32();
+    let lut: Vec<f32> = (0..256).map(|v| srgb_to_linear(v as f32 / 255.0)).collect();
+    let w = img.width;
+    for_rows(&mut img.data, w, |_, row| {
+        for px in row.iter_mut() {
+            let lin = [lut[px[0] as usize], lut[px[1] as usize], lut[px[2] as usize]];
+            let c = std::array::from_fn(|r| m[r][0] * lin[0] + m[r][1] * lin[1] + m[r][2] * lin[2]);
+            let a = k.weight(c);
             let grey = 0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32;
             for c in 0..3 {
                 px[c] = (grey + (px[c] as f32 - grey) * a).round().clamp(0.0, 255.0) as u8;
@@ -536,6 +563,28 @@ mod tests {
         // without the overlay the edit shows
         let e = render(&src, &info, &s, &RenderRequest::fit(32, 16)).image.data[8 * 32 + 4];
         assert!(e[1].abs_diff(px[1]) > 10, "{e:?} vs {px:?}");
+    }
+
+    #[test]
+    fn point_color_range_of_a_picked_swatch_follows_camera_raws_selection() {
+        // left half orange, right half blue; pick the orange the way Lightroom's eyedropper does
+        let src = Rgb32f::from_fn(32, 16, |x, _| if x < 16 { [0.4, 0.15, 0.04] } else { [0.03, 0.06, 0.35] });
+        let info = SourceInfo::default();
+        let plain = render(&src, &info, &DevelopSettings::default(), &RenderRequest::fit(32, 16)).image;
+        let rgb = crate::point_color_cr::sample(&src, &info, &DevelopSettings::default(), 0.25, 0.5).unwrap();
+        let mut s = DevelopSettings::default();
+        s.point_colors.push(PointColor { hue_shift: 80.0, lr: Some(crate::point_color_cr::picked(rgb)), ..Default::default() });
+        let req = RenderRequest { overlay: Overlay::PointColorRange(0), ..RenderRequest::fit(32, 16) };
+        let v = render(&src, &info, &s, &req).image;
+        let (px, o, b) = (plain.data[8 * 32 + 4], v.data[8 * 32 + 4], v.data[8 * 32 + 28]);
+        assert!(o[0].abs_diff(px[0]) <= 2 && o[2].abs_diff(px[2]) <= 2, "the selected orange is shown as it is: {o:?} vs {px:?}");
+        assert!(b[0].abs_diff(b[2]) <= 1, "the blue is outside the selection and grey: {b:?}");
+        // the overlay's weight is Camera Raw's selection weight (here: the sample itself, full)
+        let k = crate::point_color_cr::Swatch::selection(&s.point_colors[0]).unwrap();
+        assert!((k.weight(rgb) - 1.0).abs() < 1e-3);
+        // with the edit on (no overlay) the orange changes
+        let e = render(&src, &info, &s, &RenderRequest::fit(32, 16)).image.data[8 * 32 + 4];
+        assert!(e.iter().zip(px).any(|(a, b)| a.abs_diff(b) > 10), "{e:?} vs {px:?}");
     }
 
     #[test]
