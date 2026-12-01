@@ -39,6 +39,7 @@ pub mod files;
 pub mod fonts;
 pub mod galleries;
 pub mod gallery_names;
+pub mod gallery_nas;
 pub mod genremove;
 pub mod guard;
 pub mod imageio;
