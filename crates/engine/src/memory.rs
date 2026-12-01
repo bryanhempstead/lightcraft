@@ -236,6 +236,53 @@ pub struct MemoryReport {
 }
 
 static HEAP: OnceLock<fn() -> HeapUsage> = OnceLock::new();
+/// The app's hook that tells the OS how urgent the calling thread's work is (`true` = background).
+static URGENCY: OnceLock<fn(bool)> = OnceLock::new();
+
+/// Install the thread-urgency hook (first call wins; macOS quality of service via
+/// `lightcraft-sysmem`). Without it threads keep the OS's default.
+pub fn set_urgency_hook(f: fn(bool)) {
+    // a new thread starts at its creator's class: make the global pool now, from the calling
+    // (main) thread, never later from a job thread marked background
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = rayon::current_num_threads();
+    let _ = URGENCY.set(f);
+}
+
+/// Mark the calling thread's work as background (`true`: the OS runs it after other work) or
+/// interactive (ahead of default work). Does nothing without the hook.
+pub fn set_thread_background(background: bool) {
+    if let Some(f) = URGENCY.get() {
+        f(background);
+    }
+}
+
+/// Run `f` (and every parallel loop inside it) on the interactive pool: threads the OS runs ahead
+/// of default work, so the photo on screen renders at full speed while the machine is busy (other
+/// apps compiling, LightCraft's own thumbnails and background finders on the global pool). On the
+/// calling thread when the pool can't be made (wasm).
+pub fn interactive<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            rayon::ThreadPoolBuilder::new()
+                .thread_name(|i| format!("lc-interactive-{i}"))
+                .start_handler(|_| set_thread_background(false))
+                .build()
+                .ok()
+        }
+    });
+    match pool {
+        Some(p) => p.install(f),
+        None => f(),
+    }
+}
+
 static RELEASE: OnceLock<fn()> = OnceLock::new();
 
 /// Install a hook that hands memory the allocator keeps after frees back to the system (first

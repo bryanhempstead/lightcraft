@@ -136,6 +136,23 @@ struct Queued {
 /// drafts and warm-ups share (see [`Renderer::with_worker_threads`]).
 const SHARP_GROUP: u32 = 10;
 
+/// The loupe's two sharp-render groups take turns per photo: a new photo's sharp render never
+/// waits for the one of the photo just left (it can't be stopped), and holding an arrow key runs
+/// at most two at once instead of one per photo passed.
+fn sharp_group(last: &mut (PhotoId, bool), photo: PhotoId) -> u32 {
+    if last.0 != photo {
+        *last = (photo, !last.1);
+    }
+    SHARP_GROUP + u32::from(last.1)
+}
+
+/// Run `f` with the calling job thread marked background (thumbnails, prefetch, warm-ups) or
+/// interactive; job threads are shared by every slot, so each job sets its own.
+fn with_urgency<R>(background: bool, f: impl FnOnce() -> R) -> R {
+    lightcraft_engine::memory::set_thread_background(background);
+    f()
+}
+
 /// The [`Slot::Prefetch`] number of [`Renderer::warm`]'s jobs (0 and 1 are the neighbours).
 pub const WARM_SLOT: u8 = 2;
 
@@ -195,6 +212,8 @@ pub struct Renderer {
     catalog_rev: u64,
     /// Prefetch slot → key of the last job submitted (each runs once).
     prefetched: HashMap<Slot, u64>,
+    /// The photo of the last sharp loupe render and which of the two sharp groups it got.
+    sharp_last: (PhotoId, bool),
     /// Variant key → frame it was last asked for (LRU of [`Slot::Variant`] textures).
     variant_used: HashMap<u64, u64>,
     /// Frames polled so far.
@@ -260,6 +279,7 @@ impl Renderer {
             failed: HashMap::new(),
             catalog_rev: 0,
             prefetched: HashMap::new(),
+            sharp_last: (PhotoId(u64::MAX), false),
             variant_used: HashMap::new(),
             frame: 0,
             #[cfg(not(target_arch = "wasm32"))]
@@ -361,15 +381,23 @@ impl Renderer {
         let p3 = self.display_p3;
         // the loupe's sharp render is a group of its own, so a draft (a dial turned again after a
         // pause, while the sharp render of the pause is still running) never waits for it
+        // (per photo: stepping on, the next photo's sharp render starts at once instead of queueing
+        // behind the one of the photo just left, which can't be stopped — Bryan, 12-01: "next photo delay")
         let group = (slot == Slot::Main && job.request.quality != lightcraft_engine::pipeline::Quality::Draft && !crate::dial::legacy())
-            .then_some(SHARP_GROUP);
+            .then(|| sharp_group(&mut self.sharp_last, job.photo));
         self.pool.submit_in_group(
             slot,
             key,
             priority,
             group,
             Box::new(move || {
-                let r = if background { lightcraft_engine::memory::in_background(|| job.run()) } else { job.run() };
+                // the photo on screen renders on the interactive pool (the OS runs it ahead of other
+                // work); thumbnails and prefetch run after it
+                let r = if background {
+                    with_urgency(true, || lightcraft_engine::memory::in_background(|| job.run()))
+                } else {
+                    with_urgency(false, || lightcraft_engine::memory::interactive(|| job.run()))
+                };
                 let prepared = Prepared::of(slot, &r, p3);
                 (r, prepared)
             }),
@@ -392,7 +420,7 @@ impl Renderer {
             key,
             priority,
             Box::new(move || {
-                let r = job.run();
+                let r = with_urgency(false, || job.run());
                 let prepared = Prepared::of(slot, &r, p3);
                 (r, prepared)
             }),
@@ -411,7 +439,12 @@ impl Renderer {
         self.request_ids.insert(slot, job.request_id);
         let key = job.key;
         // a prefetch's pixels are never shown: nothing to prepare
-        self.pool.submit(slot, key, priority, Box::new(move || (lightcraft_engine::memory::in_background(|| job.run()), None)));
+        self.pool.submit(
+            slot,
+            key,
+            priority,
+            Box::new(move || (with_urgency(true, || lightcraft_engine::memory::in_background(|| job.run())), None)),
+        );
     }
 
     /// Tests: switch to the old way of rendering drafts ([`Renderer::legacy`]).
@@ -443,7 +476,12 @@ impl Renderer {
         self.prefetched.insert(slot, job.key);
         let job = job.with_stages(self.stages.entry(view).or_default().clone());
         let key = job.key;
-        self.pool.submit(slot, key, priority, Box::new(move || (lightcraft_engine::memory::in_background(|| job.run()), None)));
+        self.pool.submit(
+            slot,
+            key,
+            priority,
+            Box::new(move || (with_urgency(true, || lightcraft_engine::memory::in_background(|| job.run())), None)),
+        );
     }
 
     /// Is a request for `slot` queued or running?

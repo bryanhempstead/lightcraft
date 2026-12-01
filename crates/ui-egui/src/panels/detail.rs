@@ -243,10 +243,83 @@ const NOTCH: f32 = 40.0;
 pub(crate) fn scroll_zooms(mode: crate::state::WheelMode, mouse: bool, alt: bool) -> bool {
     use crate::state::WheelMode;
     match mode {
-        WheelMode::Auto => mouse && !alt,
+        // Photos: at fit [`photo_wheel`] takes the wheel; zoomed in it zooms / pans as Auto
+        WheelMode::Auto | WheelMode::Photos => mouse && !alt,
         WheelMode::Zoom => !alt,
-        WheelMode::Pan | WheelMode::Photos => false,
+        WheelMode::Pan => false,
     }
+}
+
+/// Quiet time (s) that ends a smooth-scroll burst: a trackpad flick's momentum or a smooth-scrolling
+/// mouse's notch arrives as a stream of point deltas with no gap this long.
+const WHEEL_QUIET: f64 = 0.2;
+/// Points a smooth-scroll burst travels before it steps a photo (ignores a resting finger's jitter).
+const WHEEL_POINTS: f32 = 3.0;
+
+/// View ▸ Scroll Wheel ▸ Steps Photos: over the photo in its normal state (fit, no Crop / Masking /
+/// Remove / Red Eye / brush or other on-canvas tool, no side slider picked — a picked slider takes
+/// the wheel before this runs) a mouse-wheel notch steps one photo (down / towards you = next).
+/// A trackpad or a smooth-scrolling mouse (his MX Master through Logi Options+ sends point deltas,
+/// which the old line-only check ignored) steps one photo per burst, so a flick's momentum doesn't
+/// skip ten. Takes the wheel events so the zoom / pan doesn't see them; true when it took them.
+pub(crate) fn photo_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, crop_tool: bool) -> bool {
+    use crate::state::{RightPanel, WheelMode};
+    let normal = app.ui.wheel == WheelMode::Photos
+        && app.ui.zoom == Zoom::Fit
+        && !crop_tool
+        && !matches!(app.ui.right, RightPanel::Crop | RightPanel::Remove | RightPanel::Masking | RightPanel::RedEye)
+        && app.ui.tool.is_empty()
+        && crate::menus::brush_in_use(app).is_none();
+    if !normal || !resp.hovered() {
+        return false;
+    }
+    let (now, touch, wheel) = ui.input(|i| {
+        let wheel: Vec<(egui::MouseWheelUnit, f32)> = i
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::MouseWheel { unit, delta, modifiers, .. } if !modifiers.command => Some((*unit, delta.y)),
+                _ => None,
+            })
+            .collect();
+        (i.time, i.multi_touch().is_some(), wheel)
+    });
+    if touch || wheel.is_empty() {
+        return false;
+    }
+    ui.input_mut(|i| {
+        i.smooth_scroll_delta = egui::Vec2::ZERO;
+        i.events.retain(|e| !matches!(e, egui::Event::MouseWheel { modifiers, .. } if !modifiers.command));
+    });
+    let mut steps = 0i32;
+    for (unit, dy) in wheel {
+        if dy == 0.0 || !dy.is_finite() {
+            continue;
+        }
+        if unit == egui::MouseWheelUnit::Point {
+            let (last, travel, stepped) = &mut app.ui.wheel_burst;
+            if now - *last > WHEEL_QUIET {
+                *travel = 0.0;
+                *stepped = false;
+            }
+            *last = now;
+            if !*stepped {
+                *travel += dy;
+                if travel.abs() >= WHEEL_POINTS {
+                    steps += if *travel < 0.0 { 1 } else { -1 };
+                    *stepped = true;
+                }
+            }
+        } else {
+            // a notched wheel: one notch, one photo
+            steps += if dy < 0.0 { 1 } else { -1 };
+        }
+    }
+    let cmd = if steps > 0 { "library.next" } else { "library.previous" };
+    for _ in 0..steps.unsigned_abs().min(4) {
+        let _ = app.run(cmd, json!({}));
+    }
+    true
 }
 
 /// Native pinch (also ⌘-wheel zoom), the plain scroll wheel (zooms or pans as View ▸ Zoom ▸
@@ -274,28 +347,6 @@ pub(crate) fn navigate_gesture(app: &mut LightcraftApp, ui: &mut egui::Ui, resp:
             i.modifiers.alt,
         )
     });
-    // Photos mode: each mouse-wheel notch over the photo steps a photo (down / towards you = next);
-    // ⌘-scroll still zooms (egui makes it a zoom), a trackpad still pans
-    if app.ui.wheel == crate::state::WheelMode::Photos && !touch && app.ui.wheel_mouse && factor == 1.0 && crate::menus::brush_in_use(app).is_none() {
-        let notches: Vec<f32> = ui.input(|i| {
-            i.events
-                .iter()
-                .filter_map(|e| match e {
-                    egui::Event::MouseWheel { unit, delta, modifiers, .. }
-                        if *unit != egui::MouseWheelUnit::Point && !modifiers.command && delta.y != 0.0 =>
-                    {
-                        Some(delta.y)
-                    }
-                    _ => None,
-                })
-                .collect()
-        });
-        ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
-        for d in notches.into_iter().take(4) {
-            let _ = app.run(if d < 0.0 { "library.next" } else { "library.previous" }, json!({}));
-        }
-        return false;
-    }
     if !touch && delta != egui::Vec2::ZERO && scroll_zooms(app.ui.wheel, app.ui.wheel_mouse, alt) {
         // one notch = one step; a trackpad's points scale the same way, so it feels continuous.
         // Down / towards you zooms out. Sideways (⇧-wheel) still pans on a mouse.
@@ -429,6 +480,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     crop_wheel(app, ui, &resp, crop_tool, img_rect);
     // a brush in use takes the wheel: size (⇧: feather), no zoom, pan or next photo
     crate::menus::brush_wheel(app, ui, &resp);
+    // Photos mode at fit with no tool open: the wheel steps photos (once, not per before/after half)
+    photo_wheel(app, ui, &resp, crop_tool);
     let mut navigating = false;
     for &view_area in &areas {
         // the before half is the after half moved over: one zoom, one position, one animation

@@ -175,6 +175,57 @@ fn a_click_with_jitter_or_a_slow_press_selects_and_never_grabs() {
     }
 }
 
+/// Press on `id`'s cell, then move along `path` (offset from the press point, seconds since the
+/// last move) one frame per move, as a hand sends them, and release where it ended. Returns whether
+/// a photo drag was under way at any frame.
+fn press_drift(h: &mut Headless, prefix: &str, id: PhotoId, path: &[(f32, f32, f64)]) -> bool {
+    use egui::{Event, Modifiers, PointerButton};
+    let widget = format!("{prefix}:{}", id.0);
+    let r = h.app.widgets.iter().find(|(w, _)| *w == widget).map(|(_, r)| *r).expect("cell on screen");
+    let at = r.center();
+    let mut grabbed = false;
+    h.app.synthetic.push(Event::PointerMoved(at));
+    h.app.synthetic.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    let mut end = at;
+    for &(dx, dy, dt) in path {
+        h.advance_time(dt);
+        end = at + egui::vec2(dx, dy);
+        h.app.synthetic.push(Event::PointerMoved(end));
+        h.step();
+        grabbed |= h.app.ui.dragging_photos.is_some();
+    }
+    h.app.synthetic.push(Event::PointerButton { pos: end, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    for _ in 0..6 {
+        h.step();
+        grabbed |= h.app.ui.dragging_photos.is_some();
+    }
+    grabbed
+}
+
+/// Bryan, 2026-12-01 ("the grab photo bug … still"): the clicks that still grabbed after the 6 px fix,
+/// replayed with real timing in his app — a mouse still sliding, a 7 px drift, a slow 9 px wobble,
+/// a fast 18 px flick — are clicks: they pick the photo and never carry it.
+#[test]
+fn clicks_that_drift_or_flick_select_and_never_grab() {
+    let cases: [(&str, &[(f32, f32, f64)]); 4] = [
+        ("mouse still sliding", &[(3.0, 0.0, 0.008), (6.0, 1.0, 0.008), (9.0, 1.0, 0.008), (10.0, 2.0, 0.03)]),
+        ("7 px drift over 150 ms", &[(2.0, 1.0, 0.05), (5.0, 2.0, 0.05), (7.0, 2.0, 0.05)]),
+        ("slow 9 px wobble", &[(3.0, 1.0, 0.15), (6.0, 3.0, 0.15), (9.0, 3.0, 0.2)]),
+        ("18 px flick in 60 ms", &[(6.0, 1.0, 0.015), (12.0, 2.0, 0.015), (18.0, 3.0, 0.03)]),
+    ];
+    for prefix in ["thumb", "film"] {
+        for (what, path) in cases {
+            let mut h = app(prefix);
+            let o = order(&mut h, prefix, 4);
+            let grabbed = press_drift(&mut h, prefix, o[2], path);
+            assert!(!grabbed, "{prefix}: {what}: a photo was grabbed");
+            assert_eq!(picked(&h), ids(&o, &[2]), "{prefix}: {what}: the photo is picked");
+            assert!(h.app.ui.dragging_photos.is_none(), "{prefix}: {what}: nothing stays grabbed");
+        }
+    }
+}
+
 /// A real drag (well past the threshold) still carries the picked photos, and lets go on release.
 #[test]
 fn a_real_drag_still_grabs_and_lets_go() {
@@ -187,6 +238,9 @@ fn a_real_drag_still_grabs_and_lets_go() {
         use egui::{Event, Modifiers, PointerButton};
         h.app.synthetic.push(Event::PointerMoved(at));
         h.app.synthetic.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.step();
+        // a drag is held a moment before the hand moves off (a flick is a click)
+        h.advance_time(crate::panels::grid::DRAG_START_SECS + 0.05);
         for i in 1..=6 {
             h.app.synthetic.push(Event::PointerMoved(at + egui::vec2(10.0 * i as f32, 0.0)));
         }

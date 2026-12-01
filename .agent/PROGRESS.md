@@ -1,5 +1,39 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-01 — next-photo delay, grab on click, wheel steps photos (Claude, side session, branch `claude/step-grab`, NOT merged)
+Bryan 12-01: "still dealing with the next photo delay and grab photo bug … nothing i asked for yesterday was actually
+done". Both reproduced in a release build (port 18741) on an APFS clone of his library, his real M262 DNGs
+(Erika and Connor wedding), load 120–220 (other sessions compiling) — before and after on fresh photos, interleaved.
+Proof (timings, screenshots): side-session notes `local_fea3235f…/step-grab-evidence/README.md`.
+- [x] **Next photo delay.** Arrow key → sharp photo: before median 6–12 s, worst 23 s, 5 of 12 never sharp in 30 s,
+  UI stalls to 2.7–4.8 s; after median 1.1–2.1 s, worst 1.8–6.1 s, UI stalls ≤ 0.1 s. Cause (trace + `sample`): the
+  sharp render started on time but ran 9–26 s — its decode/develop shared one CPU pool with filmstrip thumbnails,
+  neighbour prefetch, full-size background decodes and the merge-finder, all at the same OS priority as ~150 compiler
+  threads; and a quick step queued the new photo's sharp render behind the old photo's (one waited 11 s). Fix: on-screen
+  renders run on `memory::interactive` (own rayon pool, macOS QoS user-initiated), background pool / thumbnails /
+  prefetch at QoS utility (`lightcraft-sysmem::set_thread_urgency`, second FFI call there; CLAUDE.md/AGENTS.md updated);
+  sharp renders take turns between two groups per photo (`render::sharp_group`: a new photo never waits for the one
+  just left; a held arrow runs at most two). Review follow-ups: each job sets its own thread class (job threads are
+  shared — the stand-in and display prep stay interactive), the global rayon pool is made on the main thread before
+  any thread is lowered, and `lightcraft-cli` installs the same hook (headless / MCP). Timings above were taken before
+  these follow-ups (no extra windows allowed after 12-01 coordination; checked by tests + ci).
+- [x] **Grab on click.** Real-timed clicks (each press / move / release its own control request): before 4 of 6
+  ordinary clicks grabbed ("1 photo" pill) — a mouse still sliding, 7 px drift, slow 9 px wobble, 18 px flick; after
+  0 of 6 in the filmstrip and the Library grid, all select; a deliberate hold-and-drag still carries photos.
+  **Why the Nov 30 fix (6c2cd7081) missed:** its 6 px threshold equals egui's own click tolerance, so every click that
+  drifted ≥ 6 px still grabbed, and its test only jiggled 2–3 px in one frame. Now 12 pt AND 0.15 s held; a release that
+  never picked photos up is a click (`grid::photo_press`). Test `clicks_that_drift_or_flick_select_and_never_grab`.
+- [x] **Wheel over the photo steps photos** (Bryan 12-01, View ▸ Scroll Wheel ▸ Steps Photos, his saved setting): it
+  only stepped on line notches; his MX Master (Logi Options+) and trackpad send point deltas → nothing. Now one notch
+  or one smooth-scroll / trackpad burst (0.2 s quiet gap ends it; momentum never skips ten) = one photo, only at fit
+  with no Crop / Masking / Remove / Red Eye / brush / tool and not over the side panels (`detail::photo_wheel`);
+  zoomed in it zooms / pans as Auto; a picked side slider still takes the wheel. Tests `tests_wheel_photos.rs`.
+- Control channel: `ui.click {state: down|up}` (hold the button across frames), `ui.inspect` → `draggingPhotos`.
+- Not proven: which event kind his own mouse sends (both work now); the "All Photos" view rendered ~30 thumbnails of
+  Iceland 2022 photos while he stepped the wedding (not traced further: the folder view asks only filmstrip +
+  Navigator thumbs). His live app still has the old code until this branch is merged and restarted (12-01: Bryan tried the wheel there and
+  it didn't step — expected, main has no `photo_wheel`; his ui.json already says `wheel: "photos"`).
+
 ## 12-01 10:05 — main session: last night's work saved + live
 - Bryan: "i gave you all last night … it looks like you did nothing". Cause: the overnight tasks finished but the
   agent-hold gate (zoe.lightz's pending ask, another project) blocked every commit and restart, and the app was not
