@@ -326,6 +326,10 @@ pub struct Session {
     pub gallery_port: Option<u16>,
     /// The client-page server only listens on this Mac (tests); otherwise on the whole network.
     pub gallery_loopback: bool,
+    /// The NAS (LOT48) client galleries are published to: set by tests and scripts; `None` on a session
+    /// with a store folder of its own means no NAS, else it is read from this machine's settings
+    /// ([`crate::gallery_nas::NasConfig::discover`]).
+    pub gallery_nas: Option<crate::gallery_nas::NasConfig>,
     /// The last delete that moved files to the Trash, for Put Back Last Delete after the undo
     /// history has moved on (the library's `last-delete.json`, so it survives a reopen).
     pub last_delete: Option<trash::LastDelete>,
@@ -547,6 +551,7 @@ impl Session {
             galleries_dir: None,
             gallery_port: None,
             gallery_loopback: false,
+            gallery_nas: None,
             last_delete: None,
             not_back: Vec::new(),
             file_notes: Vec::new(),

@@ -108,6 +108,9 @@ pub struct GalleriesRuntime {
     /// The email draft of the open gallery (`gallery.mailDraft`), or why there is none.
     pub mail: Option<Result<Value, String>>,
     pub clients: Option<Value>,
+    /// Published galleries whose LOT48 copy couldn't be read at the last pull → why (a quiet note on the card; the
+    /// picks saved here stay).
+    pub nas_notes: HashMap<String, String>,
     thumbs: HashMap<String, Thumb>,
 }
 
@@ -214,19 +217,32 @@ pub fn refresh(app: &mut LightcraftApp) {
     let store = lightcraft_engine::galleries::store_for(&app.session);
     let sb = second_brain_dir(app);
     let open = app.galleries.open.clone();
+    let nas = lightcraft_engine::galleries::nas_config(&app.session);
     let _ = crate::tasks::spawn(
         app,
         LISTING,
         move || {
-            let Ok(store) = store else { return (Err(store.err().unwrap_or_default()), open, None, None) };
+            let Ok(store) = store else { return (Err(store.err().unwrap_or_default()), open, None, None, None) };
+            // the client's hearts on a published gallery's public link come home first; LOT48 not answering
+            // is a note, never an error (the probe gives up on its own, here on the worker)
+            let pulled = open.as_ref().map(|id| (id.clone(), lightcraft_engine::galleries::pull_into_store(&store, nas.as_ref(), id)));
             let list = lightcraft_engine::galleries::fetch_list(&store);
             let detail = open.as_ref().map(|id| lightcraft_engine::galleries::fetch_gallery(&store, id));
             let clients = Some(store.clientbook(sb.as_deref()));
-            (list, open, detail, clients)
+            (list, open, detail, clients, pulled)
         },
-        |app, _ctx, (list, open, detail, clients)| {
+        |app, _ctx, (list, open, detail, clients, pulled)| {
             let rt = &mut app.galleries;
             rt.loaded = true;
+            match pulled {
+                Some((id, Err(note))) => {
+                    rt.nas_notes.insert(id, note);
+                }
+                Some((id, Ok(_))) => {
+                    rt.nas_notes.remove(&id);
+                }
+                None => {}
+            }
             match list {
                 Ok(l) => {
                     rt.notice = l.notice;
@@ -287,6 +303,7 @@ fn fetch_mail(app: &mut LightcraftApp) {
     }
     let store = lightcraft_engine::galleries::store_for(&app.session);
     let cfg = lightcraft_engine::galleries::server_config(&app.session);
+    let nas = lightcraft_engine::galleries::nas_config(&app.session);
     let sb = second_brain_dir(app);
     let want = id.clone();
     let _ = crate::tasks::spawn(
@@ -294,7 +311,7 @@ fn fetch_mail(app: &mut LightcraftApp) {
         MAILING,
         move || {
             let store = store?;
-            lightcraft_engine::galleries::mail_draft(&store, &cfg, sb.as_deref(), &id, None, false)
+            lightcraft_engine::galleries::mail_draft(&store, &cfg, nas.as_ref(), sb.as_deref(), &id, None, false)
         },
         move |app, _ctx, r| {
             if app.galleries.open.as_deref() == Some(want.as_str()) {
@@ -500,11 +517,12 @@ fn start_publish(app: &mut LightcraftApp, id: &str, on: bool) -> Result<Value, S
         return Err("a gallery is being published already".into());
     }
     let store = lightcraft_engine::galleries::store_for(&app.session)?;
+    let nas = lightcraft_engine::galleries::nas_config(&app.session);
     let id = id.to_string();
     crate::tasks::spawn(
         app,
         PUBLISHING,
-        move || lightcraft_engine::galleries::publish(&store, &id, on),
+        move || lightcraft_engine::galleries::publish(&store, nas.as_ref(), &id, on),
         move |app, _ctx, r| {
             match r {
                 Ok(_) => {
@@ -581,7 +599,8 @@ pub fn run_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Resul
         })(),
         "galleries.showPicks" => (|| {
             let g = open_id(app, p)?;
-            let r = app.run("gallery.applyPicks", json!({"id": g}))?;
+            // the tab pulled from LOT48 on its worker already: no second read of the share on this thread
+            let r = app.run("gallery.applyPicks", json!({"id": g, "pull": false}))?;
             let album = r.get("album").and_then(Value::as_u64).ok_or("no picks collection")?;
             app.run("library.source", json!({"kind": "album", "id": album}))?;
             crate::menus::enter_library(app, Some(ViewMode::PhotoGrid));
@@ -592,6 +611,7 @@ pub fn run_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Resul
             let mut q = p.clone();
             if let Some(o) = q.as_object_mut() {
                 o.insert("id".into(), json!(g));
+                o.entry("pull").or_insert(json!(false));
             }
             let r = app.run("gallery.applyPicks", q)?;
             let k = r.get("photos").and_then(Value::as_array).map_or(0, Vec::len);
@@ -1065,6 +1085,9 @@ fn card(app: &mut LightcraftApp, ui: &mut egui::Ui, g: &Value, r: Rect, t: &Toke
     if b(g, "hasPassword") {
         stats.push_str(" · pw");
     }
+    if live && app.galleries.nas_notes.contains_key(&id) {
+        stats.push_str(" · LOT48 offline");
+    }
     p.text(pos2(tx, img.bottom() + 48.0), Align2::LEFT_TOP, stats, t.font(11.0), t.text_dim);
     if resp.clicked() {
         open_gallery(app, Some(id));
@@ -1495,8 +1518,17 @@ pub fn right(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             if open {
                 egui::Frame::NONE.inner_margin(egui::Margin::symmetric(18, 10)).show(ui, |ui| {
                     let state =
-                        if b(&g, "published") { "live on LOT48: works anywhere" } else { "on this Mac: works at home (pub. puts it on LOT48)" };
+                        if b(&g, "published") { "live on LOT48: works anywhere" } else { "on this Mac and this network (publish. puts it on LOT48)" };
                     ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr(state)).font(t.font(12.0)).color(t.text_dim)).wrap());
+                    if let Some(note) = app.galleries.nas_notes.get(&s(&g, "id")).filter(|_| b(&g, "published")) {
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("{note}. The picks shown are the ones saved here.")).font(t.font(11.0)).color(t.text_dim),
+                            )
+                            .wrap(),
+                        );
+                    }
                     if let Some(url) = app.galleries.link.clone() {
                         ui.add_space(8.0);
                         ui.add(egui::Label::new(egui::RichText::new(url).font(t.font(11.0)).color(t.text_label)).truncate());

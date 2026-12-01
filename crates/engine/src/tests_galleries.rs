@@ -9,6 +9,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::gallery_nas::NasConfig;
 use crate::gallery_store::Store;
 
 struct Tmp(std::path::PathBuf);
@@ -420,4 +421,137 @@ fn bad_input_is_an_error_not_a_crash() {
     assert_eq!(std::fs::read(dir.join("galleries.json")).unwrap(), b"{broken");
     std::fs::remove_file(dir.join("galleries.json")).unwrap();
     assert!(s.execute("gallery.fromFolder", &json!({"folder": folder.to_string_lossy()})).is_ok());
+}
+
+// ---------- LOT48 (a folder of the test's stands in for the share)
+
+/// The share: `<t>/lot48/BRAIN/Galleries`, and the session publishing to it.
+fn with_nas(t: &Tmp, s: &mut Session) -> NasConfig {
+    let root = t.0.join("lot48");
+    std::fs::create_dir_all(root.join("BRAIN").join("Galleries")).unwrap();
+    let cfg = NasConfig::at(&root);
+    s.gallery_nas = Some(cfg.clone());
+    cfg
+}
+
+fn nas_state(cfg: &NasConfig) -> Value {
+    serde_json::from_slice(&std::fs::read(cfg.galleries.join("_state").join("galleries.json")).unwrap()).unwrap()
+}
+
+fn nas_ids(cfg: &NasConfig) -> Vec<String> {
+    nas_state(cfg)["galleries"].as_array().unwrap().iter().filter_map(|g| g["id"].as_str().map(str::to_string)).collect()
+}
+
+#[test]
+fn publish_pull_and_unpublish_go_through_the_nas_module() {
+    let t = tmp("nas");
+    let mut s = session(&t);
+    let cfg = with_nas(&t, &mut s);
+    let ids: Vec<u64> = s.catalog.photos().take(3).map(|p| p.id.0).collect();
+    let folder = t.0.join("shoot").join("Ann Wedding");
+    let made = s
+        .execute("gallery.create", &json!({"ids": ids, "name": "Ann Wedding", "folder": folder.to_string_lossy(), "export": {"longEdge": 96}}))
+        .unwrap();
+    let gid = made["gallery"].as_str().unwrap().to_string();
+    let token = store(&t).get(&gid).unwrap().unwrap()["token"].as_str().unwrap().to_string();
+    // before: links are this Mac / this network
+    let lan = s.execute("gallery.link", &json!({"id": gid})).unwrap();
+    assert_eq!(lan["public"], false);
+    assert!(lan["url"].as_str().unwrap().starts_with("http://"), "{lan}");
+
+    // publish: the photos on the share, our record in its _state, marked here
+    let r = s.execute("gallery.publish", &json!({"id": gid})).unwrap();
+    assert_eq!(r["published"], true, "{r}");
+    let link = r["link"].as_str().unwrap().to_string();
+    assert!(link.starts_with("https://") && link.ends_with(&format!("?k={token}")), "{link}");
+    assert_eq!(nas_ids(&cfg), vec![gid.clone()]);
+    let on_nas = nas_state(&cfg)["galleries"][0].clone();
+    assert_eq!(on_nas["token"], token.as_str());
+    assert_eq!(on_nas["name"], "Ann Wedding");
+    assert_eq!(files_in(&cfg.galleries.join("Ann Wedding")).len(), 3, "the photos were copied over");
+    let rec = store(&t).get(&gid).unwrap().unwrap();
+    assert_eq!(rec["published"], true);
+    assert_eq!(rec["publicLink"], link.as_str());
+    // the link now leads with the public address, the LAN and local ones stay
+    let l = s.execute("gallery.link", &json!({"id": gid})).unwrap();
+    assert_eq!((l["public"].clone(), l["url"].as_str()), (json!(true), Some(link.as_str())), "{l}");
+    assert!(l["lanUrl"].as_str().unwrap().starts_with("http://") && l["local"].as_str().unwrap().starts_with("http://127.0.0.1:"), "{l}");
+
+    // the client hearts two photos on the public link: that lands in the NAS copy only
+    let lk = crate::galleries::link(&s.catalog, &gid).unwrap();
+    let names = [lk.file_of(ids[0]).unwrap().to_string(), lk.file_of(ids[2]).unwrap().to_string()];
+    let state_file = cfg.galleries.join("_state").join("galleries.json");
+    let mut st = nas_state(&cfg);
+    st["galleries"][0]["selected"] = json!(names);
+    std::fs::write(&state_file, st.to_string()).unwrap();
+    assert!(store(&t).get(&gid).unwrap().unwrap()["selected"].as_array().is_none_or(Vec::is_empty), "nothing here yet");
+    // pulling brings them home and flags the library photos
+    let p = s.execute("gallery.picks", &json!({"id": gid})).unwrap();
+    assert_eq!(p["selected"], json!(names), "{p}");
+    assert!(p["pullNote"].is_null(), "{p}");
+    assert_eq!(store(&t).get(&gid).unwrap().unwrap()["selected"], json!(names));
+    let r = s.execute("gallery.applyPicks", &json!({"id": gid, "flag": "pick"})).unwrap();
+    assert_eq!(r["photos"].as_array().unwrap().len(), 2);
+    for id in [ids[0], ids[2]] {
+        assert_eq!(s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().flag, lightcraft_catalog::Flag::Pick);
+    }
+    assert_ne!(s.catalog.photo(lightcraft_catalog::PhotoId(ids[1])).unwrap().flag, lightcraft_catalog::Flag::Pick);
+
+    // another gallery already on the share must survive our unpublish
+    let mut st = nas_state(&cfg);
+    st["galleries"].as_array_mut().unwrap().push(json!({"id": "other00000", "token": "x", "name": "Other", "folder": "/galleries/Other"}));
+    std::fs::write(&state_file, st.to_string()).unwrap();
+    let u = s.execute("gallery.unpublish", &json!({"id": gid})).unwrap();
+    assert_eq!((u["published"].clone(), u["removed"].clone()), (json!(false), json!(true)), "{u}");
+    assert_eq!(nas_ids(&cfg), vec!["other00000".to_string()], "only our record left the state file");
+    assert_eq!(files_in(&cfg.galleries.join("Ann Wedding")).len(), 3, "the photos on the share stay");
+    assert_eq!(files_in(&folder).len(), 3, "and so do ours");
+    let rec = store(&t).get(&gid).unwrap().unwrap();
+    assert_ne!(rec["published"], true);
+    assert!(rec.get("publicLink").is_none(), "{rec}");
+    assert_eq!(s.execute("gallery.link", &json!({"id": gid})).unwrap()["public"], false);
+}
+
+#[test]
+fn without_a_nas_pub_says_so_and_links_stay_local() {
+    let t = tmp("no-nas");
+    let mut s = session(&t);
+    let (id, token, port) = folder_gallery(&mut s, &t, json!({}));
+    for c in ["gallery.publish", "gallery.unpublish"] {
+        let e = s.execute(c, &json!({"id": id})).unwrap_err().to_string();
+        assert!(e.contains("no NAS set up"), "{c}: {e}");
+    }
+    let l = s.execute("gallery.link", &json!({"id": id})).unwrap();
+    assert_eq!(l["public"], false);
+    assert_eq!(l["local"], format!("http://127.0.0.1:{port}/g/{id}?k={token}").as_str());
+    // picks come from the record here, with nothing to pull and no note
+    let p = s.execute("gallery.picks", &json!({"id": id})).unwrap();
+    assert!(p["pullNote"].is_null(), "{p}");
+}
+
+#[test]
+fn an_unmounted_lot48_is_a_note_for_picks_and_an_error_for_publish_never_a_hang() {
+    let t = tmp("nas-off");
+    let mut s = session(&t);
+    // the share's folder isn't there: not mounted
+    s.gallery_nas = Some(NasConfig::at(t.0.join("not-mounted")));
+    let (id, _token, _port) = folder_gallery(&mut s, &t, json!({}));
+    let e = s.execute("gallery.publish", &json!({"id": id})).unwrap_err().to_string();
+    assert!(e.contains("not mounted"), "{e}");
+    assert_ne!(store(&t).get(&id).unwrap().unwrap()["published"], true);
+    // a gallery that was published earlier: the picks saved here are used, the reason is a note
+    store(&t)
+        .update(&id, |m| {
+            m.insert("published".into(), json!(true));
+            m.insert("selected".into(), json!(["b.jpg"]));
+        })
+        .unwrap();
+    let start = std::time::Instant::now();
+    let p = s.execute("gallery.picks", &json!({"id": id})).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(15), "the probe gives up on its own");
+    assert_eq!(p["selected"], json!(["b.jpg"]), "{p}");
+    assert!(p["pullNote"].as_str().unwrap().contains("not mounted"), "{p}");
+    assert_eq!(store(&t).get(&id).unwrap().unwrap()["selected"], json!(["b.jpg"]), "the data here is untouched");
+    // pull: false never looks at the share
+    assert!(s.execute("gallery.picks", &json!({"id": id, "pull": false})).unwrap()["pullNote"].is_null());
 }

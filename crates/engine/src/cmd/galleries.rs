@@ -96,6 +96,15 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 fn picks(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "gallery.picks";
     let id = id_param(p, C)?.to_string();
+    // a published gallery: the hearts on the public link come home first (LOT48 not answering is a note,
+    // never an error: the picks saved here are used)
+    let mut pull_note: Option<String> = None;
+    if p.get("pull").and_then(Value::as_bool).unwrap_or(true) {
+        let nas = galleries::nas_config(s);
+        if let Err(e) = galleries::pull_into_store(&store(s, C)?, nas.as_ref(), &id) {
+            pull_note = Some(e);
+        }
+    }
     let v = galleries::picks_of(&store(s, C)?, &id).map_err(|e| bad(C, e))?;
     let selected: Vec<String> =
         v.get("selected").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
@@ -109,6 +118,7 @@ fn picks(s: &mut Session, p: &Value) -> Result<Value> {
         "highlights": v.get("highlights"),
         "hidden": v.get("hidden"),
         "comments": v.get("comments"),
+        "pullNote": pull_note,
     }))
 }
 
@@ -280,25 +290,39 @@ pub fn specs() -> Vec<CommandSpec> {
             "Publish Gallery",
             [],
             None,
-            "{id} — puts the photos on LOT48 so the link works away from home (LOT48 publish comes next: answers an error until then; the link works on this network meanwhile)",
+            "{id} → {published, link, photos, linked, note?}: copies the photos to LOT48 and makes the public link work away from home (blocks while it copies: run it off the UI thread). No NAS set up: an error that says so",
             always,
-            |s, p| galleries::publish(&store(s, "gallery.publish")?, id_param(p, "gallery.publish")?, true).map_err(|e| bad("gallery.publish", e))
+            |s, p| {
+                let nas = galleries::nas_config(s);
+                galleries::publish(&store(s, "gallery.publish")?, nas.as_ref(), id_param(p, "gallery.publish")?, true)
+                    .map_err(|e| bad("gallery.publish", e))
+            }
         ),
-        cmd!("gallery.unpublish", "Unpublish Gallery", [], None, "{id}", always, |s, p| {
-            galleries::publish(&store(s, "gallery.unpublish")?, id_param(p, "gallery.unpublish")?, false).map_err(|e| bad("gallery.unpublish", e))
-        }),
+        cmd!(
+            "gallery.unpublish",
+            "Unpublish Gallery",
+            [],
+            None,
+            "{id} → {published: false, removed}: only the record on LOT48 goes; the photos stay",
+            always,
+            |s, p| {
+                let nas = galleries::nas_config(s);
+                galleries::publish(&store(s, "gallery.unpublish")?, nas.as_ref(), id_param(p, "gallery.unpublish")?, false)
+                    .map_err(|e| bad("gallery.unpublish", e))
+            }
+        ),
         cmd!(
             query "gallery.link",
             "Gallery Link",
             [],
             None,
-            "{id, preview?: bool (the owner's own link: never counted as a visit, password filled in)} → {url: http://<lan-ip>:<port>/g/<id>?k=<key>, local: the same on this Mac, lan, port, public, permanent, links: [per recipient]}; starts the page server if it isn't running",
+            "{id, preview?: bool (the owner's own link: never counted as a visit, password filled in)} → {url: the public link when the gallery is published (else http://<lan-ip>:<port>/g/<id>?k=<key>), lanUrl, local: the same on this Mac, publicUrl, lan, port, public, permanent, links: [per recipient]}; starts the page server if it isn't running",
             always,
             |s, p| {
                 const C: &str = "gallery.link";
                 let id = id_param(p, C)?;
                 let preview = p.get("preview").and_then(Value::as_bool).unwrap_or(false);
-                galleries::link_info(&store(s, C)?, &galleries::server_config(s), id, preview).map_err(|e| bad(C, e))
+                galleries::link_info(&store(s, C)?, &galleries::server_config(s), galleries::nas_config(s).as_ref(), id, preview).map_err(|e| bad(C, e))
             }
         ),
         cmd!("gallery.hide", "Hide in Gallery", [], None, "{id, names: [file names], hide?: bool (default true)}", always, |s, p| {
@@ -317,7 +341,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Client Picks",
             [],
             None,
-            "{id} → {selected: [file names the client hearted], photos: [library ids], highlights, hidden, comments}",
+            "{id, pull?: bool (default true: a published gallery first pulls the client's hearts from LOT48)} → {selected: [file names the client hearted], photos: [library ids], highlights, hidden, comments, pullNote?: why LOT48 couldn't be read}",
             always,
             picks
         ),
@@ -386,7 +410,7 @@ pub fn specs() -> Vec<CommandSpec> {
             const C: &str = "gallery.mailDraft";
             let id = id_param(p, C)?;
             let sb = crate::sb_api::sb_dir(s.second_brain_dir.as_deref()).filter(|_| !(cfg!(test) && s.second_brain_dir.is_none()));
-            galleries::mail_draft(&store(s, C)?, &galleries::server_config(s), sb.as_deref(), id, str_param(p, "recipient"), p.get("all").and_then(Value::as_bool).unwrap_or(false))
+            galleries::mail_draft(&store(s, C)?, &galleries::server_config(s), galleries::nas_config(s).as_ref(), sb.as_deref(), id, str_param(p, "recipient"), p.get("all").and_then(Value::as_bool).unwrap_or(false))
                 .map_err(|e| bad(C, e))
         }),
         cmd!(

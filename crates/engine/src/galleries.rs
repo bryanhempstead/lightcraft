@@ -22,13 +22,13 @@
 //! [`crate::publish`]): [`prepare_create`] (needs the session), [`CreateJob::run`] (no session:
 //! render, write, register in the store) and [`finish_create`] (records the link).
 //!
-//! **Not here yet:** putting a gallery on LOT48 so its link works away from home. The seam is
-//! [`set_publish_hook`]: another module registers a function and `gallery.publish` /
-//! `gallery.unpublish` call it; until then they answer "LOT48 publish comes next".
+//! **LOT48:** [`publish`] / [`unpublish`] put a gallery on the NAS (or take it off) through
+//! [`crate::gallery_nas`] and keep `published` / `publicLink` on the record; [`pull_into_store`]
+//! brings the client's hearts home. The NAS is [`nas_config`]; without one `pub.` says "no NAS set up"
+//! and the links stay local / LAN. Every NAS call can block on a dead share: workers only.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use lightcraft_catalog::{Catalog, Op, PhotoId};
 use serde::{Deserialize, Serialize};
@@ -149,28 +149,85 @@ pub fn start_server_in_background(s: &crate::Session) {
     });
 }
 
-// ---------- the LOT48 seam
+// ---------- LOT48
 
-/// What puts a gallery on LOT48 (`true`) or takes it off (`false`) → a result for the command.
-pub type PublishHook = fn(&Store, &str, bool) -> Result<Value, String>;
+use crate::gallery_nas::{self, NasConfig};
 
-static PUBLISH_HOOK: OnceLock<PublishHook> = OnceLock::new();
-
-/// Register the function behind `gallery.publish` / `gallery.unpublish` (the NAS module does this
-/// once at start-up). Only the first registration counts.
-pub fn set_publish_hook(f: PublishHook) {
-    let _ = PUBLISH_HOOK.set(f);
+/// The NAS this session publishes to: the session's own (`gallery_nas`: tests, scripts), else — only
+/// for a session on the real store, never one pointed at a folder of its own — what this machine's
+/// settings say ([`NasConfig::discover`]). `None`: no NAS set up.
+pub fn nas_config(s: &crate::Session) -> Option<NasConfig> {
+    if let Some(c) = &s.gallery_nas {
+        return Some(c.clone());
+    }
+    if cfg!(target_arch = "wasm32") || s.galleries_dir.is_some() || env_dir("LIGHTCRAFT_GALLERIES_DIR").is_some() {
+        return None;
+    }
+    NasConfig::discover()
 }
 
-/// `gallery.publish` / `gallery.unpublish`: the hook, else a clear "comes next".
-pub fn publish(store: &Store, id: &str, on: bool) -> Result<Value, String> {
-    match PUBLISH_HOOK.get() {
-        Some(f) => f(store, id, on),
-        None => Err(format!(
-            "LOT48 publish comes next: the link already works at home and on this network (gallery.link) while LightCraft is open. {} isn't put on LOT48 yet.",
-            if on { "The gallery" } else { "Nothing" }
-        )),
+const NO_NAS: &str = "no NAS set up: the link works at home and on this network (gallery.link) while LightCraft is open";
+
+/// `gallery.publish` (`on`) / `gallery.unpublish`: copy the photos to LOT48 and write the record the
+/// gallery server reads (or remove it), then mark the record here. Blocks on the share: a worker.
+/// → `{published, link, photos, linked, note?}`.
+pub fn publish(store: &Store, nas: Option<&NasConfig>, id: &str, on: bool) -> Result<Value, String> {
+    let cfg = nas.ok_or(NO_NAS)?;
+    let rec = store.get(id)?.ok_or_else(|| format!("no gallery {id}"))?;
+    if !on {
+        let removed = gallery_nas::unpublish(cfg, id)?;
+        store.update(id, |m| {
+            m.insert("published".into(), Value::Bool(false));
+            m.remove("publicLink");
+        })?;
+        return Ok(json!({"published": false, "removed": removed}));
     }
+    let out = gallery_nas::publish(cfg, &rec)?;
+    let link = if out.link.is_empty() { gallery_nas::public_link(cfg, &rec) } else { out.link.clone() };
+    // the album host needs its DNS record once (on his machine only; a test config has DNS off)
+    let mut note = None;
+    if cfg.dns_enabled
+        && !cfg.zone.is_empty()
+        && !cfg.tunnel_id.is_empty()
+        && let Err(e) = gallery_nas::ensure_album_host(cfg, &gallery_nas::host_for(&rec))
+    {
+        note = Some(format!("the link may not open yet: {e}"));
+    }
+    store.update(id, |m| {
+        m.insert("published".into(), Value::Bool(true));
+        m.insert("publishedAt".into(), json!(crate::gallery_store::now_ms()));
+        if link.is_empty() {
+            m.remove("publicLink");
+        } else {
+            m.insert("publicLink".into(), json!(link));
+        }
+    })?;
+    Ok(json!({"published": true, "link": link, "photos": out.photos, "linked": out.linked, "note": note}))
+}
+
+/// What the client did on the public link, from the NAS copy, into the record here (the hearts
+/// always; the tile order when it is newer) → `Ok(Some(n))` hearts now, `Ok(None)` when there is
+/// nothing to pull (not published, or no NAS), `Err(note)` when LOT48 didn't answer: a quiet note for
+/// the card, the data here stays as it was. Blocks on the share: a worker.
+pub fn pull_into_store(store: &Store, nas: Option<&NasConfig>, id: &str) -> Result<Option<usize>, String> {
+    let rec = store.get(id)?.ok_or_else(|| format!("no gallery {id}"))?;
+    if rec.get("published").and_then(Value::as_bool) != Some(true) {
+        return Ok(None);
+    }
+    let Some(cfg) = nas else { return Ok(None) };
+    let picks = gallery_nas::pull_picks(cfg, id)?;
+    store.update(id, |m| {
+        let mut v = Value::Object(m.clone());
+        picks.apply_to(&mut v);
+        if let Some(o) = v.as_object() {
+            for k in ["selected", "arrange", "arrangeAt"] {
+                if let Some(x) = o.get(k) {
+                    m.insert(k.to_string(), x.clone());
+                }
+            }
+        }
+    })?;
+    Ok(Some(picks.selected.len()))
 }
 
 // ---------- the records
@@ -475,7 +532,7 @@ pub fn delete_gallery(store: &Store, id: &str) -> Result<(), String> {
 /// `url` is the LAN link (`http://<lan-ip>:<port>/g/<id>?k=<key>`) a phone on the same wifi opens,
 /// `local` the same on this Mac, `links` one per person the gallery is shared with. `preview`
 /// makes the owner's own link (never counted as a visit, password filled in).
-pub fn link_info(store: &Store, cfg: &ServerConfig, id: &str, preview: bool) -> Result<Value, String> {
+pub fn link_info(store: &Store, cfg: &ServerConfig, nas: Option<&NasConfig>, id: &str, preview: bool) -> Result<Value, String> {
     let g = store.get(id)?.ok_or_else(|| format!("no gallery {id}"))?;
     let port = gallery_server::ensure(store, cfg)?;
     let key = str_of(&g, "token").to_string();
@@ -505,9 +562,22 @@ pub fn link_info(store: &Store, cfg: &ServerConfig, id: &str, preview: bool) -> 
         .flatten()
         .map(|r| json!({"id": r.get("id"), "name": r.get("name"), "email": r.get("email"), "url": format!("http://{lan}:{port}{}", tail(r.get("id").and_then(Value::as_str)))}))
         .collect();
-    Ok(
-        json!({"url": url, "local": local, "lan": lan, "port": port, "public": false, "permanent": false, "published": g.get("published").and_then(Value::as_bool).unwrap_or(false), "links": links}),
-    )
+    // published: the address that works anywhere leads (`url`); the LAN and local ones stay
+    let published = g.get("published").and_then(Value::as_bool).unwrap_or(false);
+    let public = nas.filter(|_| published).map(|c| gallery_nas::public_link(c, &g)).filter(|l| !l.is_empty());
+    let mut v = json!({
+        "url": public.clone().unwrap_or_else(|| url.clone()), "lanUrl": url, "local": local, "lan": lan, "port": port,
+        "public": public.is_some(), "publicUrl": public, "permanent": public.is_some(), "published": published, "links": links,
+    });
+    if let (Some(c), Some(arr)) = (nas.filter(|_| public.is_some()), v.get_mut("links").and_then(Value::as_array_mut)) {
+        for l in arr.iter_mut() {
+            let rid = l.get("id").and_then(Value::as_str).map(str::to_string);
+            if let (Some(rid), Some(o)) = (rid, l.as_object_mut()) {
+                o.insert("url".into(), json!(gallery_nas::public_link_for(c, &g, Some(&rid))));
+            }
+        }
+    }
+    Ok(v)
 }
 
 /// Second Brain's default email (`DEFAULT_MAIL`).
@@ -594,9 +664,17 @@ pub fn fill_mail(subject: &str, body: &str, c: &MailContext) -> (String, String)
 
 /// The email draft for a gallery (and one person on its share list, or everyone with an address):
 /// `{to, subject, body, url, custom}`. A draft: nothing is sent.
-pub fn mail_draft(store: &Store, cfg: &ServerConfig, sb_dir: Option<&Path>, id: &str, recipient: Option<&str>, all: bool) -> Result<Value, String> {
+pub fn mail_draft(
+    store: &Store,
+    cfg: &ServerConfig,
+    nas: Option<&NasConfig>,
+    sb_dir: Option<&Path>,
+    id: &str,
+    recipient: Option<&str>,
+    all: bool,
+) -> Result<Value, String> {
     let g = store.get(id)?.ok_or_else(|| format!("no gallery {id}"))?;
-    let info = link_info(store, cfg, id, false)?;
+    let info = link_info(store, cfg, nas, id, false)?;
     let links: Vec<Value> = info.get("links").and_then(Value::as_array).cloned().unwrap_or_default();
     let one = recipient.and_then(|r| links.iter().find(|l| str_of(l, "id") == r));
     let people: Vec<&Value> = match (one, all) {

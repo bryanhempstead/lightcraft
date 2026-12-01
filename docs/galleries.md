@@ -32,14 +32,33 @@ Brain closed or not installed at all. Second Brain is optional (settled 2026-12-
   (no `/`, `\`, `..`, NUL or dot files), and anything unbuilt (videos, PDF/3D viewers, print orders, proofs) answers a clean
   404 or 501 instead of failing.
 
+## LOT48 (the NAS)
+
+`crates/engine/src/gallery_nas.rs` is the writer Second Brain's `client.js` is: the NAS runs a gallery container that serves
+`<share>/BRAIN/Galleries` from one state file, `_state/galleries.json`. The NAS is `galleries::nas_config`: the session's
+`gallery_nas` (tests, scripts), else `NasConfig::discover()` (env, `~/Library/Application Support/LightCraft/gallery-nas.json`,
+then Second Brain's `local-defaults.js`, read at runtime) — and only for a session on the real store; a session with a
+`galleries_dir` of its own has no NAS unless it sets one.
+
+- `gallery.publish {id}` → `gallery_nas::publish` (photos copied by rsync, or served in place when the folder is already on the
+  share; our record merged into `_state` keeping the client-owned fields of the NAS copy), then `published: true`, `publishedAt`
+  and `publicLink` (`https://<name>.<zone>?k=<token>`) on our record; on his machine the album host's DNS record is made once
+  (`cloudflared`; a failure is a `note`, not an error). It blocks while it copies, so the tab runs it on a worker.
+- `gallery.unpublish {id}` → `gallery_nas::unpublish`: only the record leaves `_state`, the photos stay; `published` goes false.
+- `gallery.link` leads with the public link (`url`, `public: true`, `publicUrl`) when the gallery is published, and always has
+  `lanUrl` and `local`; per-person links and the mail draft use the public link too.
+- `gallery.picks {id, pull?}` (default `pull: true`) first pulls the hearts (and the tile order, when newer) from the NAS copy
+  into our record (`gallery_nas::pull_picks` + `Picks::apply_to`), so `gallery.applyPicks` flags the library photos. The tab does
+  the same on its worker whenever a published gallery is opened or refreshed.
+- LOT48 not mounted never hangs or errors the tab: the mount probe gives up on its own, picks use what is saved here, and the card
+  and the Link section say "LOT48 offline" quietly. `gallery.picks` returns the reason as `pullNote`; `gallery.publish` is the one
+  that errors ("LOT48 is not mounted, open it in Finder first").
+- No NAS configured at all: `publish.` says "no NAS set up" and the links stay local / LAN.
+
 ## What isn't built yet
 
-- **Publishing to LOT48 (the NAS)**: `gallery.publish` / `gallery.unpublish` call a seam,
-  `galleries::set_publish_hook(fn(&Store, &str, bool) -> Result<Value, String>)`. Nothing is installed yet, so they return
-  "LOT48 publishing comes next" and the link works on this Mac and the local network only. Pulling the client's hearts from
-  the copy LOT48 serves (`gallery.picks`'s `pull`) is the same kind of hook, still to do.
-- Videos, PDF / 3D / audio viewers in the page, print orders and the print shop (`allowPrints` is forced off in the page),
-  proofs, slideshows (`gallery.slideshow` says so), sending mail (a draft only).
+- Videos, PDF / 3D / audio viewers in the page, print orders and the print shop (`allowPrints` is forced off in the page), proofs,
+  slideshows (`gallery.slideshow` says so), sending mail (a draft only).
 
 ## UX
 
@@ -128,8 +147,8 @@ part get `-2`, `-3`… so a repeat export never has one photo overwrite another.
 
 Engine (`crates/engine/src/cmd/galleries.rs`; MCP / control channel / CLI): `gallery.status`, `gallery.list`,
 `gallery.get`, `gallery.create`, `gallery.reexport`, `gallery.update`, `gallery.delete`, `gallery.setFolder`,
-`gallery.fromFolder`, `gallery.publish`, `gallery.unpublish`, `gallery.link {id, preview?}` (→ `url` with this Mac's network address,
-`local` with 127.0.0.1, `port`), `gallery.hide`, `gallery.picks`, `gallery.applyPicks`, `gallery.sourcePhoto`, `gallery.stats`,
+`gallery.fromFolder`, `gallery.publish`, `gallery.unpublish`, `gallery.link {id, preview?}` (→ `url` public when published, else this Mac's network address,
+`lanUrl`, `local` with 127.0.0.1, `port`), `gallery.hide`, `gallery.picks`, `gallery.applyPicks`, `gallery.sourcePhoto`, `gallery.stats`,
 `gallery.orders`, `gallery.orderStatus`, `gallery.slideshow` / `gallery.slideshowStatus` (error: not built), `gallery.proofs`,
 `gallery.clientBook`, `gallery.saveClient`, `gallery.saveShoot`, `gallery.mailDraft`, `gallery.importSecondBrain`,
 `gallery.status` (`{dir, serving, port, galleries, lan}`). `command.list` has each one's parameters.
@@ -160,6 +179,6 @@ folder or Second Brain's files.
 
 ## Not yet
 
-See *What isn't built yet* above: LOT48 publishing (the seam is in place), videos and the other viewers, print orders, proofs,
+See *What isn't built yet* above: videos and the other viewers, print orders, proofs,
 the slideshow editor and sending mail. Second Brain's own client tab keeps its galleries and keeps working; the two share
 only the one-time import and the data format.
