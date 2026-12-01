@@ -632,8 +632,10 @@ pub enum WheelMode {
     Zoom,
     /// Every scroll pans (⌘-scroll and pinch zoom).
     Pan,
-    /// A mouse-wheel notch over the photo steps to the next / previous photo; ⌘-scroll and pinch
-    /// zoom, a trackpad pans (Bryan, 2026-11-23).
+    /// Over the photo in its normal state (fit, no tool open, no side slider picked) one wheel
+    /// notch or one trackpad flick steps to the next / previous photo; zoomed in or with a tool
+    /// open the wheel zooms / pans as in [`WheelMode::Auto`]; ⌘-scroll and pinch zoom (Bryan,
+    /// 2026-11-23, 2026-12-01).
     Photos,
 }
 
@@ -951,6 +953,10 @@ pub struct UiState {
     /// The scroll being smoothed came from a notched mouse wheel (not a trackpad).
     #[serde(skip)]
     pub wheel_mouse: bool,
+    /// Photos mode's smooth scroll (trackpad, smooth-scrolling mouse): (time of its last event,
+    /// distance so far, a photo was stepped) — one burst steps one photo.
+    #[serde(skip)]
+    pub wheel_burst: (f64, f32, bool),
     /// LRC-VIEW-LOUPEOVERLAY: grid, guides, layout image, composition guides and frames on the
     /// loupe outside the crop tool.
     pub loupe_overlay: LoupeOverlay,
@@ -1626,6 +1632,7 @@ impl Default for UiState {
             wheel: WheelMode::Auto,
             wheel_step: 25,
             wheel_mouse: false,
+            wheel_burst: (f64::NEG_INFINITY, 0.0, false),
             loupe_overlay: LoupeOverlay::default(),
             zoom_anim: false,
             before_after: BeforeAfter::Off,

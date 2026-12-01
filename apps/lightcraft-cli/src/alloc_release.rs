@@ -5,6 +5,17 @@
 /// Install the hook.
 pub fn install() {
     lightcraft_engine::memory::set_release_hook(release);
+    lightcraft_engine::memory::set_urgency_hook(urgency);
+}
+
+/// The photo on screen renders ahead of other work, background work after it (macOS QoS), as in
+/// the app (headless snapshots, MCP).
+fn urgency(background: bool) {
+    let _ = lightcraft_sysmem::set_thread_urgency(if background {
+        lightcraft_sysmem::Urgency::Background
+    } else {
+        lightcraft_sysmem::Urgency::Interactive
+    });
 }
 
 fn release() {

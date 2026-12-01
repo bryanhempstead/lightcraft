@@ -37,8 +37,9 @@ of it. Full standard: `../craftrules/standards/never-crash.md`
   fallback (`unwrap_or…`) only where it can't silently corrupt a document. An unfinished feature returns an
   "unsupported" error or is disabled. Sole exception: a provably infallible literal, as `#[allow(clippy::expect_used)]`
   + `.expect("why it can't fail")`.
-- **`unsafe` lives only in `crates/sysmem`** (one FFI call, `malloc_zone_pressure_relief`, that returns freed
-  allocator pages to macOS after raw decodes), **`crates/dng-sdk-sys`** (the C ABI shim over Adobe's DNG SDK; see
+- **`unsafe` lives only in `crates/sysmem`** (two FFI calls: `malloc_zone_pressure_relief`, that returns freed
+  allocator pages to macOS after raw decodes, and `pthread_set_qos_class_self_np`, that runs the photo on
+  screen ahead of background work), **`crates/dng-sdk-sys`** (the C ABI shim over Adobe's DNG SDK; see
   *Fork rules*) **and `crates/libraw-sys`** (the C ABI shim over LibRaw, the fallback raw decoder: open + unpack only,
   every exception caught, everything it reports bounds-checked in safe Rust). Every other production crate root has `#![forbid(unsafe_code)]`. A new
   unsafe need goes in an isolated, well-tested helper crate like it: `// SAFETY:` on every block, a safe API, a safe

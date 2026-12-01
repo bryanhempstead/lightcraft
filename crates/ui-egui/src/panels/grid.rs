@@ -1018,40 +1018,53 @@ pub(crate) fn pick_mode(m: egui::Modifiers) -> &'static str {
     }
 }
 
-/// How far (points) the pointer travels with the button down before a photo is picked up.
-pub(crate) const DRAG_START_PX: f32 = 6.0;
+/// How far (points) the pointer travels with the button down before a photo is picked up. Twice
+/// egui's own click tolerance (6): a mouse click made while the hand is still sliding, or a hard
+/// trackpad click, drifts 6–10 points, and at 6 those clicks grabbed the photo (Bryan, 11-30 and
+/// 12-01: "it constantly grabs them and holds them").
+pub(crate) const DRAG_START_PX: f32 = 12.0;
+/// How long (seconds) the button is held before a press can pick photos up: a quick click that
+/// travelled far (a flick) is still a click.
+pub(crate) const DRAG_START_SECS: f64 = 0.15;
 
 /// What a press on a photo did this frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Press {
-    /// A click, however slow: a press that never travelled [`DRAG_START_PX`] (egui calls a press held
-    /// past 0.8 s a drag even when the pointer never moved).
+    /// A click, however slow or wobbly: a press that never picked the photos up (egui calls a
+    /// press held past 0.8 s, or one that moved 6 points, a drag).
     Click,
-    /// The pointer travelled [`DRAG_START_PX`] with the button down: pick the photos up.
+    /// Held [`DRAG_START_SECS`] and travelled [`DRAG_START_PX`]: pick the photos up.
     DragStart,
 }
 
 /// Click or drag-start for a photo cell's response (`carrying`: photos are already picked up).
 pub(crate) fn photo_press(ui: &egui::Ui, resp: &egui::Response, carrying: bool) -> Option<Press> {
     let ctx = ui.ctx();
-    let moved_key = egui::Id::new("photo-press-moved");
+    // this press picked photos up (its release is then a drop, not a click)
+    let grabbed_key = egui::Id::new("photo-press-grabbed");
+    // a new press starts clean (a carried press whose cell scrolled away never saw its release)
+    if ctx.input(|i| i.pointer.primary_pressed()) {
+        ctx.data_mut(|d| d.remove_temp::<bool>(grabbed_key));
+    }
     if resp.clicked() {
-        ctx.data_mut(|d| d.remove_temp::<bool>(moved_key));
+        ctx.data_mut(|d| d.remove_temp::<bool>(grabbed_key));
         return Some(Press::Click);
     }
     if resp.dragged() {
-        let (down, far) = ctx.input(|i| {
-            (i.pointer.any_down(), i.pointer.press_origin().zip(i.pointer.latest_pos()).is_some_and(|(a, b)| a.distance(b) >= DRAG_START_PX))
+        let (down, far, held) = ctx.input(|i| {
+            (
+                i.pointer.any_down(),
+                i.pointer.press_origin().zip(i.pointer.latest_pos()).is_some_and(|(a, b)| a.distance(b) >= DRAG_START_PX),
+                i.pointer.press_start_time().is_some_and(|t| i.time - t >= DRAG_START_SECS),
+            )
         });
-        if far {
-            ctx.data_mut(|d| d.insert_temp(moved_key, true));
-            if down && !carrying {
-                return Some(Press::DragStart);
-            }
+        if far && held && down && !carrying {
+            ctx.data_mut(|d| d.insert_temp(grabbed_key, true));
+            return Some(Press::DragStart);
         }
         return None;
     }
-    if resp.drag_stopped() && !ctx.data_mut(|d| d.remove_temp::<bool>(moved_key)).unwrap_or(false) {
+    if resp.drag_stopped() && !ctx.data_mut(|d| d.remove_temp::<bool>(grabbed_key)).unwrap_or(false) {
         return Some(Press::Click);
     }
     None
