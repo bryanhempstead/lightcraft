@@ -332,8 +332,9 @@ pub struct StageCache {
     ext: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
     /// A region view's whole-photo values ([`region::Globals`]) and their key.
     globals: Mutex<Option<(u64, Arc<Globals>)>>,
-    /// The whole-photo statistics ([`analysis`]) of the last source rendered, and their key.
-    analysis: Mutex<Option<(std::sync::Weak<Rgb32f>, u64, Arc<Globals>)>>,
+    /// The whole-photo statistics ([`analysis`]) of the last source rendered, their key, and that
+    /// key without the white balance (what a draft may bridge, see [`Self::analysis`]).
+    analysis: Mutex<Option<(std::sync::Weak<Rgb32f>, u64, u64, Arc<Globals>)>>,
 }
 
 impl Default for StageCache {
@@ -351,16 +352,17 @@ impl StageCache {
         *self.analysis.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// The whole-photo statistics kept for `src` under `key` ([`Self::set_analysis`]), if any.
-    pub fn analysis(&self, src: &Arc<Rgb32f>, key: u64) -> Option<Arc<Globals>> {
+    /// The whole-photo statistics kept for `src` under `key` ([`Self::set_analysis`]), if any; with
+    /// `bridge` (a draft), also those of a render that differed only in white balance.
+    pub fn analysis(&self, src: &Arc<Rgb32f>, key: u64, bridge: Option<u64>) -> Option<Arc<Globals>> {
         let g = self.analysis.lock().unwrap_or_else(|e| e.into_inner());
-        let (w, k, g) = g.as_ref()?;
-        (*k == key && w.upgrade().is_some_and(|s| Arc::ptr_eq(&s, src))).then(|| g.clone())
+        let (w, k, b, g) = g.as_ref()?;
+        ((*k == key || bridge == Some(*b)) && w.upgrade().is_some_and(|s| Arc::ptr_eq(&s, src))).then(|| g.clone())
     }
 
-    /// Keep the whole-photo statistics of `src` (one set: the latest).
-    pub fn set_analysis(&self, src: &Arc<Rgb32f>, key: u64, g: Arc<Globals>) {
-        *self.analysis.lock().unwrap_or_else(|e| e.into_inner()) = Some((Arc::downgrade(src), key, g));
+    /// Keep the whole-photo statistics of `src` (one set: the latest), under `key` and `bridge`.
+    pub fn set_analysis(&self, src: &Arc<Rgb32f>, key: u64, bridge: u64, g: Arc<Globals>) {
+        *self.analysis.lock().unwrap_or_else(|e| e.into_inner()) = Some((Arc::downgrade(src), key, bridge, g));
     }
 
     /// The whole-photo values kept for `key` ([`Self::set_globals`]), if any.
@@ -477,6 +479,11 @@ pub struct Plan<'a> {
     pub geo: u64,
     /// Key of the white-balanced, retouched, denoised image (and of the planes computed from it).
     pub lin_key: u64,
+    /// [`Self::lin_key`] without the white balance: two renders with the same `bridge_key` differ,
+    /// at most, in white balance. A draft ([`Quality::Draft`]) takes the spatial planes of such a
+    /// render as they are ([`Plan::takes_planes`]) instead of rebuilding them for every step of a
+    /// Temperature / Tint drag; the sharp render that follows does not.
+    pub bridge_key: u64,
     /// Red eye / pet eye corrections with their detected pupils, in output pixels.
     pub eyes: Vec<redeye::EyeK>,
     /// A region render: the requested pixels of the whole render (the `w × h` buffer is the
@@ -504,9 +511,10 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let (wb_t, wb_tint) = local::effective_wb(info, s);
     let eyes = redeye::resolve(src, &s.red_eye, s.orientation, &frame, w, h, px_per_long);
     let d = &s.detail;
-    let lin_key = hash_of((
+    // everything the planes' source image depends on but white balance (see `Plan::bridge_key`)
+    let bridge_key = hash_of((
         geo,
-        [wb_t, wb_tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
+        [info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
         format!("{:?}", s.spots),
         format!("{eyes:?}"),
         // defringe runs in this stage
@@ -517,7 +525,22 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         spots::gen_state(&s.spots),
         reflection::key(s),
     ));
-    Plan { settings, frame, w, h, px_per_long, src_long, geo, lin_key, eyes, region }
+    let lin_key = hash_of((bridge_key, [wb_t, wb_tint].map(f64::to_bits)));
+    Plan { settings, frame, w, h, px_per_long, src_long, geo, lin_key, bridge_key, eyes, region }
+}
+
+impl Plan<'_> {
+    /// Whether cached spatial planes tagged `key` (the `lin_key` they were built for) and `bridge`
+    /// (that render's `bridge_key`) serve this render: the same image, or, for a draft whose image
+    /// is being made again (`lin_changed`: the cached one is of another key), one that differs
+    /// only in white balance (the planes are then a touch stale, which a drag doesn't show, and the
+    /// sharp render after it rebuilds them). Spots, noise reduction, the geometry, ... are never
+    /// bridged: a healed spot must not come back in the planes. A draft of the same image as
+    /// before (the next slider after a white balance drag) rebuilds them, so stale planes don't
+    /// outlive the drag.
+    pub fn takes_planes(&self, key: u64, bridge: u64, quality: Quality, lin_changed: bool) -> bool {
+        key == self.lin_key || (quality == Quality::Draft && lin_changed && bridge == self.bridge_key)
+    }
 }
 
 /// Whether the scene-linear stage needs work only the CPU does (defringe, spot removal).
@@ -629,7 +652,7 @@ pub fn globals_at(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &Re
     let mut img = plan.frame.sample(src, plan.w, plan.h);
     lin_cpu(&mut img, info, &plan);
     local::denoise(&mut img, s, plan.src_long, plan.w.max(plan.h));
-    let mut planes = local::Planes { key: plan.lin_key, ..Default::default() };
+    let mut planes = local::Planes { key: plan.lin_key, bridge: plan.bridge_key, ..Default::default() };
     let tex_space = texture_cr::space(info);
     let prep = local::prepare(
         Arc::new(img),
@@ -685,19 +708,26 @@ fn analyse(
     };
     // (the scene-linear stage's key, less its geometry: also what only arrives later, generated
     // pixels, and the layers made of other data)
-    let key = hash_of((
-        region::globals_key(s),
-        format!("{info:?}"),
-        req.depth == OutputDepth::F32Hdr,
-        spots::gen_state(&e.spots),
-        lens_blur::key(&e),
-        reflection::key(&e),
-    ));
-    if let Some(g) = cache.analysis(shared, key) {
+    let key_of = |globals_key: u64| {
+        hash_of((
+            globals_key,
+            format!("{info:?}"),
+            req.depth == OutputDepth::F32Hdr,
+            spots::gen_state(&e.spots),
+            lens_blur::key(&e),
+            reflection::key(&e),
+        ))
+    };
+    let key = key_of(region::globals_key(s));
+    // the same without the white balance: a draft (a Temperature / Tint drag, Bryan 2026-12-01:
+    // "there is a delay" on the Monogram) keeps the statistics it has rather than measuring the
+    // whole photo again every step; the sharp render after the drag measures them
+    let bridge = key_of(region::globals_key(&DevelopSettings { wb: Default::default(), ..s.clone() }));
+    if let Some(g) = cache.analysis(shared, key, (req.quality == Quality::Draft).then_some(bridge)) {
         return Some(g);
     }
     let g = Arc::new(globals(src, info, s, req));
-    cache.set_analysis(shared, key, g.clone());
+    cache.set_analysis(shared, key, bridge, g.clone());
     Some(g)
 }
 
@@ -755,7 +785,9 @@ fn render_impl(
     };
     lap("sample", &mut t);
 
-    let lin = match cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == lin_key) {
+    let lin_cached = cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == lin_key);
+    let lin_changed = lin_cached.is_none();
+    let lin = match lin_cached {
         Some((_, img)) => img,
         None => {
             // Without a cache the resampled buffer is ours: work on it in place.
@@ -768,12 +800,17 @@ fn render_impl(
     };
     lap("wb/spots/nr", &mut t);
     let mut planes = match cached.map(|e| e.planes) {
-        Some(p) if p.key == lin_key => p,
-        _ => local::Planes { key: lin_key, ..Default::default() },
+        Some(p) if plan.takes_planes(p.key, p.bridge, req.quality, lin_changed) => p,
+        _ => local::Planes { key: lin_key, bridge: plan.bridge_key, ..Default::default() },
     };
     if let Some(g) = globals {
         seed_planes(&mut planes, g);
     }
+    // a draft that took planes of another white balance keeps their tag; but if it had to make
+    // some of its own (from this white balance), the set is no longer one image's: never taken
+    // as fresh by a sharp render
+    let bridged = planes.key != lin_key;
+    let before = planes.fingerprint();
     let tex_space = texture_cr::space(info);
     let mut prep = local::prepare(
         lin.clone(),
@@ -791,6 +828,9 @@ fn render_impl(
         prep.air = a;
     }
     lap("prepare", &mut t);
+    if bridged && planes.fingerprint() != before {
+        planes.key = !lin_key;
+    }
     if let Some((a, c)) = shared {
         c.put(CacheEntry { src: a.clone(), geo, sampled, lin: Some((lin_key, lin)), planes });
     }
@@ -946,3 +986,5 @@ mod tests_hdr;
 mod tests_local;
 #[cfg(test)]
 mod tests_region;
+#[cfg(test)]
+mod tests_wb_bridge;
