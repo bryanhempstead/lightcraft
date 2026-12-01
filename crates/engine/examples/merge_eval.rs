@@ -59,11 +59,40 @@ fn verdict(c: &[merge_find::Candidate], ids: &[PhotoId]) -> String {
     if hits.is_empty() { "none".into() } else { hits.join(" + ") }
 }
 
+/// `MERGE_EVAL_DUMP=DIR`: each frame looked at as `DIR/<id>.ppm` (≤ 256 px, median → 18 %), for
+/// contact sheets to judge the groups by eye.
+fn dump_ppm(dir: &str, id: u64, img: &lightcraft_raster::Rgb32f) {
+    let step = (img.width.max(img.height) / 256).max(1);
+    let (w, h) = (img.width / step, img.height / step);
+    let mut lum: Vec<f32> = img.data.iter().step_by(97).map(|[r, g, b]| 0.2627 * r + 0.678 * g + 0.0593 * b).filter(|l| l.is_finite()).collect();
+    lum.sort_by(f32::total_cmp);
+    let gain = 0.18 / lum.get(lum.len() / 2).copied().unwrap_or(0.18).max(1e-6);
+    let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+    for y in 0..h {
+        for x in 0..w {
+            let [r, g, b] = img.data.get(y * step * img.width + x * step).copied().unwrap_or_default();
+            for v in [r, g, b] {
+                out.push(((v * gain).clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8);
+            }
+        }
+    }
+    let _ = std::fs::write(format!("{dir}/{id}.ppm"), out);
+}
+
 fn pairs(s: &mut Session, ids: &[PhotoId]) {
     let mut ids = ids.to_vec();
     ids.sort_by(|a, b| secs(&s.catalog, *a).unwrap_or(0.0).total_cmp(&secs(&s.catalog, *b).unwrap_or(0.0)));
-    let thumbs: BTreeMap<u64, Option<Thumb>> =
-        ids.iter().map(|id| (id.0, s.source_now(*id, SourceLevel::Thumb).ok().and_then(|img| Thumb::of(&img)))).collect();
+    let dump = std::env::var("MERGE_EVAL_DUMP").ok();
+    let thumbs: BTreeMap<u64, Option<Thumb>> = ids
+        .iter()
+        .map(|id| {
+            let img = s.source_now(*id, SourceLevel::Thumb).ok();
+            if let (Some(dir), Some(img)) = (&dump, &img) {
+                dump_ppm(dir, id.0, img);
+            }
+            (id.0, img.and_then(|img| Thumb::of(&img)))
+        })
+        .collect();
     for w in ids.windows(2) {
         let (Some(Some(a)), Some(Some(b))) = (thumbs.get(&w[0].0), thumbs.get(&w[1].0)) else {
             println!("    {} → {}: no thumbnail", w[0].0, w[1].0);

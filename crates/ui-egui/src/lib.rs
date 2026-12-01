@@ -62,6 +62,8 @@ mod tests_alt_preview;
 #[cfg(test)]
 mod tests_backup_delete;
 #[cfg(test)]
+mod tests_brush_next_only;
+#[cfg(test)]
 mod tests_brush_wheel;
 #[cfg(test)]
 mod tests_cameras;
@@ -172,9 +174,9 @@ mod tests_suggest;
 #[cfg(test)]
 mod tests_switch_library;
 #[cfg(test)]
-mod tests_unsaved;
-#[cfg(test)]
 mod tests_targeted_drag;
+#[cfg(test)]
+mod tests_unsaved;
 #[cfg(test)]
 mod tests_zoom;
 
@@ -1123,6 +1125,10 @@ impl LightcraftApp {
             self.fonts_ready = true;
         }
         panels::notices::logic(self);
+        // a capture time written into a file whose flush to the drive failed (it runs in the background)
+        if let Some(first) = self.session.take_sync_errors().first() {
+            self.toast_soon(format!("sync.time: {first}"), 8.0);
+        }
         // closing the window (or Quit) with changes only in memory: retry, else ask first
         if ctx.input(|i| i.viewport().close_requested()) && !panels::notices::may_close(self) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);

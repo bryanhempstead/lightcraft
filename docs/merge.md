@@ -72,14 +72,18 @@ shoots is panoramas (handheld, aperture priority), so finding them readily comes
 - **Finding** (`crates/engine/src/merge_find.rs`, `merge.find`) — three steps:
   1. *Time* (`plan`): per folder and camera, in capture order, frames from one body / lens / focal
      length taken a few seconds apart (5 s plus the exposure) form a run. Exposure never splits a
-     run: a handheld panorama's shutter drifts.
+     run: a handheld panorama's shutter drifts. A frame turned black & white or rotated another
+     way does (12-01: one black-and-white frame sat in a dance-floor "panorama").
   2. *Similarity* (`decide`, `seen` / `verify`; rebuilt 11-24 on Bryan's real shoots, where the
      old 64 px thumbnail correlation had matched a canyon with a person on a path): every pair of
      neighbouring frames is verified by feature matching on the 512 px source the finder loads —
      the merge crate's own detector (`features::detect`, exposure-normalised grey), matches,
      a RANSAC homography, then: ≥ 20 inliers passing Brown & Lowe's test, spread over the
      overlap, no zoom (± 12 %) or tilt (≤ 6°) to speak of, ≥ 15 % overlap, and the two frames'
-     fine detail correlating ≥ 0.35 once aligned (people who moved, or another scene, fail).
+     fine detail correlating ≥ 0.35 once aligned (people who moved, or another scene, fail) —
+     or, when the geometry alone convinces (≥ 40 inliers, half the matches or more, over half the
+     overlap: Hugin's cpfind / OpenCV `BestOf2NearestMatcher` judge by this alone), ≥ 0.15: a
+     group shot's panorama whose people moved between frames.
      Anything it can't confirm is unrelated — never a merge at any confidence. Verified frames
      of one framing (shift < 6 %) make a *position*: a bracket when the exposures step (≥ 0.9 EV
      in all) and the frames were fired back to back (≤ 3 s plus the exposure) aligned within
@@ -87,7 +91,9 @@ shoots is panoramas (handheld, aperture priority), so finding them readily comes
      a focus stack when a recorded focus distance steps (three or more), or — no focus distance
      recorded (a manual Leica lens) — four or more tripod-steady frames (≤ 1 % apart) whose sharp
      4 × 4 tiles sweep one way; else a burst (nothing). Positions linked by verified shifts
-     (15–75 % overlap) moving one way are a `panorama.` (`hdr.panorama.` when most are
+     (15–75 % overlap) moving one way — or shot out of order with every frame somewhere new (no
+     two within 15 % of the frame, half a frame or more of extra width: middle, left, right) —
+     are a `panorama.` (`hdr.panorama.` when most are
      brackets); a chain that turns back is cut into its one-way stretches. Two frames alone are a
      panorama only with ≥ 50 inliers, ≤ 50 % overlap, and no other view of the scene beside them
      in the run (a wedding's reframed sequence). Where there are no pixels at all (no source), a
@@ -110,7 +116,11 @@ shoots is panoramas (handheld, aperture priority), so finding them readily comes
   mixes two cameras; each shows its camera and subfolder.
 - **When**: Settings ▸ General ▸ find merges: `auto.` (default) looks in the background at folders
   whose photos changed (fingerprints in the `merge.scanned` record; all folders the first time);
-  `find.` only when find. is clicked in a merges. view.
+  `find.` only when find. is clicked in a merges. view. Each group records the finder that found
+  it (`finder`, `merge_find::FINDER`, bumped whenever the rules change); before anything else the
+  automatic finder looks again at the folders of open groups an older finder suggested and nobody
+  touched (on a disk that is there), and keeps only what today's finder finds there
+  (`MergeGroup::stale`; Bryan 12-01: hundreds of thumbnail-era "panoramas" were candids).
 - **Groups**: `merge.group.<id>` library records (kind, frames in the group, every frame found
   with it (`foundFrames`), open / merged / dismissed, merged photo, confidence, reasons). Records
   from before 2026-11-24 still load (likely., reasons worked out from the frames' metadata). A

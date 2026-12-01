@@ -50,11 +50,36 @@ fn straighten(d: &mut DevelopSettings, w: f64, h: f64, angle: f64) {
 }
 
 /// The level angle for photo `id` with settings `d` (its horizon or plumb lines), if it has one.
-fn level_angle(s: &mut Session, id: PhotoId, d: &DevelopSettings) -> Option<f64> {
+pub(crate) fn level_angle(s: &mut Session, id: PhotoId, d: &DevelopSettings) -> Option<f64> {
     let src = s.source_now(id, SourceLevel::Preview).ok()?;
     let info = s.source_info(id);
     let level = lightcraft_pipeline::upright::level_degrees(&src, &info, d)?;
     Some((level.clamp(-45.0, 45.0) * 100.0).round() / 100.0)
+}
+
+/// The most previews [`level_angles`] held at once (tests).
+#[cfg(test)]
+pub(crate) static ALIGN_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// [`level_angle`] for several photos (`(id, settings)`): the previews are loaded one after the other, the
+/// Upright analysis of each (most of the time: ~0.3 s a photo) runs several at a time. Eight photos at a time:
+/// a preview is ~50 MB, and three hundred of them held at once was gigabytes.
+fn level_angles(s: &mut Session, items: &[(PhotoId, DevelopSettings)]) -> Vec<Option<f64>> {
+    let mut out = Vec::with_capacity(items.len());
+    for chunk in items.chunks(8) {
+        let inputs: Vec<Option<(std::sync::Arc<lightcraft_raster::Rgb32f>, lightcraft_pipeline::SourceInfo)>> =
+            chunk.iter().map(|(id, _)| Some((s.source_now(*id, SourceLevel::Preview).ok()?, s.source_info(*id)))).collect();
+        #[cfg(test)]
+        ALIGN_PEAK.fetch_max(inputs.len(), std::sync::atomic::Ordering::Relaxed);
+        let work: Vec<_> = inputs.iter().zip(chunk).collect();
+        let angles = crate::time_files::par_map(&work, |(input, (_, d))| {
+            let (src, info) = input.as_ref()?;
+            let level = lightcraft_pipeline::upright::level_degrees(src, info, d)?;
+            Some((level.clamp(-45.0, 45.0) * 100.0).round() / 100.0)
+        });
+        out.extend(angles.into_iter().map(Option::flatten));
+    }
+    out
 }
 
 /// How bright photo `id` comes out with settings `d`: the log-average linear luminance of a small
@@ -1249,6 +1274,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let target = if match_exp { rendered_brightness(s, id, &d) } else { None };
                 let (r_ev, r_slider) = (gathered_ev(s, id), d.light.exposure);
                 let (mut ops, mut matched, mut aligned, mut colour) = (Vec::new(), 0, 0, Vec::new());
+                let mut staged: Vec<(PhotoId, DevelopSettings)> = Vec::new();
                 for x in s.selection.ids.clone().into_iter().filter(|x| *x != id) {
                     let Some(dd) = s.develop_of(x) else { continue };
                     let mut nd = lightcraft_develop::apply_partial(&dd, &partial, 1.0);
@@ -1262,7 +1288,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                         matched += usize::from(match_brightness(s, x, &mut nd, t));
                     }
-                    if align && let Some(angle) = level_angle(s, x, &nd) {
+                    staged.push((x, nd));
+                }
+                let angles = if align { level_angles(s, &staged) } else { Vec::new() };
+                for (i, (x, mut nd)) in staged.into_iter().enumerate() {
+                    if let Some(angle) = angles.get(i).copied().flatten() {
                         let (w, h) = crop_dims(s, x);
                         straighten(&mut nd, w, h, angle);
                         aligned += 1;

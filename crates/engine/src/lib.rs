@@ -337,7 +337,10 @@ pub struct Session {
     pub file_notes: Vec<String>,
     /// Camera serial numbers read from file headers, by path (`""`: the file records none), so
     /// repeated camera time sync plans don't read the files again ([`capture_time`]).
-    pub(crate) serials: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    pub(crate) serials: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    /// Capture times written into files whose flush to the drive (done in the background) failed, as `path: why`
+    /// ([`Session::take_sync_errors`]).
+    pub(crate) sync_errors: time_files::SyncErrors,
     /// Copied metadata (`photo.copyMetadata`): photo.setMeta params.
     pub meta_clipboard: Option<Value>,
     /// The photo that was active before the current one (Paste Settings from Previous).
@@ -548,6 +551,7 @@ impl Session {
             not_back: Vec::new(),
             file_notes: Vec::new(),
             serials: Default::default(),
+            sync_errors: Default::default(),
             previous_active: None,
             copy_groups: lightcraft_develop::SettingsGroup::default_copy(),
             copy_subsets: Vec::new(),
@@ -847,11 +851,17 @@ impl Session {
     /// Write capture times into files for an undo / redo step ([`UndoEntry::files`]); a file
     /// that can't be written is a note in [`Session::file_notes`], the photos' times still change.
     fn write_time_files(&mut self, patches: &[time_files::FilePatch]) {
-        for p in patches {
-            if let Err(e) = p.apply() {
+        for (p, r) in patches.iter().zip(time_files::apply_all(patches, &self.sync_errors)) {
+            if let Err(e) = r {
                 self.file_notes.push(format!("{}: {e}", p.path));
             }
         }
+    }
+
+    /// The files whose capture time was written but could not be flushed to the drive afterwards (the flush runs in
+    /// the background, seconds after the command answered): emptied by this call; the UI says so.
+    pub fn take_sync_errors(&self) -> Vec<String> {
+        std::mem::take(&mut *self.sync_errors.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     pub fn undo_step(&mut self) -> Result<String> {
@@ -1534,6 +1544,8 @@ mod tests_settings_files;
 mod tests_spots;
 #[cfg(test)]
 mod tests_step_persist;
+#[cfg(test)]
+mod tests_sync_speed;
 #[cfg(test)]
 mod tests_targeted;
 #[cfg(test)]

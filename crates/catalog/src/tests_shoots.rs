@@ -239,3 +239,27 @@ fn odd_paths_never_crash_or_make_empty_shoots() {
         let _ = context_label(n, n);
     }
 }
+
+/// Bryan, 2026-11-30 ("the sync … seems way slower"): every shoot was looked up in the folder tree by walking its
+/// level, `folder_key` built for each sibling on the way: thousands of shoot folders in one parent made a call take
+/// seconds (the camera time sync asks for the list on every dialog change).
+#[test]
+fn thousands_of_shoot_folders_under_one_parent_are_listed_in_one_pass() {
+    let mut c = Catalog::new();
+    for k in 0..2000 {
+        for i in 0..2 {
+            // the newest import of each shoot is its own number
+            let at = format!("2026-01-01T10:{:02}:{:02}", k / 60 % 60, k % 60);
+            add(&mut c, &format!("/Volumes/BONUSBOY/Shoots/2026-01-01 Shoot number {k}/raw/IMG_{i}.JPG"), &at);
+        }
+    }
+    let t = std::time::Instant::now();
+    let shoots = c.shoots(&[]);
+    let took = t.elapsed();
+    assert_eq!(shoots.len(), 2000);
+    let k = 7;
+    let s = shoots.iter().find(|s| s.name == format!("2026-01-01 Shoot number {k}")).expect("shoot 7 is listed");
+    assert_eq!((s.count, s.latest.as_str()), (2, "2026-01-01T10:00:07"), "its newest time still comes from its own photos");
+    // one pass: ~30 ms; walking the tree for each shoot: over 2 s (the bound is far from both, for a loaded machine)
+    assert!(took < std::time::Duration::from_millis(700), "listing 2000 shoots took {took:?}");
+}
