@@ -1759,3 +1759,57 @@ held out about even); default 40/1/25/0 Leica 1.68 → 1.38×, R6 2.08 → 1.20�
 blocks): 0.387 → 0.401 (strong amounts closer, Detail 0 a little weaker; it was already far
 under). Edge chart (`sharp_ana.py`): 0.416 → 0.439 (Amount 150 / 126 edges now within 5 %;
 Radius 0.5 weaker, it was already ⅓ of Camera Raw's).
+
+## Round 19 (2026-11-30): sharpening noise on Leica's flats, shadows sharpened less, per-camera BaselineSharpness, Colour NR at low values (R07c)
+
+Bryan's L1001822 (M262, ISO 200) still showed 1.4–1.8× Camera Raw's sharpening noise in veil / face / bushes after
+Round 18. Method as Round 18 plus two measurements on the same renders (9 raws from 6 cameras at full size; windows
+around fixed flat / busy blocks and 4000 straight edges per raw): the **transfer function** of the sharpening on flats
+(cross-spectrum of sharpened × unsharpened L*) and the **edge profile** (median change across strong straight edges ÷
+edge contrast, by the edge's L*). Findings: (1) Camera Raw's flat response is *linear* (coherence ≥ 0.97), not cored;
+(2) it sharpens shadows less: about half the gain below L* 20, 0.8 at L* 20–30, whole from L* 30, for flats and for
+edges, on M262 / A7S III / M262 #2 alike (LightCraft had no dip, its coring is in L* of the scene); (3) its kernel is a
+little wider than ours (a Gaussian of σ≈0.92–1.0 at Radius 1); (4) **the per-camera difference is the DNG tag
+`BaselineSharpness`: Camera Raw's effective Amount = Amount × BaselineSharpness** (confirmed by rendering Amount ×
+BaselineSharpness on the other camera and getting the same flats / edges). Values in Adobe-made DNGs: Canon R6 1.2
+(BaselineNoise 0.8), X100F 1.9, iPhone 13 Pro 1.5, iPhone 17 Pro 1.5, iPhone 13 Pro Max 1.0, Leica M262 / Q2 and GR III
+1.0. X-T2 (1.9, same X-Trans sensor family as the X100F) and A7S III (1.2) are inferred from Camera Raw's own
+behaviour, not from a tag. `NoiseProfile` is not in any of the test raws (only Adobe-made DNGs carry it).
+
+Now: gain × `Sharpen::tone` = `(L*/26)^0.9` (L* of the tone-mapped base, CPU and GPU), coring 0.75 → 0.35 L*, σ 0.818 →
+1.0 per Radius, Amount curve `(Amount × BaselineSharpness / 150)^0.8 × 5.13` (was `^0.946 × 9.58`).
+`BaselineSharpness` per camera: `lightcraft_engine::adobe::BASELINE_SHARPNESS` (by unique model), registered with the
+Adobe base profile key (`pipeline::adobe::register_sharpness`), so any camera not in the table scales by 1.0.
+
+Added noise / edge acutance, LightCraft ÷ Camera Raw, before → now (Amount 40 | 105 | 150, Radius 1, Detail 25):
+
+| raw | flats 40 | acutance 40 | flats 105 | acutance 105 | acutance 150 |
+|---|---|---|---|---|---|
+| M262 | 1.68 → 0.98 | 1.08 → 1.02 | 1.49 → 0.72 | 1.72 → 1.15 | 2.25 → 1.42 |
+| R6 | 1.18 → 1.40 | 1.03 → 0.84 | 0.96 → 0.74 | 2.86 → 1.61 | 6.18 → 3.25 |
+| A7S III | 1.34 → 1.07 | 0.71 → 0.84 | 0.88 → 0.56 | 2.17 → 1.60 | 5.36 → 3.63 |
+| GR III | (Camera Raw data bad at 40) | | 1.08 → 0.67 | 1.35 → 0.97 | 1.64 → 1.11 |
+| M262 #2 | 1.82 → 1.20 | 0.56 → 0.79 | 1.24 → 0.68 | 1.48 → 1.11 | |
+| X-T2 | 0.85 → 1.16 | 0.40 → 0.88 | 0.48 → 0.50 | 1.01 → 1.33 | |
+| R6 #2 | 1.16 → 0.86 | 1.30 → 0.63 | 1.00 → 0.59 | 28 → 11 | |
+| A7S III #2 | 1.05 → 0.81 | 0.40 → 0.84 | 1.28 → 0.65 | 0.92 → 0.93 | |
+| X100F | 1.00 → 1.16 | 0.23 → 1.00 | 0.62 → 0.57 | 0.98 → 1.44 | |
+
+L1001822 added noise (40/1/25/0): veil 1.12, face 1.12, bushes 1.05 (was 1.42 / 1.38 / 1.80).
+
+Still off: at Amount 105–150 edges stay 1.3–3.6× Camera Raw on R6 / A7S III (flats are cleaner than Camera Raw at
+0.5–0.75×): Camera Raw's gain seems to flatten above about 100 (not confirmed); R6 #2 is a dark, very soft photo
+(acutance 0.63 at 40, 11× at 105); R6 flats at 40 are 1.40× but Camera Raw's own R6 flats are nearly noise-free
+(0.16), so the ratio is unstable. Camera Raw's Colour NR left in flats (chroma high-pass): it removes most fine chroma
+by Color 10 on every camera and keeps a camera- and photo-dependent floor (left at 25: M262 0.56, R6 0.19, A7S III
+0.08, GR III 0.16, X-T2 0.22, R6 #2 0.80); this does not follow BaselineNoise or NoiseProfile (absent in the test
+raws). `NR_COLOR_MIX` 4 → 10 was tried: it fixed Color 10 (LC ÷ ACR: X100F 14.8 → 1.5, X-T2 8.5 → 1.1, A7S III 4.1 → 1.6,
+GR III 2.2 → 0.62) but over-cleaned M262 / R6 there (0.88 / 1.51 → 0.55) and left 25 / 50 untouched (0.57–2.2×: ours
+cleans M262 1.75× harder, the others 1–2× less; one curve cannot fit them). Reverted to 4: Colour NR is unchanged
+in this round. Misses to remember: per-camera NR needs `NoiseProfile` / a bigger set of Camera Raw renders;
+R6 flats at 40 (1.40×) and R6 #2 acutance (0.63×) are worse than before; Amount 105–150 edges are still 1.3–3.6×.
+Checks: the Camera Raw reference bank of 64 renders (base, Exposure ±2, Whites, Shadows, Highlights, Temperature)
+is rendered with Sharpness 0 / Colour NR 0 and gives mean ΔE2000 identical to before on every step (byte-identical
+f32); the oracle ignores Detail-panel sharpening at its 1536 px size (Sharpness 40 renders identical to 0 on both
+builds), so that bank cannot test it: the sharpening numbers above come from the full-size renders.
+The Lightroom-previews acceptance set (`tools/lr-compare`) could not be run: the previews it reads are gone.
