@@ -32,11 +32,13 @@ pub mod disks;
 pub mod enhance;
 pub mod export;
 pub mod export_lrtemplate;
+pub mod export_package;
 pub mod faces;
 pub mod fav_keep;
 pub mod files;
 pub mod fonts;
 pub mod galleries;
+pub mod gallery_names;
 pub mod genremove;
 pub mod guard;
 pub mod imageio;
@@ -1430,6 +1432,8 @@ mod tests_export_formats;
 mod tests_export_icc;
 #[cfg(test)]
 mod tests_export_lr;
+#[cfg(test)]
+mod tests_export_package;
 #[cfg(test)]
 mod tests_faces_auto;
 #[cfg(test)]

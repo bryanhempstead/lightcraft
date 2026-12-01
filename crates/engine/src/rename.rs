@@ -59,10 +59,10 @@ fn sanitize(s: &str) -> String {
 
 /// What a bare `{date}` gives: day.Mon.year, `14.Jan.2026` (Bryan, 2026-11-30: "day.month(abbreviation).year",
 /// as he names exports in Lightroom Classic). `{yyyymmdd}` / `{date:%Y%m%d}` keep the sortable form.
-const DATE_DEFAULT: &str = "%d.%b.%Y";
+pub(crate) const DATE_DEFAULT: &str = "%d.%b.%Y";
 
 /// `%Y%m%d`-style formatting of an ISO local time.
-fn format_date(iso: &str, fmt: &str) -> String {
+pub(crate) fn format_date(iso: &str, fmt: &str) -> String {
     let part = |a: usize, b: usize| iso.get(a..b).unwrap_or("00").to_string();
     let mut out = String::new();
     let mut it = fmt.chars();

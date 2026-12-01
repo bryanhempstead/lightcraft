@@ -874,6 +874,10 @@ pub struct ExportOptions {
     pub hdr_compat: bool,
     /// LR-VID-EXPORT: how a selection's videos export (Include Video Files, format, quality).
     pub video: crate::video::VideoExport,
+    /// Album package: write `<folder>/<name>/jpg`, `raw` and `catalog` in one go and send the
+    /// ticked ones to Second Brain galleries ([`crate::export_package`]). `None` = a plain export.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package: Option<crate::export_package::PackageOptions>,
 }
 
 /// Transfer curve of an HDR AVIF / PNG / JPEG XL export (`hdrTransfer`): PQ (absolute, SDR white
@@ -1177,6 +1181,7 @@ impl Default for ExportOptions {
             hdr_transfer: HdrCurve::Pq,
             hdr_compat: true,
             video: crate::video::VideoExport::default(),
+            package: None,
         }
     }
 }
@@ -1231,6 +1236,7 @@ pub const OPTION_PARAMS: &[&str] = &[
     "hdrTransfer",
     "hdrCompat",
     "video",
+    "package",
 ];
 
 /// Lightroom's Simple Copyright Watermark: each photo's Copyright field as a text watermark (none
@@ -1358,6 +1364,7 @@ impl ExportOptions {
                 "startNumber" => {
                     int(k, v, 0, 999_999)?;
                 }
+                "package" => crate::export_package::PackageOptions::validate(cmd, v)?,
                 "video" => {
                     let ok = v.as_object().is_some_and(|o| o.keys().all(|x| matches!(x.as_str(), "include" | "format" | "quality")))
                         && serde_json::from_value::<crate::video::VideoExport>(v.clone()).is_ok();
@@ -1563,6 +1570,7 @@ impl ExportOptions {
             hdr_transfer: s("hdrTransfer").and_then(HdrCurve::parse).unwrap_or(d.hdr_transfer),
             hdr_compat: p.get("hdrCompat").and_then(Value::as_bool).unwrap_or(d.hdr_compat),
             video: p.get("video").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or(d.video),
+            package: p.get("package").and_then(crate::export_package::PackageOptions::from_value),
         }
     }
 
@@ -2396,6 +2404,8 @@ pub struct PreparedExport {
     /// What to do if this photo's file exists, answered for it (Existing Files ▸ Ask what to do);
     /// `None` = the batch's policy.
     pub conflict: Option<Conflict>,
+    /// An Original export's XMP sidecar is left out (the album package's `raw/`).
+    no_sidecars: bool,
     work: Work,
     /// The library's originals, which [`run_batch`] never writes over (shared by a batch).
     guard: std::sync::Arc<crate::originals::OriginalGuard>,
@@ -2406,7 +2416,7 @@ impl PreparedExport {
     /// `Original` export), as extensions.
     fn sidecar_exts(&self) -> &'static [&'static str] {
         match self.work {
-            Work::File { dng: None, .. } => &["xmp"],
+            Work::File { dng: None, .. } if !self.no_sidecars => &["xmp"],
             _ => &[],
         }
     }
@@ -2553,7 +2563,7 @@ fn prepare_guarded(
             }
         };
         let work = Work::Video(Box::new(VideoWork { path: path.clone(), range, opts: o.video, develop: p.develop.clone() }));
-        return Ok(PreparedExport { photo: id, file_name, work, guard, source_dir, conflict: None });
+        return Ok(PreparedExport { photo: id, file_name, work, guard, source_dir, conflict: None, no_sidecars: false });
     } else if o.format.is_rendered() {
         let (w, h) = output_size(p, o);
         let meta = export_metadata_with(Some(&session.catalog), p, o);
@@ -2601,10 +2611,15 @@ fn prepare_guarded(
             size: (p.width as usize, p.height as usize),
         }
     };
-    Ok(PreparedExport { photo: id, file_name, work, guard, source_dir, conflict: None })
+    Ok(PreparedExport { photo: id, file_name, work, guard, source_dir, conflict: None, no_sidecars: false })
 }
 
 impl PreparedExport {
+    /// Write this export's file only, without the XMP sidecar an Original export carries.
+    pub fn drop_sidecars(&mut self) {
+        self.no_sidecars = true;
+    }
+
     /// The text watermark this photo gets, its tokens expanded (rendered exports only).
     pub fn watermark_text(&self) -> Option<String> {
         match &self.work {
@@ -2885,7 +2900,8 @@ pub fn run_batch(
             Conflict::Ask => Conflict::Unique,
             c => c,
         };
-        let e = match item.run() {
+        let no_sidecars = item.no_sidecars;
+        let mut e = match item.run() {
             Ok(e) => e,
             Err(err) if stop_on_error => return Err(err),
             Err(err) => {
@@ -2893,6 +2909,9 @@ pub fn run_batch(
                 continue;
             }
         };
+        if no_sidecars {
+            e.sidecars.clear();
+        }
         // the exported file and its sidecars
         let group = |main: &str| std::iter::once(main.to_string()).chain(e.sidecars.iter().map(|(x, _)| sidecar_path(main, x))).collect::<Vec<_>>();
         let path = match to.exact.as_deref().filter(|_| single) {

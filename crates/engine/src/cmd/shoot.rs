@@ -200,6 +200,17 @@ fn export_catalog(s: &mut Session, p: &Value) -> Result<Value> {
     let have: HashSet<PhotoId> = photos.iter().map(|ph| ph.id).collect();
     let masters: Vec<PhotoId> = photos.iter().filter_map(|ph| ph.copy_of).filter(|m| !have.contains(m)).collect();
     photos.extend(masters.iter().filter_map(|m| s.catalog.photo(*m)).map(|ph| (**ph).clone()));
+    // `pathMap` {original path: new path}: the exported photos' files are those (an album package
+    // points its catalog at the copies in raw/)
+    if let Some(map) = p.get("pathMap").and_then(Value::as_object) {
+        for ph in photos.iter_mut() {
+            if let Source::File { path } = &ph.source
+                && let Some(new) = map.get(path).and_then(Value::as_str)
+            {
+                ph.source = Source::File { path: new.to_string() };
+            }
+        }
+    }
     if photos.is_empty() {
         return Err(bad(C, "no photos to export"));
     }
@@ -425,7 +436,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export as Catalog",
             [],
             None,
-            "{dest: new folder for the library, folder?: photos under it, subfolders?: bool (default true), ids?: [photoId]} → {dest, photos, albums} — a standalone LightCraft library with these photos (edits, versions, history, metadata, virtual copies + their masters) and the albums they're in; the originals stay where they are (referenced, not copied)",
+            "{dest: new folder for the library, folder?: photos under it, subfolders?: bool (default true), ids?: [photoId], pathMap?: {original path: new path} (the photos' files are those: an album package points its catalog at raw/)} → {dest, photos, albums} — a standalone LightCraft library with these photos (edits, versions, history, metadata, virtual copies + their masters) and the albums they're in; the originals stay where they are (referenced, not copied)",
             always,
             export_catalog
         ),

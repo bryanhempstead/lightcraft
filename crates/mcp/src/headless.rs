@@ -81,6 +81,25 @@ impl Headless {
             None => vec![self.photo_or_active(p)?],
         };
         let dir = p.get("dir").and_then(Value::as_str).unwrap_or("");
+        if opts.package.is_some() {
+            // an album package: <dir>/<name>/jpg, raw, catalog, then the ticked ones to galleries
+            let plan = lightcraft_engine::export_package::plan(&mut self.session, &ids, &opts, dir)?;
+            let done = plan.run(&mut |path, bytes| lightcraft_engine::export::write_file(path, bytes), &mut |_, _| true);
+            self.session.record_exports(&done.files);
+            if let Err(e) = lightcraft_engine::export_package::link_galleries(&mut self.session, &opts, &done.summary, &done.files) {
+                log::warn!("package: gallery link: {e}");
+            }
+            let mut out = done.files.first().cloned().unwrap_or_else(|| json!({}));
+            out["files"] = json!(done.files);
+            out["package"] = done.summary;
+            if let Some(added) = lightcraft_engine::export::add_to_catalog(&mut self.session, &opts, &done.files) {
+                out["addedToCatalog"] = added;
+            }
+            if let Some(after) = lightcraft_engine::export::post_process(&opts, &done.files) {
+                out["postProcessing"] = after;
+            }
+            return Ok(out);
+        }
         let write = &mut lightcraft_engine::export::write_file;
         let files =
             export_batch(&mut self.session, &ids, &opts, &Destination { dir: dir.to_string(), exact: exact.map(str::to_string) }, write, &|path| {

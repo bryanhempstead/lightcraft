@@ -164,6 +164,8 @@ mod tests_scroll;
 #[cfg(test)]
 mod tests_shoots;
 #[cfg(test)]
+mod tests_spacing_galleries;
+#[cfg(test)]
 mod tests_suggest;
 #[cfg(test)]
 mod tests_switch_library;

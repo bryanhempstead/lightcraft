@@ -77,13 +77,26 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
     let id = id_param(p, C)?.to_string();
     let a = api(s, C)?;
     let mut patch = serde_json::Map::new();
-    for k in ["name", "clientName", "clientEmail", "password", "expires", "allowDownload", "allowPrints", "layout", "cover"] {
+    for k in ["name", "clientName", "clientEmail", "password", "expires", "allowDownload", "allowPrints", "layout", "cover", "highlights"] {
         if let Some(v) = p.get(k) {
             patch.insert(k.into(), v.clone());
         }
     }
+    if let Some(l) = patch.get("layout").and_then(Value::as_str)
+        && !matches!(l, "editorial" | "classic" | "single")
+    {
+        return Err(bad(C, format!("layout is editorial | classic | single, not “{l}”")));
+    }
+    if let Some(h) = patch.get("highlights")
+        && !h.as_array().is_some_and(|a| a.len() <= 5000 && a.iter().all(Value::is_string))
+    {
+        return Err(bad(C, "`highlights` is a list of file names"));
+    }
     if patch.is_empty() {
-        return Err(bad(C, "nothing to change (name, clientName, clientEmail, password, expires, allowDownload, allowPrints, layout, cover)"));
+        return Err(bad(
+            C,
+            "nothing to change (name, clientName, clientEmail, password, expires, allowDownload, allowPrints, layout, cover, highlights)",
+        ));
     }
     let v = a.call("PATCH", &format!("/v1/galleries/{}", enc(&id)), Some(&Value::Object(patch.clone()))).map_err(|e| fail(C, e))?;
     if let Some(name) = patch.get("name").and_then(Value::as_str)
@@ -205,6 +218,14 @@ fn slideshow(s: &mut Session, p: &Value) -> Result<Value> {
     post_on(s, C, p, "slideshow", Value::Object(body))
 }
 
+/// A folder of photos into the gallery of that name (update) or a new one ([`galleries::from_folder`]).
+fn from_folder(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "gallery.fromFolder";
+    let folder = str_param(p, "folder").map(str::trim).filter(|f| !f.is_empty()).ok_or_else(|| bad(C, "missing `folder`"))?;
+    let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(C, "missing `name`"))?;
+    galleries::from_folder(s.second_brain_dir.as_deref(), folder, name).map_err(|e| fail(C, e))
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "gallery.status", "Galleries Status", [], None, "{} → {online, port?, dir, notice?}: is Second Brain's gallery API up", always, |s, _| Ok(status(s))),
@@ -231,7 +252,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Client Gallery",
             [],
             None,
-            "{name?, source?: selection|view|album, album?, ids?, folder?: absolute (default <shoot>/gallery/<name>), clientName?, clientEmail?, password?, expires?: ms, allowDownload?, allowPrints?, watermark?: text | {…} | a watermark preset's name, export?: app.export overrides (default JPEG 2048 px sRGB, screen sharpening), exportOnly?: true (no Second Brain: just the files)} — exports the photos with their edits into the gallery folder and registers the gallery → {gallery, folder, exported, errors, registered}",
+            "{name?: may hold {album} {client} {date} {count} {camera}, source?: selection|view|album, album?, ids?, folder?: absolute (default <shoot>/gallery/<name>), clientName?, clientEmail?, password?, expires?: ms, allowDownload?, allowPrints?, watermark?: text | {…} | a watermark preset's name, export?: app.export overrides (default JPEG 2048 px sRGB, screen sharpening), exportOnly?: true (no Second Brain: just the files)} — exports the photos with their edits into the gallery folder and registers the gallery → {gallery, folder, exported, errors, registered}",
             always,
             create
         ),
@@ -249,7 +270,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Gallery Settings",
             [],
             None,
-            "{id, name?, clientName?, clientEmail?, password?, expires?: ms (0 = never), allowDownload?, allowPrints?, layout?, cover?}",
+            "{id, name?, clientName?, clientEmail?, password?, expires?: ms (0 = never), allowDownload?, allowPrints?, layout?: editorial|classic|single, cover?: file name, highlights?: [file names] (the ★ photos of the editorial layout)}",
             always,
             update
         ),
@@ -261,6 +282,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id} — removes the gallery's record in Second Brain (folder and photos untouched)",
             always,
             delete
+        ),
+        cmd!(
+            "gallery.fromFolder",
+            "Folder to Gallery",
+            [],
+            None,
+            "{folder: absolute, name} — the gallery called `name` (any case) is pointed at the folder (its link, password and client picks stay), else a new gallery is made → {gallery: id, updated: bool, record}. Second Brain not running: refused with a notice",
+            always,
+            from_folder
         ),
         cmd!("gallery.setFolder", "Point Gallery at Folder", [], None, "{id, folder}", always, |s, p| {
             let f = str_param(p, "folder").ok_or_else(|| bad("gallery.setFolder", "missing `folder`"))?.to_string();

@@ -294,6 +294,12 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("galleries.hide", "Hide Gallery Photos", None, ""),
     ("galleries.slideshow", "Make Gallery Slideshow", None, ""),
     ("galleries.start", "Start Second Brain", None, ""),
+    ("galleries.preview", "Preview Gallery Page", None, ""),
+    ("galleries.layout", "Set Gallery Layout", None, ""),
+    ("galleries.cover", "Set Gallery Cover", None, ""),
+    ("galleries.feature", "Feature Gallery Photos", None, ""),
+    ("galleries.mailCopy", "Copy Gallery Email", None, ""),
+    ("galleries.mailOpen", "Open Gallery Email", None, ""),
     ("map.fit", "Fit Map to Photos", None, ""),
     // LR-VID-*: the Loupe's video controls (Space plays and pauses a video: shortcuts.rs)
     ("video.playPause", "Play / Pause Video", None, "Photo>Video"),
@@ -1742,7 +1748,14 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
             let prev = app.session.last_export.clone().unwrap_or_default();
             let u = |k: &str, d: u64| prev.get(k).and_then(Value::as_u64).unwrap_or(d);
             let dir = prev.get("dir").and_then(Value::as_str).map(str::to_string).unwrap_or_else(crate::control::default_export_dir);
-            let opts = lightcraft_engine::export::ExportOptions::from_json(&prev);
+            let mut opts = lightcraft_engine::export::ExportOptions::from_json(&prev);
+            // exporting an album: its name is the custom text and the package folder (both editable)
+            if let Some(name) = crate::export_dialog::album_name(app) {
+                opts.custom_text = name.clone();
+                if let Some(p) = opts.package.as_mut() {
+                    p.name = name;
+                }
+            }
             // no previous export: 2048 px long edge; a previous full-size export: full size
             let full_size = opts.resize.is_none() && lightcraft_engine::export::ExportOptions::has_size_param(&prev);
             let resize = opts.resize.unwrap_or_default();

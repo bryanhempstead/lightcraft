@@ -287,6 +287,13 @@ pub fn enc(s: &str) -> String {
     out
 }
 
+/// A `mailto:` link for a draft (`to` may hold several addresses, comma-separated): subject and
+/// body percent-encoded, line breaks as `%0A`. Nothing is sent by making it.
+pub fn mailto_url(to: &str, subject: &str, body: &str) -> String {
+    let to = enc(to.trim()).replace("%40", "@").replace("%2C", ",");
+    format!("mailto:{to}?subject={}&body={}", enc(subject), enc(&body.replace("\r\n", "\n")))
+}
+
 fn parse_reply(buf: &[u8]) -> Option<Reply> {
     let end = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = std::str::from_utf8(buf.get(..end)?).ok()?;
@@ -655,6 +662,12 @@ pub fn prepare_create(s: &mut crate::Session, p: &Value) -> Result<CreateJob, St
         return Err(format!("{} photos is more than a gallery takes (5000)", ids.len()));
     }
     let name = str_of(p, "name").trim().to_string();
+    // {album} {client} {date} {count} {camera} fill in now (gallery_names.rs)
+    let name = if name.contains('{') {
+        crate::gallery_names::expand(&name, &crate::gallery_names::context_for(s, &ids, str_of(p, "clientName")))
+    } else {
+        name
+    };
     let name = if name.is_empty() { default_name(s, &ids) } else { name };
     let folder = match str_of(p, "folder").trim() {
         "" => {
@@ -744,6 +757,11 @@ fn default_name(s: &crate::Session, ids: &[PhotoId]) -> String {
     {
         return al.name.clone();
     }
+    shoot_name(s, ids)
+}
+
+/// The shoot (folder) the photos share, by name: `Gallery` when they share none.
+pub(crate) fn shoot_name(s: &crate::Session, ids: &[PhotoId]) -> String {
     let paths = file_paths(s, ids);
     let f = gallery_folder_for(&paths, "x", Path::new("/"));
     f.parent()
@@ -881,6 +899,45 @@ pub fn finish_create(s: &mut crate::Session, out: CreateOutcome) -> crate::Resul
         "registered": registered_error.is_none(),
         "note": registered_error,
     }))
+}
+
+// ---------- a folder into a gallery (the album package export)
+
+/// Put `folder` in the gallery called `name` (compared without case): the gallery that has the
+/// name is pointed at the folder (its link, password and client picks stay), else a new one is
+/// made. → `{gallery: id, updated, record}`. `Err(Offline)` when Second Brain isn't running.
+pub fn from_folder(dir: Option<&Path>, folder: &str, name: &str) -> Result<Value, ApiError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(ApiError::Failed("missing gallery `name`".into()));
+    }
+    if !Path::new(folder).is_dir() {
+        return Err(ApiError::Failed(format!("{folder}: no such folder")));
+    }
+    let api = connect(dir)?;
+    let list = api.get("/v1/galleries")?;
+    let found = list
+        .get("galleries")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|g| g.get("name").and_then(Value::as_str).is_some_and(|n| n.trim().eq_ignore_ascii_case(name)))
+        .and_then(|g| g.get("id").and_then(Value::as_str));
+    match found {
+        Some(id) => {
+            let v = api.post(&format!("/v1/galleries/{}/folder", enc(id)), &json!({"folder": folder}))?;
+            Ok(json!({"gallery": id, "updated": true, "record": v.get("gallery").cloned().unwrap_or(Value::Null)}))
+        }
+        None => {
+            let v = api.post("/v1/galleries", &json!({"folder": folder, "name": name}))?;
+            let g = v.get("gallery").cloned().unwrap_or(Value::Null);
+            let id = g.get("id").and_then(Value::as_str).map(str::to_string);
+            match id {
+                Some(id) => Ok(json!({"gallery": id, "updated": false, "record": g})),
+                None => Err(ApiError::Failed("Second Brain made the gallery but sent no id".into())),
+            }
+        }
+    }
 }
 
 // ---------- client picks back into the library
@@ -1152,7 +1209,22 @@ pub mod fake {
                         set(s, i, "folder", json!(f));
                         (200, json!({"ok": true, "gallery": s.galleries.get(i).map(public)}))
                     }
-                    ("GET", ["picks"]) => (200, json!({"ok": true, "selected": g["selected"], "highlights": [], "hidden": [], "comments": []})),
+                    ("GET", ["picks"]) => (
+                        200,
+                        json!({"ok": true, "selected": g["selected"], "highlights": g.get("highlights").cloned().unwrap_or(json!([])), "hidden": [], "comments": []}),
+                    ),
+                    // the real template: "Hi{name}, … {link}{password} … {prints}" filled for this gallery
+                    ("POST", ["mail-draft"]) => {
+                        let url = format!("https://gallery.test/{id}?k=secret");
+                        let pw = g["password"].as_str().filter(|p| !p.is_empty()).map(|p| format!("\n\n(password: {p})")).unwrap_or_default();
+                        let prints =
+                            if g["allowPrints"] == true { "You can also order prints, frames, and books right from the gallery.\n\n" } else { "" };
+                        let body = format!("Hi,\n\nYour gallery is ready.\n\n{url}{pw}\n\n{prints}Enjoy!\n");
+                        (
+                            200,
+                            json!({"ok": true, "to": g["clientEmail"].as_str().unwrap_or(""), "subject": format!("Your photos are ready — {}", g["name"].as_str().unwrap_or("")), "body": body, "url": url, "custom": false}),
+                        )
+                    }
                     ("POST", ["picks", "pull"]) => (200, json!({"ok": true, "pulled": true, "selected": g["selected"]})),
                     ("GET", ["link"]) => (
                         200,
@@ -1236,5 +1308,14 @@ mod tests {
         assert_eq!(g["hasPassword"], true);
         assert_eq!(g["picks"], 1);
         assert_eq!(enc("a b/ç"), "a%20b%2F%C3%A7");
+    }
+
+    #[test]
+    fn mailto_encodes_the_draft() {
+        assert_eq!(
+            mailto_url("ann@x.com, bo@y.org", "Your photos — A&B", "Hi,\n\nhttps://g.test/a?k=1&x=2\n"),
+            "mailto:ann@x.com,%20bo@y.org?subject=Your%20photos%20%E2%80%94%20A%26B&body=Hi%2C%0A%0Ahttps%3A%2F%2Fg.test%2Fa%3Fk%3D1%26x%3D2%0A"
+        );
+        assert_eq!(mailto_url("", "s", "b"), "mailto:?subject=s&body=b");
     }
 }

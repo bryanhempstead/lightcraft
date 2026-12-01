@@ -231,3 +231,108 @@ fn export_dialog_done_remembers() {
     h.app.run("dialog.export", json!({})).unwrap();
     assert_eq!(opts(&h).quality, 61);
 }
+
+/// A session showing the album "Smith Wedding" (the first `n` demo photos), for the package tests.
+fn open_album(n: usize) -> crate::headless::Headless {
+    let mut s = lightcraft_engine::Session::with_demo();
+    let ids: Vec<u64> = s.catalog.photos().take(n).map(|p| p.id.0).collect();
+    let album = s.execute("album.create", &json!({"name": "Smith Wedding"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("album.addPhotos", &json!({"id": album, "ids": ids})).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    let mut h = headless(s);
+    h.app.run("dialog.export", json!({})).unwrap();
+    settle(&mut h);
+    h
+}
+
+fn package_of(h: &crate::headless::Headless) -> lightcraft_engine::export_package::PackageOptions {
+    opts(h).package.unwrap_or_else(|| panic!("no package"))
+}
+
+/// Exporting an album: the custom text and the package folder start as the album's name, an edit
+/// sticks, and the package ticks (jpg., raw., catalog., each with gallery.) round-trip through
+/// done. into the next dialog.
+#[test]
+fn export_dialog_album_package() {
+    let mut h = open_album(3);
+    assert_eq!(opts(&h).custom_text, "Smith Wedding", "the album's name is the custom text");
+    assert!(opts(&h).package.is_none(), "a plain export until package. is ticked");
+    let w = widgets(&mut h);
+    assert!(w.iter().any(|(i, _)| i == "check:exportPackage"), "the package section is there");
+    assert!(!w.iter().any(|(i, _)| i == "check:exportPackageJpg"), "its parts only once it is on");
+    click(&mut h, "check:exportPackage");
+    let p = package_of(&h);
+    assert_eq!(p.name, "Smith Wedding");
+    assert!(p.jpg && p.gallery_jpg && !p.raw && !p.catalog, "jpg. and its gallery. start ticked: {p:?}");
+    for id in
+        ["check:exportPackageJpg", "check:exportPackageGalleryJpg", "check:exportPackageRaw", "check:exportPackageCatalog", "field:exportPackageName"]
+    {
+        assert!(widgets(&mut h).iter().any(|(i, _)| i == id), "{id}");
+    }
+    click(&mut h, "check:exportPackageRaw");
+    click(&mut h, "check:exportPackageCatalog");
+    click(&mut h, "check:exportPackageGalleryRaw");
+    click(&mut h, "check:exportPackageGalleryJpg");
+    let p = package_of(&h);
+    assert!(p.jpg && p.raw && p.catalog && !p.gallery_jpg && p.gallery_raw && !p.gallery_catalog, "{p:?}");
+    // an edit of the name and of the custom text sticks (nothing puts the defaults back each frame)
+    if let Some(Dialog::Export { opts, .. }) = &mut h.app.ui.dialog {
+        opts.custom_text = "Smith Wedding (final)".into();
+        if let Some(p) = opts.package.as_mut() {
+            p.name = "Smith Wedding 2026".into();
+        }
+    }
+    settle(&mut h);
+    settle(&mut h);
+    assert_eq!(opts(&h).custom_text, "Smith Wedding (final)");
+    assert_eq!(package_of(&h).name, "Smith Wedding 2026");
+    assert_eq!(crate::export_dialog::package_summary(&opts(&h)), "Smith Wedding 2026: jpg, raw, catalog");
+    shot(&mut h, "exp-package.png");
+    // done. keeps them; the next dialog (still on the album) has the ticks and the album's name again
+    click(&mut h, "button:exportDone");
+    h.app.run("dialog.export", json!({})).unwrap();
+    settle(&mut h);
+    let p = package_of(&h);
+    assert!(p.jpg && p.raw && p.catalog && !p.gallery_jpg && p.gallery_raw && !p.gallery_catalog, "ticks round-trip: {p:?}");
+    assert_eq!(p.name, "Smith Wedding");
+    assert_eq!(opts(&h).custom_text, "Smith Wedding");
+    // off again: back to a plain export
+    click(&mut h, "check:exportPackage");
+    assert!(opts(&h).package.is_none());
+    // not an album: nothing is renamed
+    assert_eq!(opts(&open(2)).custom_text, "");
+}
+
+/// export. with a package writes `<folder>/<name>/jpg` and `catalog`, and makes the gallery in
+/// Second Brain (a stand-in) for the ticked jpg folder.
+#[test]
+fn export_dialog_package_exports_and_makes_the_gallery() {
+    let t = temp("exp-package");
+    let sb = lightcraft_engine::galleries::fake::FakeSecondBrain::start(&t.0.join("sb")).unwrap();
+    let mut h = open_album(2);
+    h.app.session.second_brain_dir = Some(sb.dir.clone());
+    click(&mut h, "check:exportPackage");
+    click(&mut h, "check:exportPackageCatalog");
+    let out = t.0.join("out");
+    if let Some(Dialog::Export { dir, full_size, resize, .. }) = &mut h.app.ui.dialog {
+        *dir = out.to_string_lossy().to_string();
+        *full_size = false;
+        *resize = lightcraft_engine::export::Resize::long_edge(48);
+    }
+    settle(&mut h);
+    click(&mut h, "button:dialogOk");
+    assert!(h.app.ui.dialog.is_none(), "the dialog closes");
+    let names = |d: &std::path::Path| {
+        let mut v: Vec<String> = std::fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(names(&out), ["Smith Wedding"]);
+    assert_eq!(names(&out.join("Smith Wedding")), ["catalog", "jpg"]);
+    assert_eq!(names(&out.join("Smith Wedding/jpg")).len(), 2);
+    let g = sb.lock().galleries.clone();
+    assert_eq!(g.len(), 1, "{g:?}");
+    assert_eq!(g[0]["name"], "Smith Wedding");
+    assert_eq!(g[0]["folder"], out.join("Smith Wedding/jpg").to_string_lossy().as_ref());
+}
