@@ -826,6 +826,18 @@ impl Session {
         self.catalog.revision >> 32
     }
 
+    /// The light background sweep for files deleted outside LightCraft: every library photo's
+    /// file (and the disks they are on) is queued for the availability worker, a stat each, so
+    /// the grid's missing marks, the Missing Photos view and its count are right without anyone
+    /// opening each photo. Answers younger than `min_age` are not asked again. Returns how many
+    /// were queued (0 in synchronous mode: CLI, MCP and tests ask afresh every time).
+    pub fn sweep_missing(&self, min_age: std::time::Duration) -> usize {
+        if !self.media.availability.is_background() {
+            return 0;
+        }
+        self.media.availability.sweep(&cmd::missing::sweep_paths(&self.catalog), min_age)
+    }
+
     /// Fold the last `n` undo steps into one (commands that commit step by step because each op
     /// depends on the state the previous one left).
     pub fn merge_undo(&mut self, n: usize, label: &str) {
@@ -1520,6 +1532,8 @@ mod tests_merge;
 mod tests_merges;
 #[cfg(test)]
 mod tests_metadata_status;
+#[cfg(test)]
+mod tests_missing;
 #[cfg(test)]
 mod tests_naming;
 #[cfg(test)]

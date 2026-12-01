@@ -109,6 +109,36 @@ impl Availability {
         cached.map(|c| c.0)
     }
 
+    /// Queue `paths` for the worker without asking the caller to wait: the light background
+    /// sweep that finds files deleted outside LightCraft (a stat each, on the worker thread).
+    /// Paths answered less than `min_age` ago are left alone, so a sweep every few minutes (or on
+    /// the app coming back to the front) costs one stat per file, never a burst of repeats.
+    /// Returns how many were queued. Synchronous mode (CLI, MCP, tests) has no cache to fill: 0.
+    pub fn sweep(&self, paths: &[String], min_age: Duration) -> usize {
+        let Some(wake) = &self.background else { return 0 };
+        let mut st = lock(&self.state);
+        let now = std::time::Instant::now();
+        let mut queued = 0;
+        for path in paths {
+            if st.queued.contains(path) {
+                continue;
+            }
+            let fresh = st.known.get(path).is_some_and(|(_, at)| now.saturating_duration_since(*at) < min_age);
+            if fresh {
+                continue;
+            }
+            st.queued.insert(path.clone());
+            st.queue.push_back(path.clone());
+            queued += 1;
+        }
+        if queued > 0 && !st.worker {
+            st.worker = true;
+            drop(st);
+            self.spawn_worker(wake.clone());
+        }
+        queued
+    }
+
     /// Known to be missing (unknown counts as present).
     pub fn is_offline(&self, path: &str) -> bool {
         self.exists(path) == Some(false)
@@ -177,6 +207,38 @@ mod tests {
         assert_eq!(a.exists("gone"), Some(false));
         assert_eq!(a.exists("gone"), Some(false));
         assert_eq!(n.load(Ordering::SeqCst), 3, "every question is a fresh check");
+    }
+
+    #[test]
+    fn a_sweep_checks_every_file_off_the_calling_thread_and_skips_fresh_answers() {
+        let mut a = Availability::default();
+        assert_eq!(a.sweep(&["x".to_string()], Duration::ZERO), 0, "synchronous mode has no cache to sweep");
+        let probed = Arc::new(AtomicUsize::new(0));
+        let caller = std::thread::current().id();
+        let on_caller = Arc::new(AtomicUsize::new(0));
+        let (c, k) = (probed.clone(), on_caller.clone());
+        a.set_probe(Arc::new(move |p| {
+            c.fetch_add(1, Ordering::SeqCst);
+            if std::thread::current().id() == caller {
+                k.fetch_add(1, Ordering::SeqCst);
+            }
+            p == "here"
+        }));
+        a.run_in_background(Arc::new(|| {}));
+        let paths: Vec<String> = ["here", "gone", "gone2"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(a.sweep(&paths, Duration::from_secs(60)), 3);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while a.pending() > 0 || probed.load(Ordering::SeqCst) < 3 {
+            assert!(std::time::Instant::now() < deadline, "the sweep finishes");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        while a.exists("gone2").is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!((a.exists("here"), a.exists("gone"), a.exists("gone2")), (Some(true), Some(false), Some(false)));
+        assert_eq!(a.sweep(&paths, Duration::from_secs(60)), 0, "answers younger than min_age are not asked again");
+        assert_eq!(a.sweep(&paths, Duration::ZERO), 3, "older ones are");
+        assert_eq!(on_caller.load(Ordering::SeqCst), 0, "never probed on the calling thread");
     }
 
     #[test]

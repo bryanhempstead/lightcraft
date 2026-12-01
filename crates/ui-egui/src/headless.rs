@@ -981,6 +981,20 @@ mod tests {
         assert!(!h.app.ui.visualize_spots);
     }
 
+    /// A never opens the heal/remove tool; it only toggles Visualize Spots while Remove is open.
+    #[test]
+    fn a_key_never_opens_the_remove_tool() {
+        let mut h = demo([1200.0, 800.0]);
+        let t = Duration::from_secs(10);
+        h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+        h.request("ui.key", json!({"key": "A"}), t);
+        assert_eq!(h.app.ui.right, crate::state::RightPanel::Edit, "A must not open the heal tool");
+        assert!(!h.app.ui.visualize_spots);
+        h.app.ui.right = crate::state::RightPanel::Remove;
+        h.request("ui.key", json!({"key": "A"}), t);
+        assert!(h.app.ui.visualize_spots, "inside Remove, A toggles Visualize Spots");
+    }
+
     /// Info panel: typing into a field survives frames and is saved when it loses focus; the new
     /// accessibility and place fields reach the photo.
     #[test]

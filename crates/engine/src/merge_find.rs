@@ -138,10 +138,12 @@ fn is_zero(v: &u32) -> bool {
 
 /// The finder's version, stored with every group it finds. Bump it when the finder's rules
 /// change, so the groups an older one suggested are checked again ([`MergeGroup::stale`]).
+/// 2: (2026-12-01) a still scene seen twice may overlap up to 92 % (his own panoramas of a venue),
+/// and a camera that followed a subject (matches that never moved) is a sequence, not a panorama.
 /// 1: (2026-12-01) every pairing verified by feature matching + a consistent homography, the
 /// frames' treatment, orientation and framing agreeing; before it, thumbnails alone (Bryan
 /// 11-30: dance-floor candids called a panorama).
-pub const FINDER: u32 = 1;
+pub const FINDER: u32 = 2;
 
 impl MergeGroup {
     pub fn key(&self) -> String {
@@ -1034,6 +1036,13 @@ pub struct Pair {
     /// Share of the overlap's 4 × 4 cells holding an inlier (matches spread over it, not one
     /// lamp in a corner).
     pub cover: f64,
+    /// Matches the camera's motion does not explain that sit where they were in the frame
+    /// (within 2.5 % of it): something held still in the frame while the rest slid — a subject
+    /// the camera followed.
+    pub fixed: usize,
+    /// Share of the overlap's 4 × 4 cells (those with detail) whose own aligned detail agrees
+    /// (correlation ≥ 0.5): a still scene ~0.8–1, people who moved leave cells that disagree.
+    pub agree: f64,
 }
 
 impl Pair {
@@ -1051,6 +1060,26 @@ impl Pair {
             && (self.ncc >= MIN_NCC || self.solid())
             && self.overlap >= MIN_PANO_OVERLAP
     }
+    /// A still scene seen twice: nearly every match agrees on one motion, spread over the
+    /// overlap, the aligned detail agrees everywhere (not just on average), and nothing held
+    /// still in the frame. Overlapping a lot is then a camera turned — Bryan's own panoramas of
+    /// a venue or a garden often overlap 70–90 % — where people who moved or re-posed leave
+    /// cells that disagree and a camera that followed a subject leaves matches that never moved.
+    pub fn clean(&self) -> bool {
+        self.verified()
+            && self.inliers >= CLEAN_INLIERS
+            && self.inliers * 5 >= self.matches * 4
+            && self.ncc >= CLEAN_NCC
+            && self.agree >= CLEAN_AGREE
+            && self.cover >= CLEAN_COVER
+            && self.fixed <= CLEAN_FIXED
+    }
+    /// The camera followed a subject: the scene slid but a cluster of matches stayed where it
+    /// was in the frame (the bride walking in, a dancing couple). One subject, a moving
+    /// background: not a panorama, a sequence.
+    pub fn follows(&self) -> bool {
+        self.shift() >= SAME_SHIFT && self.fixed >= FOLLOW_FIXED
+    }
     /// The geometry alone is convincing (Hugin's and OpenCV's test: many matches one homography
     /// explains, spread over the overlap), so a lower detail correlation is people who moved
     /// between the frames of a group shot, not another scene.
@@ -1059,6 +1088,17 @@ impl Pair {
     }
 }
 
+/// A still scene (see [`Pair::clean`]): at least this many inliers, ≥ 80 % of the matches, this
+/// well-correlated detail overall and in 70 % of the 4 × 4 cells, at most this many held-still matches.
+const CLEAN_INLIERS: usize = 50;
+const CLEAN_NCC: f64 = 0.6;
+const CLEAN_AGREE: f64 = 0.7;
+const CLEAN_FIXED: usize = 3;
+const CLEAN_COVER: f64 = 0.6;
+/// A shifted pairing with this many matches that never moved: the camera followed a subject.
+const FOLLOW_FIXED: usize = 10;
+/// A chain of fewer links than this whose frames are not a still scene is only a `maybe.`.
+const MOVED_LINKS: usize = 3;
 /// Fewest inliers a verified pairing has.
 const MIN_INLIERS: usize = 20;
 /// Least detail correlation a verified pairing has.
@@ -1073,6 +1113,10 @@ const SOLID_NCC: f64 = 0.15;
 /// 75 %, two frames alone at most [`PAIR_PANO_OVERLAP`].)
 const MIN_PANO_OVERLAP: f64 = 0.15;
 const MAX_PANO_OVERLAP: f64 = 0.75;
+/// ... of a still scene ([`Link::clean`]) up to this (Bryan's own panoramas of one place, 12-01).
+const MAX_CLEAN_OVERLAP: f64 = 0.92;
+/// ... and moved by at least this share of the frame.
+const CLEAN_SHIFT: f64 = 0.08;
 /// A two-frame panorama needs this many inliers (and ≤ 50 % overlap): with one link there is
 /// no chain to back it up.
 const PAIR_PANO_INLIERS: usize = 50;
@@ -1088,14 +1132,14 @@ const BRACKET_GAP: f64 = 3.0;
 /// what anything the features can't confirm is.
 pub fn seen(a: &Thumb, b: &Thumb) -> Link {
     let Some(p) = verify(a, b) else { return Link::NONE };
-    let rel = if !p.verified() {
+    let rel = if !p.verified() || p.follows() {
         Relation::Different
     } else if p.shift() < SAME_SHIFT && (p.scale - 1.0).abs() <= 0.05 && p.turn.abs() <= 3.0 {
         Relation::Same
     } else {
         Relation::Shifted
     };
-    Link { rel, dx: p.dx, dy: p.dy, score: p.ncc, overlap: p.overlap, inliers: p.inliers }
+    Link { rel, dx: p.dx, dy: p.dy, score: p.ncc, overlap: p.overlap, inliers: p.inliers, clean: rel != Relation::Different && p.clean() }
 }
 
 /// Match `b` against `a` (both from [`Thumb::of`] at one size): features matched and a
@@ -1157,7 +1201,11 @@ pub fn verify(a: &Thumb, b: &Thumb) -> Option<Pair> {
     }
     let in_overlap = cells.iter().filter(|c| c.0).count();
     let cover = if in_overlap > 0 { cells.iter().filter(|c| c.0 && c.1).count() as f64 / in_overlap as f64 } else { 0.0 };
-    // the detail of a against b's, aligned
+    let inlier_set: HashSet<usize> = fit.inliers.iter().copied().collect();
+    let still = 0.025 * wf.max(hf);
+    let fixed = pa.iter().zip(&pb).enumerate().filter(|(k, (p, q))| !inlier_set.contains(k) && (p.x - q.x).hypot(p.y - q.y) <= still).count();
+    // the detail of a against b's, aligned (overall and per 4 × 4 cell of a)
+    let mut cell_sums = [[0f64; 6]; 16];
     let (mut sa, mut sb, mut saa, mut sbb, mut sab, mut n) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
     for y in (0..h).step_by(2) {
         for x in (0..w).step_by(2) {
@@ -1173,8 +1221,23 @@ pub fn verify(a: &Thumb, b: &Thumb) -> Option<Pair> {
             sbb += vb * vb;
             sab += va * vb;
             n += 1.0;
+            if let Some(c) = cell_sums.get_mut((y * 4 / h).min(3) * 4 + (x * 4 / w).min(3)) {
+                for (acc, v) in c.iter_mut().zip([va, vb, va * va, vb * vb, va * vb, 1.0]) {
+                    *acc += v;
+                }
+            }
         }
     }
+    let cell_ncc: Vec<f64> = cell_sums
+        .iter()
+        .filter(|c| c[5] >= 24.0)
+        .filter_map(|c| {
+            let (ma, mb) = (c[0] / c[5], c[1] / c[5]);
+            let (va, vb) = (c[2] / c[5] - ma * ma, c[3] / c[5] - mb * mb);
+            (va > 1e-6 && vb > 1e-6).then(|| ((c[4] / c[5] - ma * mb) / (va * vb).sqrt()).clamp(-1.0, 1.0))
+        })
+        .collect();
+    let agree = if cell_ncc.is_empty() { 0.0 } else { cell_ncc.iter().filter(|v| **v >= 0.5).count() as f64 / cell_ncc.len() as f64 };
     let ncc = if n >= 64.0 {
         let (ma, mb) = (sa / n, sb / n);
         let (va, vb) = (saa / n - ma * ma, sbb / n - mb * mb);
@@ -1192,6 +1255,8 @@ pub fn verify(a: &Thumb, b: &Thumb) -> Option<Pair> {
         turn,
         ncc: if ncc.is_finite() { ncc } else { 0.0 },
         cover,
+        fixed,
+        agree,
     })
 }
 
@@ -1219,10 +1284,13 @@ pub struct Link {
     pub overlap: f64,
     /// Feature matches the motion explains ([`seen`]; 0 from the thumbnails alone).
     pub inliers: usize,
+    /// A still scene seen twice ([`Pair::clean`]): nothing moved or held still, so overlapping a
+    /// lot is a camera turned, not people re-posed.
+    pub clean: bool,
 }
 
 impl Link {
-    const NONE: Link = Link { rel: Relation::Different, dx: 0.0, dy: 0.0, score: 0.0, overlap: 0.0, inliers: 0 };
+    const NONE: Link = Link { rel: Relation::Different, dx: 0.0, dy: 0.0, score: 0.0, overlap: 0.0, inliers: 0, clean: false };
     pub fn shift(&self) -> f64 {
         self.dx.abs().max(self.dy.abs())
     }
@@ -1321,8 +1389,8 @@ pub fn link(a: &Thumb, b: &Thumb) -> Link {
         Relation::Different
     };
     match rel {
-        Relation::Same => Link { rel, dx: fx, dy: fy, score: r.max(zero_r), overlap, inliers: 0 },
-        _ => Link { rel, dx: fx, dy: fy, score: r, overlap, inliers: 0 },
+        Relation::Same => Link { rel, dx: fx, dy: fy, score: r.max(zero_r), overlap, inliers: 0, clean: false },
+        _ => Link { rel, dx: fx, dy: fy, score: r, overlap, inliers: 0, clean: false },
     }
 }
 
@@ -1420,9 +1488,37 @@ pub fn look_in_background(
     })
 }
 
-/// A link that can join two panorama positions: verified, shifted, overlapping 15–60 %.
+/// A link that can join two panorama positions: verified, shifted, overlapping 15–75 % — or, of a
+/// still scene ([`Link::clean`]), up to [`MAX_CLEAN_OVERLAP`].
 fn pano_link(l: &Link) -> bool {
-    l.rel == Relation::Shifted && (MIN_PANO_OVERLAP..=MAX_PANO_OVERLAP).contains(&l.overlap)
+    l.rel == Relation::Shifted
+        && ((MIN_PANO_OVERLAP..=MAX_PANO_OVERLAP).contains(&l.overlap)
+            // a still scene may overlap more, but then the frame must really have moved (not a wobble)
+            || (l.clean && l.overlap <= MAX_CLEAN_OVERLAP && l.shift() >= CLEAN_SHIFT))
+}
+
+/// Where each frame of a chain sits against the first (fractions of the frame).
+fn places(chain: &[Link]) -> Vec<(f64, f64)> {
+    let mut at = vec![(0.0f64, 0.0f64)];
+    for l in chain {
+        let (x, y) = at.last().copied().unwrap_or_default();
+        at.push((x + l.dx, y + l.dy));
+    }
+    at
+}
+
+/// A chain of still-scene links whose frames sit at distinct places (no two within 6 % of the
+/// frame) together covering at least a fifth of a frame more than one: the camera turned and
+/// every frame shows something the others don't, whichever way it went. Static scenes only
+/// (people who re-pose never make a link [`Link::clean`]).
+fn clean_cover(chain: &[Link]) -> bool {
+    if chain.is_empty() || !chain.iter().all(|l| l.clean) {
+        return false;
+    }
+    let at = places(chain);
+    let apart = at.iter().enumerate().all(|(i, a)| at.iter().skip(i + 1).all(|b| (a.0 - b.0).abs().max((a.1 - b.1).abs()) >= SAME_SHIFT));
+    let span = |f: fn(&(f64, f64)) -> f64| at.iter().map(f).fold(f64::MIN, f64::max) - at.iter().map(f).fold(f64::MAX, f64::min);
+    apart && span(|p| p.0).max(span(|p| p.1)) >= 0.2
 }
 
 /// Every link moves the frame the same way (along the chain's main direction, within ~45°).
@@ -1432,21 +1528,18 @@ fn one_way(chain: &[Link]) -> bool {
     norm > 1e-9 && chain.iter().all(|l| (l.dx * sx + l.dy * sy) / norm >= 0.7 * l.dx.hypot(l.dy))
 }
 
-/// The frames of a chain sit at distinct places (no two within 15 % of the frame) covering at
-/// least half a frame more than one: a panorama shot out of order (middle, left, right), not
-/// one scene reframed back and forth.
+/// The frames of a chain sit at distinct places (no two within 15 % of the frame), the furthest
+/// apart 40 % of a frame or more: a panorama shot out of order (middle, left, right) or turned
+/// along two axes (across, then up), not one scene reframed back and forth.
 fn spreads(chain: &[Link]) -> bool {
     if chain.len() < 2 {
         return false;
     }
-    let mut at = vec![(0.0f64, 0.0f64)];
-    for l in chain {
-        let (x, y) = at.last().copied().unwrap_or_default();
-        at.push((x + l.dx, y + l.dy));
-    }
-    let apart = at.iter().enumerate().all(|(i, a)| at.iter().skip(i + 1).all(|b| (a.0 - b.0).abs().max((a.1 - b.1).abs()) >= 0.15));
-    let span = |f: fn(&(f64, f64)) -> f64| at.iter().map(f).fold(f64::MIN, f64::max) - at.iter().map(f).fold(f64::MAX, f64::min);
-    apart && span(|p| p.0).max(span(|p| p.1)) >= 0.5
+    let at = places(chain);
+    let far = |a: &(f64, f64), b: &(f64, f64)| (a.0 - b.0).abs().max((a.1 - b.1).abs());
+    let apart = at.iter().enumerate().all(|(i, a)| at.iter().skip(i + 1).all(|b| far(a, b) >= 0.15));
+    let widest = at.iter().enumerate().flat_map(|(i, a)| at.iter().skip(i + 1).map(move |b| far(a, b))).fold(0.0, f64::max);
+    apart && widest >= 0.4
 }
 
 /// Step 2 + 3: what a run is, from its frames ([`Thumb`]s; a missing one leaves the metadata to
@@ -1516,7 +1609,7 @@ pub fn decide(look: &Look, thumbs: &HashMap<PhotoId, Thumb>) -> Vec<Candidate> {
         // reframed): each one-way stretch on its own
         let mut stretches: Vec<(usize, usize)> = Vec::new();
         let mut a0 = i;
-        let whole = spreads(&chain);
+        let whole = spreads(&chain) || clean_cover(&chain);
         for k in 0..if whole { 0 } else { chain.len() } {
             if a0 > i + k {
                 continue;
@@ -1533,11 +1626,13 @@ pub fn decide(look: &Look, thumbs: &HashMap<PhotoId, Thumb>) -> Vec<Candidate> {
                 continue;
             }
             let links_ab = chain.get(a - i..b - i).unwrap_or(&[]);
-            // two frames alone: not when the scene was shot again around them (a sequence)
-            if b == a + 1 {
+            // not when the scene was shot again around it (a sequence): the frames next to the chain
+            // (two frames alone: the ones next to them in the chain too) are one scene as well
+            if !links_ab.iter().all(|l| l.clean) {
                 let before = pos.get(a).and_then(|p| p.frames.first()).and_then(|f| f.checked_sub(1)).and_then(|k| links.get(k).copied().flatten());
                 let after = pos.get(b).and_then(|p| p.frames.last()).and_then(|k| links.get(*k).copied().flatten());
-                if before.into_iter().chain(after).any(|l| l.rel != Relation::Different) {
+                let edge = |l: Option<Link>, at_end: bool| l.filter(|_| b == a + 1 || at_end);
+                if edge(before, a == i).into_iter().chain(edge(after, b == j)).any(|l| l.rel != Relation::Different) {
                     continue;
                 }
             }
@@ -1673,7 +1768,7 @@ fn panorama(look: &Look, pos: &[Position], kinds: &[PosKind], chain: &[Link]) ->
     let photos: Vec<PhotoId> = shots.iter().map(|x| x.id).collect();
     let brackets = kinds.iter().filter(|k| **k == PosKind::Bracket).count();
     let hdr = brackets >= 2 && brackets * 2 >= pos.len();
-    if chain.is_empty() || !(one_way(chain) || spreads(chain)) {
+    if chain.is_empty() || !(one_way(chain) || spreads(chain) || clean_cover(chain)) {
         return None;
     }
     let strong = chain.iter().all(|l| l.inliers >= STRONG_INLIERS && l.score >= STRONG_NCC);
@@ -1681,19 +1776,29 @@ fn panorama(look: &Look, pos: &[Position], kinds: &[PosKind], chain: &[Link]) ->
         if strong { Confidence::Sure } else { Confidence::Likely }
     } else {
         let l = chain.first()?;
-        if !hdr && (l.inliers < PAIR_PANO_INLIERS || l.overlap > PAIR_PANO_OVERLAP) {
+        if !hdr && !l.clean && (l.inliers < PAIR_PANO_INLIERS || l.overlap > PAIR_PANO_OVERLAP) {
             return None;
         }
         if strong { Confidence::Likely } else { Confidence::Maybe }
     };
+    // people who moved, re-posed or were followed between frames leave links that are not a
+    // still scene: with two links or fewer the pixels cannot tell a panorama of a group from a
+    // sequence of them, so look first (four frames or more all sweeping one way: that is a panorama)
+    let moved = chain.len() < MOVED_LINKS && !chain.iter().all(|l| l.clean);
+    if moved {
+        confidence = confidence.min(Confidence::Maybe);
+    }
     let mut reasons = vec![span_text(&shots)];
+    if moved {
+        reasons.push("something moved between the frames (people?): look before merging".into());
+    }
     let mean_overlap = chain.iter().map(|l| l.overlap).sum::<f64>() / chain.len().max(1) as f64;
     let pct = ((mean_overlap * 20.0).round() * 5.0) as i64;
     reasons.push(format!("each frame overlaps the last by ~{pct} %"));
     let (sx, sy): (f64, f64) = chain.iter().fold((0.0, 0.0), |(x, y), l| (x + l.dx, y + l.dy));
     reasons.push(
         if !one_way(chain) {
-            "shot out of order, each frame somewhere new"
+            if spreads(chain) { "shot out of order, each frame somewhere new" } else { "a still scene, every frame shows a bit more of it" }
         } else if sx.abs() >= sy.abs() {
             if sx >= 0.0 { "frames move left → right" } else { "frames move right → left" }
         } else if sy >= 0.0 {
@@ -2582,7 +2687,9 @@ mod tests {
         thumbs.insert(PhotoId(4), t(&scene(480, 320, 300.0, false, false)));
         let got = decide(&run_of(&[(1, 0.0, "1/250", None), (4, 2.0, "1/250", None)]), &thumbs);
         assert_eq!(kinds(&got), vec![(MergeType::Pano, vec![PhotoId(1), PhotoId(4)])], "{got:?}");
-        assert_eq!(got[0].confidence, Confidence::Likely, "two frames are never sure: {:?}", got[0]);
+        // (this synthetic scene repeats, so a third of its matches are wrong and the pair is not a
+        // still scene: `maybe.`; Bryan's real two-frame panoramas of a still scene are `likely.`)
+        assert!(got[0].confidence < Confidence::Sure, "two frames are never sure: {:?}", got[0]);
         // a third of the frame in common, half of it hidden by something else (a person
         // walking by): the features can't confirm it
         let base = scene(480, 320, 300.0, false, false);
@@ -2600,9 +2707,136 @@ mod tests {
         thumbs.insert(PhotoId(3), t(&other));
         assert_eq!(relation(&thumbs[&PhotoId(1)], &thumbs[&PhotoId(3)]), Relation::Different);
         assert!(decide(&run_of(&[(1, 0.0, "1/250", None), (3, 2.0, "1/250", None)]), &thumbs).is_empty());
-        // two thirds in common: the same picture reframed
+        // two thirds in common of a still scene: still a camera turned (his own Lightroom panoramas
+        // of a venue overlap 70-90 %), where the same overlap with people re-posed is not
+        // (`a_still_scene_overlapping_a_lot_is_a_panorama_people_moving_make_it_a_maybe`)
         thumbs.insert(PhotoId(5), t(&scene(480, 320, 160.0, false, false)));
-        assert!(decide(&run_of(&[(1, 0.0, "1/250", None), (5, 1.0, "1/250", None)]), &thumbs).is_empty());
+        let got = decide(&run_of(&[(1, 0.0, "1/250", None), (5, 1.0, "1/250", None)]), &thumbs);
+        assert_eq!(kinds(&got), vec![(MergeType::Pano, vec![PhotoId(1), PhotoId(5)])], "{got:?}");
+    }
+
+    /// The same scene shown with `crowd` people who stand somewhere else in every frame: blocks of
+    /// texture that move on their own (world coordinates), where the background stays.
+    fn with_crowd(base: &Rgb32f, off: f32, frame: u32) -> Rgb32f {
+        let (w, h) = (base.width, base.height);
+        let mut img = base.clone();
+        for k in 0..9u32 {
+            // block k stands near (60 + 90k) in the world, a few tens of pixels elsewhere per frame
+            let wx = 40.0 + 80.0 * k as f32 + 55.0 * (((k * 7 + frame * 5) % 6) as f32 / 6.0);
+            let x0 = (wx - off) as i64;
+            let y0 = 60 + 30 * ((k * 3 + frame) % 5) as i64;
+            for y in y0..(y0 + 110).min(h as i64) {
+                for x in x0..x0 + 60 {
+                    if x >= 0 && (x as usize) < w && y >= 0 {
+                        let (u, v) = ((x - x0) as f32, (y - y0) as f32);
+                        let n = 0.45 + 0.35 * ((u * 0.9 + k as f32).sin() * (v * 0.7 + frame as f32 * 2.0).cos());
+                        img.data[y as usize * w + x as usize] = [n, n * 0.9, n * 0.8];
+                    }
+                }
+            }
+        }
+        img
+    }
+
+    /// Bryan's own Lightroom panoramas of one place (a venue, a garden) are two or three frames
+    /// overlapping 70-90 %: a still scene seen twice with the camera really turned is a panorama
+    /// whatever the overlap (`clean`), a wobble of a few percent is one framing (nothing), and the
+    /// same overlap with people who stand elsewhere in each frame is a `maybe.` at most.
+    #[test]
+    fn a_still_scene_overlapping_a_lot_is_a_panorama_people_moving_make_it_a_maybe() {
+        let t = |img: &Rgb32f| Thumb::of(img).unwrap();
+        let mut thumbs = HashMap::new();
+        for (id, off) in [(1u64, 0.0f32), (2, 90.0), (3, 180.0), (4, 12.0)] {
+            thumbs.insert(PhotoId(id), t(&scene(480, 320, off, false, false)));
+        }
+        // 80 % in common (a fifth of the frame moved): the camera turned
+        let l = seen(&thumbs[&PhotoId(1)], &thumbs[&PhotoId(2)]);
+        assert!(l.clean && l.overlap > MAX_PANO_OVERLAP, "{l:?}");
+        let got = decide(&run_of(&[(1, 0.0, "1/250", None), (2, 1.0, "1/250", None)]), &thumbs);
+        assert_eq!(kinds(&got), vec![(MergeType::Pano, vec![PhotoId(1), PhotoId(2)])], "{got:?}");
+        assert!(got[0].confidence >= Confidence::Likely, "{:?}", got[0]);
+        // three frames each moved a fifth of the frame the same way (the 2nd link alone is a
+        // 80 % overlap), and back and forth: every frame still shows more of the one scene
+        let got = decide(&run_of(&[(1, 0.0, "1/250", None), (2, 1.0, "1/250", None), (3, 2.0, "1/250", None)]), &thumbs);
+        assert_eq!(kinds(&got), vec![(MergeType::Pano, (1..=3).map(PhotoId).collect())], "{got:?}");
+        // a wobble of 2.5 % is one framing, not a panorama
+        let got = decide(&run_of(&[(1, 0.0, "1/250", None), (4, 1.0, "1/250", None)]), &thumbs);
+        assert!(got.is_empty(), "{got:?}");
+        // the same three framings with people standing elsewhere in each: not a still scene
+        let mut crowd = HashMap::new();
+        for (id, off) in [(1u64, 0.0f32), (2, 150.0), (3, 300.0)] {
+            crowd.insert(PhotoId(id), t(&with_crowd(&scene(480, 320, off, false, false), off, id as u32)));
+        }
+        let run = run_of(&[(1, 0.0, "1/250", None), (2, 1.0, "1/250", None), (3, 2.0, "1/250", None)]);
+        let moved = decide(&run, &crowd);
+        if let Some(c) = moved.first() {
+            assert_eq!(c.confidence, Confidence::Maybe, "people moved: {c:?}");
+            assert!(c.reasons.iter().any(|r| r.starts_with("something moved")), "{:?}", c.reasons);
+        }
+        let still: HashMap<PhotoId, Thumb> =
+            (1..=3u64).map(|i| (PhotoId(i), t(&scene(480, 320, [0.0, 150.0, 300.0][i as usize - 1], false, false)))).collect();
+        let c = &decide(&run, &still)[0];
+        assert!(c.confidence >= Confidence::Likely && !c.reasons.iter().any(|r| r.starts_with("something moved")), "{c:?}");
+    }
+
+    /// A camera that followed a subject (the bride walking in, a couple dancing): the scene slides
+    /// but the subject holds its place in the frame, so some matches never move. Not a panorama.
+    #[test]
+    fn a_followed_subject_is_a_sequence_not_a_panorama() {
+        let t = |img: &Rgb32f| Thumb::of(img).unwrap();
+        // a textured block fixed in the middle of each frame while the background pans
+        let followed = |off: f32| {
+            let mut img = scene(480, 320, off, false, false);
+            for y in 110..210usize {
+                for x in 200..270usize {
+                    let (u, v) = (x as f32, y as f32);
+                    let n = 0.5 + 0.4 * ((u * 0.45).sin() * (v * 0.33).cos()) + 0.1 * ((u * 1.3 + v * 0.7).sin());
+                    img.data[y * 480 + x] = [n, n, n];
+                }
+            }
+            img
+        };
+        let (a, b) = (t(&followed(0.0)), t(&followed(150.0)));
+        let p = verify(&a, &b).expect("a fit");
+        assert!(p.fixed >= FOLLOW_FIXED, "the block never moved: {p:?}");
+        assert!(p.shift() >= SAME_SHIFT && p.follows(), "{p:?}");
+        assert_eq!(seen(&a, &b).rel, Relation::Different);
+        let mut thumbs = HashMap::new();
+        thumbs.insert(PhotoId(1), a);
+        thumbs.insert(PhotoId(2), b);
+        thumbs.insert(PhotoId(3), t(&followed(300.0)));
+        assert!(decide(&run_of(&[(1, 0.0, "1/250", None), (2, 1.0, "1/250", None), (3, 2.0, "1/250", None)]), &thumbs).is_empty());
+        // a still scene never has one
+        let (c, d) = (t(&scene(480, 320, 0.0, false, false)), t(&scene(480, 320, 150.0, false, false)));
+        assert!(verify(&c, &d).is_some_and(|p| p.fixed <= CLEAN_FIXED && !p.follows()));
+    }
+
+    /// A panorama turned along two axes (across, then up) has frames at distinct places a good
+    /// way apart: `spreads` takes it; frames shifted back and forth do not.
+    #[test]
+    fn a_panorama_turned_across_and_up_spreads() {
+        let link = |dx: f64, dy: f64| Link { rel: Relation::Shifted, dx, dy, score: 0.6, overlap: 0.55, inliers: 80, clean: false };
+        // across 43 %, then up 43 %: neither axis spans half a frame, and the links are 90° apart
+        assert!(spreads(&[link(-0.43, 0.0), link(0.0, -0.43)]));
+        assert!(!one_way(&[link(-0.43, 0.0), link(0.02, -0.43)]), "the old rule's 45° limit");
+        // out and back
+        assert!(!spreads(&[link(0.4, 0.0), link(-0.3, 0.0)]));
+    }
+
+    /// What makes a link a still scene: nearly every match agrees, the detail agrees in most cells
+    /// and over most of the overlap, nothing held still.
+    #[test]
+    fn a_clean_pair_is_a_still_scene() {
+        let p =
+            Pair { matches: 200, inliers: 180, dx: 0.2, dy: 0.0, overlap: 0.8, scale: 1.0, turn: 0.5, ncc: 0.8, cover: 0.9, fixed: 0, agree: 0.9 };
+        assert!(p.verified() && p.clean() && !p.follows());
+        assert!(!Pair { matches: 260, ..p }.clean(), "a fifth of the matches disagree (people)");
+        assert!(!Pair { ncc: 0.5, ..p }.clean());
+        assert!(!Pair { agree: 0.5, ..p }.clean(), "half the cells disagree");
+        assert!(!Pair { cover: 0.5, ..p }.clean());
+        assert!(!Pair { inliers: 45, matches: 50, ..p }.clean(), "too few matches to be sure");
+        assert!(!Pair { fixed: 5, ..p }.clean());
+        assert!(Pair { fixed: 12, ..p }.follows() && !Pair { fixed: 12, dx: 0.02, ..p }.follows(), "only when the scene slid");
     }
 
     /// Frames shifted back and forth are one scene reframed (a wedding sequence), not a panorama;
@@ -2641,7 +2875,8 @@ mod tests {
     /// but many matches spread over the overlap fit one homography — Hugin / OpenCV's own test.
     #[test]
     fn many_consistent_matches_verify_a_pairing_whose_people_moved() {
-        let p = Pair { matches: 86, inliers: 51, dx: 0.3, dy: 0.0, overlap: 0.64, scale: 1.0, turn: 2.6, ncc: 0.26, cover: 0.5 };
+        let p =
+            Pair { matches: 86, inliers: 51, dx: 0.3, dy: 0.0, overlap: 0.64, scale: 1.0, turn: 2.6, ncc: 0.26, cover: 0.5, fixed: 0, agree: 0.5 };
         assert!(p.verified());
         // the same correlation with few or scattered matches: another scene
         assert!(!Pair { inliers: 26, matches: 43, ..p }.verified());

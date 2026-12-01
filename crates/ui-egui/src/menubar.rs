@@ -124,6 +124,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "view.previousImport",
             "library.showSubfolders",
             "---",
+            "library.showMissing",
             "file.findMissing",
             "---",
             "library.syncMetadata",

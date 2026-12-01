@@ -180,6 +180,8 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     // sync.time.: pick the photo from the other camera / what the sync moved (a banner)
     crate::time_sync::banner(app, ui);
+    // Missing Photos: all. / none. / find. / remove.missing.
+    crate::missing::bar(app, ui);
     if app.session.source == lightcraft_engine::LibrarySource::Merges {
         // merges.: its own bar (with its kind. / confidence. / camera. drop-downs) and its own view
         // (each group a tile, a stacked wave of its frames); the filter bar doesn't apply to it
@@ -571,6 +573,9 @@ pub fn request_thumb(app: &mut LightcraftApp, id: PhotoId, size: usize, priority
     }
 }
 
+/// Side of the missing photo's "!" badge in a grid cell.
+const MISSING_BADGE: f32 = 18.0;
+
 /// Rendered thumbnails replacing embedded previews: after everything on screen.
 pub const BACKGROUND_THUMB_PRIORITY: u32 = 3;
 
@@ -594,8 +599,15 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
     register(ui.ctx(), format!("thumb:{}", id.0), r);
     let state = app.session.selection.state_of(id);
     let selected = state != lightcraft_engine::SelectionState::NotSelected;
+    // the original is gone (deleted outside, moved, its disk not connected): Lightroom's "!" badge at
+    // the top right; what else sits there moves down a row (a cached answer: never a stat here)
+    let missing_why = crate::missing::gone(app, id);
+    let top_row = if missing_why.is_some() { MISSING_BADGE + 6.0 } else { 0.0 };
     // screen readers: the file, then rating / flag / label
     let mut spoken = photo.file_name.clone();
+    if missing_why.is_some() {
+        spoken.push_str(crate::i18n::tr(", file missing"));
+    }
     if photo.rating > 0 {
         spoken.push_str(&crate::i18n::tr_format!(", {} star{}", photo.rating, if photo.rating == 1 { "" } else { "s" }));
     }
@@ -654,8 +666,8 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
         } else if selected {
             p.rect_stroke(ph, 0.0, Stroke::new(2.0, Color32::from_gray(170)), StrokeKind::Outside);
         }
-        if app.renderer.failure(Slot::Thumb(id)).is_some() {
-            // unreadable / missing file
+        if app.renderer.failure(Slot::Thumb(id)).is_some() && missing_why.is_none() {
+            // unreadable file (a missing one has its own badge)
             p.text(ph.center(), Align2::CENTER_CENTER, "!", t.semibold(18.0), t.text_dim);
         }
     }
@@ -788,7 +800,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
     if let Some(name) = &photo.copy_name {
         // virtual copy: a folded-corner tag at the top right
         let g = p.layout_no_wrap(name.clone(), t.semibold(10.5), Color32::WHITE);
-        let tr = if square { img_rect.right_top() + vec2(-6.0, 6.0) } else { img_rect.right_top() + vec2(-5.0, 5.0) };
+        let tr = if square { img_rect.right_top() + vec2(-6.0, 6.0) } else { img_rect.right_top() + vec2(-5.0, 5.0) } + vec2(0.0, top_row);
         let br = Rect::from_min_max(pos2(tr.x - g.size().x - 26.0, tr.y), pos2(tr.x, tr.y + 20.0));
         p.rect_filled(br, 10.0, Color32::from_black_alpha(165));
         let c = pos2(br.left() + 13.0, br.center().y);
@@ -806,6 +818,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
         // merges.: what made it (pano. / hdr. / stack. / hdr.pano.) at the image's top right (the
         // top left has the stack's badge and the left off. mark), under a virtual copy's name
         let mut at = img_rect.right_top() + if square { vec2(-6.0, 6.0) } else { vec2(-5.0, 5.0) };
+        at.y += top_row;
         if photo.copy_name.is_some() {
             at.y += 26.0;
         }
@@ -847,7 +860,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
         }
     }) {
         let g = p.layout_no_wrap(glyph.into(), t.semibold(9.5), Color32::PLACEHOLDER);
-        let br = Rect::from_min_size(pos2(img_rect.right() - g.size().x - 18.0, img_rect.top() + 6.0), vec2(g.size().x + 12.0, 16.0));
+        let br = Rect::from_min_size(pos2(img_rect.right() - g.size().x - 18.0, img_rect.top() + 6.0 + top_row), vec2(g.size().x + 12.0, 16.0));
         p.rect_filled(br, 8.0, Color32::from_black_alpha(170));
         let colour = if meta_status == Some(lightcraft_engine::sidecar::MetadataStatus::Changed) { Color32::WHITE } else { t.caution };
         p.galley(pos2(br.left() + 6.0, br.center().y - g.size().y / 2.0), g, colour);
@@ -867,6 +880,9 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
                 ui.close();
             }
         });
+    }
+    if let Some(why) = missing_why {
+        crate::missing::badge(app, ui, id, why, img_rect.right_top() + vec2(-6.0, 6.0), MISSING_BADGE, "grid");
     }
     if photo.flag == Flag::Reject {
         p.rect_filled(img_rect, 0.0, Color32::from_black_alpha(110));

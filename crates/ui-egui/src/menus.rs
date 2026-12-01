@@ -215,6 +215,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("file.addFolder", "Import from Folder…", None, "File"),
     ("file.addFromDevice", "Import from Device", None, ""),
     ("file.findMissing", "Find Missing Photos…", None, "File"),
+    // Classic's Library ▸ Find All Missing Photographs: the Missing Photos view (find. / locate. /
+    // remove.missing. are there)
+    ("library.showMissing", "Find All Missing Photos", None, "Library"),
     ("dialog.deleteRejected", "Delete Rejected Photos…", Some("Cmd+Delete"), "Photo"),
     ("tool.painter", "Painter", None, ""),
     ("view.gridOptions", "View Options…", Some("Cmd+J"), "View"),
@@ -1357,14 +1360,13 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
             Ok(json!({"overlayKeep": app.ui.overlay_keep}))
         }
         "view.visualizeSpots" => {
-            // like Lightroom's A: opens the Remove tool with the view on, or toggles it there
+            // like Lightroom Classic's A: toggles the view only while the Remove tool is open; it
+            // never opens the heal/remove tool (Bryan, 2026-12-01: "the a button should not be
+            // activating the heal tool")
             if app.ui.right == RightPanel::Remove {
                 app.ui.visualize_spots = !app.ui.visualize_spots;
-            } else {
-                app.ui.right = RightPanel::Remove;
-                app.ui.visualize_spots = true;
             }
-            Ok(Value::Null)
+            Ok(json!({"visualizeSpots": app.ui.visualize_spots}))
         }
         "view.cropOverlay" => {
             // {overlay?: thirds|grid|golden|diagonal|triangle|spiral|aspectRatios|center|fifths|none}:
@@ -2252,8 +2254,11 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
             }
             r
         }
+        "library.showMissing" => app.run("library.source", json!({"kind": "missing"})),
         "photo.locate" => {
-            let Some(id) = app.session.active() else { return Some(Err("no photo selected".into())) };
+            // `id`: the photo whose badge was clicked; else the active one
+            let id = p.get("id").and_then(Value::as_u64).map(lightcraft_catalog::PhotoId).or(app.session.active());
+            let Some(id) = id else { return Some(Err("no photo selected".into())) };
             let path = match p.get("path").and_then(Value::as_str) {
                 Some(x) => Some(x.to_string()),
                 None => app.services.pick_files.as_mut().and_then(|f| f().into_iter().next()),
@@ -2520,6 +2525,7 @@ pub const LIBRARY_MENU: &[&str] = &[
     "library.clearFilter",
     "view.previousImport",
     "library.showSubfolders",
+    "library.showMissing",
     "file.findMissing",
     "library.syncMetadata",
 ];

@@ -84,6 +84,21 @@ shoots is panoramas (handheld, aperture priority), so finding them readily comes
      or, when the geometry alone convinces (≥ 40 inliers, half the matches or more, over half the
      overlap: Hugin's cpfind / OpenCV `BestOf2NearestMatcher` judge by this alone), ≥ 0.15: a
      group shot's panorama whose people moved between frames.
+     Two more tests read the same match set (12-01, on Bryan's own Lightroom merges: his panoramas
+     are mostly two or three frames of one place — a venue, a garden, a family group — overlapping
+     70–90 %, which the first rules threw out as "reframed candids"): a pairing is *clean* (a still
+     scene seen twice) when ≥ 50 inliers are ≥ 80 % of the matches, the detail correlates ≥ 0.6
+     overall and ≥ 0.5 in ≥ 70 % of the 4 × 4 cells (people who moved or re-posed leave cells that
+     disagree), the inliers cover ≥ 60 % of the overlap and ≤ 3 matches held still; a clean link may
+     overlap up to 92 % once the frame moved ≥ 8 %, and a chain of clean links is a panorama in
+     whichever order the camera turned so long as every frame shows ≥ 6 % more than another and
+     the lot covers a fifth of a frame more than one. The other way round, a pairing whose frame
+     slid while ≥ 10 matches stayed where they were in it (`Pair::fixed`) is the camera following a
+     subject (the bride walking in, a dance): not a link at all. Chains that are not a still scene
+     and have fewer than three links are only `maybe.` ("something moved between the frames
+     (people?): look before merging"), and a chain with a verified shifted frame of the same scene
+     next to it is a sequence, not a panorama. Panoramas turned along two axes (across, then up) count
+     (`spreads`: distinct places, the furthest 40 % of a frame apart).
      Anything it can't confirm is unrelated — never a merge at any confidence. Verified frames
      of one framing (shift < 6 %) make a *position*: a bracket when the exposures step (≥ 0.9 EV
      in all) and the frames were fired back to back (≤ 3 s plus the exposure) aligned within
@@ -96,7 +111,7 @@ shoots is panoramas (handheld, aperture priority), so finding them readily comes
      are a `panorama.` (`hdr.panorama.` when most are
      brackets); a chain that turns back is cut into its one-way stretches. Two frames alone are a
      panorama only with ≥ 50 inliers, ≤ 50 % overlap, and no other view of the scene beside them
-     in the run (a wedding's reframed sequence). Where there are no pixels at all (no source), a
+     in the run (a wedding's reframed sequence) — or when they are a clean pair (above). Where there are no pixels at all (no source), a
      bracket fired quickly with distinct exposures still counts, as `maybe.` / `likely.`.
   3. *Classify + score*: each group gets `confidence` — `sure.` (three positions or more, every
      link ≥ 40 inliers and detail ≥ 0.6; a bracket so matched whose camera stepped the
@@ -106,8 +121,28 @@ shoots is panoramas (handheld, aperture priority), so finding them readily comes
      neighbours", "exposure drifts by 0.7 stop (auto exposure): still one panorama",
      "exposures −2 / 0 / +2", "same framing", "focus moves near → far").
   Evaluation on real photos: `cargo run --release -p lightcraft-engine --example merge_eval --
-  <copy of catalog.snap> <truth.json> [--lr-panos]` (read-only; prints truth vs verdict per
-  group and every pair's match numbers; `--lr-panos` checks Lightroom's own `-Pano.dng` merges).
+  <copy of catalog.snap> [truth.json] [--lr] [--quiet]` (read-only; prints truth vs verdict per
+  group and every pair's match numbers, then a summary). `--make-truth OUT.json` writes the
+  answer key the catalog itself holds (every Lightroom `-Pano.dng`/`-HDR.dng` with the frames
+  fired with its first frame, every group merged in LightCraft, every group sent back, a sample or
+  all of the open groups the old finder suggested); `--brackets OUT.json` lists the runs whose
+  metadata looks like a bracket, `--plan` what metadata alone settles; `MERGE_EVAL_CACHE=dir`
+  keeps the frames (16-bit, ≤ 512 px) so a re-run takes seconds, `MERGE_EVAL_DUMP=dir` writes
+  them for contact sheets.
+  **Measured 12-01** on a copy of Bryan's catalog (frames on BONUSBOY and hempstead.studio),
+  before → after the clean / followed-subject / two-axis / `maybe.` rules:
+  Lightroom panoramas found 3 → 12 of 25 whose other frames are in the library (11 at `likely.`
+  or better; 6 more have only their first frame in the catalog); panoramas he merged in
+  LightCraft 4 → 6 of 11 (the other 5: re-posed portraits and reception candids); groups he sent
+  back 0 → 0 of 2; of the 329 open groups the old thumbnail finder suggested, kept 13 → 19 (12 at
+  `likely.` or better). Judged by eye, the four false ones the old rules kept at `likely.` (a first
+  dance and a ceremony the camera followed, a procession, the grand entrance #50) are now three at
+  `maybe.` (people moved: look first) and #50 is gone; the rest are Iceland landscape panoramas,
+  venue sweeps and group portraits shot twice (his Lightroom panoramas are much the same kind).
+  HDR: his catalog has no Lightroom `-HDR.dng`, no HDR he merged
+  in LightCraft and no camera-stepped bracket; of 20 runs whose metadata looks like a bracket
+  (autoexposure drift, bursts) the finder keeps one, a two-frame exposure pair of one scene
+  (Iceland); so HDR recall can only be tested on synthetic brackets.
   Metadata alone settles two cases without pixels: a lone bracket whose camera stepped the
   exposure compensation (fired back to back), and one framing at three or more recorded focus distances.
 - **One pool per shoot**: a shoot folder with camera subfolders (M262, GR3, X-T2 …) is one
