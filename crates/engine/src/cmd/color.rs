@@ -141,16 +141,30 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
             // the colour the mixer sees there: linear ProPhoto at the mixer's input (the mixer, the
             // B&W mix and everything after them neutralized), averaged over a small area, never
             // clipped to sRGB (a clipped saturated colour reads as the wrong hue)
-            let rgb = {
-                let mut n = d.clone();
-                n.mixer = Default::default();
-                n.bw_mix = Default::default();
-                after_mixer_neutral(&mut n);
-                let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad(c, e))?;
-                let info = s.source_info(id);
-                lightcraft_pipeline::point_color_cr::sample(&src, &info, &n, x, y).ok_or_else(|| bad(c, "nothing to sample there"))?
+            // one sample per drag: the press point doesn't move, and a sample is a whole render
+            let cached = match &s.interaction {
+                Some(i) if i.photo == id => i.targeted_sample.filter(|(sx, sy, _)| *sx == x && *sy == y).map(|(_, _, v)| v),
+                _ => None,
             };
-            let [l, ch, h] = pp_to_oklch(rgb);
+            let [l, ch, h] = match cached {
+                Some(v) => v,
+                None => {
+                    let rgb = {
+                        let mut n = d.clone();
+                        n.mixer = Default::default();
+                        n.bw_mix = Default::default();
+                        after_mixer_neutral(&mut n);
+                        let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad(c, e))?;
+                        let info = s.source_info(id);
+                        lightcraft_pipeline::point_color_cr::sample(&src, &info, &n, x, y).ok_or_else(|| bad(c, "nothing to sample there"))?
+                    };
+                    let v = pp_to_oklch(rgb);
+                    if let Some(i) = s.interaction.as_mut().filter(|i| i.photo == id) {
+                        i.targeted_sample = Some((x, y, v));
+                    }
+                    v
+                }
+            };
             let bw = d.treatment == Treatment::Bw || d.profile.id == "lc.mono";
             label = if bw { "B&W Mix" } else { "Color Mixer" };
             // Lightroom moves the two neighbouring bands the colour sits between, more of the

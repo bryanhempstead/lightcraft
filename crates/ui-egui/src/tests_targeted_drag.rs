@@ -120,3 +120,24 @@ fn dragging_on_the_blue_patch_moves_blue_luminance_down() {
     assert_eq!(m.red.lum, 0.0);
     assert_eq!(m.yellow.lum, 0.0);
 }
+
+#[test]
+fn a_quick_hold_h_drag_adjusts_hue_and_never_toggles_the_favourite() {
+    // LrSuperKeys: hold H and drag = targeted hue. A plain H tap is fav. (Bryan 11-23), so a drag
+    // shorter than the 0.4 s hold used to toggle the favourite when H was let go.
+    let mut h = headless(chart_session("hold-h"));
+    req(&mut h, "ui.set", json!({"view": "detail", "right": "edit", "leftPanel": false}));
+    settle(&mut h);
+    let id = h.app.session.active().unwrap();
+    let fav = |h: &Headless| h.app.session.catalog.photo(id).unwrap().favorite;
+    let before = fav(&h);
+    req(&mut h, "ui.key", json!({"key": "h", "state": "down"}));
+    h.step();
+    // green patch (top row, 4th), straight away: well inside the hold time
+    drag(&mut h, 0.875, 0.25, -40.0);
+    req(&mut h, "ui.key", json!({"key": "h", "state": "up"}));
+    settle(&mut h);
+    assert!(mixer(&h).green.hue > 0.0, "{:?}", mixer(&h).bands());
+    assert_eq!(fav(&h), before, "the H held for the drag isn't a fav. tap");
+    assert_eq!(h.app.ui.mixer_mode, "hue", "the hold shows the Hue panel");
+}

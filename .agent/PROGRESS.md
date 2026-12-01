@@ -1,5 +1,18 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-01 afternoon — HSL "still trash" + noisy photos get the denoise card (Claude HSL side session, branch claude/hsl-fix in ~/crafts/lc-hsl, NOT merged)
+- [x] Live app (started 10:04) already had the overnight fix e01945f8c, so the complaint was real, not a stale build.
+- [x] **Targeted drag froze**: every 2-point step re-rendered a 1024 px sample; 25-step drag on his R6 raw 6.2 s → 1.6 s
+  (load ~95; one sample at the press now). Drag also scrolls the HSL sliders into view; all. has hue./sat./lum. targets;
+  hold-H/J/K drag shows that tab and a quick hold-H drag no longer toggles fav.
+- [x] **HSL sliders vs Camera Raw** (chart sweeps + BHM_4859 rendered in Camera Raw 18.6 at 11 HSL settings): vivid colours
+  clipped to black/white at ±100, Blue Lum −100 turned white water blue. Table chroma axis → 0.42 (LCT3, `hslfix.py`),
+  neutral Luminance nodes zeroed, ProPhoto clip; GPU mirrored. Chart >ΔE5 patches 637 → 94; real raw all settings ≤ 1.06 ΔE.
+- [x] **Denoise card** on measured noise (`pipeline::noise`, threshold 3.0), not only ISO: pushed ISO-100 night raw, Leica
+  ISO 400 pushed, Leica 2500 (and with ISO stripped) now get it; clean daylight R6 raws don't.
+- Proof files (scratchpad of this session): real/real_side_by_side_new.png, chart/hsl_chart_before_after.png,
+  noise/shots/card_11p.png. Not done: Up/Down arrows while hovering, slider hover highlight, ⌘⌥⇧G; chart's ultra-pale
+  vivid blue at Blue Lum −100 still ΔE 29 (Camera Raw clips it); GR3 ISO 125 pushed 2 EV reads 2.87 (no card).
 ## 12-01 15:35 — coordination + disk (Claude, coordinator session, Bryan's ask)
 - Disk hit full again (2–9 GB free). Hogs: main target/debug 100G, target/agent-pano 42G, lc-step-grab/target 37G,
   pensive-elbakyan 13G, lc-hsl 12G — all in use, so only merged idle lc-timesync + moire-1130 targets deleted (~1.8G).

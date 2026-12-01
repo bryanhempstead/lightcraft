@@ -755,7 +755,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Dust Spot Count",
             [],
             None,
-            "{id?: photo (the active one), compute?: bool (false)} — how many dust specks the background search found in the photo (the dust. suggestion the Develop view shows): {count, ready, current, pending}. `ready` = a search has finished for it; `current` = that count still holds (the photo's spots haven't changed since); with `compute` a missing or stale count is searched now (renders the photo: slow) → same",
+            "{id?: photo (the active one), compute?: bool (false)} — how many dust specks the background search found in the photo (the dust. suggestion the Develop view shows): {count, ready, current, pending, noise: {luma, chroma, score} | null (how noisy the rendered photo looks, 8-bit steps: the denoise. suggestion's measure)}. `ready` = a search has finished for it; `current` = that count still holds (the photo's spots haven't changed since); with `compute` a missing or stale count is searched now (renders the photo: slow) → same",
             has_active,
             |s, p| {
                 let c = "remove.dustCount";
@@ -773,7 +773,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     s.dust_count_done(done);
                 }
                 let found = s.dust_count(id);
-                Ok(json!({"count": found.map_or(0, |f| f.0), "ready": found.is_some(), "current": found.is_some_and(|f| f.1), "pending": s.dust_count_pending(id)}))
+                let noise = s.noise_level(id).map(|(n, _)| json!({"luma": n.luma, "chroma": n.chroma, "score": n.score()}));
+                Ok(json!({"count": found.map_or(0, |f| f.0), "ready": found.is_some(), "current": found.is_some_and(|f| f.1), "pending": s.dust_count_pending(id), "noise": noise}))
             }
         ),
         cmd!(

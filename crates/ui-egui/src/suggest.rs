@@ -4,6 +4,10 @@
 //! as horizontal cards 12 pt apart, and in the Crop tool INSIDE the aspect strip's column at its bottom (narrow cards:
 //! the line, then the buttons stacked at the column's width), the strip's previews ending 12 pt above them.
 //!
+//! The denoise. card shows for a high ISO (the file's, known at once) or for noise MEASURED in the photo as it looks with
+//! its edits (a low ISO pushed in Exposure / Shadows, or a file with no ISO): the dust search's render is also read by
+//! `lightcraft_pipeline::noise::measure` (`remove.dustCount` ▸ `noise`), so a noisy photo gets `noisy · denoise. · hide.`.
+//!
 //! Both stay after any edit: only `hide.` (for that photo), the Settings switch, an Enhanced copy (denoise.) or the
 //! dust being healed (the search runs again and finds none) takes one away.
 //!
@@ -28,8 +32,10 @@ pub const CARD_GAP: f32 = 12.0;
 /// What the corner wants to offer for a photo now.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Wants {
-    /// The ISO of a raw shot worth denoising.
+    /// The ISO of a raw shot worth denoising (0 when the file has none).
     pub iso: Option<u32>,
+    /// The denoise. card is there because the photo LOOKS noisy (measured with its edits), not because of its ISO.
+    pub noisy: bool,
     /// How many dust specks were found.
     pub dust: Option<usize>,
 }
@@ -48,8 +54,12 @@ pub fn wants(app: &LightcraftApp, id: PhotoId) -> Wants {
         return Wants::default();
     }
     let iso = photo.meta.iso.unwrap_or(0);
+    // two reasons to offer it: the ISO is high (known at once), or the picture as it looks now (edits applied: a low ISO
+    // pushed in Exposure or Shadows, a file with no ISO) measures as noisy once the background search has read it
+    let by_iso = iso >= s.denoise_hint_iso.max(1);
+    let measured = app.session.noise_level(id).is_some_and(|(n, _)| is_noisy(n.score()));
     let denoise = s.denoise_hint
-        && iso >= s.denoise_hint_iso.max(1)
+        && (by_iso || measured)
         && lightcraft_engine::enhance::AVAILABLE
         && photo.develops_raw()
         && !photo.file_name.contains("-Enhanced-")
@@ -59,7 +69,23 @@ pub fn wants(app: &LightcraftApp, id: PhotoId) -> Wants {
         .flatten()
         .map(|(n, _)| n)
         .filter(|n| *n >= 1);
-    Wants { iso: denoise.then_some(iso), dust }
+    Wants { iso: denoise.then_some(iso), noisy: denoise && !by_iso, dust }
+}
+
+/// Is a measured noise `score` (8-bit sRGB steps, [`lightcraft_pipeline::noise::NoiseLevel::score`]) enough to offer Denoise?
+pub fn is_noisy(score: f32) -> bool {
+    score >= NOISY_SCORE
+}
+
+/// The measured noise that earns the card on its own: the score at the photo's full size. Measured on real raws: clean
+/// ISO 100-400 daylight shots read 0.7-1.6 and a clean one pushed two stops 2.4, while ISO 2500-12800 raws and low-ISO
+/// shadow pushes read 3.2-6.7.
+pub const NOISY_SCORE: f32 = 3.0;
+
+/// The card's first line.
+fn denoise_line(w: &Wants) -> Option<String> {
+    let iso = w.iso?;
+    Some(if w.noisy || iso == 0 { "noisy".to_string() } else { format!("ISO {iso}") })
 }
 
 /// The height of the narrow cards stacked for `w` (0 when none).
@@ -131,8 +157,8 @@ pub fn corner(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, img: Rec
         ui.with_layout(layout, |ui| {
             ui.spacing_mut().item_spacing.y = CARD_GAP;
             for is_denoise in order {
-                let line = match (is_denoise, w.iso, w.dust) {
-                    (true, Some(iso), _) => format!("ISO {iso}"),
+                let line = match (is_denoise, denoise_line(&w), w.dust) {
+                    (true, Some(line), _) => line,
                     (false, _, Some(n)) => spots_text(n),
                     _ => continue,
                 };
@@ -201,8 +227,8 @@ pub fn show_in_strip(app: &mut LightcraftApp, ui: &mut egui::Ui, inner: Rect, id
     let mut y = inner.bottom() - h;
     let mut act: Option<Act> = None;
     for is_denoise in [true, false] {
-        let line = match (is_denoise, w.iso, w.dust) {
-            (true, Some(iso), _) => format!("ISO {iso}"),
+        let line = match (is_denoise, denoise_line(w), w.dust) {
+            (true, Some(line), _) => line,
             (false, _, Some(n)) => spots_text(n),
             _ => continue,
         };
@@ -260,7 +286,11 @@ pub fn dust_tick(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) {
     if collected {
         ctx.request_repaint();
     }
-    if !app.ui.settings.dust_hint || app.dust_hidden.contains(&id) {
+    // the search also reads how noisy the photo looks (the denoise. card), so it runs for either card
+    let raw = app.session.catalog.photo(id).is_some_and(|p| p.develops_raw());
+    let denoise_wanted = app.ui.settings.denoise_hint && raw && !app.denoise_hidden.contains(&id);
+    let dust_wanted = app.ui.settings.dust_hint && !app.dust_hidden.contains(&id);
+    if !(denoise_wanted || dust_wanted) {
         return;
     }
     if !app.dust_delay.is_finite() {

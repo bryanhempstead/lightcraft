@@ -1690,6 +1690,9 @@ fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap
         // the press point, not where egui's drag threshold was crossed: the whole travel counts
         let origin = resp.ctx.input(|i| i.pointer.press_origin()).unwrap_or(q);
         let _ = app.run("develop.beginInteraction", json!({"label": "Targeted Adjustment"}));
+        if target != "curve" {
+            resp.ctx.data_mut(|m| m.insert_temp(egui::Id::new(crate::panels::edit::REVEAL_MIXER), true));
+        }
         app.gesture = Some(Gesture::Targeted { at: map.norm(origin), origin, sent: 0.0 });
     }
     if resp.dragged()
@@ -1886,6 +1889,22 @@ fn general_interaction(
         if let Some(target) = target {
             if resp.drag_started() {
                 ui.data_mut(|m| m.insert_temp(sk_id, target.clone()));
+                // an H held for a drag isn't a tap (fav.) nor a hold (H's binding)
+                if let Some((at, _)) = app.h_down {
+                    app.h_down = Some((at, true));
+                }
+                // show the sliders the drag moves, as Lightroom does
+                let mode = match target.as_str() {
+                    "sat" => "saturation",
+                    "lum" => "luminance",
+                    _ => "hue",
+                };
+                if app.ui.mixer_mode != "all" {
+                    app.ui.mixer_mode = mode.into();
+                }
+                if !app.ui.section_open("hsl") {
+                    app.ui.toggle_section("hsl");
+                }
             }
             if held.is_some() || resp.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
