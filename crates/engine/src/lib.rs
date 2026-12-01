@@ -171,6 +171,9 @@ pub struct Interaction {
     pub label: String,
     pub photo: PhotoId,
     pub original: Arc<DevelopSettings>,
+    /// The targeted tool's colour sample for this drag (`x`, `y`, OkLCh): taken once at the
+    /// press, not re-rendered at every step of the drag.
+    pub targeted_sample: Option<(f64, f64, [f32; 3])>,
 }
 
 /// The last develop edit that may be merged into: the next edit of the same photo and `key` (the
@@ -1122,7 +1125,7 @@ impl Session {
         }
         let id = self.active().ok_or_else(|| EngineError::Other("no active photo".into()))?;
         let original = self.develop_of(id).unwrap_or_default();
-        self.interaction = Some(Interaction { label: label.into(), photo: id, original });
+        self.interaction = Some(Interaction { label: label.into(), photo: id, original, targeted_sample: None });
         Ok(())
     }
 

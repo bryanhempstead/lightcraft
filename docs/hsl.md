@@ -54,6 +54,29 @@ Legend: **V** = seen in a source below, **I** = inferred / from memory, not veri
 - ⌘⌥⇧H / ⌘⌥⇧S / ⌘⌥⇧L arm the tool and open HSL on that tab. ⌘⌥⇧T stays *Toolbar* here; ⌘⌥⇧G (B&W) not
   bound yet.
 
+- 12-01, second pass (Bryan: "its still trash"): on his 20 MP raws every step of a drag (each 2 points)
+  re-rendered the photo at 1024 px to sample the colour, so a short drag took seconds to play out and
+  felt dead. The sample is now taken once per drag (kept in the interaction, `Interaction::targeted_sample`).
+  All. shows a target for each attribute (hue. sat. lum.), as Lightroom's All view has one per section.
+  LrSuperKeys hold-H / J / K drag: shows that HSL tab; an H held for a drag is neither a fav. tap nor
+  H's hold binding.
+- Sliders vs Camera Raw (12-01): Camera Raw renders of the colour chart at every HSL slider ±50/±100
+  (`reference/_synthetic/color_chart`) and of Bryan's R6 raw BHM_4859 at 11 HSL settings (rendered for
+  this check). Before: mean ΔE fine (chart 1.38, base 1.15) but vivid colours went pure black / white
+  at ±100 (637 chart patches over ΔE 5, worst 36.6) and Blue Luminance −100 turned near-white water /
+  sky blue on the real photo (2.79 ΔE, our effect 10.8 vs Camera Raw 5.8). Cause: the measured table's
+  chroma axis stopped at 0.26 (the chart reaches 0.42), the Luminance tables' chroma-0 nodes were
+  unconstrained extrapolation (Camera Raw never moves a neutral's lightness), and the final gamut map
+  pulled an over-darkened ProPhoto blue to its (zero) luminance. Now: chroma axis to 0.42 (LCT3,
+  refitted by `tools/lr-compare/oracle/hslfix.py`), neutral Luminance nodes zeroed, and the result is
+  clipped in ProPhoto as Camera Raw does. Chart 94 patches over ΔE 5 (mean 0.62); real photo every
+  HSL setting ≤ 1.06 mean ΔE (Blue Lum −100 1.06, effect 5.3 vs 5.8). Remaining: chart patch 232
+  (Blue Lum −100 on an ultra-saturated pale blue, Camera Raw clips it) ΔE 29; the 0.26–0.42 nodes are
+  fitted on the chart (held-out patches improve ~18%).
+- Targeted drag on the real raw (20 MP R6): before, a 25-step drag took 6.2 s to play out (each step
+  re-rendered a 1024 px sample); after, 1.6 s with the Mac at load ~95 (one sample at the press). When a
+  targeted colour drag starts, the HSL sliders scroll into view.
+
 Not done: Up/Down arrow keys while hovering; hover highlight of the slider that would move; ⌘⌥⇧G.
 
 Tests: `crates/engine/src/tests_targeted.rs` (each chart patch picks its own band, at most one neighbour;

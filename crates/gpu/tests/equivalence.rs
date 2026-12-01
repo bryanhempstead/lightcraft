@@ -822,6 +822,51 @@ fn adobe_base_and_look() {
     check("adobe measured color", &src, &info, &s, &RenderRequest::fit(320, 240));
 }
 
+/// The measured HSL table's 0.42 chroma node and the ProPhoto clip after it: a hyper-saturated blue
+/// (beyond the old 0.26 chroma axis), a near-white bluish pixel, a vivid yellow / green, an HDR
+/// highlight (clipped at 0 only) and a grey, at Blue Luminance −100 and a few other HSL edits.
+#[test]
+fn measured_hsl_vivid_colours_and_prophoto_clip_match() {
+    if !gpu() {
+        return;
+    }
+    let (_, from_pp) = lightcraft_pipeline::colorops::pp_matrices();
+    let m = |v: [f32; 3]| -> [f32; 3] { std::array::from_fn(|i| from_pp[i][0] * v[0] + from_pp[i][1] * v[1] + from_pp[i][2] * v[2]) };
+    let patches: [[f32; 3]; 8] = [
+        m([0.19, 0.05, 0.86]), // vivid blue (ProPhoto), beyond the measured chroma grid
+        [0.96, 0.97, 1.0],     // near-white, slightly blue
+        [0.55, 0.57, 0.62],
+        m([0.9, 0.8, 0.02]), // vivid yellow
+        m([0.05, 0.7, 0.1]), // vivid green
+        [0.3, 0.3, 0.3],     // grey
+        m([2.5, 2.6, 4.0]),  // HDR bluish highlight (input above 1)
+        m([0.02, 0.1, 0.5]), // dark saturated blue
+    ];
+    let src = Arc::new(Rgb32f::from_fn(320, 240, |x, _| patches[x * patches.len() / 320]));
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(320, 240);
+    let edits: [(&str, Edit); 4] = [
+        ("blue luminance -100", |s| s.mixer.blue.lum = -100.0),
+        ("blue lum -100 + sat 60", |s| {
+            s.mixer.blue.lum = -100.0;
+            s.mixer.blue.sat = 60.0;
+        }),
+        ("yellow/green lum +100", |s| {
+            s.mixer.yellow.lum = 100.0;
+            s.mixer.green.lum = 100.0;
+        }),
+        ("saturation +80 vibrance +60", |s| {
+            s.color.saturation = 80.0;
+            s.color.vibrance = 60.0;
+        }),
+    ];
+    for (name, edit) in edits {
+        let mut s = DevelopSettings::default();
+        edit(&mut s);
+        check(&format!("measured hsl: {name}"), &src, &info, &s, &req);
+    }
+}
+
 /// R03: LUT profiles (a creative profile's RGB table in its own space, and a `.cube` on the
 /// encoded output) render on the GPU like on the CPU.
 #[test]

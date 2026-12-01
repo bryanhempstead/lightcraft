@@ -555,6 +555,15 @@ tables (`tone::lr::ADOBE_*`, fitted on previews) had absorbed the weak old curve
 oracle shows those tables are what's wrong (below), so the table stays out until Basic tone is
 refitted on top of it; the generator and the measured data are in `tools/lr-compare/oracle`.
 
+### HSL tables at the extremes (2026-12-01)
+
+The colour chart's HSL sweeps showed vivid colours (OkLab chroma 0.26–0.42) going pure black / white
+at ±100 and the real-raw check showed Blue Luminance −100 tinting near-white areas blue. The table's
+chroma axis now runs to 0.42 (`colortab.bin` LCT3, `hslfix.py` refits the 0.26 / 0.42 nodes on the
+chart), the Luminance tables leave neutrals alone, and colour ops clip in ProPhoto (≥ 0, ≤ 1 for SDR
+input) when the table is active. Chart: patches over ΔE 5 637 → 94, mean 1.38 → 0.62. Numbers and
+remaining gaps: `docs/hsl.md`.
+
 ### HSL / Saturation / Vibrance on rendered files (R11)
 
 The oracle-measured HSL / Saturation / Vibrance tables (`colortab.bin`, round 4) act on the

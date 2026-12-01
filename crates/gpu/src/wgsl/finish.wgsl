@@ -368,12 +368,12 @@ fn ctab_axis(a_in: array<f32, 5>, n: u32, x: f32) -> vec2<f32> {
 // `colortab::lookup`: (Δhue, ln chroma ratio, Δlightness) from the summed table in aux.
 fn ctab_lookup(l: f32, c: f32, h: f32) -> vec3<f32> {
     let la = array<f32, 5>(0.2, 0.4, 0.6, 0.8, 1.0);
-    let ca = array<f32, 5>(0.0, 0.06, 0.14, 0.26, 0.26);
+    let ca = array<f32, 5>(0.0, 0.06, 0.14, 0.26, 0.42);
     let u = rem_euclid(h / TAU, 1.0) * 36.0;
     let h0 = u32(floor(u)) % 36u;
     let fh = u - floor(u);
     let lx = ctab_axis(la, 5u, l);
-    let cx = ctab_axis(ca, 4u, c);
+    let cx = ctab_axis(ca, 5u, c);
     let l0 = u32(lx.x);
     let c0 = u32(cx.x);
     let base = pu(F_CTAB_OFF);
@@ -384,7 +384,7 @@ fn ctab_lookup(l: f32, c: f32, h: f32) -> vec3<f32> {
             let wl = select(1.0 - lx.y, lx.y, dl == 1u);
             for (var dc = 0u; dc < 2u; dc++) {
                 let wc = select(1.0 - cx.y, cx.y, dc == 1u);
-                let k = base + ((((h0 + dh) % 36u) * 5u + l0 + dl) * 4u + c0 + dc) * 3u;
+                let k = base + ((((h0 + dh) % 36u) * 5u + l0 + dl) * 5u + c0 + dc) * 3u;
                 out += wh * wl * wc * vec3<f32>(aux[k], aux[k + 1u], aux[k + 2u]);
             }
         }
@@ -517,7 +517,7 @@ fn color_ops(rgb: vec3<f32>, local_sat: f32, local_hue: f32) -> vec3<f32> {
     if (pu(F_BW_CR) != 0u) {
         // Camera Raw's B&W (`bw_cr::Mix::gray`): the colour's luminance times the grid's factor
         let y = min(bw_cr_gray(mul3(ad_mat(F_PP_TO), rgb), lum2020(rgb)), 1.0);
-        return grade_lab(oklab(vec3<f32>(y)));
+        return grade_lab(oklab(vec3<f32>(y)), -1.0);
     }
     if (pu(F_BW) != 0u) {
         // B&W: the mix reads the colour as it is (Saturation / Vibrance / HSL don't apply)
@@ -527,7 +527,7 @@ fn color_ops(rgb: vec3<f32>, local_sat: f32, local_hue: f32) -> vec3<f32> {
             mix += w[i] * pf(F_BW_MIX + i);
         }
         l = max(l + mix * min(c / 0.2, 1.0) * BW_GAIN, 0.0);
-        return grade_lab(vec3<f32>(l, 0.0, 0.0));
+        return grade_lab(vec3<f32>(l, 0.0, 0.0), -1.0);
     }
     if (pu(F_CTAB) != 0u) {
         let d = ctab_lookup(l, c, h);
@@ -582,11 +582,17 @@ fn color_ops(rgb: vec3<f32>, local_sat: f32, local_hue: f32) -> vec3<f32> {
         c *= max(1.0 + sat + local_sat, 0.0);
     }
     h += local_hue;
-    return grade_lab(vec3<f32>(l, c * cos(h), c * sin(h)));
+    // Camera Raw's HSL works in ProPhoto and clips there: to 0, and (SDR input) to 1 (see CPU `grade`)
+    var clip_top = -1.0;
+    if (pu(F_CTAB) != 0u) {
+        clip_top = select(3.4e38, 1.0, all(rgb <= vec3<f32>(1.0)));
+    }
+    return grade_lab(vec3<f32>(l, c * cos(h), c * sin(h)), clip_top);
 }
 
-// `ColorOps::grade`: colour grading on OkLab, then back to linear Rec.2020.
-fn grade_lab(lab_in: vec3<f32>) -> vec3<f32> {
+// `ColorOps::grade`: colour grading on OkLab, then back to linear Rec.2020. `clip_top` >= 0 clips the
+// result to the ProPhoto gamut, each channel to [0, clip_top]; negative = no clip.
+fn grade_lab(lab_in: vec3<f32>, clip_top: f32) -> vec3<f32> {
     var lab = lab_in;
     if (pu(F_GRADING) != 0u) {
         let m = 0.5 - pf(F_BALANCE) * 0.25;
@@ -602,7 +608,10 @@ fn grade_lab(lab_in: vec3<f32>) -> vec3<f32> {
             lab.x += pf(F_WHEELS + 3u * k + 2u) * wt;
         }
     }
-    let rgb = oklab_inv(lab);
+    var rgb = oklab_inv(lab);
+    if (clip_top >= 0.0) {
+        rgb = mul3(ad_mat(F_PP_FROM), clamp(mul3(ad_mat(F_PP_TO), rgb), vec3<f32>(0.0), vec3<f32>(clip_top)));
+    }
     if (pu(F_GRADE_CR) == 0u) {
         return rgb;
     }
