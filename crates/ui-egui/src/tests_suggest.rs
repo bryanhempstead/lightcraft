@@ -38,7 +38,7 @@ fn exec(h: &mut Headless, command: &str, params: Value) -> Value {
 }
 
 /// A demo session with one more photo: a raw shot at ISO `iso` (the first demo photo's picture), active.
-fn demo_with_raw(iso: u32) -> Headless {
+pub(crate) fn demo_with_raw(iso: u32) -> Headless {
     let mut s = lightcraft_engine::Session::with_demo();
     let first = s.visible_cloned()[0];
     let mut p = lightcraft_catalog::Photo::clone(s.catalog.photo(first).unwrap());
@@ -56,7 +56,7 @@ fn demo_with_raw(iso: u32) -> Headless {
     h
 }
 
-fn open_crop(h: &mut Headless) {
+pub(crate) fn open_crop(h: &mut Headless) {
     exec(h, "panel.crop", json!({}));
     h.step();
     h.step();
@@ -223,7 +223,7 @@ fn sky(discs: &[(f32, f32, f32)]) -> Vec<u8> {
 }
 
 /// A headless app on a library of one dusty photo (the search runs at once: no waiting to start it).
-fn dusty() -> (Headless, std::path::PathBuf) {
+pub(crate) fn dusty() -> (Headless, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("lc-suggest-dust-{}-{:?}", std::process::id(), std::thread::current().id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("src")).unwrap();

@@ -491,7 +491,8 @@ pub fn capture_section(app: &mut LightcraftApp, ui: &mut egui::Ui, active: Photo
     let mut apply_time = false;
     let mut apply_lens = false;
     egui::Frame::NONE.inner_margin(egui::Margin { left: 8, right: 10, top: 10, bottom: 12 }).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 6.0;
+        // rows 10 px apart (DESIGN.md §15)
+        ui.spacing_mut().item_spacing.y = 10.0;
         // one row: label right-aligned, then the value
         let row = |ui: &mut egui::Ui, label: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
             ui.horizontal(|ui| {
@@ -541,10 +542,10 @@ pub fn capture_section(app: &mut LightcraftApp, ui: &mut egui::Ui, active: Photo
         });
         row(ui, "file", &mut |ui| ro(ui, "captureFile", shown(&name)));
         ui.add_space(4.0);
-        // sync.time. · adjust. · orig.
+        // sync.time. · adjust. · orig.: from the panel's left edge (the three are wider than the value column, and
+        // started under it they ran to 4 px from the panel's edge)
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            ui.add_space(label_w + 8.0);
             if crate::widgets::text_button(ui, "captureSync", "sync.time.", false)
                 .on_hover_text(crate::i18n::tr(
                     "Pick this photo, then a photo from another camera taken at the same moment: that camera's clock is matched to this one",
@@ -568,7 +569,7 @@ pub fn capture_section(app: &mut LightcraftApp, ui: &mut egui::Ui, active: Photo
         // after a sync: what moved, and undo. (while it is still the newest step: after any other
         // edit, undo or redo the line is gone, so undo. never runs on top of something else)
         if let Some(last) = app.ui.last_time_sync.clone().filter(|_| undo_available(app)) {
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             let n = last.ids.len();
             let mut text = format!("last sync. {} {} · {n} photo{}", last.camera, display_delta(last.delta), if n == 1 { "" } else { "s" });
             let missed = not_written_text(&last.not_written);
@@ -579,7 +580,6 @@ pub fn capture_section(app: &mut LightcraftApp, ui: &mut egui::Ui, active: Photo
             let l = ui.add(egui::Label::new(egui::RichText::new(text).font(t.font(12.0)).color(t.text_dim)).wrap());
             crate::widgets::register(ui.ctx(), "label:lastSync", l.rect);
             ui.horizontal(|ui| {
-                ui.add_space(label_w + 8.0);
                 if crate::widgets::text_button(ui, "captureSyncUndo", "undo.", false).clicked()
                     && let Err(e) = app.run("photo.syncTimeUndo", json!({}))
                 {

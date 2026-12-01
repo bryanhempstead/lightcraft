@@ -133,11 +133,14 @@ fn settings_tabs_and_new_panels_have_nothing_clipped() {
     // the loupe's ovl. and click. menus
     h.request("ui.set", json!({"view": "detail", "right": "none"}), T);
     h.settle(SETTLE);
+    // (a wide window: a narrow bar leaves click. and overlays. out to keep the rating pill)
+    h.size = egui::vec2(1800.0, 900.0);
+    h.settle(SETTLE);
     for menu in ["overlays", "clickZoom", "zoom"] {
         h.request("ui.clickWidget", json!({"id": format!("dropdown:{menu}")}), T);
         h.step();
         h.step();
-        let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+        let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1800.0, 900.0));
         // the popup's own texts: those not in the frame without it
         let open = h.view.texts();
         shot(&mut h, &format!("audit-menu-{menu}.png"));

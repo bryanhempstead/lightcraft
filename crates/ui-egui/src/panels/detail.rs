@@ -378,18 +378,19 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let split = matches!(app.ui.before_after, BeforeAfter::SideBySide | BeforeAfter::TopBottom);
     let split_view = matches!(app.ui.before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom);
     let areas: Vec<Rect> = match app.ui.before_after {
+        // (the Before / After labels hang 14 pt under each photo: the pair stops `LABEL_ROOM` short of the area's bottom so
+        // the lower label keeps 10 pt or more from the bar under the canvas)
         BeforeAfter::SideBySide => {
             let half = area.width() / 2.0 - 6.0;
-            vec![
-                Rect::from_min_size(area.min, vec2(half, area.height())),
-                Rect::from_min_size(pos2(area.center().x + 6.0, area.top()), vec2(half, area.height())),
-            ]
+            let h = area.height() - LABEL_ROOM;
+            vec![Rect::from_min_size(area.min, vec2(half, h)), Rect::from_min_size(pos2(area.center().x + 6.0, area.top()), vec2(half, h))]
         }
         BeforeAfter::TopBottom => {
-            let half = area.height() / 2.0 - 14.0;
+            let total = area.height() - LABEL_ROOM;
+            let half = total / 2.0 - 14.0;
             vec![
                 Rect::from_min_size(area.min, vec2(area.width(), half)),
-                Rect::from_min_size(pos2(area.left(), area.center().y + 14.0), vec2(area.width(), half)),
+                Rect::from_min_size(pos2(area.left(), area.top() + total / 2.0 + 14.0), vec2(area.width(), half)),
             ]
         }
         _ => vec![area],
@@ -1386,6 +1387,8 @@ fn pretty_date(iso: &str) -> String {
     d.get(..16).map(str::to_string).unwrap_or(d)
 }
 
+/// Room left under a before / after pair for the labels hanging below the photos.
+const LABEL_ROOM: f32 = 8.0;
 /// Size of the Navigator mini map (points).
 pub(crate) const NAV_W: f32 = 180.0;
 

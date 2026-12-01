@@ -179,6 +179,22 @@ impl CropOverlay {
         }
     }
 
+    /// The chip text in the Crop panel: short, lowercase, ends in a period.
+    pub fn short(self) -> &'static str {
+        match self {
+            CropOverlay::Thirds => "thirds.",
+            CropOverlay::Grid => "grid.",
+            CropOverlay::Golden => "golden.",
+            CropOverlay::Diagonal => "diag.",
+            CropOverlay::Triangle => "tri.",
+            CropOverlay::Spiral => "spiral.",
+            CropOverlay::AspectRatios => "asp.",
+            CropOverlay::Center => "center.",
+            CropOverlay::Fifths => "fifths.",
+            CropOverlay::None => "none.",
+        }
+    }
+
     /// The id used in commands (`thirds`, `aspectRatios`, …).
     pub fn id(self) -> String {
         serde_json::to_value(self).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()

@@ -810,6 +810,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
             let (rect, _) = ui.allocate_exact_size(pbox, egui::Sense::hover());
             ui.painter().rect_filled(rect, 4.0, t.canvas);
             crate::widgets::register(ui.ctx(), "merge.preview", rect);
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("mergePreviewPane"), rect));
             let size = app.merge.preview.as_ref().map_or([0, 0], |p| p.1);
             let info = app.merge.preview.as_ref().map_or(Value::Null, |p| p.3.clone());
             // the crop frame (panoramas), where it is on the picture as framed now
@@ -907,6 +908,8 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
                 take_picker(app, ui, opts);
             }
             let (auto_crop, stack) = (opts.auto_crop, opts.stack);
+            // stacked checkboxes 10 px apart (DESIGN.md §15), like the wrapped buttons
+            ui.spacing_mut().item_spacing.y = 10.0;
             options(ui, opts, "merge");
             // stack. again: every source follows it again (the keep. ticks start over)
             if opts.stack != stack {
@@ -958,6 +961,10 @@ fn set_kept(opts: &mut MergeDialog, ids: &[PhotoId], range: std::ops::RangeInclu
     opts.keep = Some(kept);
 }
 
+/// The keep. tick disc: its radius, and how far its edge sits from the tile's (clear of the accent frame's 2 px).
+const TICK_R: f32 = 7.0;
+const TICK_INSET: f32 = 6.0;
+
 /// keep.: a row of the source photos as small thumbnails, each ticked when it stays visible after
 /// the merge (unticked: stacked under the merged photo). Click ticks one, ⌘-click too, ⇧-click the
 /// run from the last click; all. / none.; hover for a larger look.
@@ -1007,17 +1014,22 @@ fn keep_strip(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog
                     p.rect_stroke(rect, 4.0, egui::Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
                 }
                 // the tick: a filled accent disc with a check, or an empty ring
-                let c = egui::pos2(rect.right() - 11.0, rect.top() + 11.0);
+                let c = egui::pos2(rect.right() - TICK_INSET - TICK_R, rect.top() + TICK_INSET + TICK_R);
+                crate::widgets::register(
+                    ui.ctx(),
+                    format!("mergeKeepTick-{i}"),
+                    egui::Rect::from_center_size(c, egui::vec2(2.0 * TICK_R, 2.0 * TICK_R)),
+                );
                 if kept {
-                    p.circle_filled(c, 7.0, t.accent);
+                    p.circle_filled(c, TICK_R, t.accent);
                     let ink = crate::theme::text_on(t.accent);
                     p.add(egui::Shape::line(
                         vec![c + egui::vec2(-3.0, 0.0), c + egui::vec2(-1.0, 2.5), c + egui::vec2(3.0, -2.5)],
                         egui::Stroke::new(1.6, ink),
                     ));
                 } else {
-                    p.circle_filled(c, 7.0, egui::Color32::from_black_alpha(140));
-                    p.circle_stroke(c, 7.0, egui::Stroke::new(1.0, egui::Color32::from_white_alpha(200)));
+                    p.circle_filled(c, TICK_R, egui::Color32::from_black_alpha(140));
+                    p.circle_stroke(c, TICK_R, egui::Stroke::new(1.0, egui::Color32::from_white_alpha(200)));
                 }
                 if resp.clicked() {
                     let mods = ui.input(|i| i.modifiers);
@@ -1035,12 +1047,13 @@ fn keep_strip(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog
                 let tip = if kept { "stays visible" } else { "stacked under the merged photo" };
                 let name = app.session.catalog.photo(*id).map(|p| p.file_name.clone()).unwrap_or_default();
                 let big = app.renderer.thumb(*id).map(|tex| (tex.tex.id(), tex.tex.size_vec2()));
-                resp.on_hover_ui(|ui| {
+                let long = keep_card_long_edge(ui.ctx(), rect);
+                hover_card(ui, &resp, "mergeKeep", HoverAt::Above, |ui| {
                     if let Some((tid, s)) = big
                         && s.x > 0.0
                         && s.y > 0.0
                     {
-                        ui.image(egui::load::SizedTexture::new(tid, s * (320.0 / s.x.max(s.y))));
+                        ui.image(egui::load::SizedTexture::new(tid, s * (long / s.x.max(s.y))));
                     }
                     ui.label(egui::RichText::new(format!("{name} · {}", crate::i18n::tr(tip))).color(t.text_dim));
                 });
@@ -1213,69 +1226,129 @@ fn take_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialo
         return;
     }
     let base = opts.base;
-    egui::ScrollArea::vertical().id_salt("takePeople").max_height(300.0).show(ui, |ui| {
-        for (pi, person) in opts.people.iter_mut().enumerate() {
-            ui.label(egui::RichText::new(&person.name).color(t.text));
-            ui.horizontal_wrapped(|ui| {
-                // faces 8 px apart across, 12 px down
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 12.0);
-                for (fi, id) in ids.iter().enumerate() {
-                    let Some(b) = person.box_at(fi) else { continue };
-                    let found = person.boxes.get(fi).is_some_and(Option::is_some);
-                    super_thumb_request(app, *id);
-                    let size = egui::vec2(72.0, 72.0);
-                    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-                    crate::widgets::register(ui.ctx(), format!("takeFace-{pi}-{fi}"), rect);
-                    ui.painter().rect_filled(rect, 4.0, t.canvas);
-                    // the face's crop (for the hover), when the photo's thumbnail is there
-                    let mut big = None;
-                    if let Some(tex) = app.renderer.thumb(*id) {
-                        // the face, a little loose, from the photo's (cropped) thumbnail
-                        let crop = app.session.develop_of(*id).map(|d| d.crop.geometry.rect);
-                        let to_thumb = |u: f64, v: f64| match crop {
-                            Some(c) if c.x1 > c.x0 && c.y1 > c.y0 => ((u - c.x0) / (c.x1 - c.x0), (v - c.y0) / (c.y1 - c.y0)),
-                            _ => (u, v),
+    // the list keeps the column's whole width (it used to shrink to its faces, which put the scroll bar flush
+    // against the last face) and the faces end `BAR_ROOM` short of its edge, so the bar never touches one
+    let list = egui::ScrollArea::vertical().id_salt("takePeople").max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(egui::Margin { right: BAR_ROOM, ..Default::default() }).show(ui, |ui| {
+            for (pi, person) in opts.people.iter_mut().enumerate() {
+                ui.label(egui::RichText::new(&person.name).color(t.text));
+                ui.horizontal_wrapped(|ui| {
+                    // faces 8 px apart across, 12 px down
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 12.0);
+                    for (fi, id) in ids.iter().enumerate() {
+                        let Some(b) = person.box_at(fi) else { continue };
+                        let found = person.boxes.get(fi).is_some_and(Option::is_some);
+                        super_thumb_request(app, *id);
+                        let size = egui::vec2(72.0, 72.0);
+                        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+                        crate::widgets::register(ui.ctx(), format!("takeFace-{pi}-{fi}"), rect);
+                        ui.painter().rect_filled(rect, 4.0, t.canvas);
+                        // the face's crop (for the hover), when the photo's thumbnail is there
+                        let mut big = None;
+                        if let Some(tex) = app.renderer.thumb(*id) {
+                            // the face, a little loose, from the photo's (cropped) thumbnail
+                            let crop = app.session.develop_of(*id).map(|d| d.crop.geometry.rect);
+                            let to_thumb = |u: f64, v: f64| match crop {
+                                Some(c) if c.x1 > c.x0 && c.y1 > c.y0 => ((u - c.x0) / (c.x1 - c.x0), (v - c.y0) / (c.y1 - c.y0)),
+                                _ => (u, v),
+                            };
+                            let pad = 0.25;
+                            let (x0, y0) = to_thumb(b[0] - b[2] * pad, b[1] - b[3] * pad);
+                            let (x1, y1) = to_thumb(b[0] + b[2] * (1.0 + pad), b[1] + b[3] * (1.0 + pad));
+                            let c = |v: f64| v.clamp(0.0, 1.0) as f32;
+                            let uv = egui::Rect::from_min_max(egui::pos2(c(x0), c(y0)), egui::pos2(c(x1), c(y1)));
+                            if uv.width() > 0.0 && uv.height() > 0.0 {
+                                let tint = if found { egui::Color32::WHITE } else { egui::Color32::from_white_alpha(170) };
+                                ui.painter().image(tex.tex.id(), rect.shrink(2.0), uv, tint);
+                                big = Some((tex.tex.id(), uv));
+                            }
+                        }
+                        let picked = person.from == fi;
+                        if picked {
+                            ui.painter().rect_stroke(rect, 4.0, egui::Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
+                        }
+                        let tip = match (fi == base, found) {
+                            (true, _) => crate::i18n::tr("photo {n} (the start photo): keep this face"),
+                            (false, true) => crate::i18n::tr("photo {n}: use this face"),
+                            (false, false) => {
+                                crate::i18n::tr("photo {n}: use this face (not found there: taken from the same spot as in the nearest photo)")
+                            }
                         };
-                        let pad = 0.25;
-                        let (x0, y0) = to_thumb(b[0] - b[2] * pad, b[1] - b[3] * pad);
-                        let (x1, y1) = to_thumb(b[0] + b[2] * (1.0 + pad), b[1] + b[3] * (1.0 + pad));
-                        let c = |v: f64| v.clamp(0.0, 1.0) as f32;
-                        let uv = egui::Rect::from_min_max(egui::pos2(c(x0), c(y0)), egui::pos2(c(x1), c(y1)));
-                        if uv.width() > 0.0 && uv.height() > 0.0 {
-                            let tint = if found { egui::Color32::WHITE } else { egui::Color32::from_white_alpha(170) };
-                            ui.painter().image(tex.tex.id(), rect.shrink(2.0), uv, tint);
-                            big = Some((tex.tex.id(), uv));
+                        let tip = tip.replace("{n}", &(fi + 1).to_string());
+                        // hover: the face about 200 px on its long edge, in a card over the preview (left of the
+                        // faces, inside the dialog: a default tooltip would straddle the dialog's edge)
+                        hover_card(ui, &resp, "mergeTakeHover", HoverAt::Left, |ui| {
+                            // the card is as wide as its picture (the caption wraps to it), not as wide as the caption
+                            let mut face = egui::vec2(0.0, 0.0);
+                            if let Some((_, uv)) = big {
+                                let aspect = (uv.width() / uv.height().max(f32::EPSILON)).max(f32::EPSILON);
+                                face = if aspect >= 1.0 { egui::vec2(200.0, 200.0 / aspect) } else { egui::vec2(200.0 * aspect, 200.0) };
+                            }
+                            ui.set_width(face.x.max(120.0));
+                            if let Some((tid, uv)) = big {
+                                ui.add(egui::Image::new(egui::load::SizedTexture::new(tid, face)).uv(uv));
+                            }
+                            ui.label(egui::RichText::new(tip).color(t.text_dim));
+                        });
+                        if resp.clicked() {
+                            person.from = fi;
                         }
                     }
-                    let picked = person.from == fi;
-                    if picked {
-                        ui.painter().rect_stroke(rect, 4.0, egui::Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
-                    }
-                    let tip = match (fi == base, found) {
-                        (true, _) => crate::i18n::tr("photo {n} (the start photo): keep this face"),
-                        (false, true) => crate::i18n::tr("photo {n}: use this face"),
-                        (false, false) => {
-                            crate::i18n::tr("photo {n}: use this face (not found there: taken from the same spot as in the nearest photo)")
-                        }
-                    };
-                    let tip = tip.replace("{n}", &(fi + 1).to_string());
-                    // hover: the face about 200 px on its long edge, in a tooltip that stays on screen
-                    let resp = resp.on_hover_ui(|ui| {
-                        if let Some((tid, uv)) = big {
-                            let aspect = (uv.width() / uv.height().max(f32::EPSILON)).max(f32::EPSILON);
-                            let s = if aspect >= 1.0 { egui::vec2(200.0, 200.0 / aspect) } else { egui::vec2(200.0 * aspect, 200.0) };
-                            ui.add(egui::Image::new(egui::load::SizedTexture::new(tid, s)).uv(uv));
-                        }
-                        ui.label(egui::RichText::new(tip).color(t.text_dim));
-                    });
-                    if resp.clicked() {
-                        person.from = fi;
-                    }
-                }
-            });
-            ui.add_space(12.0);
-        }
+                });
+                ui.add_space(12.0);
+            }
+        });
     });
+    crate::widgets::register(ui.ctx(), "scroll:takePeople", list.inner_rect);
+}
+
+/// Room kept free at the right of a scrolling list for its scroll bar.
+const BAR_ROOM: i8 = 16;
+
+/// Where a [`hover_card`] sits against the thing hovered.
+#[derive(Clone, Copy)]
+enum HoverAt {
+    /// Over the preview pane, against its right edge, its middle level with the thing's.
+    Left,
+    /// Above it, left edges level.
+    Above,
+}
+
+/// A hover preview drawn as our own card, kept inside the Merge dialog's preview pane (the default tooltip drops below
+/// the pointer, across the dialog's edge). Registered as `hover:<id>`. Returns the card's room: its longest side may
+/// be this long (a card that doesn't fit its room is pushed into it, so keep the content within it).
+fn hover_card(ui: &egui::Ui, resp: &egui::Response, id: &str, at: HoverAt, add: impl FnOnce(&mut egui::Ui)) {
+    if !resp.hovered() {
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    let r = resp.rect;
+    let pane: egui::Rect = ctx.data(|d| d.get_temp(egui::Id::new("mergePreviewPane"))).unwrap_or(ctx.content_rect());
+    let (pivot, pos, room) = match at {
+        HoverAt::Left => (egui::Align2::RIGHT_CENTER, egui::pos2(pane.right() - 8.0, r.center().y), pane),
+        HoverAt::Above => (
+            egui::Align2::LEFT_BOTTOM,
+            egui::pos2(r.left(), r.top() - 8.0),
+            egui::Rect::from_min_max(pane.left_top(), egui::pos2(pane.right(), r.top() - 8.0)),
+        ),
+    };
+    let out = egui::Area::new(egui::Id::new(("mergeHover", id)))
+        .order(egui::Order::Tooltip)
+        .pivot(pivot)
+        .fixed_pos(pos)
+        .constrain_to(room)
+        .interactable(false)
+        .show(&ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, add);
+        });
+    crate::widgets::register(&ctx, format!("hover:{id}"), out.response.rect);
+}
+
+/// How tall a hover card for the keep. strip may be: the room above the tile inside the preview pane, less its
+/// frame and caption.
+fn keep_card_long_edge(ctx: &egui::Context, tile: egui::Rect) -> f32 {
+    let pane: egui::Rect = ctx.data(|d| d.get_temp(egui::Id::new("mergePreviewPane"))).unwrap_or(ctx.content_rect());
+    (tile.top() - 8.0 - pane.top() - 60.0).clamp(160.0, 320.0)
 }
 
 fn super_thumb_request(app: &mut LightcraftApp, id: PhotoId) {

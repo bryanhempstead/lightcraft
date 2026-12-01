@@ -12,6 +12,9 @@ use crate::state::{BeforeAfter, RightPanel, ViewMode, Zoom};
 use crate::theme::Tokens;
 use crate::widgets::{icon_button, register, stars};
 
+/// One control height along the toolbar: icon buttons, drop-downs, chips and the rating pill.
+pub(crate) const BAR_H: f32 = 30.0;
+
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     egui::Panel::bottom("bottom_bar")
@@ -21,11 +24,28 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             let full = ui.max_rect();
             let left_end = ui
                 .horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
+                    // neighbours 8 px apart (DESIGN.md §15)
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     if app.ui.module == crate::state::Module::Develop {
                         develop_views(app, ui);
                         return;
                     }
+                    // what the left group may take so the rating pill and a short thumbnail slider still fit: when
+                    // that is less than all six views and sort, the last views go first (people, survey, compare),
+                    // then sort
+                    // (what the right group wants: the slider, or before/after, filmstrip, zoom, click. and overlays.; the left
+                    // group keeps at least three views and sort, and gives up the other views for the rest)
+                    let right_pref = match app.ui.view {
+                        ViewMode::Detail => 350.0,
+                        ViewMode::Compare => 300.0,
+                        ViewMode::Survey => 46.0,
+                        _ => 110.0,
+                    };
+                    let left_max = (full.width() - PILL_W - 24.0 - 8.0 - right_pref).max(3.0 * BAR_H + 16.0 + 83.0);
+                    let views_w = |k: usize| k as f32 * BAR_H + k.saturating_sub(1) as f32 * 8.0;
+                    const SORT_W: f32 = 83.0; // 8 + 10 + 8 | 1 | 8 + 10 + 8 + the button
+                    let show_sort = views_w(3) + SORT_W <= left_max;
+                    let views = (1..=6usize).rev().find(|&k| views_w(k) + if show_sort { SORT_W } else { 0.0 } <= left_max).unwrap_or(1);
                     for (id, icon, mode, tip) in [
                         ("photoGrid", Icon::GridPhoto, ViewMode::PhotoGrid, "Photo Grid (G)"),
                         ("squareGrid", Icon::GridSquare, ViewMode::SquareGrid, "Square Grid (G toggles)"),
@@ -33,22 +53,28 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                         ("compare", Icon::Compare, ViewMode::Compare, "Compare (Shift+C)"),
                         ("survey", Icon::Survey, ViewMode::Survey, "Survey (N)"),
                         ("people", Icon::Subject, ViewMode::People, "People"),
-                    ] {
-                        if icon_button(ui, id, icon, vec2(32.0, 32.0), app.ui.view == mode, true, tip).clicked() {
+                    ]
+                    .into_iter()
+                    .take(views)
+                    {
+                        if icon_button(ui, id, icon, vec2(BAR_H, BAR_H), app.ui.view == mode, true, tip).clicked() {
                             let _ = app.run(&format!("view.{id}"), json!({}));
                         }
+                    }
+                    if !show_sort {
+                        return;
                     }
                     ui.add_space(10.0);
                     let (sep, _) = ui.allocate_exact_size(vec2(1.0, 22.0), Sense::hover());
                     ui.painter().rect_filled(sep, 0.0, t.button_border);
                     ui.add_space(10.0);
-                    let sort = icon_button(ui, "sort", Icon::Sort, vec2(30.0, 30.0), false, true, "Sort");
+                    let sort = icon_button(ui, "sort", Icon::Sort, vec2(BAR_H, BAR_H), false, true, "Sort");
                     egui::Popup::menu(&sort).show(|ui| sort_menu(app, ui));
                 })
                 .response
                 .rect
                 .right();
-            let right_start = right_side(app, ui, full);
+            let right_start = right_side(app, ui, full, left_end);
             centre(app, ui, full, left_end + 12.0, right_start - 12.0);
         });
 }
@@ -61,7 +87,7 @@ fn develop_views(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         ui,
         "detail",
         Icon::Single,
-        vec2(32.0, 32.0),
+        vec2(BAR_H, BAR_H),
         app.ui.view == ViewMode::Detail && app.ui.before_after == BeforeAfter::Off,
         true,
         "Loupe (D)",
@@ -72,12 +98,13 @@ fn develop_views(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         app.ui.before_after = BeforeAfter::Off;
     }
     let on = !matches!(app.ui.before_after, BeforeAfter::Off | BeforeAfter::Original);
-    if icon_button(ui, "beforeAfterBar", Icon::BeforeAfter, vec2(32.0, 32.0), on, true, "Before & After (Y); click again for the next layout")
+    if icon_button(ui, "beforeAfterBar", Icon::BeforeAfter, vec2(BAR_H, BAR_H), on, true, "Before & After (Y); click again for the next layout")
         .clicked()
     {
         let _ = app.run("view.beforeAfterCycle", json!({}));
     }
-    let r = crate::widgets::dropdown(ui, "beforeAfterMode", "", t.font(12.0), t.text_label).on_hover_text(crate::i18n::tr("Before & After layouts"));
+    let r = crate::widgets::dropdown_h(ui, "beforeAfterMode", "", t.font(12.0), t.text_label, BAR_H)
+        .on_hover_text(crate::i18n::tr("Before & After layouts"));
     egui::Popup::menu(&r).show(|ui| {
         for (label, cmd, mode) in [
             ("Left / Right", "view.beforeAfter", BeforeAfter::SideBySide),
@@ -94,7 +121,7 @@ fn develop_views(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
     });
     ui.add_space(4.0);
-    if icon_button(ui, "reference", Icon::Compare, vec2(32.0, 32.0), app.ui.view == ViewMode::Reference, true, "Reference View (⇧R)").clicked() {
+    if icon_button(ui, "reference", Icon::Compare, vec2(BAR_H, BAR_H), app.ui.view == ViewMode::Reference, true, "Reference View (⇧R)").clicked() {
         if app.ui.view == ViewMode::Reference {
             app.ui.view = ViewMode::Detail;
         } else {
@@ -169,23 +196,41 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
     }
 }
 
-/// The right-hand group (zoom, view toggles or thumbnail size); returns its left edge.
-fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect) -> f32 {
+/// The right-hand group (zoom, view toggles or thumbnail size); returns its left edge. It gets what is left of the bar
+/// after the left group and the rating pill (`left_end` is the left group's right edge): when that is less than the
+/// group wants, its least important controls are left out (pins. / ovl. first, then overlays., click., the face
+/// buttons) instead of crowding the pill, and the thumbnail slider gets shorter.
+fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, left_end: f32) -> f32 {
     let t = Tokens::get(ui.ctx());
     // Masking and Remove add pins. and ovl. to the row
     let tool_row = app.ui.view == ViewMode::Detail && matches!(app.ui.right, RightPanel::Masking | RightPanel::Remove);
+    // the room beside the pill; when that is less than the controls that must stay (the slider, or before/after,
+    // filmstrip and zoom), the pill goes (as it always has) and they take all the room
+    let must = match app.ui.view {
+        ViewMode::Detail => 135.0,
+        ViewMode::Compare => 175.0,
+        ViewMode::Survey => 46.0,
+        _ => 60.0,
+    };
+    let beside_pill = full.right() - (left_end + 12.0) - PILL_W - 12.0;
+    let budget = if beside_pill >= must { beside_pill } else { (full.right() - (left_end + 12.0)).max(0.0) };
+    let avail = budget.min(if tool_row { 640.0 } else { 470.0 });
     let mut child = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(Rect::from_min_max(pos2(full.right() - if tool_row { 640.0 } else { 470.0 }, full.top()), full.right_bottom()))
+            .max_rect(Rect::from_min_max(pos2(full.right() - avail, full.top()), full.right_bottom()))
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
-    child.spacing_mut().item_spacing.x = 6.0;
+    child.spacing_mut().item_spacing.x = 8.0;
+    // does a control `w` wide (plus `reserve` for what must still follow it) fit in what is left?
+    let fits = |c: &egui::Ui, w: f32, reserve: f32| c.min_rect().width() + 8.0 + w + reserve <= avail;
+    let text_w = |c: &egui::Ui, s: &str, size: f32| c.painter().layout_no_wrap(s.to_string(), t.font(size), t.text).size().x;
+    let mut room = true;
     if matches!(app.ui.view, ViewMode::Compare | ViewMode::Survey)
         && icon_button(
             &mut child,
             "autoAdvance",
             Icon::ChevronRight,
-            vec2(30.0, 30.0),
+            vec2(BAR_H, BAR_H),
             app.ui.auto_advance,
             true,
             "Auto Advance after rating or flagging",
@@ -201,7 +246,7 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect) -> f32 {
             &mut child,
             "beforeAfter",
             Icon::BeforeAfter,
-            vec2(30.0, 30.0),
+            vec2(BAR_H, BAR_H),
             app.ui.before_after != BeforeAfter::Off,
             true,
             "Before/After (Y)",
@@ -210,18 +255,23 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect) -> f32 {
         {
             let _ = app.run("view.beforeAfter", json!({}));
         }
+        // (the filmstrip toggle and the zoom drop-down come after these two and always stay)
+        room &= fits(&child, BAR_H, 116.0);
         if app.ui.view == ViewMode::Detail
-            && icon_button(&mut child, "faceBoxes", Icon::FaceBox, vec2(30.0, 30.0), app.ui.face_boxes, true, "Face boxes").clicked()
+            && room
+            && icon_button(&mut child, "faceBoxes", Icon::FaceBox, vec2(BAR_H, BAR_H), app.ui.face_boxes, true, "Face boxes").clicked()
         {
             let _ = app.run("view.faceBoxes", json!({}));
         }
+        room &= fits(&child, BAR_H, 116.0);
         if app.ui.view == ViewMode::Detail
-            && icon_button(&mut child, "drawFace", Icon::FaceDraw, vec2(30.0, 30.0), app.ui.draw_face, true, "Draw Face Region: drag on the photo")
+            && room
+            && icon_button(&mut child, "drawFace", Icon::FaceDraw, vec2(BAR_H, BAR_H), app.ui.draw_face, true, "Draw Face Region: drag on the photo")
                 .clicked()
         {
             let _ = app.run("view.drawFace", json!({}));
         }
-        if icon_button(&mut child, "filmstrip", Icon::Filmstrip, vec2(30.0, 30.0), app.ui.filmstrip, true, "Filmstrip (/)").clicked() {
+        if icon_button(&mut child, "filmstrip", Icon::Filmstrip, vec2(BAR_H, BAR_H), app.ui.filmstrip, true, "Filmstrip (/)").clicked() {
             let _ = app.run("view.filmstrip", json!({}));
         }
         child.add_space(10.0);
@@ -230,7 +280,7 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect) -> f32 {
             Zoom::Fill => "Fill".to_string(),
             Zoom::Percent(p) => format!("{p:.0}%"),
         };
-        let zr = crate::widgets::dropdown(&mut child, "zoom", crate::i18n::tr(&zoom_label), t.font(13.0), t.text_label);
+        let zr = crate::widgets::dropdown_h(&mut child, "zoom", crate::i18n::tr(&zoom_label), t.font(13.0), t.text_label, BAR_H);
         egui::Popup::menu(&zr).show(|ui| {
             // a level picked here is also what a click zooms to from now on (as Lightroom's
             // Navigator), until another is picked
@@ -261,25 +311,31 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect) -> f32 {
         });
         child.add_space(6.0);
         let click_label = format!("click. {}", crate::state::click_zoom_label(app.ui.click_zoom));
-        let cz = crate::widgets::dropdown(&mut child, "clickZoom", &click_label, t.font(13.0), t.text_label)
-            .on_hover_text(crate::i18n::tr("What a click on the photo zooms to, and what the scroll wheel does"));
-        egui::Popup::menu(&cz).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| zoom_behavior_menu(app, ui));
-        if app.ui.view == ViewMode::Detail {
+        room &= fits(&child, text_w(&child, &click_label, 13.0) + 20.0, 0.0);
+        if room {
+            let cz = crate::widgets::dropdown_h(&mut child, "clickZoom", &click_label, t.font(13.0), t.text_label, BAR_H)
+                .on_hover_text(crate::i18n::tr("What a click on the photo zooms to, and what the scroll wheel does"));
+            egui::Popup::menu(&cz).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| zoom_behavior_menu(app, ui));
+        }
+        room &= fits(&child, text_w(&child, "overlays.", 13.0) + 20.0 + 6.0, 0.0);
+        if app.ui.view == ViewMode::Detail && room {
             child.add_space(6.0);
             let o = &app.ui.loupe_overlay;
             let on = o.any() && o.show != crate::state::OverlayShow::Never;
-            let ovl = crate::widgets::dropdown(&mut child, "overlays", "overlays.", t.font(13.0), if on { t.text } else { t.text_label })
+            let ovl = crate::widgets::dropdown_h(&mut child, "overlays", "overlays.", t.font(13.0), if on { t.text } else { t.text_label }, BAR_H)
                 .on_hover_text(crate::i18n::tr("Overlays on the photo: composition guides, frames, grid, guides, layout image"));
             egui::Popup::menu(&ovl)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| super::crop_overlay::overlay_menu(app, ui));
-            if tool_row {
+            // pins. and ovl.: the two chips, the widest label of pins. (never.) and their gaps
+            let chips_w = text_w(&child, "pins. selected.", 11.5) + 10.0 + 18.0 + 37.0 + 2.0 * 14.0;
+            if tool_row && fits(&child, chips_w, 0.0) {
                 tool_overlay_row(app, &mut child);
             }
         }
     } else {
         // thumbnail size slider
-        let (r, resp) = child.allocate_exact_size(vec2(110.0, 20.0), Sense::click_and_drag());
+        let (r, resp) = child.allocate_exact_size(vec2(avail.clamp(60.0, 110.0), BAR_H), Sense::click_and_drag());
         register(child.ctx(), "slider:thumbSize", r);
         let p = child.painter();
         let y = r.center().y;
@@ -303,7 +359,7 @@ fn tool_overlay_row(app: &mut LightcraftApp, child: &mut egui::Ui) {
     use crate::overlay_pins::PinsMode;
     child.add_space(6.0);
     let label = format!("pins. {}", app.ui.pins_mode.label());
-    let chip = crate::widgets::text_button(child, "pinsMode", &label, app.ui.pins_mode != PinsMode::Never)
+    let chip = crate::widgets::text_button_sized(child, "pinsMode", &label, app.ui.pins_mode != PinsMode::Never, 37.0, BAR_H)
         .on_hover_text(crate::i18n::tr("Pins on the photo: auto. while the pointer is over it, always., only the selected one, or never. (H)"));
     egui::Popup::menu(&chip).close_behavior(egui::PopupCloseBehavior::CloseOnClick).show(|ui| {
         ui.set_min_width(110.0);
@@ -317,7 +373,7 @@ fn tool_overlay_row(app: &mut LightcraftApp, child: &mut egui::Ui) {
     });
     child.add_space(6.0);
     let keep = app.ui.overlay_keep;
-    if crate::widgets::text_button(child, "overlayKeep", "ovl.", keep)
+    if crate::widgets::text_button_sized(child, "overlayKeep", "ovl.", keep, 37.0, BAR_H)
         .on_hover_text(crate::i18n::tr("Keep the stroke overlay on the photo instead of fading it out after a stroke"))
         .clicked()
     {

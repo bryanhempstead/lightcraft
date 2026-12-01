@@ -247,11 +247,11 @@ fn footer(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
     let half = (r.width() - 12.0 * 2.0 - 8.0) / 2.0;
     let mut row = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     row.spacing_mut().item_spacing.x = 8.0;
-    if super::right::wide_button(&mut row, "developCopy", "Copy…", half).on_hover_text(crate::i18n::tr("Choose the settings to copy (⌘⇧C)")).clicked()
+    if super::right::wide_button(&mut row, "developCopy", "copy.", half).on_hover_text(crate::i18n::tr("Choose the settings to copy (⌘⇧C)")).clicked()
     {
         let _ = app.run("dialog.copySettings", json!({}));
     }
-    let paste = super::right::wide_button(&mut row, "developPaste", "Paste", half)
+    let paste = super::right::wide_button(&mut row, "developPaste", "paste.", half)
         .on_hover_text(crate::i18n::tr("Choose which copied settings to paste (⌘⇧V)"));
     if paste.clicked() {
         // (it asks which settings first; the box pastes)

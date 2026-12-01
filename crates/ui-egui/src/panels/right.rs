@@ -210,16 +210,16 @@ fn footer(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
     let mut row = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     row.spacing_mut().item_spacing.x = 8.0;
     let (label, cmd, tip) = if n > 1 {
-        ("Sync…", "dialog.syncSettings", "Copy the active photo's settings to the other selected photos (⌘⇧S)")
+        ("sync.", "dialog.syncSettings", "Copy the active photo's settings to the other selected photos (⌘⇧S)")
     } else {
-        ("Previous", "develop.pastePrevious", "Paste the settings of the photo selected before this one")
+        ("prev.", "develop.pastePrevious", "Paste the settings of the photo selected before this one")
     };
     if wide_button(&mut row, "developPrevious", label, half).on_hover_text(crate::i18n::tr(tip)).clicked()
         && let Err(e) = app.run(cmd, json!({}))
     {
         app.toast(ui.ctx(), e);
     }
-    if wide_button(&mut row, "developReset", "Reset", half).on_hover_text(crate::i18n::tr("Reset all develop settings (⌘⇧R)")).clicked() {
+    if wide_button(&mut row, "developReset", "reset.", half).on_hover_text(crate::i18n::tr("Reset all develop settings (⌘⇧R)")).clicked() {
         // the photo being developed (Classic; Auto Sync carries it to the others)
         let ids: Vec<u64> = app.session.active().map(|a| a.0).into_iter().collect();
         let _ = app.run("develop.reset", json!({"ids": ids}));
@@ -362,6 +362,22 @@ fn custom_aspect(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     ui.data_mut(|d| d.insert_temp(key, (w, h)));
 }
 
+/// `text` cut with a trailing `…` until it is at most `max_w` wide in `font` (whole when it fits).
+fn fit_text(ui: &egui::Ui, text: &str, font: egui::FontId, max_w: f32) -> String {
+    let width = |s: &str| ui.painter().layout_no_wrap(s.to_string(), font.clone(), egui::Color32::WHITE).size().x;
+    if width(text) <= max_w {
+        return text.to_string();
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while chars.pop().is_some() {
+        let cut: String = chars.iter().collect::<String>() + "…";
+        if width(&cut) <= max_w {
+            return cut;
+        }
+    }
+    "…".to_string()
+}
+
 fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let d = app.session.develop_of(id).unwrap_or_default();
     if !header(ui, "Crop & Straighten") {
@@ -384,10 +400,17 @@ fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             if d.orientation.swaps_axes() { h / w } else { w / h }
         });
         ui.horizontal(|ui| {
-            ui.label(crate::i18n::tr("Aspect Ratio"));
+            ui.label(crate::i18n::tr("Aspect"));
             let cur = aspect_label(d.crop.aspect, original);
             let t = Tokens::get(ui.ctx());
-            let r = crate::widgets::dropdown(ui, "cropAspect", crate::i18n::tr(&cur), t.font(12.5), t.text);
+            let locked = d.crop.aspect.is_some();
+            // the row never runs past the panel's padding (a long ratio name once pushed Locked, and with it the
+            // whole panel's width, under the edge): the name is cut to what is left after the label and the button
+            let lock_label = if locked { "locked." } else { "lock." };
+            let lock_w = (ui.painter().layout_no_wrap(crate::i18n::tr(lock_label).to_string(), t.semibold(11.5), t.text).size().x + 18.0).max(37.0);
+            let room = ui.available_width() - lock_w - 2.0 * ui.spacing().item_spacing.x - 20.0;
+            let shown = fit_text(ui, crate::i18n::tr(&cur), t.font(12.5), room);
+            let r = crate::widgets::dropdown(ui, "cropAspect", &shown, t.font(12.5), t.text);
 
             egui::Popup::menu(&r).show(|ui| {
                 for (label, a) in ASPECT_PRESETS {
@@ -404,17 +427,16 @@ fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 ui.separator();
                 custom_aspect(app, ui);
             });
-            let locked = d.crop.aspect.is_some();
-            if text_button(ui, "cropLock", if locked { "Locked" } else { "Lock" }, locked).clicked() {
+            if text_button(ui, "cropLock", lock_label, locked).clicked() {
                 let _ = app.run("crop.aspect", json!({"aspect": "toggle"}));
             }
         });
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            if text_button(ui, "cropRotateLeft", crate::i18n::tr("Rotate Left"), false).clicked() {
+            if text_button(ui, "cropRotateLeft", "rot.l.", false).clicked() {
                 let _ = app.run("photo.rotateLeft", json!({}));
             }
-            if text_button(ui, "cropRotateRight", crate::i18n::tr("Rotate Right"), false).clicked() {
+            if text_button(ui, "cropRotateRight", "rot.r.", false).clicked() {
                 let _ = app.run("photo.rotateRight", json!({}));
             }
         });
@@ -459,13 +481,13 @@ fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     padded(ui, |ui| {
         ui.horizontal(|ui| {
             let on = app.ui.tool == "straighten";
-            if text_button(ui, "straightenTool", crate::i18n::tr("Straighten Tool"), on)
+            if text_button(ui, "straightenTool", "straighten.", on)
                 .on_hover_text(crate::i18n::tr("Drag along the horizon; double-click for Auto"))
                 .clicked()
             {
                 app.ui.tool = if on { String::new() } else { "straighten".into() };
             }
-            if text_button(ui, "straightenAuto", crate::i18n::tr("Auto"), false).clicked() {
+            if text_button(ui, "straightenAuto", "auto.", false).clicked() {
                 let _ = app.run("crop.autoStraighten", json!({}));
             }
         });
@@ -475,8 +497,8 @@ fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         {
             use crate::state::CropOverlay as O;
             let ids: Vec<String> = O::ALL.iter().map(|o| o.id()).collect();
-            // (a chip's text must fit it: "Aspect Ratios" is "Aspects" here)
-            let chip = |o: &O| if *o == O::AspectRatios { "Aspects" } else { o.label() };
+            // (chips are short lowercase names with a period: DESIGN §15)
+            let chip = |o: &O| o.short();
             let items: Vec<(&str, &str)> = O::ALL.iter().zip(&ids).map(|(o, k)| (chip(o), k.as_str())).collect();
             let active = O::ALL.iter().position(|o| *o == app.ui.crop_overlay);
             if let Some(o) = crate::widgets::segmented(ui, "cropOverlay", &items, active, 3).and_then(|i| O::ALL.get(i)) {
@@ -666,7 +688,13 @@ fn dust_review(app: &mut LightcraftApp, ui: &mut egui::Ui, has_others: bool) {
         decimals: 0,
         track: lightcraft_develop::Track::Plain,
     };
-    let out = slider(ui, &spec, app.ui.remove_sens as f64, true, None);
+    // (this block sits inside `padded`, whose 12 / 20 pt margins the slider's own 12 / 20 pt padding would double: lay it
+    // out over the panel's full width, like the Size / Feather / Opacity sliders below)
+    let at = ui.cursor().min;
+    let w = ui.available_width();
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(at - vec2(12.0, 0.0), vec2(w + 32.0, 1000.0))));
+    let out = slider(&mut child, &spec, app.ui.remove_sens as f64, true, None);
+    ui.allocate_space(vec2(w, child.min_rect().height()));
     if let Some(v) = out.value {
         app.ui.remove_sens = v as f32;
         let _ = app.run("remove.detect", json!({"people": false, "wires": false, "dust": true, "sensitivity": v}));
@@ -972,7 +1000,7 @@ fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     }
     padded(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            for (label, tool) in [("Remove", "remove"), ("Fill", "fill"), ("Heal", "heal"), ("Clone", "clone")] {
+            for (label, tool) in [("rem.", "remove"), ("fill.", "fill"), ("heal.", "heal"), ("clone.", "clone")] {
                 if text_button(ui, &format!("removeMode-{tool}"), label, app.ui.tool == tool).clicked() {
                     app.ui.tool = tool.into();
                 }

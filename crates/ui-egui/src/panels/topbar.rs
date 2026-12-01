@@ -180,8 +180,24 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
             let ai_hint = app.ui.search_ai.then(|| ai_placeholder(app));
             if empty && !focused {
-                let hint = ai_hint.clone().unwrap_or_else(|| crate::i18n::tr("Search Photos").into());
-                let g = child.painter().layout_no_wrap(hint, t.font(13.5), t.text_dim);
+                // the hint is centred and stops 8 px short of the ai. chip: a narrow field says "Search", then cuts
+                // what is too long with an ellipsis
+                let max_w = (sr.width() - 2.0 * (sr.right() - ai_rect.left() + 8.0) - 24.0).max(0.0);
+                let measure = |s: &str| child.painter().layout_no_wrap(s.to_string(), t.font(13.5), t.text_dim);
+                let mut hint: String = ai_hint.clone().unwrap_or_else(|| crate::i18n::tr("Search Photos").into());
+                if measure(&hint).size().x > max_w && ai_hint.is_none() {
+                    hint = crate::i18n::tr("Search").into();
+                }
+                while measure(&hint).size().x > max_w && hint.chars().count() > 1 {
+                    hint.pop();
+                    hint = hint.trim_end().to_string();
+                    hint.push('…');
+                    if measure(&hint).size().x <= max_w {
+                        break;
+                    }
+                    hint.pop();
+                }
+                let g = measure(&hint);
                 let w = g.size().x + 24.0;
                 let x0 = sr.center().x - w / 2.0;
                 paint(child.painter(), Rect::from_min_size(pos2(x0, sr.center().y - 8.0), vec2(16.0, 16.0)), Icon::Search, t.text_dim);

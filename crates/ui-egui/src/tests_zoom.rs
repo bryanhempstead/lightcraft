@@ -184,6 +184,9 @@ fn esc_closes_a_toolbar_popup_without_leaving_the_loupe() {
     use crate::state::ViewMode;
     let mut h = demo();
     loupe(&mut h);
+    // (a wide window: a narrow bar leaves click. and overlays. out to keep the rating pill)
+    h.size = egui::vec2(1800.0, 700.0);
+    h.settle(T);
     for menu in ["dropdown:zoom", "dropdown:clickZoom", "dropdown:overlays"] {
         h.request("ui.clickWidget", json!({"id": menu}), T);
         h.step();

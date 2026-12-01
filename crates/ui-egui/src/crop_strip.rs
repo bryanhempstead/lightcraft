@@ -27,8 +27,12 @@ pub const DEFAULT_ASPECTS: [&str; 5] = ["original", "1x1", "4x5", "3x2", "16x9"]
 /// Every aspect Settings ▸ crop. offers, in its order (custom ratios from the crop aspect cycle list follow).
 pub const BUILT_IN: [&str; 10] = ["original", "1x1", "4x5", "5x4", "2x3", "3x2", "16x9", "9x16", "4x3", "3x4"];
 
-/// The strip's column, in points: previews at most `CELL` on a side, `GAP` apart, `EDGE` from the column's edge.
-pub const STRIP_W: f32 = 96.0;
+/// The strip's column, in points: previews at most `CELL` on a side, `GAP` apart, `EDGE` from the column's edge (the
+/// column is wider than a preview so the scroll bar has its own room at the right).
+pub const STRIP_W: f32 = 116.0;
+/// The scroll area runs this close to the column's left / right edge; the previews (centred) stay clear of the bar that
+/// floats at its right edge.
+const BAR_SIDE: f32 = 4.0;
 const CELL: f32 = 72.0;
 const GAP: f32 = 12.0;
 const EDGE: f32 = 12.0;
@@ -246,7 +250,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, id: PhotoI
     // the suggestion cards (denoise., dust.) sit at the column's foot; the previews end 12 pt above them
     let cards = crate::suggest::wants(app, id);
     let cards_h = crate::suggest::column_height(&cards);
-    let mut scroll = inner;
+    let mut scroll = strip.shrink2(vec2(BAR_SIDE, EDGE));
     if cards_h > 0.0 {
         scroll.max.y = (inner.bottom() - cards_h - crate::suggest::CARD_GAP).max(inner.top());
     }
@@ -267,7 +271,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, id: PhotoI
         .show(&mut cui, |ui| {
             // preview, 8 pt, its ratio, then GAP to the next preview
             ui.spacing_mut().item_spacing = vec2(0.0, LABEL_GAP);
-            ui.set_width(inner.width() - 4.0);
+            ui.set_width(scroll.width());
             for (i, pv) in list.iter().enumerate() {
                 let r = pv.geometry.rect_px(ow, oh);
                 let shape = if r.height() > 0.0 { (r.width() / r.height()) as f32 } else { 1.0 };
@@ -293,7 +297,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, id: PhotoI
                     p.rect_stroke(rect, 1.0, Stroke::new(1.0, Color32::from_white_alpha(150)), StrokeKind::Inside);
                 }
                 // the ratio under the preview, always (the app's label style: `orig.`, `4.5.`, `16.9.`)
-                let (lrect, lresp) = ui.allocate_exact_size(vec2(ui.available_width(), LABEL_H), Sense::click());
+                let (lrect, lresp) = ui.allocate_exact_size(vec2(CELL, LABEL_H), Sense::click());
                 register(ui.ctx(), format!("cropPreviewLabel-{i}"), lrect);
                 let color = if pv.active {
                     t.accent
