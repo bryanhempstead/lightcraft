@@ -489,6 +489,54 @@ fn recheck_replaces_untouched_old_guesses_only() {
     let _ = std::fs::remove_dir_all(&burst);
 }
 
+/// Bryan 11-30 ("a whole lot of the merge area … wouldnt be merges"): open groups an older
+/// finder suggested and nobody touched are looked at again by the automatic finder with today's
+/// rules — a burst it called a panorama goes away; sent-back, changed and current groups stay.
+#[test]
+fn the_automatic_finder_replaces_an_older_finders_untouched_guesses() {
+    let mut s = Session::new().with_fs();
+    let burst = temp_dir("stale");
+    let mut paths = Vec::new();
+    for i in 0..6 {
+        let p = burst.join(format!("B_{i}.dng"));
+        // each file its own (identical files are imported once)
+        std::fs::write(&p, lightcraft_merge::synth::bracket_dngs(240 + 2 * i, 160, &[0.0]).unwrap().remove(0)).unwrap();
+        paths.push(p.to_string_lossy().to_string());
+    }
+    let b = import(&mut s, paths);
+    for (i, id) in b.iter().enumerate() {
+        exif(&mut s, *id, &format!("2026-11-20T15:00:0{i}"), "1/250", None);
+    }
+    let folder = lightcraft_catalog::local::folder_of(s.catalog.photo(b[0]).unwrap()).unwrap();
+    let old = |ids: &[PhotoId], state: &str, finder: u32| {
+        let g = json!({"id": crate::merge_find::group_id(ids), "kind": "pano", "photos": ids.iter().map(|p| p.0).collect::<Vec<_>>(), "state": state,
+            "folder": folder, "confidence": "likely", "finder": finder});
+        Op::SetRecord { key: format!("{}{}", crate::merge_find::GROUP_PREFIX, g["id"].as_str().unwrap()), value: Some(g) }
+    };
+    assert!(b.len() >= 6, "{b:?}");
+    let (a, d, now) = ([b[0], b[1]], [b[2], b[3]], [b[4], b[5]]);
+    s.commit("old finder", Op::Batch { ops: vec![old(&a, "open", 0), old(&d, "dismissed", 0), old(&now, "open", crate::merge_find::FINDER)] })
+        .unwrap();
+    assert!(crate::merge_find::group(&s.catalog, &crate::merge_find::group_id(&a)).unwrap().stale());
+    s.merge_find_auto().expect("stale groups are looked at again").unwrap();
+    let mut done = None;
+    for _ in 0..600 {
+        if let Some(r) = s.merge_find_poll() {
+            done = Some(r.unwrap());
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let r = done.expect("the re-check landed");
+    assert_eq!(r["replaced"], 1, "{r}");
+    let ids: Vec<String> = crate::merge_find::groups(&s.catalog).iter().map(|g| g.id.clone()).collect();
+    assert!(!ids.contains(&crate::merge_find::group_id(&a)), "the old burst 'panorama' is gone: {ids:?}");
+    assert!(ids.contains(&crate::merge_find::group_id(&d)), "sent back stays");
+    assert!(ids.contains(&crate::merge_find::group_id(&now)), "today's finder's group stays");
+    assert!(crate::merge_find::groups(&s.catalog).iter().all(|g| !g.stale()), "nothing left to re-check");
+    let _ = std::fs::remove_dir_all(&burst);
+}
+
 /// A device key's `path: ""` = the folder on screen; with none on screen it refuses (never the
 /// whole library by accident).
 #[test]
