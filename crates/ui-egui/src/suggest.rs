@@ -20,8 +20,8 @@ use crate::LightcraftApp;
 use crate::theme::Tokens;
 use crate::widgets::{register, text_button, text_button_min};
 
-/// A narrow card's height: the line (16), 8, a button (24), 8, a button (24).
-const NARROW_H: f32 = 80.0;
+/// A narrow card's height: the line (16), 10, a button (24), 10, a button (24).
+const NARROW_H: f32 = 84.0;
 /// Space between stacked cards.
 pub const CARD_GAP: f32 = 12.0;
 
@@ -210,7 +210,7 @@ pub fn show_in_strip(app: &mut LightcraftApp, ui: &mut egui::Ui, inner: Rect, id
         y += NARROW_H + CARD_GAP;
         register(ui.ctx(), if is_denoise { "notice:denoiseHint" } else { "notice:dustHint" }, card);
         let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(card).layout(Layout::top_down(Align::Min)));
-        cui.spacing_mut().item_spacing = vec2(0.0, 8.0);
+        cui.spacing_mut().item_spacing = vec2(0.0, 10.0);
         let (lr, _) = cui.allocate_exact_size(vec2(width, 16.0), egui::Sense::hover());
         cui.painter().text(lr.center(), egui::Align2::CENTER_CENTER, line, t.font(12.0), t.text);
         if is_denoise {

@@ -28,7 +28,7 @@ const HEIGHT_TOL: f32 = 2.0;
 const EDGE: f32 = 8.0;
 
 /// Every registered widget (the last registration of an id wins), as rects in points.
-fn collect(h: &mut crate::headless::Headless) -> Vec<(String, Rect)> {
+pub(crate) fn collect(h: &mut crate::headless::Headless) -> Vec<(String, Rect)> {
     let r = h.request("ui.widgets", json!({}), T);
     let mut out: Vec<(String, Rect)> = Vec::new();
     for w in r["result"].as_array().into_iter().flatten() {
@@ -60,18 +60,18 @@ fn exempt(id: &str) -> bool {
         .any(|p| id.starts_with(p))
 }
 
-struct Region<'a> {
-    name: &'a str,
+pub(crate) struct Region<'a> {
+    pub(crate) name: &'a str,
     /// The panel / dialog: its left and right edges are the edge rule's.
-    bounds: Rect,
+    pub(crate) bounds: Rect,
     /// Also hold the top and bottom edges 8 px off.
-    y_edges: bool,
+    pub(crate) y_edges: bool,
     /// What scrolls here (its viewport); None = nothing does.
-    view: Option<Rect>,
+    pub(crate) view: Option<Rect>,
     /// Controls that stay put although the region scrolls (a dialog's button row).
-    fixed: &'a dyn Fn(&str) -> bool,
+    pub(crate) fixed: &'a dyn Fn(&str) -> bool,
     /// Which widgets belong to this region.
-    member: &'a dyn Fn(&str, Rect) -> bool,
+    pub(crate) member: &'a dyn Fn(&str, Rect) -> bool,
 }
 
 fn gap(a: Rect, b: Rect) -> (f32, f32) {
@@ -82,7 +82,7 @@ fn gap(a: Rect, b: Rect) -> (f32, f32) {
 }
 
 /// Audit one region; returns the violations (and how many controls it looked at).
-fn audit(r: &Region<'_>, all: &[(String, Rect)]) -> (Vec<String>, usize) {
+pub(crate) fn audit(r: &Region<'_>, all: &[(String, Rect)]) -> (Vec<String>, usize) {
     let mut bad = Vec::new();
     let mut items: Vec<(&str, Rect, bool)> = Vec::new(); // (id, rect, fully in view)
     for (id, rect) in all {
@@ -143,7 +143,7 @@ fn audit(r: &Region<'_>, all: &[(String, Rect)]) -> (Vec<String>, usize) {
     (bad, items.len())
 }
 
-fn rect(all: &[(String, Rect)], id: &str) -> Rect {
+pub(crate) fn rect(all: &[(String, Rect)], id: &str) -> Rect {
     all.iter().find(|(i, _)| i == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("no widget {id}"))
 }
 
@@ -168,9 +168,9 @@ fn is_gallery_widget(id: &str) -> bool {
 }
 
 /// Run the standard four regions of the tab and fail with every violation found.
-fn audit_tab(h: &mut crate::headless::Headless, state: &str, centre_view_id: &str, right_scrolls: bool) {
+pub(crate) fn audit_tab(h: &mut crate::headless::Headless, state: &str, centre_view_id: &str, right_scrolls: bool) {
     let all = collect(h);
-    let (win_w, win_h) = (1300.0f32, 900.0f32);
+    let (win_w, win_h) = (h.size.x, h.size.y);
     let (lw, rw) = (h.app.ui.left_width, h.app.ui.right_width);
     let left = Rect::from_min_max(pos2(0.0, 0.0), pos2(lw, win_h));
     let right = Rect::from_min_max(pos2(win_w - rw, 0.0), pos2(win_w, win_h));
@@ -230,7 +230,7 @@ fn is_inside_x(r: Rect, b: Rect) -> bool {
 }
 
 /// A gallery with seven photos, a client, an email, a password and prints on, open in the tab.
-fn open_gallery() -> (crate::headless::Headless, FakeSecondBrain, String, crate::tests_library2::TempDir) {
+pub(crate) fn open_gallery() -> (crate::headless::Headless, FakeSecondBrain, String, crate::tests_library2::TempDir) {
     let dir = temp("spacing-galleries");
     let sb = FakeSecondBrain::start(&dir.0.join("sb")).unwrap();
     let folder = crate::tests_galleries::page_folder(&dir.0, 7);

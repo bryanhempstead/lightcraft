@@ -62,7 +62,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String) {
     ui.set_min_width(560.0);
     ui.set_min_height(330.0);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = 8.0;
         for (id, label) in TABS {
             if crate::widgets::text_button(ui, &format!("settingsTab-{id}"), label, tab == id).clicked() {
                 *tab = id.to_string();
@@ -1065,7 +1065,7 @@ fn identity_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
                 register(ui.ctx(), "slider:identityMargin", r.rect);
             });
             row(ui, t, "Show in", |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().item_spacing.x = 8.0;
                 for (id, label, on) in [
                     ("identityLibrary", "library.", &mut p.library),
                     ("identityDevelop", "develop.", &mut p.develop),

@@ -378,7 +378,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                     // start from a set
                     let sets = lightcraft_engine::cmd::manage::label_sets_json(&app.session);
                     field(ui, "Set", |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         for set in sets["sets"].as_array().into_iter().flatten() {
                             let name = set["name"].as_str().unwrap_or_default();
                             if crate::widgets::text_button(ui, &format!("labelSet-{name}"), name, false).clicked() {
@@ -409,7 +409,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
                     let template_id = egui::Id::new("rename-template");
                     let tags_open = field(ui, "Template", |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         let w = crate::import::tag_field_width(ui);
                         let r = ui.add(egui::TextEdit::singleline(template).id(template_id).hint_text("{name}").desired_width(w));
                         crate::widgets::register(ui.ctx(), "field:renameTemplate", r.rect);
@@ -734,7 +734,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                     let tab_id = egui::Id::new("about_tab");
                     let mut tab = ui.data_mut(|d| d.get_temp::<u8>(tab_id)).unwrap_or(0);
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         for (i, (id, label)) in ABOUT_TABS.iter().enumerate() {
                             if crate::widgets::text_button(ui, &format!("aboutTab-{id}"), label, usize::from(tab) == i).clicked() {
                                 tab = u8::try_from(i).unwrap_or(0);
@@ -854,7 +854,11 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 let cancel = match &dlg {
                     Dialog::SamModel { .. } if sam_running || sam_installed || sam_nowhere => "Close",
                     Dialog::SamModel { .. } => "Not Now",
-                    Dialog::SendToPipeline { .. } | Dialog::Merge { .. } => "cancel.",
+                    Dialog::SendToPipeline { .. }
+                    | Dialog::Merge { .. }
+                    | Dialog::SyncSettings { .. }
+                    | Dialog::PasteSettings { .. }
+                    | Dialog::CopySettings { .. } => "cancel.",
                     Dialog::CaptureTime { mode, .. } if mode == crate::capture_time_dialog::SYNC => "cancel.",
                     _ => "Cancel",
                 };
@@ -1439,7 +1443,8 @@ fn group_checklist(app: &mut LightcraftApp, ui: &mut egui::Ui, tag: &str, groups
     egui::ScrollArea::vertical().id_salt(("checklist", tag)).max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
         ui.columns(3, |cols| {
             for (col, ids) in cols.iter_mut().zip(CHECKLIST_COLUMNS) {
-                col.spacing_mut().item_spacing.y = 4.0;
+                // rows 8 px apart (DESIGN.md §15; they were 4)
+                col.spacing_mut().item_spacing.y = 8.0;
                 for (n, h) in ids.iter().filter_map(|id| lightcraft_develop::HEADINGS.iter().find(|h| h.id == *id)).enumerate() {
                     if n > 0 {
                         col.add_space(10.0);
@@ -1574,7 +1579,14 @@ fn group_checklist(app: &mut LightcraftApp, ui: &mut egui::Ui, tag: &str, groups
                 }
             });
         crate::widgets::register(ui.ctx(), format!("combo:{tag}Subset"), c.response.rect);
-        let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text(crate::i18n::tr("Subset name")).desired_width(110.0));
+        // one control height in the row (the combo and the buttons are 22 pt)
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut name)
+                .hint_text(crate::i18n::tr("Subset name"))
+                .desired_width(110.0)
+                .min_size(egui::vec2(110.0, 22.0))
+                .vertical_align(egui::Align::Center),
+        );
         crate::widgets::register(ui.ctx(), format!("field:{tag}Subset"), r.rect);
         let ctx = ui.ctx().clone();
         let run = |app: &mut LightcraftApp, cmd: &str, p: serde_json::Value| {
@@ -1623,7 +1635,7 @@ fn field<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R
 /// A labelled row of mutually exclusive choice buttons (ids `button:{id}-{index}`).
 fn choices<V: PartialEq + Copy>(ui: &mut egui::Ui, label: &str, id: &str, options: &[(V, &str)], value: &mut V) {
     field(ui, label, |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = 8.0;
         for (i, (v, l)) in options.iter().enumerate() {
             if crate::widgets::text_button(ui, &format!("{id}-{i}"), l, *value == *v).clicked() {
                 *value = *v;

@@ -812,11 +812,16 @@ pub fn text_button(ui: &mut Ui, id: &str, label: &str, active: bool) -> Response
 
 /// [`text_button`] at least `min_w` points wide (a column of buttons of one width).
 pub fn text_button_min(ui: &mut Ui, id: &str, label: &str, active: bool, min_w: f32) -> Response {
+    text_button_sized(ui, id, label, active, min_w, 24.0)
+}
+
+/// [`text_button_min`] at a given height (the toolbar's chips are as tall as its icon buttons).
+pub fn text_button_sized(ui: &mut Ui, id: &str, label: &str, active: bool, min_w: f32, h: f32) -> Response {
     let label = if id.starts_with("labelSet-") { label } else { crate::i18n::tr(label) };
     let t = Tokens::get(ui.ctx());
     let font = t.semibold(11.5);
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, t.text);
-    let size = vec2((galley.size().x + 18.0).max(min_w), 24.0);
+    let size = vec2((galley.size().x + 18.0).max(min_w), h);
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, label));
     register(ui.ctx(), format!("button:{id}"), r);
@@ -968,9 +973,14 @@ pub fn stars(ui: &mut Ui, id: &str, rating: u8, size: f32) -> Option<u8> {
 
 /// A borderless dropdown button: `text` followed by a painted chevron (no font glyph needed).
 pub fn dropdown(ui: &mut Ui, id: &str, text: &str, font: egui::FontId, color: Color32) -> Response {
+    dropdown_h(ui, id, text, font, color, 20.0)
+}
+
+/// [`dropdown`] at least `h` tall (the toolbar's are as tall as its icon buttons).
+pub fn dropdown_h(ui: &mut Ui, id: &str, text: &str, font: egui::FontId, color: Color32, h: f32) -> Response {
     let t = Tokens::get(ui.ctx());
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, color);
-    let size = vec2(galley.size().x + 20.0, galley.size().y.max(20.0));
+    let size = vec2(galley.size().x + 20.0, galley.size().y.max(h));
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, text));
     register(ui.ctx(), format!("dropdown:{id}"), r);
