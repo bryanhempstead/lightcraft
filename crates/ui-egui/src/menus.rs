@@ -294,6 +294,12 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("galleries.hide", "Hide Gallery Photos", None, ""),
     ("galleries.slideshow", "Make Gallery Slideshow", None, ""),
     ("galleries.start", "Start Second Brain", None, ""),
+    ("galleries.preview", "Preview Gallery Page", None, ""),
+    ("galleries.layout", "Set Gallery Layout", None, ""),
+    ("galleries.cover", "Set Gallery Cover", None, ""),
+    ("galleries.feature", "Feature Gallery Photos", None, ""),
+    ("galleries.mailCopy", "Copy Gallery Email", None, ""),
+    ("galleries.mailOpen", "Open Gallery Email", None, ""),
     ("map.fit", "Fit Map to Photos", None, ""),
     // LR-VID-*: the Loupe's video controls (Space plays and pauses a video: shortcuts.rs)
     ("video.playPause", "Play / Pause Video", None, "Photo>Video"),

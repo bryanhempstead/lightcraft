@@ -28,9 +28,29 @@ they live; LightCraft is a second door into them, plus what only a photo editor 
   `save.` / `undo.`; the link (`copy.`, `open.`, `publish.` / `unpublish.`); **client picks** (`flag.` = Pick flag, `star.` =
   4 stars, `show.` = the "client picks" collection in the Library); `re.export.` / `all.` for galleries made here;
   `slide.` makes a slideshow film of the picked photos (or all) in Second Brain.
+- **Page look** (right panel, **Page**): `layout.` as three chips, `editorial.` (the ★ photos full width, the rest
+  grouped), `classic.` (clean rows, a wide photo between blocks) and `single.` (one big photo per row); `cover.`
+  makes the one picked photo the cover; `feat.` puts ★ on the picked photos (or takes it off when they all have
+  it). They change the form like the settings do (nothing is sent until `save.`, which PATCHes `layout`, `cover`
+  and `highlights` with the rest).
+- **Live preview** (centre header, with a gallery open): `photos.` / `prev.`. `prev.` draws the client page from the
+  loaded thumbnails: the cover as a full-width hero with the title and client name over it, then the photos that
+  aren't hidden in the chosen layout (Second Brain's rules: 2 columns under 1000 px and 3 above, a wide 16:9 photo
+  after each block of 5 or 8 in `classic`, `s.` / `m.` / `l.` sizes and the client's own order honoured). It
+  follows the unsaved form, so changing layout, title, client, cover or ★ redraws at once. `light.` / `dark.` /
+  `clear.` change the page's colours (preview only). A click on a page photo picks it, so `cover.` and `feat.` work
+  while looking. `client.` opens the real client page in the browser (the same link as **Link** ▸ `open.`).
+- **Mail** (right panel): the email tokens and what each fills to for this gallery (`{link}`, `{gallery}`, `{name}`,
+  `{password}`, `{prints}`), and the draft Second Brain makes (`gallery.mailDraft`: to, subject, body), fetched on a
+  worker. `copy.` copies it; `open.` opens it in the mail app as a `mailto:` link (percent-encoded). Nothing is sent.
 - **Left panel**: **new gallery from** the selection (`selected.`) or what the grid shows (`view.`: a collection, a shoot,
   one camera-folder part of a collection, a filter), with a name, client and watermark (text or a watermark
-  preset's name); the **client book** (a click fills the new gallery's client).
+  preset's name); the **client book** (a click fills the new gallery's client). The **name** takes tokens,
+  `{album}` (the collection of the view or of the selected photos, else the shoot's folder name), `{client}`,
+  `{date}` (today, `14.Jan.2026`, as in file renaming), `{count}` and `{camera}`; a `→` line under the field shows
+  the result while you type, and they are filled in when the gallery is made (`gallery.create` does it too, so
+  MCP and the CLI get the same). `lightcraft_engine::gallery_names::expand` is the one expander other features
+  reuse.
 
 ## What LightCraft adds
 
@@ -91,7 +111,12 @@ Engine (`crates/engine/src/cmd/galleries.rs`; MCP / control channel / CLI): `gal
 UI (`crates/ui-egui/src/panels/galleries.rs`): `view.galleries {id?}`, `galleries.refresh`, `galleries.open {id?}`,
 `galleries.newFrom` (background export), `galleries.reexport`, `galleries.publish {on}`, `galleries.pick {names |
 all | none}`, `galleries.save`, `galleries.develop`, `galleries.showPicks`, `galleries.applyPicks`,
-`galleries.copyLink`, `galleries.openLink`, `galleries.hide`, `galleries.slideshow`, `galleries.start`.
+`galleries.copyLink`, `galleries.openLink`, `galleries.hide`, `galleries.slideshow`, `galleries.start`,
+`galleries.preview {on?, theme?: light | dark | clear}`, `galleries.layout {layout}`, `galleries.cover {name?}`,
+`galleries.feature {names?, on?}` (these three change the form; `galleries.save` keeps them), `galleries.mailCopy`,
+`galleries.mailOpen`. Widget ids: `button:galleriesPreview` / `galleriesPhotos` / `galleriesClient` /
+`galleriesThemeLight|Dark|Clear`, `button:galleryLayout-editorial|classic|single`, `button:galleryCover`,
+`button:galleryFeature`, `button:galleryMailCopy` / `galleryMailOpen`.
 
 Exports, publishing and every read of the list run on worker threads; the UI thread never waits for Second Brain or
 LOT48.
@@ -115,7 +140,7 @@ LOT48.
 | GET | `/v1/galleries` | | `{galleries: [record + published, cardCover, views, viewers, downloads, orders, picks, hasPassword]}` |
 | GET | `/v1/galleries/:id` | | `{gallery (+ password), photos: [{name, size, web}], videos, files}` |
 | POST | `/v1/galleries` | `{folder, name?, clientName?, clientEmail?, password?, allowDownload?, expires?, allowPrints?, layout?, lightcraft?}` | `{gallery, published}` |
-| PATCH | `/v1/galleries/:id` | any of `name, clientName, clientEmail, password, expires, allowDownload, allowPrints, layout, cover, highlights, lightcraft` | `{gallery}` (another key: 422) |
+| PATCH | `/v1/galleries/:id` | any of `name, clientName, clientEmail, password, expires, allowDownload, allowPrints, layout (editorial \| classic \| single), cover (a file name), highlights ([file names]), lightcraft` | `{gallery}` (another key: 422) |
 | DELETE | `/v1/galleries/:id` | | `{ok}` — the record only; folder and photos untouched |
 | POST | `/v1/galleries/:id/folder` | `{folder}` | `{gallery}` (re-counted) |
 | POST | `/v1/galleries/:id/publish` · `/unpublish` | | as the Client tab's publish. / unpublish. |
