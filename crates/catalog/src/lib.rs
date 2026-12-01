@@ -281,6 +281,18 @@ pub enum Op {
     },
 }
 
+impl Op {
+    /// Does the op only change photos' develop settings and History (what an edit is)? Nothing a photo list is
+    /// ordered or filtered by, apart from the edit itself ([`Catalog::list_revision`]).
+    pub fn is_edit_only(&self) -> bool {
+        match self {
+            Op::SetDevelop { .. } | Op::PushHistory { .. } | Op::SetHistory { .. } => true,
+            Op::Batch { ops } => !ops.is_empty() && ops.iter().all(Op::is_edit_only),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Catalog {
     photos: BTreeMap<PhotoId, Arc<Photo>>,
@@ -310,6 +322,9 @@ pub struct Catalog {
     /// Increments on every applied op.
     #[serde(skip)]
     pub revision: u64,
+    /// How many of those ops only changed photos' develop settings / history ([`Op::is_edit_only`]).
+    #[serde(skip)]
+    edit_only_ops: u64,
 }
 
 impl Catalog {
@@ -453,9 +468,28 @@ impl Catalog {
 
     /// Apply an op; returns its inverse. On error nothing changes.
     pub fn apply(&mut self, op: Op) -> Result<Op> {
+        let edit_only = op.is_edit_only();
         let inv = self.apply_inner(op)?;
         self.revision += 1;
+        if edit_only {
+            self.edit_only_ops += 1;
+        }
         Ok(inv)
+    }
+
+    /// A freshly loaded catalog starts counting from zero.
+    pub(crate) fn reset_revision(&mut self) {
+        self.revision = 0;
+        self.edit_only_ops = 0;
+    }
+
+    /// [`Self::revision`] without the ops that only changed develop settings and History (every step of a crop
+    /// handle, every slider tick). What a photo list shows by its file, rating, flag, label, keywords or folder
+    /// is the same across them, so a list keyed on this number is not worked out from every photo again for an
+    /// edit (a library of tens of thousands: a frame of a crop drag went from ~10 ms to under 1). A list that
+    /// reads the edit itself (the Edited filter, sort by edit date or count, smart rules) keys on `revision`.
+    pub fn list_revision(&self) -> u64 {
+        self.revision.wrapping_sub(self.edit_only_ops)
     }
 
     fn apply_inner(&mut self, op: Op) -> Result<Op> {

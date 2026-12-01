@@ -490,7 +490,7 @@ impl Journal {
                 Err(e) => log::warn!("catalog: can't write the format v{VERSION} snapshot: {e}"),
             }
         }
-        catalog.revision = 0;
+        catalog.reset_revision();
         Ok((j, catalog, report))
     }
 
