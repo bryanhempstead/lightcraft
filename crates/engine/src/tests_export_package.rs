@@ -1,12 +1,12 @@
 //! The album package export: `<folder>/<album>/jpg`, `raw` and `catalog` in one export, the ticked
-//! parts sent to Second Brain galleries (a stand-in server, never the real app).
+//! parts sent to LightCraft's own galleries (a store in the test's folder).
 
 use serde_json::{Value, json};
 
 use crate::Session;
 use crate::export::{ExportOptions, write_file};
 use crate::export_package::{PackageOptions, plan};
-use crate::galleries::fake::FakeSecondBrain;
+use crate::gallery_store::Store;
 use crate::tests_xmp::temp_dir;
 
 fn write_png(path: &std::path::Path, seed: u8) -> Vec<u8> {
@@ -26,9 +26,9 @@ fn names(dir: &std::path::Path) -> Vec<String> {
 }
 
 /// A session with an album "Smith Wedding" of three photos whose files are in `src`.
-fn wedding(src: &std::path::Path, sb: &std::path::Path) -> (Session, Vec<u64>, Vec<Vec<u8>>) {
+fn wedding(src: &std::path::Path, galleries: &std::path::Path) -> (Session, Vec<u64>, Vec<Vec<u8>>) {
     let mut s = Session::new().with_fs();
-    s.second_brain_dir = Some(sb.to_path_buf());
+    s.galleries_dir = Some(galleries.to_path_buf());
     let bytes: Vec<Vec<u8>> = ["a.png", "b.png", "c.png"].iter().enumerate().map(|(i, n)| write_png(&src.join(n), 10 + i as u8 * 40)).collect();
     let paths: Vec<String> = ["a.png", "b.png", "c.png"].iter().map(|n| src.join(n).to_string_lossy().to_string()).collect();
     s.execute("library.import", &json!({"paths": paths})).unwrap();
@@ -55,10 +55,10 @@ fn run(s: &mut Session, ids: &[u64], o: &ExportOptions, dir: &std::path::Path) -
 #[test]
 fn package_writes_jpg_raw_and_catalog_and_updates_the_gallery() {
     let t = temp_dir("package");
-    let (src, out, sbdir) = (t.join("src"), t.join("out"), t.join("sb"));
+    let (src, out, gdir) = (t.join("src"), t.join("out"), t.join("galleries"));
     std::fs::create_dir_all(&src).unwrap();
-    let sb = FakeSecondBrain::start(&sbdir).unwrap();
-    let (mut s, ids, originals) = wedding(&src, &sb.dir);
+    let store = Store::new(&gdir);
+    let (mut s, ids, originals) = wedding(&src, &gdir);
     let o = options(json!({"name": "Smith Wedding", "jpg": true, "raw": true, "catalog": true, "galleryJpg": true}));
     let root = out.join("Smith Wedding");
 
@@ -85,7 +85,7 @@ fn package_writes_jpg_raw_and_catalog_and_updates_the_gallery() {
         }
     }
     // the gallery: made, named like the package, pointing at jpg/ — and only that part
-    let g = sb.lock().galleries.clone();
+    let g = store.list().unwrap();
     assert_eq!(g.len(), 1, "{g:?}");
     assert_eq!(g[0]["name"], "Smith Wedding");
     assert_eq!(g[0]["folder"], root.join("jpg").to_string_lossy().as_ref());
@@ -93,7 +93,11 @@ fn package_writes_jpg_raw_and_catalog_and_updates_the_gallery() {
     assert_eq!(r["notices"].as_array().map(Vec::len), Some(0));
     let id = g[0]["id"].as_str().unwrap().to_string();
     // the gallery is linked to the library photos: the client's picks map back (a.jpg, c.jpg)
-    sb.set_selected(&id, &["a.jpg", "c.jpg"]);
+    store
+        .update(&id, |m| {
+            m.insert("selected".into(), json!(["a.jpg", "c.jpg"]));
+        })
+        .unwrap();
     let flagged = |s: &Session| -> Vec<String> {
         let mut v: Vec<String> = s.catalog.photos().filter(|p| p.flag == lightcraft_catalog::Flag::Pick).map(|p| p.file_name.clone()).collect();
         v.sort();
@@ -106,26 +110,17 @@ fn package_writes_jpg_raw_and_catalog_and_updates_the_gallery() {
 
     // a second export updates it: same gallery, now at the new folder, and no new one
     let r = run(&mut s, &ids, &o, &out);
-    let g = sb.lock().galleries.clone();
+    let g = store.list().unwrap();
     assert_eq!(g.len(), 1, "{g:?}");
     assert_eq!(g[0]["id"], id.as_str());
     assert_eq!(r["galleries"][0]["updated"], true, "{r}");
     assert_eq!(r["galleries"][0]["gallery"], id.as_str());
     // the link was refreshed, not doubled
     assert_eq!(crate::galleries::link(&s.catalog, &id).map(|l| l.files.len()), Some(3));
-    assert!(sb.lock().requests.iter().any(|(m, p, _)| m == "POST" && *p == format!("/v1/galleries/{id}/folder")));
     assert_eq!(names(&root.join("jpg")), ["a.jpg", "b.jpg", "c.jpg"], "replaced in place, no -2 copies");
     assert_eq!(names(&root.join("raw")).len(), 3);
     assert!(Session::new().with_fs().open_library(root.join("catalog"), false).is_ok(), "the catalog is replaced, still a library");
 
-    // Second Brain gone: the files are written again and the result says why no gallery
-    sb.stop();
-    std::fs::remove_dir_all(root.join("jpg")).unwrap();
-    let r = run(&mut s, &ids, &o, &out);
-    assert_eq!(names(&root.join("jpg")), ["a.jpg", "b.jpg", "c.jpg"], "{r}");
-    assert_eq!(r["notices"][0], "not sent to a gallery: Second Brain isn't running", "{r}");
-    assert_eq!(r["galleries"].as_array().map(Vec::len), Some(0));
-    assert!(r["message"].as_str().unwrap().contains("Second Brain isn't running"));
     let _ = std::fs::remove_dir_all(&t);
 }
 
@@ -134,7 +129,7 @@ fn package_parts_and_names_are_the_callers() {
     let t = temp_dir("package-parts");
     let (src, out) = (t.join("src"), t.join("out"));
     std::fs::create_dir_all(&src).unwrap();
-    let (mut s, ids, _) = wedding(&src, &t.join("no-sb"));
+    let (mut s, ids, _) = wedding(&src, &t.join("galleries"));
     // only raw, no gallery ticked; a name with slashes can't escape the export folder
     let o = options(json!({"name": "../a/b", "jpg": false, "raw": true, "galleryJpg": false}));
     let p = plan(&mut s, &ids.iter().map(|i| lightcraft_catalog::PhotoId(*i)).collect::<Vec<_>>(), &o, &out.to_string_lossy()).unwrap();
@@ -163,9 +158,9 @@ fn package_parts_and_names_are_the_callers() {
 #[test]
 fn gallery_from_folder_updates_by_name_ignoring_case() {
     let t = temp_dir("fromfolder");
-    let sb = FakeSecondBrain::start(&t.join("sb")).unwrap();
+    let store = Store::new(t.join("galleries"));
     let mut s = Session::new().with_fs();
-    s.second_brain_dir = Some(sb.dir.clone());
+    s.galleries_dir = Some(t.join("galleries"));
     let (f1, f2) = (t.join("one"), t.join("two"));
     for f in [&f1, &f2] {
         std::fs::create_dir_all(f).unwrap();
@@ -176,13 +171,12 @@ fn gallery_from_folder_updates_by_name_ignoring_case() {
     let moved = s.execute("gallery.fromFolder", &json!({"folder": f2.to_string_lossy(), "name": " erika "})).unwrap();
     assert_eq!(moved["updated"], true);
     assert_eq!(moved["gallery"], made["gallery"]);
-    assert_eq!(sb.lock().galleries.len(), 1);
-    assert_eq!(sb.lock().galleries[0]["folder"], f2.to_string_lossy().as_ref());
+    assert_eq!(store.list().unwrap().len(), 1);
+    assert_eq!(store.list().unwrap()[0]["folder"], f2.to_string_lossy().as_ref());
     assert!(s.execute("gallery.fromFolder", &json!({"folder": t.join("nope").to_string_lossy(), "name": "X"})).is_err());
-    assert!(s.execute("gallery.fromFolder", &json!({"folder": f1.to_string_lossy()})).is_err());
-    sb.stop();
-    let e = s.execute("gallery.fromFolder", &json!({"folder": f1.to_string_lossy(), "name": "Erika"})).unwrap_err().to_string();
-    assert!(e.contains("Second Brain isn't running"), "{e}");
+    // no name: the folder's own
+    let named = s.execute("gallery.fromFolder", &json!({"folder": f1.to_string_lossy()})).unwrap();
+    assert_eq!(store.get(named["gallery"].as_str().unwrap()).unwrap().unwrap()["name"], "one");
     let _ = std::fs::remove_dir_all(&t);
 }
 
@@ -191,7 +185,7 @@ fn package_catalog_without_raw_keeps_pointing_at_the_originals() {
     let t = temp_dir("package-noraw");
     let (src, out) = (t.join("src"), t.join("out"));
     std::fs::create_dir_all(&src).unwrap();
-    let (mut s, ids, _) = wedding(&src, &t.join("no-sb"));
+    let (mut s, ids, _) = wedding(&src, &t.join("galleries"));
     let o = options(json!({"name": "NoRaw", "jpg": false, "raw": false, "catalog": true, "galleryJpg": false}));
     let ids: Vec<_> = ids.iter().map(|i| lightcraft_catalog::PhotoId(*i)).collect();
     let r = plan(&mut s, &ids, &o, &out.to_string_lossy()).unwrap().run(&mut |p, b| write_file(p, b), &mut |_, _| true).summary;

@@ -1,5 +1,15 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-01 — galleries run on their own + two-way sync with Second Brain (Claude, galleries side session, branch claude/galleries-solo)
+- [x] Own store `~/Library/Application Support/LightCraft/galleries/galleries.json` (Second Brain's shape, imported once), own
+  client-page server (port 8798+, Second Brain's page template), `folder.` → gallery, no offline/read-only state.
+- [x] LOT48 publish/unpublish + client picks pulled back directly (`gallery_nas.rs`); offline LOT48 = quiet note.
+- [x] Two-way sync with Second Brain's galleries.json (`gallery_sync.rs`, 3-way per field, picks as sets, `sync.` chip).
+- Proof: headless with Second Brain quit (create from folder, edit, client page over HTTP, 2 hearts back) and LIVE with
+  Second Brain running against his real file (LC→SB 2.8 s, SB API rename/hide→LC 3.3 s, catch-up after restart, delete
+  propagates, his file byte-identical afterwards). Proof dirs in the galleries session scratchpad (proof-galleries, proof-sync).
+- Known: Second Brain's Client tab only re-reads on open/refresh (no timer) → a LightCraft change shows there on next open.
+  Second Brain's own PATCH also writes the NAS _state record (a test record was removed by hand). Slideshows: not yet (next).
 ## 12-01 — Monogram Temperature / Tint delay (Claude, side session of the render-fixes session, branch claude/pensive-elbakyan-691c1a)
 - [x] **Monogram dial delay** (Bryan: "if i use my monogram device there is a delay … it loads when i slow down or
   stop"; "the increments are good it just feels like there is a delay"). His turns.log right before: Temperature at

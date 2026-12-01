@@ -32,7 +32,7 @@ fn online(app: &LightcraftApp, ui: &egui::Ui) -> Option<bool> {
     }
     let dir = sbp::sb_dir(app.session.second_brain_dir.as_deref())?;
     crate::panels::left::fs_cached(ui, "sb-online", &dir.to_string_lossy(), 5.0, |d| {
-        lightcraft_engine::galleries::connect(Some(std::path::Path::new(d))).is_ok()
+        lightcraft_engine::sb_api::connect(Some(std::path::Path::new(d))).is_ok()
     })
 }
 
