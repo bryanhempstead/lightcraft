@@ -325,6 +325,10 @@ pub struct Catalog {
     /// How many of those ops only changed photos' develop settings / history ([`Op::is_edit_only`]).
     #[serde(skip)]
     edit_only_ops: u64,
+    /// How many ops changed a photo's displayed shape (orientation, crop, flips): what a grid layout depends on
+    /// that [`Self::list_revision`] leaves out.
+    #[serde(skip)]
+    shape_ops: u64,
 }
 
 impl Catalog {
@@ -477,10 +481,18 @@ impl Catalog {
         Ok(inv)
     }
 
+    /// Counts the ops that changed a photo's displayed shape (orientation, crop, flips, straighten). A photo list
+    /// keyed on [`Self::list_revision`] keeps its order across them, but a layout of the photos' shapes (the grid)
+    /// follows this too.
+    pub fn shape_revision(&self) -> u64 {
+        self.shape_ops
+    }
+
     /// A freshly loaded catalog starts counting from zero.
     pub(crate) fn reset_revision(&mut self) {
         self.revision = 0;
         self.edit_only_ops = 0;
+        self.shape_ops = 0;
     }
 
     /// [`Self::revision`] without the ops that only changed develop settings and History (every step of a crop
@@ -532,6 +544,9 @@ impl Catalog {
                 let p = self.photo_mut(id)?;
                 let old = std::mem::replace(&mut p.develop, settings);
                 let old_edit = std::mem::replace(&mut p.edited, edited);
+                if old.orientation != p.develop.orientation || old.crop != p.develop.crop {
+                    self.shape_ops += 1;
+                }
                 Op::SetDevelop { id, settings: old, label, edited: old_edit }
             }
             Op::SetMeta { id, meta } => {

@@ -60,13 +60,15 @@ type RunsKey = (u64, Option<SortKey>, GroupBy);
 
 /// What the grid derives from the visible photos, kept across frames. Everything is keyed by the
 /// session's visible-list generation ([`lightcraft_engine::Session::visible_shared`]), which
-/// changes whenever the list is recomputed (any catalog change: crops, orientation, dates, stacks;
-/// or another source, filter or sort) — so an unchanged frame neither copies nor hashes the ids.
+/// changes whenever the list is recomputed (a catalog change the list reads: dates, stacks, ratings…; or another
+/// source, filter or sort; not an edit) — so an unchanged frame neither copies nor hashes the ids. The layout also
+/// follows the catalog's shape revision: an edit leaves the list alone, but a turn or a crop changes a photo's cell.
 #[derive(Default)]
 pub struct GridCache {
     runs: Option<(RunsKey, Arc<Vec<DateRun>>)>,
-    /// Layout by (runs key, width, thumbnail size, square).
-    layout: Option<((RunsKey, u32, u32, bool, Vec<bool>), Arc<GridLayout>)>,
+    /// Layout by (runs key, width, thumbnail size, square, folded groups, the catalog's shape revision: an edit
+    /// that turns or crops a photo keeps the list but changes its cell).
+    layout: Option<((RunsKey, u32, u32, bool, Vec<bool>, u64), Arc<GridLayout>)>,
     /// Stack index by generation.
     stacks: Option<(u64, Arc<StackIndex>)>,
     /// How many of the photos are browsed (Local) ones, by generation.
@@ -246,7 +248,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if app.session.step_skip != skip {
         app.session.step_skip = skip;
     }
-    let lay_key = (runs_key, avail_w.to_bits(), target.to_bits(), square, folded.clone());
+    let lay_key = (runs_key, avail_w.to_bits(), target.to_bits(), square, folded.clone(), app.session.catalog.shape_revision());
     let lay = match &app.caches.grid.layout {
         Some((k, l)) if *k == lay_key => l.clone(),
         _ => {

@@ -57,3 +57,18 @@ fn only_edit_ops_leave_the_list_revision() {
     c.apply(Op::SetRating { id, rating: 2 }).unwrap();
     assert_ne!(c.list_revision(), before);
 }
+
+#[test]
+fn a_turn_or_a_crop_moves_the_shape_revision_but_an_exposure_change_does_not() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0];
+    s.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+    let r0 = s.catalog.shape_revision();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+    assert_eq!(s.catalog.shape_revision(), r0, "an exposure change is no change of shape");
+    s.execute("photo.rotateRight", &json!({"ids": [id.0]})).unwrap();
+    let r1 = s.catalog.shape_revision();
+    assert_ne!(r1, r0, "a turn changes the shape");
+    s.execute("crop.set", &json!({"rect": [0.1, 0.1, 0.7, 0.7]})).unwrap();
+    assert_ne!(s.catalog.shape_revision(), r1, "a crop changes the shape");
+}
