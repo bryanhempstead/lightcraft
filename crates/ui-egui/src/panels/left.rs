@@ -379,43 +379,23 @@ fn navigator(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 }
 
 /// How many library photos have no file (Local browse records are not checked; see
-/// `cmd::missing::checked_path`). Checking stats every file, which on a network share takes
-/// seconds, so it runs on a worker thread: the count shown is the last finished one, refreshed
-/// at most every 5 s, and at once (after the running check) when the catalog changed.
+/// `cmd::missing::checked_path`). The answers come from the availability cache the background
+/// sweep fills (`crate::missing::tick`), so a file deleted outside LightCraft shows up here
+/// without anyone opening it, and the count always agrees with the grid's "!" badges and the
+/// Missing Photos view. Counted again only when the library or an answer changed.
 fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-    #[derive(Clone, Default)]
-    struct Job {
-        n: std::sync::Arc<AtomicUsize>,
-        running: std::sync::Arc<AtomicBool>,
-        at: f64,
-        rev: u64,
-    }
     let id = egui::Id::new("missing-count");
-    let now = ui.input(|i| i.time);
-    let rev = app.session.catalog.revision;
-    let mut job: Job = ui.data(|d| d.get_temp(id)).unwrap_or(Job { rev: u64::MAX, at: f64::MIN, ..Default::default() });
-    let fresh = now - job.at < 5.0 && job.rev == rev;
-    if !fresh && !job.running.load(Relaxed) {
-        // the same scope as the Missing Photos view: library photos only, never Local browse records
-        let paths = lightcraft_engine::cmd::missing::candidates(&app.session.catalog);
-        job.running.store(true, Relaxed);
-        job.at = now;
-        job.rev = rev;
-        let (n, running, ctx) = (job.n.clone(), job.running.clone(), ui.ctx().clone());
-        let work = move || {
-            let missing = if cfg!(target_arch = "wasm32") { 0 } else { paths.iter().filter(|p| !std::path::Path::new(p).exists()).count() };
-            n.store(missing, Relaxed);
-            running.store(false, Relaxed);
-            ctx.request_repaint();
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        std::thread::spawn(work);
-        #[cfg(target_arch = "wasm32")]
-        work();
-        ui.data_mut(|d| d.insert_temp(id, job.clone()));
+    let key = (app.session.catalog.revision, app.session.media.availability.generation());
+    if let Some((k, n)) = ui.data(|d| d.get_temp::<((u64, u64), usize)>(id))
+        && k == key
+    {
+        return n;
     }
-    job.n.load(Relaxed)
+    // (asking about a file the cache doesn't know queues it for the worker)
+    let n = lightcraft_engine::cmd::missing::missing_count(&app.session.catalog, &app.session.media.availability);
+    // (kept under the key from before counting: answers that arrive meanwhile count next frame)
+    ui.data_mut(|d| d.insert_temp(id, (key, n)));
+    n
 }
 
 /// Folders on this computer to browse without adding (Lightroom's Local): Pictures, Desktop,
@@ -2455,8 +2435,10 @@ fn subfolders_toggle(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Synchronize Folder: what is on disk and not in the library is imported in the background (as
-/// a drop on the window is); photos whose file is gone are reported.
+/// Synchronize Folder, Lightroom's way: a look at the folder first (what is new on disk, which of
+/// its photos have no file), then a box with "Import new photos found in folder (N)" and "Remove
+/// missing photos from catalog (N)" ticks; sync. imports in the background (as a drop on the
+/// window does) and removes (one undo step). Nothing to do: just a toast.
 /// `subfolders`: the folders inside it too, or not (`None`: Show Photos in Subfolders).
 fn synchronize(app: &mut LightcraftApp, ctx: &egui::Context, path: &str, subfolders: Option<bool>) {
     let mut params = json!({"path": path, "dryRun": true});
@@ -2465,19 +2447,22 @@ fn synchronize(app: &mut LightcraftApp, ctx: &egui::Context, path: &str, subfold
     }
     match app.run("folder.sync", params) {
         Ok(r) => {
-            let files: Vec<String> =
+            let new_files: Vec<String> =
                 r["newFiles"].as_array().map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_string)).collect()).unwrap_or_default();
-            let missing = r["missing"].as_u64().unwrap_or(0);
-            let gone = if missing > 0 { format!("; {missing} photo(s) have no file (see Missing Photographs)") } else { String::new() };
-            if files.is_empty() {
-                app.toast(ctx, format!("Synchronized: nothing new{gone}"));
-            } else {
-                let n = files.len();
-                match crate::import::start_paths(app, files) {
-                    Ok(_) => app.toast(ctx, format!("Synchronizing: importing {n} new photo(s){gone}")),
-                    Err(e) => app.toast(ctx, e),
-                }
+            let missing = usize::try_from(r["missing"].as_u64().unwrap_or(0)).unwrap_or(usize::MAX);
+            if new_files.is_empty() && missing == 0 {
+                app.toast(ctx, "Synchronized: nothing new");
+                return;
             }
+            app.ui.dialog = Some(crate::state::Dialog::SyncFolder {
+                path: path.to_string(),
+                subfolders,
+                import_new: !new_files.is_empty(),
+                // (never ticked for the user: Lightroom leaves it off)
+                remove_missing: false,
+                new_files,
+                missing,
+            });
         }
         Err(e) => app.toast(ctx, e),
     }

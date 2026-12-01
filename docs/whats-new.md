@@ -1,5 +1,19 @@
 # What's new in LightCraft
 
+## December 2026
+
+### Missing photos, like Lightroom
+- A photo whose file you deleted (or moved) outside LightCraft now shows a small "!" at the top right of its
+  thumbnail, in the grid and the filmstrip, without you opening it: LightCraft quietly checks the files when it
+  starts, when you come back to it and every few minutes. Click the "!" for "<file> could not be found. Previous
+  location: …" with locate., remove. and cancel..
+- Missing Photographs has a bar: all. / none., find. (search a folder for the files) and remove.missing. (the
+  picked photos, or all of them): it asks first, nothing on disk is touched (the files are already gone) and undo.
+  brings them back. Library ▸ Find All Missing Photos opens the view.
+- A photo on a drive that isn't connected is shown as missing too, but it says "drive not connected" and is never
+  removed: it comes back when you plug the drive in.
+- Synchronize Folder now has Lightroom's box: import the new photos and/or "Remove missing photos from catalog".
+
 ## November 2026
 
 ### Delete without the question, undo that really undoes

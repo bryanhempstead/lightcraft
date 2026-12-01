@@ -1241,6 +1241,10 @@ pub struct UiState {
     /// (`crate::recheck`).
     #[serde(skip)]
     pub rechecked_library: Option<u64>,
+    /// The last background sweep for files deleted outside LightCraft: (library generation, app
+    /// time in seconds) (`crate::missing::tick`).
+    #[serde(skip)]
+    pub missing_sweep: Option<(u64, f64)>,
     #[serde(skip)]
     pub status: String,
     #[serde(skip)]
@@ -1538,6 +1542,29 @@ pub enum Dialog {
         /// A whole disk or share (`library.removeFolder` takes it only on request).
         disk: bool,
     },
+    /// The box behind a missing photo's "!" badge: "<file> could not be found. Previous location:
+    /// <path>", with locate. (`photo.locate`), remove. (`library.removeMissing`, not offered for a
+    /// disk that isn't connected) and cancel.
+    MissingPhoto {
+        id: u64,
+    },
+    /// Missing Photos ▸ remove.missing.: confirm taking `ids` (the missing photos whose disk is
+    /// connected: the picked ones, or all of them) out of the library; `drive_off` more are on a
+    /// disk that isn't connected and stay.
+    RemoveMissing {
+        ids: Vec<u64>,
+        drive_off: usize,
+    },
+    /// Synchronize Folder (Lightroom's box): import what is new in the folder and/or remove the
+    /// photos whose file is gone.
+    SyncFolder {
+        path: String,
+        subfolders: Option<bool>,
+        new_files: Vec<String>,
+        missing: usize,
+        import_new: bool,
+        remove_missing: bool,
+    },
     /// send.to.pipeline.: a folder into Second Brain's shoot pipeline, with what to do about its
     /// backup (`pipeline.add`).
     SendToPipeline {
@@ -1718,6 +1745,7 @@ impl Default for UiState {
             fav_offline_told: false,
             last_find_missing: None,
             rechecked_library: None,
+            missing_sweep: None,
             status: String::new(),
             dialog: None,
             dialog_next: None,
