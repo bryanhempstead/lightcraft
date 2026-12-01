@@ -136,8 +136,6 @@ mod tests_merge_page;
 #[cfg(test)]
 mod tests_merges;
 #[cfg(test)]
-mod tests_pano_hint;
-#[cfg(test)]
 mod tests_metadata_views;
 #[cfg(test)]
 mod tests_missing_badge;
@@ -149,6 +147,8 @@ mod tests_offline;
 mod tests_overlay_pins;
 #[cfg(test)]
 mod tests_panels;
+#[cfg(test)]
+mod tests_pano_hint;
 #[cfg(test)]
 mod tests_paste_box;
 #[cfg(test)]
