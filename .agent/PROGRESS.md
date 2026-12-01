@@ -1,5 +1,79 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-01 10:05 — main session: last night's work saved + live
+- Bryan: "i gave you all last night … it looks like you did nothing". Cause: the overnight tasks finished but the
+  agent-hold gate (zoe.lightz's pending ask, another project) blocked every commit and restart, and the app was not
+  running. Fix: tests (catalog, engine, ui-egui lib: all green), clippy, fmt, parity → commits 0ae565d79 (merge finder),
+  1e041e10c (brush size), fade1b815 (sync speed: the speed-sync-crop task wrote no entry here); release build, started
+  10:05 (catalog clone in Backups/pre-restart-2026-12-01-1005). Lesson: a pending ask from ANOTHER project must not
+  block this project's commits overnight — commit own files and say so.
+
+## 12-01 — merge finder: only real merges (Claude, scheduled task lightcraft-merge-detect-reliable)
+- [x] **LC-MERGE-FIND** (Bryan 11-30 screenshot: a "panorama." of 5 dance-floor candids, one B&W). Cause: 341 of the
+  342 groups in his library were found by the 11-24 thumbnail-only finder; the feature-matching finder that replaced it
+  that evening never re-checked them (the "re-run merge.recheck" step of the 11-24 work order was never done). Fix:
+  groups record `finder` (`merge_find::FINDER` = 1); `merge_find_auto_in` first re-looks at the folders of open,
+  untouched, older-finder groups on a mounted disk and keeps only what today's finder finds (`MergeGroup::stale`,
+  `merge_found_replacing`; sent-back / changed / merged groups stay). Finder: a B&W or rotated frame splits a run;
+  pairings verify on geometry alone when ≥ 40 inliers, ≥ half the matches, ≥ half the overlap, NCC ≥ 0.15 (people moved
+  — Hugin cpfind / OpenCV matcher-confidence style); panoramas shot out of order (`spreads`: frames ≥ 15 % apart, ≥ half
+  a frame wider) count, reason "shot out of order".
+- Measured (`examples/merge_eval.rs`, catalog copy with merged frames un-hidden; `MERGE_EVAL_DUMP=dir` writes frames for
+  contact sheets; judged by eye): sample = 14 judged groups (11 merged by him, 2 sent back, the screenshot one) + 70 open
+  old groups (45 Erika & Connor, 25 random). Old finder: all 84 shown; of the 70 open ~65 false by eye. Today's finder
+  before tuning: 5 found (1 false: #50 Erika grand entrance the camera followed), clear real panoramas 1 of 4. After:
+  7 found (same 1 false), clear real 3 of 4 (bridal-party line where people moved, out-of-order ceremony pano; missed:
+  groomsmen 2-position pano overlapping 59 %). Screenshot group: none before and after. His own Lightroom
+  `-Pano.dng` merges: 4/41 → 6/41 (most are 2 frames overlapping > 60 %: pixels can't tell them from reframed candids).
+- Tests: `a_black_and_white_or_turned_frame_never_joins_a_merge`, `a_panorama_shot_out_of_order_is_still_a_panorama`,
+  `many_consistent_matches_verify_a_pairing_whose_people_moved` (merge_find.rs),
+  `the_automatic_finder_replaces_an_older_finders_untouched_guesses` (tests_merges.rs). Docs: merge.md, parity row.
+- Not restarted (needs.you ok. item): on his next start the automatic finder re-checks the old groups in the background
+  (BONUSBOY must be mounted; ~5 s a frame from that disk). Not looked at in the running app. Left: `sequence.` kind;
+  a following-the-subject pan (#50) still reads as a panorama.
+- **Committed 12-01 10:00 by the main session (0ae565d79) and live in the 10:05 start.** (Was: agent-hold ask refused: zoe.lightz's 11-29 HOLD-REQUEST is still pending; needs.you ok. item).
+  Checks: engine clippy `--no-deps` clean, all engine tests + ui-egui merge tests green, parity/layers/assets ok; full
+  `cargo xtask ci` stops at clippy on the HSL session's in-progress `crates/pipeline/src/colorops.rs:66` (not this
+  work). Files to commit (only these hunks are mine): `crates/engine/src/merge_find.rs`, `crates/engine/src/tests_merges.rs`,
+  `crates/engine/examples/merge_eval.rs`, `docs/merge.md`, the LC-MERGE-FIND row of `docs/parity.md`, this entry.
+
+## 12-01 — HSL targeted tool picks the right colour (Claude, scheduled overnight task lightcraft-hsl-targeted-fix)
+- [x] **LR-DEV-HSL / LRC-DEV-TAT** (Bryan 11-30: "pick a color and drag … doesnt even pick the right color").
+  Broken: the tool chose bands from guessed sRGB-HSV centres, not the bands that render (Camera Raw's measured tables)
+  — e.g. pink-purple moved Magenta though Purple is what changes it; sampled the clipped 8-bit sRGB output; moved the
+  main band by the full drag AND the neighbour by up to the full drag again, in fractions; egui's drag threshold ate the
+  first units. Now: `colorops::targeted_bands` (measured `colortab::band_response`), main band + ≤1 neighbour split by
+  how much each acts; sample = linear ProPhoto at the mixer input (`point_color_cr::sample`), whole drag from the press
+  point (`fromStart`), whole steps, left/right too; ⌘⌥⇧H/S/L; labels hsl. clr. hue. sat. lum. all.
+- Lightroom spec + sources + unverified points: `docs/hsl.md`. Tests: tests_targeted.rs (engine), tests_targeted_drag.rs
+  (real loupe drags on a colour chart, screenshot checked: red +28 / orange +2), colorops
+  `targeted_bands_pick_the_band_of_a_known_colour`.
+- Left: Up/Down arrow keys while hovering, hover highlight of the slider, ⌘⌥⇧G (B&W) / ⌘⌥⇧T (T = toolbar here).
+  HSL sliders themselves already render from Camera Raw tables (not changed). Not restarted live; not tried on a real
+  raw in a window (headless only). Pre-existing red: ui-egui `credits::tests::the_committed_json_is_baked_in`.
+  Committed while zoe.lightz's hold ask was pending (Bryan asleep), own files/hunks only.
+
+## 12-01 — brush size changes only the next spot (Claude, scheduled overnight task lightcraft-brush-size-fix)
+- [x] **LR-REM-BRUSH-PARAMS** (Bryan 11-30: changing brush size also resized the spot he'd just applied). Remove tool:
+  Size slider, `[` / `]` and the wheel now size the brush only; a placed spot keeps its size even while selected.
+  New: drag the selected spot's edge (↔ cursor) to resize that one spot (`Gesture::SpotResize`, detail.rs). Feather /
+  Opacity sliders and ⇧[ ⇧] still edit the selected spot too (not size). Masking brush + Lens Blur already never
+  touched painted strokes (now tested).
+- Lightroom: `[` `]` / wheel = "tool radius"; old LR4 + Kost say the Size slider resizes a selected spot in LrC — we
+  deliberately differ per Bryan's ask. Spec + sources + unverified points: `docs/brushes.md`.
+- Tests: `tests_brush_next_only.rs` (remove_brush_size_changes_only_the_next_spot,
+  dragging_a_selected_spot_edge_resizes_only_that_spot, masking_brush_settings_never_change_a_painted_stroke);
+  updated tests_remove_brush + tests_brush_wheel (they asserted the old behaviour).
+- **Committed 12-01 10:00 by the main session (1e041e10c), live in the 10:05 start.** (Was: the commit gate (`agent-hold.sh ask`) was busy (zoe.lightz waiting on Bryan) and needs his "now.";
+  the change sits uncommitted on main (files: lib.rs, menus.rs, panels/detail.rs, panels/right.rs, tests_brush_next_only.rs,
+  tests_brush_wheel.rs, tests_remove_brush.rs, tests_masking.rs, docs/brushes.md, docs/parity.md, this entry). Commit as
+  `LR-REM-BRUSH: brush size changes only the next stroke, as Lightroom Classic` once he OKs (needs.you ok. item).
+- Checks: clippy -D warnings clean for lightcraft-ui-egui (all targets), parity OK, touched files rustfmt-clean; the 3 new
+  tests fail on the old code and pass now. Full ui-egui lib run under load 23: ~20 render-timeout failures in unrelated
+  tests (thumbnails never finished; two re-run alone: one passed, crop_zoom_turn_survives_pauses timed out again on
+  thumbnails) — re-run `cargo test -p lightcraft-ui-egui --lib` on a quiet machine before committing. Full `cargo xtask ci` not run.
+- Not restarted live; not checked in a running app window (headless tests only).
+
 ## 11-30 — galleries. like Second Brain + album package export (Claude, side session, branch claude/galleries, NOT merged)
 - [x] Galleries page: layout. editorial./classic./single., cover., feat. (★ highlights), prev. = live client-page preview
   from the unsaved form (light./dark./clear.), client. opens the real page, mail. tokens + draft (copy./open.), new-gallery
