@@ -49,10 +49,40 @@ they live; LightCraft is a second door into them, plus what only a photo editor 
 - **Gallery photo → Develop.** `gallery.sourcePhoto` selects the source photo (showing the whole library if it is
   filtered out); `galleries.develop` then opens Develop.
 
+## Album package export (jpg + raw + catalog in one go)
+
+The Export dialog's **Album Package** section (`package.` tick; `app.export {package: {...}}` from the CLI, MCP and
+control channel) writes one folder named after the album under the export location:
+
+```
+<export location>/<name>/jpg/      the finals, rendered with the dialog's settings (a repeat export replaces them in place)
+<export location>/<name>/raw/      the original camera files, byte for byte (no sidecars: the edits are in catalog/)
+<export location>/<name>/catalog/  a LightCraft library of the same photos, edits and the album (what library.exportCatalog writes)
+```
+
+`package` is `{name, jpg, raw, catalog, galleryJpg, galleryRaw, galleryCatalog}` (`jpg` and `galleryJpg` on by
+default). When the library shows an album, the dialog's Custom Text and the package name start as that album's name
+(editable). Each ticked `gallery.` folder then goes to Second Brain through `gallery.fromFolder {folder, name}`: a
+gallery with that name (any case) is **updated** (pointed at the folder; its link, password and client picks stay),
+else a new one is made. The jpg gallery is called `<name>`, the others `<name> raw` and `<name> catalog`. Second Brain
+not running never loses the export: the files are written and the result's `package.notices` says "not sent to a
+gallery: Second Brain isn't running" (the top bar toast shows it too). Result: `package: {name, root, parts: {jpg|raw|
+catalog: {folder, written, errors}}, galleries: [{part, gallery, updated}], notices, message}`.
+
+Engine: `crates/engine/src/export_package.rs` (`plan` on the session's thread, `PackagePlan::run` on a worker,
+`link_galleries` afterwards), `galleries::from_folder`. With `raw/` in the package the catalog's photos point at the copies in
+`raw/` (absolute paths: a catalog has no relative ones, so moving the package folder means re-pointing it; `library.exportCatalog
+{pathMap}` does the remapping), without it they stay the originals. The jpg gallery is linked to its library photos like
+`gallery.create`'s (file name → photo, fingerprints), refreshed on every repeat export, so client picks map back
+(`gallery.picks`, `gallery.applyPicks`) and `gallery.reexport` knows what changed. Two files that would share a name in one
+part get `-2`, `-3`… so a repeat export never has one photo overwrite another. Not yet: links for the raw and catalog galleries
+(they hold no per-photo picks).
+
 ## Commands
 
 Engine (`crates/engine/src/cmd/galleries.rs`; MCP / control channel / CLI): `gallery.status`, `gallery.list`,
 `gallery.get`, `gallery.create`, `gallery.reexport`, `gallery.update`, `gallery.delete`, `gallery.setFolder`,
+`gallery.fromFolder`,
 `gallery.publish`, `gallery.unpublish`, `gallery.link`, `gallery.hide`, `gallery.picks`, `gallery.applyPicks`,
 `gallery.sourcePhoto`, `gallery.stats`, `gallery.orders`, `gallery.orderStatus`, `gallery.slideshow`,
 `gallery.slideshowStatus`, `gallery.proofs`, `gallery.clientBook`, `gallery.saveClient`, `gallery.saveShoot`,

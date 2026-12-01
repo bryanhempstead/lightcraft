@@ -484,7 +484,23 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false) && app.services.write_shared.is_some();
     // the answers to Existing Files ▸ Ask what to do, per photo
     let resolve = p.get("resolve");
-    let out = if background {
+    let out = if opts.package.is_some() {
+        // an album package: <dir>/<name>/jpg, raw, catalog, then the ticked ones to galleries
+        let plan = lightcraft_engine::export_package::plan(&mut app.session, &ids, &opts, &dir)?;
+        if background {
+            crate::export_task::start_package(app, plan, opts.clone())?
+        } else {
+            let w = app.services.write.as_mut().ok_or("no writer")?;
+            let done = plan.run(&mut |path, bytes| w(path, bytes), &mut |_, _| true);
+            let after = lightcraft_engine::export::post_process(&opts, &done.files);
+            app.session.record_exports(&done.files);
+            if let Err(e) = lightcraft_engine::export_package::link_galleries(&mut app.session, &opts, &done.summary, &done.files) {
+                log::warn!("package: gallery link: {e}");
+            }
+            let added = lightcraft_engine::export::add_to_catalog(&mut app.session, &opts, &done.files);
+            json!({"files": done.files, "package": done.summary, "postProcessing": after, "addedToCatalog": added})
+        }
+    } else if background {
         let mut items = lightcraft_engine::export::prepare_batch(&mut app.session, &ids, &opts)?;
         lightcraft_engine::export::apply_resolutions(&mut items, resolve);
         crate::export_task::start(app, items, opts, to)?

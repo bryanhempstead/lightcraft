@@ -31,6 +31,7 @@ pub mod disks;
 pub mod enhance;
 pub mod export;
 pub mod export_lrtemplate;
+pub mod export_package;
 pub mod faces;
 pub mod fav_keep;
 pub mod files;
@@ -1419,6 +1420,8 @@ mod tests_export_formats;
 mod tests_export_icc;
 #[cfg(test)]
 mod tests_export_lr;
+#[cfg(test)]
+mod tests_export_package;
 #[cfg(test)]
 mod tests_faces_auto;
 #[cfg(test)]

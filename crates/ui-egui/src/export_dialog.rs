@@ -706,7 +706,9 @@ pub fn load_preset(app: &mut LightcraftApp, s: &mut State<'_>, name: &str) {
     *s.full_size = o.resize.is_none();
     *s.resize = o.resize.unwrap_or_default();
     *s.limit_kb = o.limit_kb.unwrap_or(0);
-    *s.opts = o;
+    // the package is this export's, not the preset's
+    let package = s.opts.package.take();
+    *s.opts = ExportOptions { package, ..o };
     if let Some(d) = params.get("dir").and_then(Value::as_str).filter(|d| !d.trim().is_empty()) {
         *s.dir = d.to_string();
     }
@@ -848,6 +850,9 @@ fn settings(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
         .count();
     let loc = location_summary(s.opts, s.dir);
     section(ui, "location", "Export Location", &loc, true, |ui| location(app, ui, s));
+    if matches!(s.opts.service, ExportService::HardDrive | ExportService::Disc) {
+        section(ui, "package", "Album Package", &package_summary(s.opts), true, |ui| package(app, ui, s));
+    }
     let example = example_name(app, s.opts);
     section(ui, "naming", "File Naming", &example, true, |ui| naming(app, ui, s, &example));
     section(ui, "video", "Video", &video_summary(s.opts, videos), videos > 0, |ui| video(ui, s.opts, videos));
@@ -939,6 +944,81 @@ fn location(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
         }
     });
     row(ui, "Existing Files:", |ui| combo(ui, "exportConflict", 300.0, &Conflict::ALL, &mut s.opts.conflict));
+}
+
+/// The album the library shows (its name), for the custom text and the package folder to start from.
+pub fn album_name(app: &LightcraftApp) -> Option<String> {
+    match app.session.source {
+        lightcraft_engine::LibrarySource::Album(id) => app.session.catalog.album(id).map(|a| a.name.trim().to_string()).filter(|n| !n.is_empty()),
+        _ => None,
+    }
+}
+
+/// Album Package's summary: `Smith Wedding: jpg, raw, catalog`, or `Off`.
+pub fn package_summary(o: &ExportOptions) -> String {
+    let Some(p) = o.package.as_ref() else { return "Off".into() };
+    let parts: Vec<&str> = [(p.jpg, "jpg"), (p.raw, "raw"), (p.catalog, "catalog")].iter().filter(|(on, _)| *on).map(|(_, n)| *n).collect();
+    let parts = if parts.is_empty() { "nothing ticked".to_string() } else { parts.join(", ") };
+    format!("{}: {parts}", p.folder_name())
+}
+
+/// The package a tick starts: named after the album, else the custom text, else `Export`.
+fn new_package(app: &LightcraftApp, o: &ExportOptions) -> lightcraft_engine::export_package::PackageOptions {
+    let name = album_name(app).or_else(|| Some(o.custom_text.trim().to_string()).filter(|n| !n.is_empty())).unwrap_or_else(|| "Export".into());
+    lightcraft_engine::export_package::PackageOptions { name, ..Default::default() }
+}
+
+/// Album Package: one export that writes `<folder>/<name>/jpg`, `raw` and `catalog`, and sends
+/// the folders ticked gallery. to Second Brain (a gallery with that name is updated).
+fn package(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
+    let t = Tokens::get(ui.ctx());
+    let mut on = s.opts.package.is_some();
+    row(ui, "", |ui| {
+        if check(ui, "exportPackage", &mut on, "package.") {
+            s.opts.package = on.then(|| new_package(app, s.opts));
+        }
+        ui.label(egui::RichText::new(crate::i18n::tr("jpg, raw and catalog folders in one folder")).color(t.text_dim));
+    });
+    let dir_shown = short_path(s.dir.trim());
+    let Some(p) = s.opts.package.as_mut() else { return };
+    row(ui, "Name:", |ui| {
+        let r = ui.add_sized([300.0, ROW_H], egui::TextEdit::singleline(&mut p.name).hint_text(crate::i18n::tr("Folder and gallery name")));
+        crate::widgets::register(ui.ctx(), "field:exportPackageName", r.rect);
+    });
+    let name = p.folder_name();
+    let parts: [(&str, &str, &str, &mut bool, &mut bool); 3] = [
+        ("jpg.", "Jpg", "", &mut p.jpg, &mut p.gallery_jpg),
+        ("raw.", "Raw", " raw", &mut p.raw, &mut p.gallery_raw),
+        ("catalog.", "Catalog", " catalog", &mut p.catalog, &mut p.gallery_catalog),
+    ];
+    for (i, (label, id, suffix, part, gallery)) in parts.into_iter().enumerate() {
+        row(ui, if i == 0 { "Parts:" } else { "" }, |ui| {
+            ui.allocate_ui_with_layout(vec2(110.0, ROW_H), Layout::left_to_right(Align::Center), |ui| {
+                ui.set_min_width(110.0);
+                check(ui, &format!("exportPackage{id}"), part, label);
+            });
+            // a part that is off has no gallery to ask about
+            if *part {
+                check(ui, &format!("exportPackageGallery{id}"), gallery, "gallery.");
+                if *gallery {
+                    ui.label(egui::RichText::new(format!("“{name}{suffix}”")).color(t.text_dim));
+                }
+            }
+        });
+    }
+    row(ui, "", |ui| {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(crate::i18n::tr_format!(
+                    "Writes {dir}/{name}. A repeat export replaces the files in place; a gallery with the same name is updated and keeps its link, password and picks. raw. is the original files, byte for byte.",
+                    dir = dir_shown,
+                    name = name
+                ))
+                .color(t.text_dim),
+            )
+            .wrap(),
+        )
+    });
 }
 
 fn naming(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>, example: &str) {

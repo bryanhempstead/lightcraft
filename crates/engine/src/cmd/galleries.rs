@@ -205,6 +205,14 @@ fn slideshow(s: &mut Session, p: &Value) -> Result<Value> {
     post_on(s, C, p, "slideshow", Value::Object(body))
 }
 
+/// A folder of photos into the gallery of that name (update) or a new one ([`galleries::from_folder`]).
+fn from_folder(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "gallery.fromFolder";
+    let folder = str_param(p, "folder").map(str::trim).filter(|f| !f.is_empty()).ok_or_else(|| bad(C, "missing `folder`"))?;
+    let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(C, "missing `name`"))?;
+    galleries::from_folder(s.second_brain_dir.as_deref(), folder, name).map_err(|e| fail(C, e))
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "gallery.status", "Galleries Status", [], None, "{} → {online, port?, dir, notice?}: is Second Brain's gallery API up", always, |s, _| Ok(status(s))),
@@ -261,6 +269,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id} — removes the gallery's record in Second Brain (folder and photos untouched)",
             always,
             delete
+        ),
+        cmd!(
+            "gallery.fromFolder",
+            "Folder to Gallery",
+            [],
+            None,
+            "{folder: absolute, name} — the gallery called `name` (any case) is pointed at the folder (its link, password and client picks stay), else a new gallery is made → {gallery: id, updated: bool, record}. Second Brain not running: refused with a notice",
+            always,
+            from_folder
         ),
         cmd!("gallery.setFolder", "Point Gallery at Folder", [], None, "{id, folder}", always, |s, p| {
             let f = str_param(p, "folder").ok_or_else(|| bad("gallery.setFolder", "missing `folder`"))?.to_string();

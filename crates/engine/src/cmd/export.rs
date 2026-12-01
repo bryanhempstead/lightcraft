@@ -102,7 +102,7 @@ fn tree(s: &Session) -> Value {
 
 /// Params that describe a selection or a single run, not the export settings. (`dir` is kept:
 /// a preset remembers its destination folder, as Lightroom's do.)
-const NOT_SETTINGS: &[&str] = &["ids", "id", "path", "preset", "folder", "subfolders", "background", "resolve", "presets"];
+const NOT_SETTINGS: &[&str] = &["ids", "id", "path", "preset", "folder", "subfolders", "background", "resolve", "presets", "package"];
 
 fn is_builtin(name: &str) -> bool {
     builtin_presets().iter().any(|b| b.name.eq_ignore_ascii_case(name))

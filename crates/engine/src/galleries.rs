@@ -883,6 +883,45 @@ pub fn finish_create(s: &mut crate::Session, out: CreateOutcome) -> crate::Resul
     }))
 }
 
+// ---------- a folder into a gallery (the album package export)
+
+/// Put `folder` in the gallery called `name` (compared without case): the gallery that has the
+/// name is pointed at the folder (its link, password and client picks stay), else a new one is
+/// made. → `{gallery: id, updated, record}`. `Err(Offline)` when Second Brain isn't running.
+pub fn from_folder(dir: Option<&Path>, folder: &str, name: &str) -> Result<Value, ApiError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(ApiError::Failed("missing gallery `name`".into()));
+    }
+    if !Path::new(folder).is_dir() {
+        return Err(ApiError::Failed(format!("{folder}: no such folder")));
+    }
+    let api = connect(dir)?;
+    let list = api.get("/v1/galleries")?;
+    let found = list
+        .get("galleries")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|g| g.get("name").and_then(Value::as_str).is_some_and(|n| n.trim().eq_ignore_ascii_case(name)))
+        .and_then(|g| g.get("id").and_then(Value::as_str));
+    match found {
+        Some(id) => {
+            let v = api.post(&format!("/v1/galleries/{}/folder", enc(id)), &json!({"folder": folder}))?;
+            Ok(json!({"gallery": id, "updated": true, "record": v.get("gallery").cloned().unwrap_or(Value::Null)}))
+        }
+        None => {
+            let v = api.post("/v1/galleries", &json!({"folder": folder, "name": name}))?;
+            let g = v.get("gallery").cloned().unwrap_or(Value::Null);
+            let id = g.get("id").and_then(Value::as_str).map(str::to_string);
+            match id {
+                Some(id) => Ok(json!({"gallery": id, "updated": false, "record": g})),
+                None => Err(ApiError::Failed("Second Brain made the gallery but sent no id".into())),
+            }
+        }
+    }
+}
+
 // ---------- client picks back into the library
 
 /// The library photos behind gallery file names (only for galleries made in LightCraft).

@@ -13,6 +13,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 use lightcraft_engine::export::{Destination, ExportOptions, ExportService, ExportTo, PreparedExport, run_batch};
+use lightcraft_engine::export_package::PackagePlan;
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
@@ -34,14 +35,16 @@ pub struct Queued {
     items: Vec<PreparedExport>,
     opts: ExportOptions,
     to: Destination,
+    /// An album package: its parts replace `items` / `to`.
+    package: Option<PackagePlan>,
 }
 
 impl Queued {
     pub fn len(&self) -> usize {
-        self.items.len()
+        self.package.as_ref().map_or(self.items.len(), PackagePlan::total)
     }
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.len() == 0
     }
 }
 
@@ -97,7 +100,8 @@ pub fn start_from_dialog(app: &mut LightcraftApp, p: &mut Value, dir: &str, chec
     };
     p["dir"] = json!(folder);
     p["background"] = json!(true);
-    if o.conflict == lightcraft_engine::export::Conflict::Ask {
+    // (a package replaces the files in its own folder: nothing to ask)
+    if o.conflict == lightcraft_engine::export::Conflict::Ask && o.package.is_none() {
         let found = app.run("export.existingFiles", p.clone())?;
         let existing: Vec<(u64, String)> =
             found.as_array().into_iter().flatten().filter_map(|e| Some((e["photo"].as_u64()?, e["path"].as_str()?.to_string()))).collect();
@@ -114,21 +118,31 @@ pub fn start_from_dialog(app: &mut LightcraftApp, p: &mut Value, dir: &str, chec
 /// Start exporting `items` in the background (or queue them behind the running export). Errors
 /// per photo are collected, not fatal.
 pub fn start(app: &mut LightcraftApp, items: Vec<PreparedExport>, opts: ExportOptions, to: Destination) -> Result<Value, String> {
+    enqueue(app, Queued { items, opts, to, package: None })
+}
+
+/// [`start`] for an album package ([`lightcraft_engine::export_package`]): the jpg and raw parts
+/// render and copy on the worker, then the ticked folders go to Second Brain.
+pub fn start_package(app: &mut LightcraftApp, plan: PackagePlan, opts: ExportOptions) -> Result<Value, String> {
+    enqueue(app, Queued { items: Vec::new(), opts, to: Destination::default(), package: Some(plan) })
+}
+
+fn enqueue(app: &mut LightcraftApp, q: Queued) -> Result<Value, String> {
     if app.services.write_shared.is_none() {
         return Err("no background writer".into());
     }
     if app.export.is_some() {
-        let n = items.len();
-        app.export_queue.push(Queued { items, opts, to });
+        let n = q.len();
+        app.export_queue.push(q);
         return Ok(json!({"background": true, "queued": app.export_queue.len(), "total": n}));
     }
-    launch(app, Queued { items, opts, to })
+    launch(app, q)
 }
 
 fn launch(app: &mut LightcraftApp, q: Queued) -> Result<Value, String> {
     let write = app.services.write_shared.clone().ok_or("no background writer")?;
-    let Queued { items, opts, to } = q;
-    let total = items.len();
+    let Queued { items, opts, to, package } = q;
+    let total = package.as_ref().map_or(items.len(), PackagePlan::total);
     let progress = Arc::new(Mutex::new((0, String::new())));
     let cancel = Arc::new(AtomicBool::new(false));
     let paused = Arc::new(AtomicBool::new(false));
@@ -137,7 +151,7 @@ fn launch(app: &mut LightcraftApp, q: Queued) -> Result<Value, String> {
     let task_opts = opts.clone();
     let work = move || {
         let mut w = |path: &str, bytes: &[u8]| write(path, bytes);
-        let mut r = run_batch(items, &opts, &to, &mut w, &|path| std::path::Path::new(path).exists(), false, &mut |done, name| {
+        let mut prog = |done: usize, name: &str| {
             if let Ok(mut g) = p.lock() {
                 *g = (done, name.to_string());
             }
@@ -147,13 +161,27 @@ fn launch(app: &mut LightcraftApp, q: Queued) -> Result<Value, String> {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             !c.load(Ordering::Relaxed)
-        });
+        };
+        let mut package_summary = None;
+        let mut r = match package {
+            Some(plan) => {
+                let done = plan.run(&mut w, &mut prog);
+                package_summary = Some(done.summary);
+                Ok(done.files)
+            }
+            None => run_batch(items, &opts, &to, &mut w, &|path| std::path::Path::new(path).exists(), false, &mut prog),
+        };
         // Post-Processing (Show in Finder, open in an app, an Export Action), not after a cancel
         if let Ok(files) = &mut r
             && !c.load(Ordering::Relaxed)
             && let Some(after) = lightcraft_engine::export::post_process(&opts, files)
         {
             files.push(json!({"postProcessing": after}));
+        }
+        // the package's summary rides last (the jpg files before it are what the log and Add to
+        // This Catalog take)
+        if let (Ok(files), Some(summary)) = (&mut r, package_summary) {
+            files.push(json!({"package": summary}));
         }
         let _ = tx.send(r);
     };
@@ -195,6 +223,19 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             let task_opts = task.opts.clone();
             app.export = None;
             let msg = match r {
+                Ok(files) if files.iter().any(|f| f.get("package").is_some()) => {
+                    let summary = files.iter().find_map(|f| f.get("package")).cloned().unwrap_or_default();
+                    let m = summary["message"].as_str().unwrap_or("Packaged").to_string();
+                    app.session.record_exports(&files);
+                    if let Err(e) = lightcraft_engine::export_package::link_galleries(&mut app.session, &task_opts, &summary, &files) {
+                        log::warn!("package: gallery link: {e}");
+                    }
+                    if let Some(added) = lightcraft_engine::export::add_to_catalog(&mut app.session, &task_opts, &files) {
+                        log::info!("export: added to the catalog: {added}");
+                    }
+                    app.last_export_result = Some(json!({"files": files, "package": summary, "cancelled": cancelled}));
+                    m
+                }
                 Ok(files) => {
                     let ok = files.iter().filter(|f| f.get("path").is_some()).count();
                     let failed: Vec<&Value> = files.iter().filter(|f| f.get("error").is_some()).collect();
