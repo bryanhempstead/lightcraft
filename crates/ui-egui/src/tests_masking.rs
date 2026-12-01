@@ -134,13 +134,15 @@ fn remove_spots_by_pointer_and_keyboard() {
     assert_eq!(spots(&h).len(), 1);
     assert_eq!((spots(&h)[0].feather, spots(&h)[0].opacity), (30.0, 80.0));
     assert_eq!(h.app.session.active_spot, Some(0));
-    // [ / ] resize the selected spot, Shift+[ / Shift+] feather it
-    let s0 = spots(&h)[0].size;
+    // [ / ] size the brush for the next spot only (the selected spot keeps its size), Shift+[ / Shift+] feather it
+    let (s0, b0) = (spots(&h)[0].size, h.app.ui.remove_size);
     h.request("ui.key", json!({"key": "]"}), T);
-    assert!(spots(&h)[0].size > s0 * 1.1, "{} vs {s0}", spots(&h)[0].size);
+    assert_eq!(spots(&h)[0].size, s0);
+    assert!(h.app.ui.remove_size > b0 * 1.1, "{} vs {b0}", h.app.ui.remove_size);
     h.request("ui.key", json!({"key": "["}), T);
     h.request("ui.key", json!({"key": "["}), T);
-    assert!(spots(&h)[0].size < s0 * 0.9);
+    assert_eq!(spots(&h)[0].size, s0);
+    assert!(h.app.ui.remove_size < b0 * 0.9);
     h.request("ui.key", json!({"key": "[", "shift": true}), T);
     assert_eq!(spots(&h)[0].feather, 20.0);
     h.request("ui.key", json!({"key": "]", "shift": true}), T);

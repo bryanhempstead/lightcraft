@@ -62,6 +62,8 @@ mod tests_alt_preview;
 #[cfg(test)]
 mod tests_backup_delete;
 #[cfg(test)]
+mod tests_brush_next_only;
+#[cfg(test)]
 mod tests_brush_wheel;
 #[cfg(test)]
 mod tests_cameras;
@@ -172,9 +174,9 @@ mod tests_suggest;
 #[cfg(test)]
 mod tests_switch_library;
 #[cfg(test)]
-mod tests_unsaved;
-#[cfg(test)]
 mod tests_targeted_drag;
+#[cfg(test)]
+mod tests_unsaved;
 #[cfg(test)]
 mod tests_zoom;
 

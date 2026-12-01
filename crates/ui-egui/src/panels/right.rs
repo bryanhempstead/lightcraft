@@ -1034,11 +1034,11 @@ fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     });
     // brush settings; with a spot selected they edit that spot too
     let sel = app.session.active_spot.and_then(|i| d.spots.get(i).map(|sp| (i, sp.clone())));
-    // the sliders show (and edit) the selected spot; selecting a spot leaves the brush alone (selecting a tiny dust
+    // Feather / Opacity show (and edit) the selected spot, Size is always the brush's; selecting a spot leaves the brush alone (selecting a tiny dust
     // spot used to shrink the brush to it, and every later Remove click made a fill too small to see)
-    let shown = sel
-        .as_ref()
-        .map_or((app.ui.remove_size, app.ui.remove_feather, app.ui.remove_opacity), |(_, sp)| (sp.size as f32, sp.feather as f32, sp.opacity as f32));
+    let shown = sel.as_ref().map_or((app.ui.remove_size, app.ui.remove_feather, app.ui.remove_opacity), |(_, sp)| {
+        (app.ui.remove_size, sp.feather as f32, sp.opacity as f32)
+    });
     if let Some((i, sp)) = &sel {
         divider(ui);
         let mode = match sp.mode {
@@ -1077,7 +1077,9 @@ fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 _ => app.ui.remove_opacity = v as f32,
             }
         }
-        if sel.is_some() {
+        // Size is the brush's, for the next spot only (Bryan, 11-30: changing it must never resize the spot just
+        // placed); drag a spot's edge to resize it. Feather and Opacity edit the selected spot.
+        if sel.is_some() && key != "size" {
             super::edit::apply_slider_out(app, &spec, out, |app, v| app.run("spot.update", json!({key: v / scale})));
         }
     }

@@ -33,10 +33,10 @@ fn selecting_a_tiny_spot_keeps_the_brush_size() {
     h.settle(Duration::from_secs(60));
     assert_eq!(h.app.session.active_spot, Some(0));
     assert_eq!(h.app.ui.remove_size, 0.04, "the brush kept its size");
-    // `]` grows the selected spot and the brush by the same step, each from its own size
+    // `]` grows the brush only: the selected spot keeps its size (Lightroom's tool-radius key)
     exec(&mut h, "brush.larger", json!({}));
     let spot = h.app.session.develop_of(id).unwrap().spots[0].size;
-    assert!((spot - 0.0024).abs() < 1e-6, "{spot}");
+    assert!((spot - 0.002).abs() < 1e-9, "{spot}");
     assert!((h.app.ui.remove_size - 0.048).abs() < 1e-6, "{}", h.app.ui.remove_size);
     h.app.ui.remove_size = 0.04;
     // a new click with nothing selected uses the brush's size

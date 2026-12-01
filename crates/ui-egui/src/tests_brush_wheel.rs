@@ -106,16 +106,18 @@ fn remove_wheel_sizes_and_never_steps_photos() {
     scroll(&mut h, json!({"dy": 1.0, "unit": "line", "shift": true}));
     assert_eq!(h.app.ui.remove_size, size);
     assert!(h.app.ui.remove_feather > feather, "{feather} → {}", h.app.ui.remove_feather);
-    // a painted spot follows the brush
+    // a painted spot keeps its size when the wheel sizes the brush for the next one
     let c = h.app.canvas_rect.expect("canvas").center();
     h.request("ui.pointer", json!({"events": [{"kind": "down", "x": 0.3, "y": 0.6}, {"kind": "up", "x": 0.3, "y": 0.6}]}), T);
     assert!(h.app.session.active_spot.is_some());
     h.request("ui.move", json!({"x": c.x, "y": c.y}), T);
+    let id = h.app.session.active().expect("photo");
+    let placed = h.app.session.develop_of(id).unwrap_or_default().spots[0].size;
     let size = h.app.ui.remove_size;
     scroll(&mut h, json!({"dy": 1.0, "unit": "line"}));
-    let id = h.app.session.active().expect("photo");
-    let spot = h.app.session.develop_of(id).unwrap_or_default().spots[0].size as f32;
-    assert!(h.app.ui.remove_size > size && (spot - h.app.ui.remove_size).abs() < 1e-4, "{spot} vs {}", h.app.ui.remove_size);
+    let spot = h.app.session.develop_of(id).unwrap_or_default().spots[0].size;
+    assert!(h.app.ui.remove_size > size, "the brush grew");
+    assert_eq!(spot, placed, "the placed spot kept its size");
 }
 
 #[test]

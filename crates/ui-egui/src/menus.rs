@@ -463,28 +463,24 @@ pub(crate) fn brush_in_use(app: &LightcraftApp) -> Option<BrushKind> {
 }
 
 /// `[` / `]` (size ×`k`) and ⇧`[` / ⇧`]` (feather +`df`) for the brush in use: the Remove tool's
-/// (and its selected spot's), Lens Blur's Refine brush (size only) or the Masking brush's.
+/// (size: the brush only; feather: the selected spot's too), Lens Blur's Refine brush (size only) or the Masking brush's.
 pub(crate) fn adjust_brush(app: &mut LightcraftApp, k: f32, df: f32) -> Value {
     match brush_in_use(app) {
         Some(BrushKind::Remove) => {
-            // the brush and a selected spot each change by the same step (the brush never takes the spot's size)
+            // the brush only, as Lightroom's tool-radius keys: a placed spot (even the selected one) keeps its size;
+            // drag its edge to resize it. ⇧[ / ⇧] still feather the selected spot (an explicit edit of that spot).
             app.ui.remove_size = (app.ui.remove_size * k).clamp(0.001, 0.25);
             app.ui.remove_feather = (app.ui.remove_feather + df).clamp(0.0, 100.0);
-            let spot = app.session.active_spot.and_then(|i| {
-                let id = app.session.active()?;
-                app.session.develop_of(id)?.spots.get(i).map(|sp| (sp.size as f32, sp.feather as f32))
-            });
-            if let Some((size, feather)) = spot {
-                let (size, feather) = ((size * k).clamp(0.001, 0.25), (feather + df).clamp(0.0, 100.0));
-                let mut p = json!({});
-                if k != 1.0 {
-                    p["size"] = json!(size);
+            if df != 0.0 {
+                let spot = app.session.active_spot.and_then(|i| {
+                    let id = app.session.active()?;
+                    app.session.develop_of(id)?.spots.get(i).map(|sp| sp.feather as f32)
+                });
+                if let Some(feather) = spot {
+                    let feather = (feather + df).clamp(0.0, 100.0);
+                    let _ = app.run("spot.update", json!({"feather": feather}));
+                    return json!({"size": app.ui.remove_size, "feather": feather});
                 }
-                if df != 0.0 {
-                    p["feather"] = json!(feather);
-                }
-                let _ = app.run("spot.update", p);
-                return json!({"size": size, "feather": feather});
             }
             json!({"size": app.ui.remove_size, "feather": app.ui.remove_feather})
         }
