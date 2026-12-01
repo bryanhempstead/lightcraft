@@ -39,13 +39,18 @@ fn exec(h: &mut Headless, command: &str, params: Value) -> Value {
 
 /// A demo session with one more photo: a raw shot at ISO `iso` (the first demo photo's picture), active.
 pub(crate) fn demo_with_raw(iso: u32) -> Headless {
+    demo_with_raw_iso(Some(iso))
+}
+
+/// The same with the file's ISO as given (`None`: the file has no ISO).
+pub(crate) fn demo_with_raw_iso(iso: Option<u32>) -> Headless {
     let mut s = lightcraft_engine::Session::with_demo();
     let first = s.visible_cloned()[0];
     let mut p = lightcraft_catalog::Photo::clone(s.catalog.photo(first).unwrap());
     let id = lightcraft_catalog::PhotoId(90_001);
     p.id = id;
     p.kind = lightcraft_catalog::MediaKind::Raw;
-    p.meta.iso = Some(iso);
+    p.meta.iso = iso;
     s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
     s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
     let mut app = LightcraftApp::new(s, services());
@@ -394,4 +399,86 @@ fn done_in_the_crop_panel_closes_the_tool() {
     let id = h.app.session.active().unwrap();
     let c = h.app.session.develop_of(id).unwrap().crop.geometry.rect;
     assert!((c.x0 - 0.2).abs() < 1e-6 && (c.x1 - 0.8).abs() < 1e-6, "the crop was kept: {c:?}");
+}
+
+/// The denoise. card follows noise MEASURED in the photo as it looks (Bryan, 2026-12-01: noisy photos without a high ISO
+/// got no card): a low ISO, or none at all, with a noisy picture gets `noisy · denoise.`; a clean one at a low ISO gets
+/// nothing; a high ISO still gets its `ISO n` card even before anything is measured, and a photo that was noisy but was
+/// cleaned (the next reading is low) loses the card.
+#[test]
+fn the_denoise_card_follows_the_noise_measured_in_the_photo_not_only_the_iso() {
+    // (Denoise needs the `enhance` models: like the other denoise. card tests, this one has nothing to show without them)
+    if !lightcraft_engine::enhance::AVAILABLE {
+        return;
+    }
+    use lightcraft_pipeline::noise::NoiseLevel;
+    let noisy = NoiseLevel { luma: 6.0, chroma: 6.0 };
+    let clean = NoiseLevel { luma: 0.8, chroma: 0.6 };
+    let line = |h: &Headless| -> Option<String> {
+        let id = h.app.session.active()?;
+        let w = crate::suggest::wants(&h.app, id);
+        w.iso.map(|_| if w.noisy { "noisy".into() } else { "iso".to_string() })
+    };
+    // ISO 100 and nothing measured yet: no card (before: none, and it never came)
+    let mut h = demo_with_raw(100);
+    let id = h.app.session.active().unwrap();
+    assert_eq!(line(&h), None);
+    h.app.session.noise_set(id, clean);
+    h.settle(T);
+    assert_eq!(line(&h), None, "a clean picture at a low ISO: nothing");
+    assert!(!has(&h, "notice:denoiseHint"));
+    // the picture measures as noisy (Exposure and Shadows pushed on a low ISO): the card comes, saying so
+    h.app.session.noise_set(id, noisy);
+    h.settle(T);
+    assert_eq!(line(&h).as_deref(), Some("noisy"));
+    assert!(has(&h, "notice:denoiseHint") && has(&h, "button:denoiseHint"), "the card and its denoise. button show");
+    // it was cleaned in Detail (the next reading is low): the card goes
+    h.app.session.noise_set(id, clean);
+    h.settle(T);
+    assert!(!has(&h, "notice:denoiseHint"));
+    // hide. still takes it away for this photo
+    h.app.session.noise_set(id, noisy);
+    h.settle(T);
+    let r = h.request("ui.clickWidget", json!({"id": "button:denoiseHintHide"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(T);
+    assert!(!has(&h, "notice:denoiseHint"));
+    // the switch in Settings takes it away
+    let mut h = demo_with_raw(100);
+    let id = h.app.session.active().unwrap();
+    h.app.session.noise_set(id, noisy);
+    h.app.ui.settings.denoise_hint = false;
+    h.settle(T);
+    assert!(!has(&h, "notice:denoiseHint"));
+
+    // a raw with no ISO in its metadata
+    let mut h = demo_with_raw_iso(None);
+    let id = h.app.session.active().unwrap();
+    h.settle(T);
+    assert!(!has(&h, "notice:denoiseHint"), "no ISO and nothing measured: nothing");
+    h.app.session.noise_set(id, noisy);
+    h.settle(T);
+    assert_eq!(line(&h).as_deref(), Some("noisy"), "no ISO, a noisy picture");
+    assert!(has(&h, "notice:denoiseHint"));
+
+    // a high ISO still shows at once, saying the ISO, whatever is measured
+    let mut h = demo_with_raw(6400);
+    let id = h.app.session.active().unwrap();
+    h.settle(T);
+    assert_eq!(line(&h).as_deref(), Some("iso"));
+    h.app.session.noise_set(id, clean);
+    h.settle(T);
+    assert!(has(&h, "notice:denoiseHint"), "the ISO is a trigger on its own");
+
+    // a developed JPEG isn't offered Denoise (Enhance reads Bayer raws): noise alone doesn't change that
+    let mut s = lightcraft_engine::Session::with_demo();
+    let first = s.visible_cloned()[0];
+    s.execute("library.select", &json!({"ids": [first.0], "active": first.0})).unwrap();
+    s.noise_set(first, noisy);
+    let mut app = LightcraftApp::new(s, services());
+    app.fix_notes = crate::fixnotes::FixNotes::default();
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    h.request("ui.set", json!({"module": "develop", "view": "detail"}), T);
+    h.settle(T);
+    assert!(!has(&h, "notice:denoiseHint"));
 }

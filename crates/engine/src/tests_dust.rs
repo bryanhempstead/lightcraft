@@ -239,3 +239,73 @@ fn the_dust_count_is_found_once_per_photo_and_spot_list() {
     assert!(r["count"].as_u64().unwrap() < n, "the healed specks are gone: {r}");
     let _ = (b, std::fs::remove_dir_all(&dir));
 }
+
+/// A dim, smooth picture with some grain (σ 4 steps per channel), as a PNG.
+fn dark_grain() -> Vec<u8> {
+    let (w, h) = (640usize, 480usize);
+    let hash = |x: usize, y: usize, c: usize, k: u32| {
+        let mut s = (x as u32).wrapping_mul(73_856_093) ^ (y as u32).wrapping_mul(19_349_663) ^ (c as u32).wrapping_mul(83_492_791) ^ k;
+        s ^= s >> 15;
+        s = s.wrapping_mul(0x2c1b_3c6d);
+        s ^= s >> 12;
+        s = s.wrapping_mul(0x297a_2d39);
+        s ^= s >> 15;
+        (s >> 8) as f32 / (1u32 << 24) as f32
+    };
+    let data: Vec<[u8; 4]> = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let base = 70.0 + 14.0 * (x as f32 / w as f32) + 6.0 * (y as f32 / h as f32);
+            let px = |c: usize| {
+                let n = (0..12).map(|k| hash(x, y, c, k * 7919 + 1)).sum::<f32>() - 6.0;
+                (base + 4.0 * n).round().clamp(0.0, 255.0) as u8
+            };
+            [px(0), px(1), px(2), 255]
+        })
+        .collect();
+    lightcraft_codecs::encode_png(
+        &lightcraft_codecs::EncodeImage::rgba8(&lightcraft_raster::Rgba8 { width: w, height: h, data }),
+        &Default::default(),
+    )
+    .unwrap()
+}
+
+/// The noise the background search reads is the picture as it looks with its edits (Bryan, 2026-12-01: noisy photos with no
+/// high ISO got no denoise. card): pushing Exposure on a dark grainy photo raises the reading, it is stale after an edit
+/// and current again after a new search, and a clean picture reads low.
+#[test]
+fn the_search_measures_the_noise_of_the_photo_as_edited() {
+    let dir = std::env::temp_dir().join(format!("lc-noise-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src").join("grain.png"), dark_grain()).unwrap();
+    std::fs::write(dir.join("src").join("sky.png"), sky(&[])).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("lib"), false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [dir.join("src").to_string_lossy()]})).unwrap();
+    let ids: Vec<u64> = r["imported"].as_array().unwrap().iter().filter_map(|v| v.as_u64()).collect();
+    assert_eq!(ids.len(), 2, "{r}");
+    let mut score = std::collections::HashMap::new();
+    for &i in &ids {
+        s.execute("library.select", &json!({"ids": [i], "active": i})).unwrap();
+        assert!(s.noise_level(PhotoId(i)).is_none(), "nothing measured before the search");
+        let r = s.execute("remove.dustCount", &json!({"compute": true})).unwrap();
+        score.insert(i, r["noise"]["score"].as_f64().unwrap_or(-1.0));
+    }
+    let (grain, clean) = {
+        let (a, b) = (score[&ids[0]], score[&ids[1]]);
+        if a > b { (ids[0], ids[1]) } else { (ids[1], ids[0]) }
+    };
+    assert!(score[&clean] >= 0.0 && score[&clean] < 1.5, "a smooth picture reads low: {score:?}");
+    let before = score[&grain];
+    assert!(before > 1.5 * score[&clean].max(0.3), "the grainy one reads higher than the smooth one: {score:?}");
+    // the exposure push shows more noise in the picture as it looks: the reading is stale until the next search
+    s.execute("library.select", &json!({"ids": [grain], "active": grain})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 2.0})).unwrap();
+    assert_eq!(s.noise_level(PhotoId(grain)).map(|n| n.1), Some(false), "an edit makes the reading stale");
+    let r = s.execute("remove.dustCount", &json!({"compute": true})).unwrap();
+    let after = r["noise"]["score"].as_f64().unwrap();
+    assert!(after > 1.2 * before, "Exposure +2 on a dark grainy photo reads noisier: {before} -> {after}");
+    assert_eq!(s.noise_level(PhotoId(grain)).map(|n| n.1), Some(true));
+    let _ = std::fs::remove_dir_all(&dir);
+}
