@@ -1,5 +1,23 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-01 — Monogram Temperature / Tint delay (Claude, side session of the render-fixes session, branch claude/pensive-elbakyan-691c1a)
+- [x] **Monogram dial delay** (Bryan: "if i use my monogram device there is a delay … it loads when i slow down or
+  stop"; "the increments are good it just feels like there is a delay"). His turns.log right before: Temperature at
+  ~55 lines/s. Cause: a white balance step changes the scene-linear key, so every draft rebuilt every spatial plane
+  (log_l, clarity/texture/dehaze bases, CPU texture detail, scene map, haze: 50–330 ms) and, on a CROPPED photo, also
+  re-measured the whole uncropped photo on the CPU (`analyse` → `globals`, ~0.5 s) before each draft. Exposure reuses
+  both. Fix: `Plan::bridge_key` (= lin_key without WB) — a `Quality::Draft` render whose image changed only in WB takes
+  the cached planes (GPU + CPU) and the cached whole-photo statistics (`StageCache::analysis(.., bridge)`); the sharp
+  render after the 350 ms settle rebuilds both. Spots / NR / optics / geometry are never bridged.
+- Measured (`console_dial_lag`, his R6 CR3 with NR/clarity/texture/dehaze edits, 2048×1122, ~55 ticks/s; new
+  `LC_BENCH_GAP_MS`): Temperature before 10 drafts in 2 s, tick→screen median 283 ms (Tint 450 ms); cropped
+  Temperature 0–1 drafts, median 2.1–8.3 s. After (machine load 300–450 from other sessions): Temperature 42 drafts,
+  median 73 ms vs Exposure 57 ms in the same run; cropped Temperature 63 drafts median 46 ms, Tint 54, Exposure 49.
+  Last draft vs fresh draft: mean |Δ| 0.1/255 on the GPU demo drag, up to ~7 on a 4000 K jump on a synthetic sun scene
+  (the sharp render replaces it).
+- Tests: `tests_wb_bridge` (planes kept / rebuilt, cropped statistics kept — fails without the fix), gpu
+  `tests/wb_drag.rs`. Not done: Bryan trying it on the console (needs.you test.); mouse drags of Temp/Tint get the
+  same speed-up.
 ## 12-01 — "merge as panorama?" card + aspect in the panorama window (Claude side session, branch claude/pano-suggest-1201)
 - [x] **LC-MERGE-SUGGEST** (Bryan: "if I select two or more photos that are right beside each other, give me an optional
   pop-up for merging for panoramic"). Library grid / loupe: 2–60 picked photos in one unbroken run of the shown order →
