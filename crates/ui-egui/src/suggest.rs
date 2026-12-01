@@ -8,7 +8,7 @@
 //! dust being healed (the search runs again and finds none) takes one away.
 //!
 //! The dust search ([`dust_tick`]) renders the photo and searches it on a worker thread once the photo has been shown
-//! for a moment, once per photo and per spot list (slider ticks don't start another); its count is the engine's
+//! for a moment, once per photo and per version of its settings (an edit searches again once it has been quiet for `dust_delay`); its count is the engine's
 //! `remove.dustCount`. Widgets: `notice:denoiseHint`, `notice:dustHint`, `button:denoiseHint` / `denoiseHintHide` /
 //! `dustHint` / `dustHintHide`.
 
@@ -267,10 +267,13 @@ pub fn dust_tick(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) {
         return;
     }
     let now = ctx.input(|i| i.time);
-    let since = match app.dust_watch {
-        Some((p, t0)) if p == id => t0,
+    // the photo has to have been shown, and its settings left alone, for `dust_delay`: an edit starts the wait again, so
+    // a slider drag searches once, when it stops (the card's count then follows what find.dust. finds in the edited photo)
+    let cur = app.session.dust_settings(id);
+    let since = match &app.dust_watch {
+        Some((p, t0, w)) if *p == id && cur.as_ref().is_some_and(|c| c.ptr_eq(w)) => *t0,
         _ => {
-            app.dust_watch = Some((id, now));
+            app.dust_watch = cur.map(|c| (id, now, c));
             now
         }
     };

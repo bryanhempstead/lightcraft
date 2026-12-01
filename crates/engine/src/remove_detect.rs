@@ -4,8 +4,8 @@
 //! is there (one Generative Remove spot per object), else with content-aware Fill spots; dust gets heal spots.
 
 use lightcraft_catalog::PhotoId;
-use lightcraft_develop::{SegMask, Spot, SpotMode};
-use lightcraft_geom::Point;
+use lightcraft_develop::{DevelopSettings, SegMask, Spot, SpotMode};
+use lightcraft_geom::{Affine, CropGeometry, Point};
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -55,13 +55,15 @@ pub struct DustView {
 
 /// The dust suggestion's counts (Bryan, 2026-11-30: "recognise spots/dust on the image or sensor"): how many specks
 /// a background search found in each photo the Develop view showed, so the dust. card can offer `review.` without a
-/// click having started anything. Kept per photo; a count is current while the photo's spot list is what it was
-/// (healing the specks changes it; slider ticks and other edits don't search again).
+/// click having started anything. Kept per photo; a count is current while the photo's settings are what they were when
+/// it was searched: any edit makes it stale and the card searches again once the edit has been quiet for a moment, so the
+/// card's number is what find.dust. finds in the photo as it looks now (exposure, healing or a crop change it). A
+/// settings value is told apart by its allocation (the `Weak` keeps the address from being reused), so asking is free.
 #[derive(Clone, Debug, Default)]
 pub struct DustCounts {
-    done: std::collections::HashMap<PhotoId, (u64, usize)>,
+    done: std::collections::HashMap<PhotoId, (std::sync::Weak<DevelopSettings>, usize)>,
     /// The search running now (photo, key), when one is.
-    pending: Option<(PhotoId, u64)>,
+    pending: Option<(PhotoId, std::sync::Weak<DevelopSettings>)>,
     /// How many searches finished (tests check a slider tick doesn't start one).
     pub searches: usize,
 }
@@ -77,15 +79,17 @@ const COUNTS_KEPT: usize = 2000;
 /// and give the result to [`Session::dust_count_done`].
 pub struct DustCountJob {
     photo: PhotoId,
-    key: u64,
+    key: std::sync::Weak<DevelopSettings>,
     develop_key: u64,
+    /// The photo's crop: only specks inside the visible picture count.
+    crop: CropGeometry,
     job: crate::media::RenderJob,
 }
 
 /// What a [`DustCountJob`] found (`count` is `None` when the photo couldn't be rendered).
 pub struct DustCountDone {
     pub photo: PhotoId,
-    key: u64,
+    key: std::sync::Weak<DevelopSettings>,
     develop_key: u64,
     pub count: Option<usize>,
     image: Option<std::sync::Arc<lightcraft_raster::Rgba8>>,
@@ -94,15 +98,28 @@ pub struct DustCountDone {
 impl DustCountJob {
     /// Render and search (slow: off the UI thread).
     pub fn run(self) -> DustCountDone {
-        let (photo, key, develop_key) = (self.photo, self.key, self.develop_key);
+        let (photo, key, develop_key) = (self.photo, self.key.clone(), self.develop_key);
         let image = self.job.run().rendered.ok().map(|r| std::sync::Arc::new(r.image));
         // (blobs, not circles: a smear is one speck however many circles heal it)
+        let crop = self.crop;
         let count = image.as_ref().map(|i| {
             let found = lightcraft_pipeline::dust::detect(i, COUNT_SENSITIVITY);
-            found.iter().map(|s| s.group).collect::<std::collections::HashSet<u32>>().len()
+            let (w, h) = (i.width as f64, i.height as f64);
+            found.iter().filter(|s| in_crop(&crop, w, h, s.x, s.y)).map(|s| s.group).collect::<std::collections::HashSet<u32>>().len()
         });
         DustCountDone { photo, key, develop_key, count, image }
     }
+}
+
+/// Is the point (`x`, `y`) (0..1 of the uncropped photo, as the dust search and Remove spots give it) inside the
+/// visible picture: the crop rectangle, which sits in the straightened frame (so the point is turned by the crop's
+/// angle about the photo's centre first)? `w` and `h` are the photo's size as shown, for the angle's aspect.
+pub fn in_crop(crop: &CropGeometry, w: f64, h: f64, x: f64, y: f64) -> bool {
+    if !(x.is_finite() && y.is_finite() && w > 0.0 && h > 0.0) {
+        return false;
+    }
+    let turned = Affine::rotate_about(crop.angle.to_radians(), Point::new(w / 2.0, h / 2.0)).apply(Point::new(x * w, y * h));
+    crop.rect_px(w, h).contains(turned)
 }
 
 /// Most points one merged (generative) object spot keeps.
@@ -206,28 +223,34 @@ impl Session {
         }
         let image = self.dust_view.image.clone().ok_or("no photo")?;
         self.dust_view.searches += 1;
-        Ok(lightcraft_pipeline::dust::detect(&image, sensitivity))
+        // the search sees the whole photo, but only specks in the visible picture are offered (the crop's rectangle
+        // and straighten angle): a speck outside it can't be seen, and its ring would be drawn outside the picture
+        let crop = self.develop_of(id).map(|d| d.crop.geometry).unwrap_or_default();
+        let (w, h) = (image.width as f64, image.height as f64);
+        let mut found = lightcraft_pipeline::dust::detect(&image, sensitivity);
+        found.retain(|d| in_crop(&crop, w, h, d.x, d.y));
+        Ok(found)
     }
 
-    /// What makes a dust count current: the photo's spot list (healing specks changes the picture; other edits
-    /// hardly move where dust is).
-    fn dust_count_key(&self, id: PhotoId) -> Option<u64> {
-        Some(self.develop_of(id)?.spots.len() as u64)
+    /// What makes a dust count current: the photo's settings as they are now (an edit makes a new value; undoing back to
+    /// the searched one makes it current again). Compare with [`std::sync::Weak::ptr_eq`].
+    pub fn dust_settings(&self, id: PhotoId) -> Option<std::sync::Weak<DevelopSettings>> {
+        Some(std::sync::Arc::downgrade(&self.develop_of(id)?))
     }
 
     /// The dust count of photo `id` (what the last finished search found) and whether it is current for the photo's
-    /// spots now. `None` before any search finished.
+    /// settings now. `None` before any search finished.
     pub fn dust_count(&self, id: PhotoId) -> Option<(usize, bool)> {
-        let (key, n) = *self.dust_counts.done.get(&id)?;
-        Some((n, Some(key) == self.dust_count_key(id)))
+        let (key, n) = self.dust_counts.done.get(&id)?;
+        Some((*n, self.dust_settings(id).is_some_and(|now| now.ptr_eq(key))))
     }
 
     /// A background search for photo `id`'s dust, unless its count is current or a search is already running.
     /// The caller runs the job off the UI thread ([`DustCountJob::run`]) and gives the result to
     /// [`Session::dust_count_done`].
     pub fn dust_count_job(&mut self, id: PhotoId) -> Option<DustCountJob> {
-        let key = self.dust_count_key(id)?;
-        if self.dust_counts.pending.is_some() || self.dust_counts.done.get(&id).is_some_and(|(k, _)| *k == key) {
+        let key = self.dust_settings(id)?;
+        if self.dust_counts.pending.is_some() || self.dust_counts.done.get(&id).is_some_and(|(k, _)| k.ptr_eq(&key)) {
             return None;
         }
         let kind = self.catalog.photo(id)?.kind;
@@ -237,21 +260,22 @@ impl Session {
         let develop_key = self.develop_of(id)?.hash64();
         // the uncropped photo, as `remove.detect` sees it
         let job = self.render_job(id, COUNT_EDGE, COUNT_EDGE, false, false)?;
-        self.dust_counts.pending = Some((id, key));
-        Some(DustCountJob { photo: id, key, develop_key, job })
+        self.dust_counts.pending = Some((id, key.clone()));
+        let crop = self.develop_of(id)?.crop.geometry;
+        Some(DustCountJob { photo: id, key, develop_key, crop, job })
     }
 
     /// Record `count` specks for photo `id` as found now, without searching (a test hook: a screen test that
     /// needs the dust. card without rendering a photo).
     pub fn dust_count_set(&mut self, id: PhotoId, count: usize) {
-        if let Some(key) = self.dust_count_key(id) {
+        if let Some(key) = self.dust_settings(id) {
             self.dust_counts.done.insert(id, (key, count));
         }
     }
 
     /// A background search for photo `id` is running.
     pub fn dust_count_pending(&self, id: PhotoId) -> bool {
-        self.dust_counts.pending.is_some_and(|(p, _)| p == id)
+        self.dust_counts.pending.as_ref().is_some_and(|(p, _)| *p == id)
     }
 
     /// A search ended without a result (its thread died): no count for the photo's present spots, not tried again
@@ -385,6 +409,32 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A point is in the picture when the crop's rectangle holds it after the straighten turn (before the fix nothing
+    /// asked: specks above a crop were offered and ringed outside the picture).
+    #[test]
+    fn in_crop_follows_the_rectangle_and_the_angle() {
+        let flat = CropGeometry { rect: lightcraft_geom::Rect::new(0.0, 0.153, 1.0, 1.0), angle: 0.0 };
+        assert!(in_crop(&flat, 1600.0, 1067.0, 0.5, 0.5));
+        assert!(!in_crop(&flat, 1600.0, 1067.0, 0.5, 0.13));
+        assert!(in_crop(&CropGeometry::default(), 100.0, 100.0, 0.0, 0.999));
+        assert!(!in_crop(&flat, 1600.0, 1067.0, f64::NAN, 0.5) && !in_crop(&flat, 0.0, 0.0, 0.5, 0.5));
+        // a crop turned 10 degrees: the photo's top left corner area falls outside the central rectangle
+        let turned = CropGeometry { rect: lightcraft_geom::Rect::new(0.2, 0.2, 0.8, 0.8), angle: 10.0 };
+        assert!(in_crop(&turned, 1000.0, 1000.0, 0.5, 0.5));
+        assert!(!in_crop(&turned, 1000.0, 1000.0, 0.1, 0.1));
+        // what the crop shows is in the picture, whichever way it is turned: the output's corners and edges, mapped back
+        // to the photo, are inside, and a step outward from them is not
+        let (w, h) = (1000.0, 800.0);
+        let g = CropGeometry { rect: lightcraft_geom::Rect::new(0.2, 0.25, 0.8, 0.75), angle: -12.0 };
+        let to_src = g.output_to_source(w, h, 100.0, 100.0);
+        for (ox, oy) in [(2.0, 2.0), (98.0, 2.0), (2.0, 98.0), (98.0, 98.0), (50.0, 50.0)] {
+            let p = to_src.apply(Point::new(ox, oy));
+            assert!(in_crop(&g, w, h, p.x / w, p.y / h), "{ox},{oy}");
+        }
+        let p = to_src.apply(Point::new(-8.0, 50.0));
+        assert!(!in_crop(&g, w, h, p.x / w, p.y / h));
+    }
 
     #[test]
     fn a_merged_spot_covers_every_row_and_stays_bounded() {

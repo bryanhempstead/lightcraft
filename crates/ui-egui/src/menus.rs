@@ -1821,7 +1821,13 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         }
         "remove.dust" => {
             // dust.: the Remove tool, with the sensor dust it finds listed to apply (all. / one by one)
-            let _ = app.run("panel.remove", json!({}));
+            // (panel.remove toggles: when the tool is already open it stays open, never closed by find.dust.)
+            if !(app.ui.right == RightPanel::Remove && app.ui.module == Module::Develop) {
+                let _ = app.run("panel.remove", json!({}));
+            }
+            if app.ui.tool.is_empty() {
+                app.ui.tool = "remove".into();
+            }
             app.run("remove.detect", json!({"people": false, "wires": false, "dust": true, "sensitivity": app.ui.remove_sens}))
         }
         "app.lenses" => {
