@@ -41,6 +41,7 @@ pub mod galleries;
 pub mod gallery_html;
 pub mod gallery_media;
 pub mod gallery_names;
+pub mod gallery_nas;
 pub mod gallery_server;
 pub mod gallery_store;
 pub mod genremove;
