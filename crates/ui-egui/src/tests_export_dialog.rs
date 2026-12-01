@@ -305,13 +305,12 @@ fn export_dialog_album_package() {
 }
 
 /// export. with a package writes `<folder>/<name>/jpg` and `catalog`, and makes the gallery in
-/// Second Brain (a stand-in) for the ticked jpg folder.
+/// LightCraft's own store for the ticked jpg folder.
 #[test]
 fn export_dialog_package_exports_and_makes_the_gallery() {
     let t = temp("exp-package");
-    let sb = lightcraft_engine::galleries::fake::FakeSecondBrain::start(&t.0.join("sb")).unwrap();
     let mut h = open_album(2);
-    h.app.session.second_brain_dir = Some(sb.dir.clone());
+    let store = crate::tests_galleries::own_galleries(&mut h.app.session, &t.0);
     click(&mut h, "check:exportPackage");
     click(&mut h, "check:exportPackageCatalog");
     let out = t.0.join("out");
@@ -331,7 +330,7 @@ fn export_dialog_package_exports_and_makes_the_gallery() {
     assert_eq!(names(&out), ["Smith Wedding"]);
     assert_eq!(names(&out.join("Smith Wedding")), ["catalog", "jpg"]);
     assert_eq!(names(&out.join("Smith Wedding/jpg")).len(), 2);
-    let g = sb.lock().galleries.clone();
+    let g = store.list().unwrap();
     assert_eq!(g.len(), 1, "{g:?}");
     assert_eq!(g[0]["name"], "Smith Wedding");
     assert_eq!(g[0]["folder"], out.join("Smith Wedding/jpg").to_string_lossy().as_ref());

@@ -38,7 +38,11 @@ pub mod fav_keep;
 pub mod files;
 pub mod fonts;
 pub mod galleries;
+pub mod gallery_html;
+pub mod gallery_media;
 pub mod gallery_names;
+pub mod gallery_server;
+pub mod gallery_store;
 pub mod genremove;
 pub mod guard;
 pub mod imageio;
@@ -68,6 +72,7 @@ pub mod presets;
 pub mod publish;
 pub mod remove_detect;
 pub mod rename;
+pub mod sb_api;
 pub mod sb_pipeline;
 pub mod segment;
 pub mod sidecar;
@@ -308,9 +313,18 @@ pub struct Session {
     /// Delete from Disk moves files into this folder instead of the system Trash (tests, scripts;
     /// also `LIGHTCRAFT_TRASH_DIR`).
     pub trash_dir: Option<std::path::PathBuf>,
-    /// Second Brain's userData folder, where its gallery API's port + token are (LC-GALLERIES,
-    /// [`galleries`]); `None` = `LIGHTCRAFT_SECOND_BRAIN_DIR`, else its standard place.
+    /// Second Brain's userData folder: where its pipeline and (once, on a first run) its galleries
+    /// are read from ([`galleries::store_for`], [`sb_api`]); `None` = `LIGHTCRAFT_SECOND_BRAIN_DIR`,
+    /// else its standard place.
     pub second_brain_dir: Option<std::path::PathBuf>,
+    /// Where LightCraft keeps its galleries ([`galleries`]; `<settings>/galleries/galleries.json`):
+    /// `None` = `LIGHTCRAFT_GALLERIES_DIR`, else the settings folder. Tests and scripts set it.
+    pub galleries_dir: Option<std::path::PathBuf>,
+    /// The first port the client-page server tries (`None` = `LIGHTCRAFT_GALLERY_PORT`, else 8798;
+    /// `Some(0)` = any free port).
+    pub gallery_port: Option<u16>,
+    /// The client-page server only listens on this Mac (tests); otherwise on the whole network.
+    pub gallery_loopback: bool,
     /// The last delete that moved files to the Trash, for Put Back Last Delete after the undo
     /// history has moved on (the library's `last-delete.json`, so it survives a reopen).
     pub last_delete: Option<trash::LastDelete>,
@@ -526,6 +540,9 @@ impl Session {
             watermark_presets: Vec::new(),
             trash_dir: None,
             second_brain_dir: None,
+            galleries_dir: None,
+            gallery_port: None,
+            gallery_loopback: false,
             last_delete: None,
             not_back: Vec::new(),
             file_notes: Vec::new(),

@@ -2,10 +2,10 @@
 //! inside it — `jpg/` (the finals, rendered with the Export dialog's settings), `raw/` (the
 //! original camera files, byte for byte) and `catalog/` (a LightCraft library of the same photos
 //! and their edits, what `library.exportCatalog` writes). Each part that is ticked as a gallery
-//! is then handed to Second Brain ([`crate::galleries::from_folder`]): a gallery with the same
+//! is then made a LightCraft gallery ([`crate::galleries::from_folder`]): a gallery with the same
 //! name is updated to point at the new folder (its link, password and client picks stay), else a
-//! new one is made. With Second Brain offline the files are still written and the result carries
-//! a notice instead.
+//! new one is made. If the gallery store can't be written the files are still written and the
+//! result carries a notice instead.
 //!
 //! The package is a [`PackageOptions`] in [`ExportOptions::package`] (`app.export {package: {…}}`),
 //! so the app, the CLI, the control channel and MCP all get it. [`plan`] runs on the session's
@@ -20,7 +20,8 @@ use serde_json::{Value, json};
 
 use crate::Session;
 use crate::export::{Conflict, Destination, ExportFormat, ExportOptions, ExportTo, PreparedExport, prepare_batch, run_batch};
-use crate::galleries::{self, ApiError};
+use crate::galleries;
+use crate::gallery_store::Store;
 
 /// Which parts a package has and which of them go to a gallery (`app.export`'s `package`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -35,7 +36,7 @@ pub struct PackageOptions {
     pub raw: bool,
     /// `catalog/`: a LightCraft library of the photos.
     pub catalog: bool,
-    /// Send `jpg/` to a Second Brain gallery (named `name`).
+    /// Make `jpg/` a gallery (named `name`).
     pub gallery_jpg: bool,
     /// Send `raw/` to a gallery (named `name raw`).
     pub gallery_raw: bool,
@@ -122,7 +123,8 @@ pub struct PackagePlan {
     /// The catalog part, already written by [`plan`]: its `library.exportCatalog` answer or `{error}`.
     catalog: Option<(String, Value)>,
     galleries: Vec<GalleryStep>,
-    sb_dir: Option<PathBuf>,
+    /// Where the galleries are made (`None`: no settings folder to keep them in).
+    store: Option<Store>,
     /// Parts that couldn't be set up (a photo with no original file…), with why.
     setup_errors: Vec<(&'static str, String)>,
     /// The jpg part's photos' fingerprints when it was planned (a gallery link's change check).
@@ -251,7 +253,7 @@ pub fn plan(s: &mut Session, ids: &[PhotoId], opts: &ExportOptions, dir: &str) -
     step("jpg", pkg.jpg && pkg.gallery_jpg, "");
     step("raw", pkg.raw && pkg.gallery_raw, "raw");
     step("catalog", pkg.catalog && pkg.gallery_catalog, "catalog");
-    Ok(PackagePlan { name, root, stages, catalog, galleries, sb_dir: s.second_brain_dir.clone(), setup_errors, fingerprints, at: (s.clock)() })
+    Ok(PackagePlan { name, root, stages, catalog, galleries, store: galleries::store_for(s).ok(), setup_errors, fingerprints, at: (s.clock)() })
 }
 
 /// Give two files of one batch that would have the same name (`IMG_1.jpg` from two folders,
@@ -349,14 +351,13 @@ impl PackagePlan {
                 if !wrote {
                     continue;
                 }
-                match galleries::from_folder(self.sb_dir.as_deref(), &g.folder, &g.name) {
+                let Some(store) = &self.store else {
+                    notices.push("not made a gallery: no settings folder to keep galleries in".into());
+                    break;
+                };
+                match galleries::from_folder(store, &g.folder, &g.name) {
                     Ok(v) => sent.push(json!({"part": g.part, "name": g.name, "folder": g.folder, "gallery": v["gallery"], "updated": v["updated"]})),
-                    Err(ApiError::Offline(why)) => {
-                        log::info!("package: no gallery: {why}");
-                        notices.push("not sent to a gallery: Second Brain isn't running".into());
-                        break;
-                    }
-                    Err(e) => notices.push(format!("not sent to a gallery: {e}")),
+                    Err(e) => notices.push(format!("not made a gallery: {e}")),
                 }
             }
         }

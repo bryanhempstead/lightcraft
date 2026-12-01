@@ -1,5 +1,5 @@
 //! A measured spacing audit (second-brain `DESIGN.md` §15) of the galleries. tab and the Export
-//! dialog's package section, headless at 1300x900 over `FakeSecondBrain`. Each state collects the
+//! dialog's package section, headless at 1300x900 over LightCraft's own gallery store. Each state collects the
 //! rects `ui.widgets` reports and checks, per region (a side panel, the centre header, the centre
 //! content, the dialog):
 //!
@@ -20,7 +20,7 @@ use serde_json::json;
 
 use crate::state::Dialog;
 use crate::tests_library2::{T, click, headless, settle, shot, temp};
-use lightcraft_engine::galleries::fake::FakeSecondBrain;
+use lightcraft_engine::gallery_store::Store;
 
 const SIDE_GAP: f32 = 8.0;
 const STACK_GAP: f32 = 10.0;
@@ -52,7 +52,7 @@ fn wait(h: &mut crate::headless::Headless) {
 }
 
 /// Bars and containers that are full width on purpose or hold other controls: section headers
-/// (full-bleed, own padding), the client book's list rows (rows of a list), the offline notice,
+/// (full-bleed, own padding), the client book's list rows (rows of a list), the notice band,
 /// gallery cards, the page hero (the title sits inside it), scroll viewports and the dialog window.
 fn exempt(id: &str) -> bool {
     ["fold:", "section:", "client:", "notice:", "galleryCard:", "gallery-page:hero", "scroll:", "dialog:window", "mail:draft"]
@@ -230,23 +230,17 @@ fn is_inside_x(r: Rect, b: Rect) -> bool {
 }
 
 /// A gallery with seven photos, a client, an email, a password and prints on, open in the tab.
-pub(crate) fn open_gallery() -> (crate::headless::Headless, FakeSecondBrain, String, crate::tests_library2::TempDir) {
+pub(crate) fn open_gallery() -> (crate::headless::Headless, Store, String, crate::tests_library2::TempDir) {
     let dir = temp("spacing-galleries");
-    let sb = FakeSecondBrain::start(&dir.0.join("sb")).unwrap();
     let folder = crate::tests_galleries::page_folder(&dir.0, 7);
-    let id = sb.add("Spring Wedding", &folder.to_string_lossy());
-    {
-        let mut st = sb.lock();
-        if let Some(g) = st.galleries.iter_mut().find(|g| g["id"] == id.as_str()) {
-            g["clientName"] = json!("Ann & Bo");
-            g["layout"] = json!("editorial");
-            g["allowPrints"] = json!(true);
-            g["password"] = json!("rose");
-            g["clientEmail"] = json!("ann@example.com");
-        }
-    }
     let mut s = lightcraft_engine::Session::with_demo();
-    s.second_brain_dir = Some(sb.dir.clone());
+    let store = crate::tests_galleries::own_galleries(&mut s, &dir.0);
+    let id = crate::tests_galleries::add_gallery(&store, "Spring Wedding", &folder.to_string_lossy());
+    crate::tests_galleries::set_keys(
+        &store,
+        &id,
+        json!({"clientName": "Ann & Bo", "layout": "editorial", "allowPrints": true, "password": "rose", "clientEmail": "ann@example.com"}),
+    );
     let mut h = headless(s);
     h.app.run("view.galleries", json!({"id": id})).unwrap();
     // the gallery's photos and mail draft arrive on worker threads: wait for them
@@ -258,7 +252,7 @@ pub(crate) fn open_gallery() -> (crate::headless::Headless, FakeSecondBrain, Str
     }
     assert!(h.app.galleries.detail.is_some(), "the gallery opened: {:?}", h.app.galleries.notice);
     settle(&mut h);
-    (h, sb, id, dir)
+    (h, store, id, dir)
 }
 
 fn scroll_over(h: &mut crate::headless::Headless, id: &str, dy: f64) {

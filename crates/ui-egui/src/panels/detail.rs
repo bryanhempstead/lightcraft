@@ -32,6 +32,11 @@ pub enum Gesture {
         spot: usize,
         source: bool,
     },
+    /// Remove tool: dragging the selected spot's edge resizes that spot (the only way a placed spot's size changes;
+    /// the Size slider, `[` / `]` and the wheel size the brush for the next spot, never a placed one).
+    SpotResize {
+        spot: usize,
+    },
     CropHandle {
         handle: u8,
         start: lightcraft_geom::Rect,
@@ -1682,14 +1687,14 @@ fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap
     if resp.drag_started()
         && let Some(q) = resp.interact_pointer_pos()
     {
+        // the press point, not where egui's drag threshold was crossed: the whole travel counts
+        let origin = resp.ctx.input(|i| i.pointer.press_origin()).unwrap_or(q);
         let _ = app.run("develop.beginInteraction", json!({"label": "Targeted Adjustment"}));
         app.gesture = Some(Gesture::Targeted { at: map.norm(origin), origin, sent: 0.0 });
     }
     if resp.dragged()
         && let Some(q) = resp.interact_pointer_pos()
         && let Some(Gesture::Targeted { at, origin, sent }) = &mut app.gesture
-        // the press point, not where egui's drag threshold was crossed: the whole travel counts
-        let origin = resp.ctx.input(|i| i.pointer.press_origin()).unwrap_or(q);
     {
         let d = q - *origin;
         let whole = ((d.x - d.y) * TARGETED_UNITS_PER_POINT).trunc();
@@ -1714,14 +1719,14 @@ fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap
     }
 }
 
+/// Targeted adjustment drag sensitivity: slider units per screen point of travel.
+pub(crate) const TARGETED_UNITS_PER_POINT: f32 = 0.5;
+
 /// The diagnostic overlay the loupe shows (an Alt-drag preview, the selected mask, Point Color's
 /// visualized range, Visualize Spots).
 pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcraft_pipeline::Overlay {
     use lightcraft_pipeline::{MaskView, Overlay};
     if app.ui.fullscreen {
-/// Targeted adjustment drag sensitivity: slider units per screen point of travel.
-pub(crate) const TARGETED_UNITS_PER_POINT: f32 = 0.5;
-
         return Overlay::None;
     }
     // Alt/Option-drag on Exposure / Highlights / Whites, Shadows / Blacks, Sharpening, Noise
@@ -2683,9 +2688,13 @@ fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respo
             })
             .copied()
     };
+    // the selected spot's edge (its target ring, ±6 px): dragging it resizes that spot
+    let edge = |q: Pos2| grips.iter().find(|g| Some(g.0) == active && !g.1 && g.3 >= 6.0 && (g.2.distance(q) - g.3).abs() <= 6.0).map(|g| (g.0, g.2));
     let hover = resp.hover_pos().and_then(hit);
     if let Some(h) = resp.hover_pos() {
-        if hover.is_some() {
+        if edge(h).is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        } else if hover.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         } else {
             ui.ctx().set_cursor_icon(egui::CursorIcon::None);
@@ -2713,6 +2722,28 @@ fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respo
             }
         } else if resp.drag_stopped() {
             app.gesture = None;
+        }
+        return;
+    }
+    if resp.drag_started()
+        && let Some((spot, _)) = press.and_then(edge)
+    {
+        let _ = app.run("develop.beginInteraction", json!({"label": "Resize Spot"}));
+        app.gesture = Some(Gesture::SpotResize { spot });
+    }
+    if let Some(Gesture::SpotResize { spot }) = app.gesture.clone() {
+        let centre = grips.iter().find(|g| g.0 == spot && !g.1).map(|g| g.2);
+        if resp.dragged()
+            && let Some(q) = resp.interact_pointer_pos()
+            && let Some(c) = centre
+            && long > 0.0
+        {
+            let size = (f64::from(c.distance(q)) / long).clamp(0.001, 0.25);
+            let _ = app.run("spot.update", json!({"index": spot, "size": size}));
+        }
+        if resp.drag_stopped() {
+            app.gesture = None;
+            let _ = app.run("develop.endInteraction", json!({}));
         }
         return;
     }

@@ -193,9 +193,9 @@ impl Pipeline {
     }
 }
 
-/// Second Brain's userData folder (see [`crate::galleries::sb_dir`]).
+/// Second Brain's userData folder (see [`crate::sb_api::sb_dir`]).
 pub fn sb_dir(dir: Option<&Path>) -> Option<PathBuf> {
-    crate::galleries::sb_dir(dir)
+    crate::sb_api::sb_dir(dir)
 }
 
 fn read_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
@@ -360,7 +360,7 @@ pub fn queue_add(dir: &Path, folder: &str, name: Option<&str>, backup: Backup) -
 /// API) → whether it answered. Not running (or an older Second Brain without the route): the
 /// request waits in the inbox for its next launch.
 pub fn nudge(dir: Option<&Path>) -> bool {
-    let Ok(api) = crate::galleries::connect(dir) else { return false };
+    let Ok(api) = crate::sb_api::connect(dir) else { return false };
     api.post("/v1/pipeline/inbox", &json!({"from": "lightcraft"})).is_ok()
 }
 
