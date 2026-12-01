@@ -1361,14 +1361,13 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
             Ok(json!({"overlayKeep": app.ui.overlay_keep}))
         }
         "view.visualizeSpots" => {
-            // like Lightroom's A: opens the Remove tool with the view on, or toggles it there
+            // like Lightroom Classic's A: toggles the view only while the Remove tool is open; it
+            // never opens the heal/remove tool (Bryan, 2026-12-01: "the a button should not be
+            // activating the heal tool")
             if app.ui.right == RightPanel::Remove {
                 app.ui.visualize_spots = !app.ui.visualize_spots;
-            } else {
-                app.ui.right = RightPanel::Remove;
-                app.ui.visualize_spots = true;
             }
-            Ok(Value::Null)
+            Ok(json!({"visualizeSpots": app.ui.visualize_spots}))
         }
         "view.cropOverlay" => {
             // {overlay?: thirds|grid|golden|diagonal|triangle|spiral|aspectRatios|center|fifths|none}:
