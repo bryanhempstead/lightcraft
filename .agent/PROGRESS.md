@@ -1,5 +1,23 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-01 — "merge as panorama?" card + aspect in the panorama window (Claude side session, branch claude/pano-suggest-1201)
+- [x] **LC-MERGE-SUGGEST** (Bryan: "if I select two or more photos that are right beside each other, give me an optional
+  pop-up for merging for panoramic"). Library grid / loupe: 2–60 picked photos in one unbroken run of the shown order →
+  `Session::pano_hint_check` (engine `pano_hint.rs`, background, cached per set): yes when an open panorama group holds
+  them all, or the finder's own `plan` + `decide` on their thumbnails sees exactly them as one panorama (no new rules;
+  merge_find.rs untouched). Card bottom-right of the canvas (moves left if it would cover a picked photo):
+  `merge as panorama?` `pano.` (`merge.hintPano` → Panorama Merge Preview) `no.` (`merge.hintNo`, remembered per set in
+  ui.json `panoHintNo`, ≤ 500). Headless `busy()` waits for the check.
+- [x] **LR-MERGE-PANO aspect** ("in the panoramic area, give me aspect ratio … the same ones that we do in the crop
+  area"): the hidden 7-item `aspect.` menu is gone; crop. aspect. chips = `free.` + `settings.crop_aspects` (the Crop
+  strip's own ticked list, ids `original` / `WxH`), `merge.cropAspect {aspect}`; drags keep the shape.
+- Proof (headless release `lightcraft-cli snapshot`, fresh scratch library of his real C&J raws L1003335–45, no window):
+  ⇧-click L1003339–41 → card after ~4 s (finder said pano from pixels); pano. → preview; chips showed his list
+  free. orig. 1.1. 4.5. 3.2. 16.9.; 16.9 / 1.1 / 3.2 frames right; merge. → L1003341-Pano.dng rendered 1600×1066 (3:2).
+  ⌘-click 3341 + 3339 (not neighbours): no card. 3336 + 3335 (neighbours, same ceremony, not a pano): no card. no. →
+  re-picking the set: no card. Tests: tests_pano_hint.rs (5), tests_merge_dialog.rs (aspect: 3 new), tests_merges.rs (3).
+- Not done: card isn't offered in Develop (kept out of the way while editing); not seen in his live app (main session
+  merges + restarts).
 ## 12-01 — next-photo delay, grab on click, wheel steps photos (Claude, side session, branch `claude/step-grab`, NOT merged)
 Bryan 12-01: "still dealing with the next photo delay and grab photo bug … nothing i asked for yesterday was actually
 done". Both reproduced in a release build (port 18741) on an APFS clone of his library, his real M262 DNGs

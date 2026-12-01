@@ -199,6 +199,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // frame the Enhance / Merge previews (what dragging and the wheel do over them)
     ("enhance.view", "Frame Enhance Preview", None, ""),
     ("merge.view", "Frame Merge Preview", None, ""),
+    ("merge.hintPano", "Merge Suggested Panorama", None, ""),
+    ("merge.hintNo", "Don't Suggest This Panorama", None, ""),
     ("dialog.mergeHdr", "HDR…", Some("Ctrl+H"), "Photo>Photo Merge"),
     ("dialog.mergePanorama", "Panorama…", Some("Ctrl+M"), "Photo>Photo Merge"),
     ("dialog.mergeHdrPanorama", "HDR Panorama…", None, "Photo>Photo Merge"),
@@ -616,6 +618,9 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         return Some(r);
     }
     if let Some(r) = crate::fixnotes::run_command(app, id, p) {
+        return Some(r);
+    }
+    if let Some(r) = crate::pano_hint::run_command(app, id, p) {
         return Some(r);
     }
     if let Some(r) = crate::panels::galleries::run_command(app, id, p) {

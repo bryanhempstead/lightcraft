@@ -434,6 +434,9 @@ pub struct AppSettings {
     /// crop.: the aspects the Crop tool's strip shows previews of, in order (ids: `original` or `WxH`,
     /// [`crate::crop_strip`]); empty = no strip (Settings ▸ crop.).
     pub crop_aspects: Vec<String>,
+    /// The selections (engine `group_id` of their photos) "merge as panorama?" was answered no. for, oldest first, at most
+    /// [`crate::pano_hint::MAX_DISMISSED`] ([`crate::pano_hint`]).
+    pub pano_hint_no: Vec<String>,
     /// Edit in External Editor: the application ("" = the system's default for TIFF files).
     pub external_editor: String,
     /// Edit In (⌘E): the copy's format, "psd" (default: PhotoCraft's ⌘S saves it back in place) or "tiff".
@@ -558,6 +561,7 @@ impl Default for AppSettings {
             gpu: true,
             preview_edge: 2560,
             crop_aspects: crate::crop_strip::DEFAULT_ASPECTS.iter().map(|a| a.to_string()).collect(),
+            pano_hint_no: Vec::new(),
             external_editor: String::new(),
             external_format: "psd".into(),
             external_hold_grain: true,
@@ -1873,6 +1877,7 @@ impl UiState {
             self.settings.preview_edge = AppSettings::default().preview_edge;
         }
         self.settings.crop_aspects = crate::crop_strip::clean(std::mem::take(&mut self.settings.crop_aspects));
+        self.settings.pano_hint_no = crate::pano_hint::clean(std::mem::take(&mut self.settings.pano_hint_no));
         match self.settings.startup_view {
             StartupView::Last => {}
             StartupView::Grid => self.view = ViewMode::PhotoGrid,
