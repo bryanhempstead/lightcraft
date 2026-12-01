@@ -1170,9 +1170,29 @@ impl Session {
         self.visible_base.clone()
     }
 
+    /// The catalog revision a photo list of this view follows: [`lightcraft_catalog::Catalog::list_revision`], which an
+    /// edit (a crop handle's step, a slider tick) does not move, unless the view reads the edit itself: the Edited
+    /// filter, sort by edit date or count, smart rules, columns (Treatment), a published collection's Modified state.
+    fn list_revision(&self) -> u64 {
+        use lightcraft_catalog::SortKey;
+        let f = &self.filter;
+        let album = match self.source {
+            LibrarySource::Album(a) => Some(a),
+            _ => f.album,
+        };
+        let reads_edits = f.edited.is_some()
+            || f.rule_set.is_some()
+            || !f.columns.is_empty()
+            || f.text.to_ascii_lowercase().contains("edited")
+            || matches!(self.sort.key, SortKey::EditDate | SortKey::EditCount)
+            || matches!(self.source, LibrarySource::Published(_) | LibrarySource::Merges)
+            || album.is_some_and(|a| self.catalog.album(a).is_none_or(|al| al.is_smart()));
+        if reads_edits { self.catalog.revision } else { self.catalog.list_revision() }
+    }
+
     fn refresh_visible_base(&mut self) {
         let mut key = (
-            self.catalog.revision,
+            self.list_revision(),
             format!(
                 "{:?}|{:?}|{:?}|{:?}|{:?}|{}|{:?}|{:?}",
                 self.source,
@@ -1326,7 +1346,7 @@ impl Session {
             return Some(self.visible_unlocated().len());
         }
         let key = (
-            self.catalog.revision,
+            self.list_revision(),
             format!(
                 "{:?}|{:?}|{:?}|{}|{:?}|{:?}",
                 self.source,
@@ -1502,5 +1522,7 @@ mod tests_tether;
 mod tests_validate_dng;
 #[cfg(test)]
 mod tests_video;
+#[cfg(test)]
+mod tests_view_edit;
 #[cfg(test)]
 mod tests_xmp;
