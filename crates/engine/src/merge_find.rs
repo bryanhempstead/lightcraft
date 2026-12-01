@@ -126,7 +126,22 @@ pub struct MergeGroup {
     /// Why, in plain words ("5 frames in 2.1 s", "each frame overlaps the last by ~40 %").
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasons: Vec<String>,
+    /// Which finder found it ([`FINDER`]; 0: one before they were numbered). An open group an
+    /// older finder found and nobody touched is looked at again by the automatic finder.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub finder: u32,
 }
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
+/// The finder's version, stored with every group it finds. Bump it when the finder's rules
+/// change, so the groups an older one suggested are checked again ([`MergeGroup::stale`]).
+/// 1: (2026-12-01) every pairing verified by feature matching + a consistent homography, the
+/// frames' treatment, orientation and framing agreeing; before it, thumbnails alone (Bryan
+/// 11-30: dance-floor candids called a panorama).
+pub const FINDER: u32 = 1;
 
 impl MergeGroup {
     pub fn key(&self) -> String {
@@ -155,6 +170,11 @@ impl MergeGroup {
     /// The merged photo, while it is in the library (not deleted).
     pub fn live_result(&self, cat: &Catalog) -> Option<PhotoId> {
         self.result.filter(|r| cat.photo(*r).is_some_and(|p| !p.deleted && !p.local))
+    }
+    /// Found by an older finder ([`FINDER`]), still open and untouched (no frame taken out or
+    /// put back): today's finder should look at its frames again.
+    pub fn stale(&self) -> bool {
+        self.state == GroupState::Open && self.finder < FINDER && (self.found_frames.is_empty() || self.found_frames == self.photos)
     }
     /// Shown in merges.: open with two frames or more left (taken out ones count: they can be
     /// put back), or merged with its photo there.
@@ -628,6 +648,9 @@ struct Shot {
     shutter: Option<f64>,
     bias: Option<f32>,
     dist: Option<f32>,
+    /// Black & white (its develop treatment) and its orientation: frames of one merge share them.
+    bw: bool,
+    orientation: lightcraft_geom::Orientation,
 }
 
 impl Shot {
@@ -635,12 +658,14 @@ impl Shot {
     fn level(&self) -> f64 {
         self.shutter.map(f64::log2).unwrap_or(0.0) + f64::from(self.bias.unwrap_or(0.0))
     }
-    /// One body, lens and focal length.
+    /// One body, lens and focal length, one treatment (colour / black & white) and orientation.
     fn same_rig(&self, o: &Shot) -> bool {
         self.folder == o.folder
             && self.camera.eq_ignore_ascii_case(&o.camera)
             && self.lens.eq_ignore_ascii_case(&o.lens)
             && close_opt(self.focal, o.focal, 0.5)
+            && self.bw == o.bw
+            && self.orientation == o.orientation
     }
     /// One aperture and ISO (what a bracket keeps).
     fn same_base(&self, o: &Shot) -> bool {
@@ -710,6 +735,8 @@ fn shot_any(p: &Photo) -> Option<Shot> {
         shutter: shutter_secs(&m.shutter),
         bias: m.exposure_bias.filter(|b| b.is_finite()),
         dist: m.focus_distance.filter(|d| d.is_finite() && *d > 0.0),
+        bw: p.develop.treatment == lightcraft_develop::Treatment::Bw,
+        orientation: p.develop.orientation,
     })
 }
 
@@ -796,7 +823,13 @@ const MAX_RUN: usize = 60;
 /// Step 1: read the photos `ids` (and the groups already found: their frames are never suggested
 /// again) into runs fired close together, as a [`Plan`].
 pub fn plan(cat: &Catalog, ids: &[PhotoId]) -> Plan {
-    let taken: HashSet<PhotoId> = groups(cat).iter().flat_map(|g| g.all_frames().iter().copied().chain(g.result)).collect();
+    plan_except(cat, ids, &[])
+}
+
+/// [`plan`], the groups `replacing` (ids) left out of those whose frames are skipped.
+fn plan_except(cat: &Catalog, ids: &[PhotoId], replacing: &[String]) -> Plan {
+    let taken: HashSet<PhotoId> =
+        groups(cat).iter().filter(|g| !replacing.contains(&g.id)).flat_map(|g| g.all_frames().iter().copied().chain(g.result)).collect();
     let mut shots: Vec<Shot> = ids.iter().filter(|id| !taken.contains(id)).filter_map(|id| cat.photo(*id)).filter_map(|p| shot(p)).collect();
     // one folder, one body at a time: two cameras firing at once never share a run
     shots.sort_by(|a, b| {
@@ -1015,8 +1048,14 @@ impl Pair {
             && (self.scale - 1.0).abs() <= 0.12
             && self.turn.abs() <= 6.0
             && self.cover >= 0.3
-            && self.ncc >= MIN_NCC
+            && (self.ncc >= MIN_NCC || self.solid())
             && self.overlap >= MIN_PANO_OVERLAP
+    }
+    /// The geometry alone is convincing (Hugin's and OpenCV's test: many matches one homography
+    /// explains, spread over the overlap), so a lower detail correlation is people who moved
+    /// between the frames of a group shot, not another scene.
+    fn solid(&self) -> bool {
+        self.inliers >= SOLID_INLIERS && self.inliers * 2 >= self.matches && self.cover >= 0.5 && self.ncc >= SOLID_NCC
     }
 }
 
@@ -1024,6 +1063,10 @@ impl Pair {
 const MIN_INLIERS: usize = 20;
 /// Least detail correlation a verified pairing has.
 const MIN_NCC: f64 = 0.35;
+/// ... or, when this many inliers (half the matches or more, over half the overlap) agree, this
+/// much (people moved between frames: Bryan's bridal-party panoramas).
+const SOLID_INLIERS: usize = 40;
+const SOLID_NCC: f64 = 0.15;
 /// Least / most share of the frame panorama neighbours have in common: more is the same
 /// picture reframed (a wedding's back-to-back shots), not a panorama. (Bryan's own Lightroom
 /// panoramas overlap 35–88 %; a chain of three frames or more moving one way may overlap up to
@@ -1389,6 +1432,23 @@ fn one_way(chain: &[Link]) -> bool {
     norm > 1e-9 && chain.iter().all(|l| (l.dx * sx + l.dy * sy) / norm >= 0.7 * l.dx.hypot(l.dy))
 }
 
+/// The frames of a chain sit at distinct places (no two within 15 % of the frame) covering at
+/// least half a frame more than one: a panorama shot out of order (middle, left, right), not
+/// one scene reframed back and forth.
+fn spreads(chain: &[Link]) -> bool {
+    if chain.len() < 2 {
+        return false;
+    }
+    let mut at = vec![(0.0f64, 0.0f64)];
+    for l in chain {
+        let (x, y) = at.last().copied().unwrap_or_default();
+        at.push((x + l.dx, y + l.dy));
+    }
+    let apart = at.iter().enumerate().all(|(i, a)| at.iter().skip(i + 1).all(|b| (a.0 - b.0).abs().max((a.1 - b.1).abs()) >= 0.15));
+    let span = |f: fn(&(f64, f64)) -> f64| at.iter().map(f).fold(f64::MIN, f64::max) - at.iter().map(f).fold(f64::MAX, f64::min);
+    apart && span(|p| p.0).max(span(|p| p.1)) >= 0.5
+}
+
 /// Step 2 + 3: what a run is, from its frames ([`Thumb`]s; a missing one leaves the metadata to
 /// judge). Every pairing is verified by feature matching ([`seen`]): frames it can't confirm
 /// are unrelated, never a merge.
@@ -1456,7 +1516,8 @@ pub fn decide(look: &Look, thumbs: &HashMap<PhotoId, Thumb>) -> Vec<Candidate> {
         // reframed): each one-way stretch on its own
         let mut stretches: Vec<(usize, usize)> = Vec::new();
         let mut a0 = i;
-        for k in 0..chain.len() {
+        let whole = spreads(&chain);
+        for k in 0..if whole { 0 } else { chain.len() } {
             if a0 > i + k {
                 continue;
             }
@@ -1612,8 +1673,7 @@ fn panorama(look: &Look, pos: &[Position], kinds: &[PosKind], chain: &[Link]) ->
     let photos: Vec<PhotoId> = shots.iter().map(|x| x.id).collect();
     let brackets = kinds.iter().filter(|k| **k == PosKind::Bracket).count();
     let hdr = brackets >= 2 && brackets * 2 >= pos.len();
-    let one_way = one_way(chain);
-    if chain.is_empty() || !one_way {
+    if chain.is_empty() || !(one_way(chain) || spreads(chain)) {
         return None;
     }
     let strong = chain.iter().all(|l| l.inliers >= STRONG_INLIERS && l.score >= STRONG_NCC);
@@ -1632,7 +1692,9 @@ fn panorama(look: &Look, pos: &[Position], kinds: &[PosKind], chain: &[Link]) ->
     reasons.push(format!("each frame overlaps the last by ~{pct} %"));
     let (sx, sy): (f64, f64) = chain.iter().fold((0.0, 0.0), |(x, y), l| (x + l.dx, y + l.dy));
     reasons.push(
-        if sx.abs() >= sy.abs() {
+        if !one_way(chain) {
+            "shot out of order, each frame somewhere new"
+        } else if sx.abs() >= sy.abs() {
             if sx >= 0.0 { "frames move left → right" } else { "frames move right → left" }
         } else if sy >= 0.0 {
             "frames move top → bottom"
@@ -1722,6 +1784,8 @@ pub struct FindJob {
     generation: u64,
     /// Folders looked at → their fingerprints, written when the run lands.
     scanned: BTreeMap<String, u64>,
+    /// Stale groups (ids) this run looks at again: dropped when it lands, if still stale.
+    replacing: Vec<String>,
     pub total: usize,
 }
 
@@ -1736,7 +1800,7 @@ impl Session {
     /// on a worker thread (→ `{queued}`; the groups land with [`Session::merge_find_poll`]).
     pub fn merge_find(&mut self, scope: &Scope, background: bool) -> Result<Value> {
         let ids = scope.photos(&self.catalog);
-        self.merge_find_ids(&ids, background, BTreeMap::new())
+        self.merge_find_ids(&ids, background, BTreeMap::new(), Vec::new())
     }
 
     /// What the finder finds among `ids`, to the end (no groups stored): [`plan`], then each
@@ -1748,14 +1812,14 @@ impl Session {
             .unwrap_or_default()
     }
 
-    fn merge_find_ids(&mut self, ids: &[PhotoId], background: bool, scanned: BTreeMap<String, u64>) -> Result<Value> {
-        let plan = plan(&self.catalog, ids);
+    fn merge_find_ids(&mut self, ids: &[PhotoId], background: bool, scanned: BTreeMap<String, u64>, replacing: Vec<String>) -> Result<Value> {
+        let plan = plan_except(&self.catalog, ids, &replacing);
         let load = plan.to_load();
         if !background || load.is_empty() {
             let (found, looked) =
                 look_all(&plan, |id| self.source_now(id, crate::media::SourceLevel::Thumb).ok().and_then(|img| Thumb::of(&img)), || false)
                     .unwrap_or_default();
-            return self.merge_found(found, scanned, looked);
+            return self.merge_found_replacing(found, scanned, looked, &replacing);
         }
         // a new run replaces one still looking
         self.merge_find_job = None;
@@ -1784,7 +1848,7 @@ impl Session {
             })
             .map_err(|e| EngineError::Other(format!("can't start finding merges: {e}")))?;
         let generation = self.library_generation();
-        self.merge_find_job = Some(FindJob { rx, cancel, generation, scanned, total });
+        self.merge_find_job = Some(FindJob { rx, cancel, generation, scanned, replacing, total });
         Ok(json!({"queued": total, "background": true}))
     }
 
@@ -1809,7 +1873,7 @@ impl Session {
         if job.generation != self.library_generation() {
             return None;
         }
-        Some(self.merge_found(found, job.scanned.clone(), persist))
+        Some(self.merge_found_replacing(found, job.scanned.clone(), persist, &job.replacing))
     }
 
     /// The automatic finder (Settings ▸ find merges: auto.): start a background run over the
@@ -1824,6 +1888,21 @@ impl Session {
     pub fn merge_find_auto_in(&mut self, every_folder: bool) -> Option<Result<Value>> {
         if self.merge_find_job.is_some() {
             return None;
+        }
+        // first, the open groups an older finder suggested: their folders looked at again
+        // (Bryan 11-30: "a whole lot of the merge area … wouldnt be merges")
+        // (only on a disk that is there: frames it can't read would leave nothing to judge by)
+        let stale: Vec<MergeGroup> = groups(&self.catalog).into_iter().filter(|g| g.stale() && std::path::Path::new(&g.folder).is_dir()).collect();
+        if !stale.is_empty() {
+            let folders: HashSet<&str> = stale.iter().map(|g| g.folder.as_str()).collect();
+            let ids: Vec<PhotoId> = self
+                .catalog
+                .photos()
+                .filter(|p| p.in_library() && lightcraft_catalog::local::folder_of(p).is_some_and(|f| folders.contains(f.as_str())))
+                .map(|p| p.id)
+                .collect();
+            let replacing = stale.into_iter().map(|g| g.id).collect();
+            return Some(self.merge_find_ids(&ids, true, BTreeMap::new(), replacing));
         }
         let now = fingerprints(&self.catalog);
         let mut seen = scanned(&self.catalog);
@@ -1841,7 +1920,7 @@ impl Session {
             .filter(|p| p.in_library() && lightcraft_catalog::local::folder_of(p).is_some_and(|f| changed.contains_key(&f) && wedding(&f)))
             .map(|p| p.id)
             .collect();
-        Some(self.merge_find_ids(&ids, true, changed))
+        Some(self.merge_find_ids(&ids, true, changed, Vec::new()))
     }
 
     /// Store found merges as open groups (bookkeeping: not an undo step), leaving out any that
@@ -1850,9 +1929,21 @@ impl Session {
     /// for this session only (metadata alone is cheap to read again, and a library that changes
     /// nothing gets no write).
     pub fn merge_found(&mut self, found: Vec<Candidate>, looked: BTreeMap<String, u64>, persist: bool) -> Result<Value> {
-        let mut taken: HashSet<PhotoId> = groups(&self.catalog).iter().flat_map(|g| g.all_frames().iter().copied().chain(g.result)).collect();
-        let now = (self.clock)();
+        self.merge_found_replacing(found, looked, persist, &[])
+    }
+
+    /// [`Session::merge_found`], first forgetting the groups `replacing` (ids) that are still
+    /// stale ([`MergeGroup::stale`]): what today's finder found in their place is what stays.
+    fn merge_found_replacing(&mut self, found: Vec<Candidate>, looked: BTreeMap<String, u64>, persist: bool, replacing: &[String]) -> Result<Value> {
         let mut ops = Vec::new();
+        let mut gone: HashSet<String> = HashSet::new();
+        for g in groups(&self.catalog).into_iter().filter(|g| replacing.contains(&g.id) && g.stale()) {
+            ops.push(Op::SetRecord { key: g.key(), value: None });
+            gone.insert(g.id);
+        }
+        let mut taken: HashSet<PhotoId> =
+            groups(&self.catalog).iter().filter(|g| !gone.contains(&g.id)).flat_map(|g| g.all_frames().iter().copied().chain(g.result)).collect();
+        let now = (self.clock)();
         let mut out = Vec::new();
         for c in found {
             if c.photos.len() < 2 || c.photos.iter().any(|p| taken.contains(p) || self.catalog.photo(*p).is_none_or(|p| !p.in_library())) {
@@ -1870,6 +1961,7 @@ impl Session {
                 found_frames: Vec::new(),
                 confidence: Some(c.confidence),
                 reasons: c.reasons,
+                finder: FINDER,
             };
             ops.push(g.op());
             out.push(g.to_json());
@@ -1883,7 +1975,7 @@ impl Session {
         if !ops.is_empty() {
             self.apply_bookkeeping(Op::Batch { ops })?;
         }
-        Ok(json!({"found": out.len(), "groups": out}))
+        Ok(json!({"found": out.len(), "groups": out, "replaced": gone.len()}))
     }
 
     /// After a group's frames `sources` were merged into `result`: hide them (unless Settings ▸
@@ -2212,6 +2304,28 @@ mod tests {
         assert!(plan.looks.is_empty(), "{:?}", plan.looks);
     }
 
+    /// Bryan 11-30: a black-and-white frame in a run of colour ones (or one turned another way)
+    /// is another photo, never part of the merge.
+    #[test]
+    fn a_black_and_white_or_turned_frame_never_joins_a_merge() {
+        let mut cat = Catalog::new();
+        let a = photo(&mut cat, "a.dng", "2026-11-01T10:00:00", "1/125", Some(0.0));
+        let b = photo(&mut cat, "b.dng", "2026-11-01T10:00:01", "1/500", Some(-2.0));
+        let c = photo(&mut cat, "c.dng", "2026-11-01T10:00:01", "1/30", Some(2.0));
+        let d = photo(&mut cat, "d.dng", "2026-11-01T10:00:02", "1/8", Some(4.0));
+        let mut dev = (*cat.photo(c).unwrap().develop).clone();
+        dev.treatment = lightcraft_develop::Treatment::Bw;
+        cat.apply(Op::SetDevelop { id: c, settings: Arc::new(dev), label: "B&W".into(), edited: None }).unwrap();
+        let mut dev = (*cat.photo(d).unwrap().develop).clone();
+        dev.orientation = lightcraft_geom::Orientation::Rotate90;
+        cat.apply(Op::SetDevelop { id: d, settings: Arc::new(dev), label: "Rotate".into(), edited: None }).unwrap();
+        let ids: Vec<PhotoId> = cat.photos().map(|p| p.id).collect();
+        let plan = plan(&cat, &ids);
+        let all: Vec<&Candidate> = plan.sure.iter().collect();
+        assert!(all.iter().all(|k| !k.photos.contains(&c) && !k.photos.contains(&d)), "{all:?}");
+        assert_eq!(plan.sure.first().map(|k| k.photos.clone()), Some(vec![a, b]), "{all:?}");
+    }
+
     /// The background finder loads and compares frames on the background pool, never the global rayon pool the
     /// interactive renders use (a half-hour scan kept every core busy and arrow-key stepping slow).
     #[test]
@@ -2335,6 +2449,8 @@ mod tests {
                 shutter: shutter_secs(sh),
                 bias: *b,
                 dist: None,
+                bw: false,
+                orientation: lightcraft_geom::Orientation::Normal,
             })
             .collect();
         Look { folder: "/s".into(), shots }
@@ -2504,6 +2620,33 @@ mod tests {
         let back = run_of(&[(1, 0.0, "1/250", None), (2, 1.0, "1/250", None), (4, 2.0, "1/250", None), (3, 3.0, "1/250", None)]);
         let got = decide(&back, &thumbs);
         assert!(got.is_empty(), "{got:?}");
+    }
+
+    /// Bryan's ceremony panorama (11-30): middle first, then left, then right. Every frame shows
+    /// somewhere new, so it is one panorama, not a reframed sequence.
+    #[test]
+    fn a_panorama_shot_out_of_order_is_still_a_panorama() {
+        let t = |img: &Rgb32f| Thumb::of(img).unwrap();
+        let mut thumbs = HashMap::new();
+        for (id, off) in [(1u64, 150.0f32), (2, 0.0), (3, 300.0)] {
+            thumbs.insert(PhotoId(id), t(&scene(480, 320, off, false, false)));
+        }
+        let run = run_of(&[(1, 0.0, "1/250", None), (2, 1.0, "1/250", None), (3, 2.0, "1/250", None)]);
+        let got = decide(&run, &thumbs);
+        assert_eq!(kinds(&got), vec![(MergeType::Pano, (1..=3).map(PhotoId).collect())], "{got:?}");
+        assert!(got[0].reasons.iter().any(|r| r.starts_with("shot out of order")), "{:?}", got[0].reasons);
+    }
+
+    /// A group shot's panorama: the people moved between frames (the aligned detail agrees less),
+    /// but many matches spread over the overlap fit one homography — Hugin / OpenCV's own test.
+    #[test]
+    fn many_consistent_matches_verify_a_pairing_whose_people_moved() {
+        let p = Pair { matches: 86, inliers: 51, dx: 0.3, dy: 0.0, overlap: 0.64, scale: 1.0, turn: 2.6, ncc: 0.26, cover: 0.5 };
+        assert!(p.verified());
+        // the same correlation with few or scattered matches: another scene
+        assert!(!Pair { inliers: 26, matches: 43, ..p }.verified());
+        assert!(!Pair { cover: 0.33, ..p }.verified());
+        assert!(!Pair { ncc: 0.05, ..p }.verified());
     }
 
     #[test]
