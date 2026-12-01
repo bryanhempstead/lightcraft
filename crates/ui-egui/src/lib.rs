@@ -39,6 +39,7 @@ pub mod menus;
 pub mod merge;
 pub mod merge_page;
 pub mod merges;
+pub mod missing;
 pub mod overlay_pins;
 pub mod pan_zoom;
 pub mod panels;
@@ -135,6 +136,8 @@ mod tests_merge_page;
 mod tests_merges;
 #[cfg(test)]
 mod tests_metadata_views;
+#[cfg(test)]
+mod tests_missing_badge;
 #[cfg(test)]
 mod tests_monogram;
 #[cfg(test)]
@@ -1152,6 +1155,7 @@ impl LightcraftApp {
         import::poll_scan(self, ctx);
         import::tick(self, ctx);
         recheck::tick(self);
+        missing::tick(self, ctx);
         tasks::poll(self, ctx);
         self.preview_build_status(ctx);
         self.save_status(ctx);

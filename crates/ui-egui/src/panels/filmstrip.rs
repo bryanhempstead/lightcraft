@@ -197,6 +197,9 @@ fn film_label(name: &str) -> String {
     if name.chars().nth(14).is_some() { format!("{}…", name.chars().take(13).collect::<String>()) } else { name.to_string() }
 }
 
+/// Side of the missing photo's "!" badge on a filmstrip thumbnail.
+const FILM_MISSING_BADGE: f32 = 14.0;
+
 fn cells(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(r, 0.0, t.canvas);
@@ -244,6 +247,7 @@ fn cells(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
             register(ui.ctx(), format!("film:{}", id.0), cr);
             let state = app.session.selection.state_of(*id);
             let sel = state == lightcraft_engine::SelectionState::Active;
+            let missing_why = crate::missing::gone(app, *id);
             let p = ui.painter();
             let label = app.session.catalog.photo(*id).and_then(|ph| ph.label);
             let selected = state != lightcraft_engine::SelectionState::NotSelected;
@@ -287,9 +291,10 @@ fn cells(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                 {
                     film_badges(p, &t, fr, ph, lightcraft_engine::fav_keep::is_kept(&app.session.catalog, ph));
                 }
-                // merges.: what made a merged photo, at the top right
+                // merges.: what made a merged photo, at the top right (under a missing photo's "!")
                 if let Some(kind) = app.session.catalog.photo(*id).and_then(|ph| ph.merge_type()) {
-                    let br = crate::merges::tag(p, &t, fr.right_top() + vec2(-3.0, 3.0), kind, true, true);
+                    let down = if missing_why.is_some() { FILM_MISSING_BADGE + 4.0 } else { 0.0 };
+                    let br = crate::merges::tag(p, &t, fr.right_top() + vec2(-3.0, 3.0 + down), kind, true, true);
                     crate::widgets::register(ui.ctx(), format!("film:merge:{}", id.0), br);
                 }
                 if let Some(st) = app.session.catalog.stack_of(*id) {
@@ -301,6 +306,12 @@ fn cells(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                     crate::icons::paint(p, Rect::from_min_size(br.min + vec2(4.0, 2.0), vec2(11.0, 11.0)), crate::icons::Icon::Stack, Color32::WHITE);
                     p.galley(pos2(br.min.x + 17.0, br.center().y - g.size().y / 2.0), g, Color32::WHITE);
                 }
+            }
+            // the original is gone: Lightroom's "!" at the thumbnail's top right (a click offers locate. / remove.)
+            if let Some(why) = missing_why {
+                // under the name row either way (with no thumbnail, at the cell's corner it covered the file type)
+                let anchor = img_area.right_top();
+                crate::missing::badge(app, ui, *id, why, anchor + vec2(-3.0, 3.0), FILM_MISSING_BADGE, "film");
             }
             let press = super::grid::photo_press(ui, &resp, app.ui.dragging_photos.is_some());
             if press == Some(super::grid::Press::Click) {

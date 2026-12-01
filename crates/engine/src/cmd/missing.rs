@@ -51,6 +51,118 @@ pub fn is_missing(cat: &Catalog, avail: &crate::availability::Availability, id: 
     !cfg!(target_arch = "wasm32") && cat.photo(id).and_then(|p| checked_path(p)).is_some_and(|f| avail.is_offline(f))
 }
 
+/// Why a photo's original can't be found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gone {
+    /// The disk is there and the file isn't: deleted, moved or renamed outside LightCraft.
+    /// Removing the photo from the library is safe.
+    Deleted,
+    /// The file's disk (an external drive, a network share) isn't connected. The photos come
+    /// back when it is; nothing here may be removed or relinked in bulk.
+    DriveOff,
+}
+
+/// The mount point of the removable or network volume `path` lives on, if its location says it
+/// is on one (`/Volumes/NAME`, `/media/USER/NAME`, `/run/media/USER/NAME`, `/mnt/NAME`, `E:\`,
+/// `\\server\share`). `None`: the startup disk or a plain folder, which is always there.
+pub fn volume_root(path: &str) -> Option<String> {
+    for (prefix, depth) in [("/Volumes/", 1), ("/media/", 2), ("/run/media/", 2), ("/mnt/", 1)] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            let names: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+            // the volume's own folder is not a file on it
+            return names.get(..depth).filter(|_| names.len() > depth).map(|n| format!("{}/{}", prefix.trim_end_matches('/'), n.join("/")));
+        }
+    }
+    let b = path.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') {
+        return Some(format!("{}:\\", b[0].to_ascii_uppercase() as char));
+    }
+    if let Some(rest) = path.strip_prefix("\\\\") {
+        let mut it = rest.split('\\');
+        if let (Some(server), Some(share)) = (it.next(), it.next())
+            && !server.is_empty()
+            && !share.is_empty()
+        {
+            return Some(format!("\\\\{server}\\{share}"));
+        }
+    }
+    None
+}
+
+/// Whether `path`'s file is gone, and why ([`Gone`]); `None` when it is there, not checked yet
+/// (the app's cache answers `None` until the background check ran) or out of scope. A volume
+/// whose own state isn't known yet counts as not connected: nothing is ever offered for removal
+/// on a guess.
+pub fn gone(avail: &crate::availability::Availability, path: &str) -> Option<Gone> {
+    if cfg!(target_arch = "wasm32") || avail.exists(path) != Some(false) {
+        return None;
+    }
+    match volume_root(path) {
+        None => Some(Gone::Deleted),
+        Some(root) => Some(if avail.exists(&root) == Some(true) { Gone::Deleted } else { Gone::DriveOff }),
+    }
+}
+
+/// [`gone`] for a photo in scope ([`checked_path`]).
+pub fn photo_gone(cat: &Catalog, avail: &crate::availability::Availability, id: PhotoId) -> Option<Gone> {
+    cat.photo(id).and_then(|p| checked_path(p)).and_then(|f| gone(avail, f))
+}
+
+/// Missing photos by kind, among `ids` (every in-scope photo when `None`): `(deleted, drive off)`.
+pub fn gone_split(cat: &Catalog, avail: &crate::availability::Availability, ids: Option<&[PhotoId]>) -> (Vec<PhotoId>, Vec<PhotoId>) {
+    let all: Vec<PhotoId>;
+    let ids = match ids {
+        Some(i) => i,
+        None => {
+            all = cat.photos().filter(|p| checked_path(p).is_some()).map(|p| p.id).collect();
+            &all
+        }
+    };
+    let (mut deleted, mut off) = (Vec::new(), Vec::new());
+    for id in ids {
+        match photo_gone(cat, avail, *id) {
+            Some(Gone::Deleted) => deleted.push(*id),
+            Some(Gone::DriveOff) => off.push(*id),
+            None => {}
+        }
+    }
+    (deleted, off)
+}
+
+/// The paths a background sweep checks: every in-scope photo's file, and the volumes they are on
+/// (so "deleted" and "drive not connected" are told apart without a stat per photo).
+pub fn sweep_paths(cat: &Catalog) -> Vec<String> {
+    let mut out = candidates(cat);
+    let roots: HashSet<String> = out.iter().filter_map(|p| volume_root(p)).collect();
+    out.extend(roots);
+    out
+}
+
+/// How many in-scope photos are missing now, from the availability cache (the sidebar's count).
+pub fn missing_count(cat: &Catalog, avail: &crate::availability::Availability) -> usize {
+    cat.photos().filter_map(|p| checked_path(p)).filter(|f| avail.exists(f) == Some(false)).count()
+}
+
+/// Library ▸ Remove Missing Photos: take the photos whose file is gone out of the library (the
+/// files, already gone, are not touched). `ids`: only those (the Missing Photos view's picks),
+/// else every missing photo. Photos on a disk that isn't connected stay, and are counted in
+/// `driveOff`. One undo step.
+fn remove_missing(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "library.removeMissing";
+    let given: Option<Vec<PhotoId>> = match p.get("ids") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(a)) => Some(a.iter().filter_map(Value::as_u64).map(PhotoId).collect()),
+        Some(_) => return Err(bad(C, "`ids` is a list of photo ids")),
+    };
+    let (deleted, off) = gone_split(&s.catalog, &s.media.availability, given.as_deref());
+    let removed = if p.get("dryRun").and_then(Value::as_bool).unwrap_or(false) || deleted.is_empty() {
+        0
+    } else {
+        super::delete::remove(s, "Remove Missing Photos", &deleted)?
+    };
+    Ok(json!({"removed": removed, "removable": deleted.len(), "driveOff": off.len(), "ids": deleted.iter().map(|i| i.0).collect::<Vec<_>>()}))
+}
+
 fn relink_op(id: PhotoId, path: &str) -> Op {
     let file_name = Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
     Op::Relink { id, file_name, source: Source::File { path: path.to_string() }, format: None }
@@ -341,6 +453,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "library.missing", "Missing Photos", [], None, "{} → [{id, path}] — photos whose original file isn't where the library expects it", always, |s, _| {
             Ok(Value::Array(missing(s).into_iter().map(|(id, path)| json!({"id": id.0, "path": path})).collect()))
         }),
+        cmd!(
+            "library.removeMissing",
+            "Remove Missing Photos",
+            [],
+            None,
+            "{ids?, dryRun?} — takes the photos whose file is gone out of the library (the files are already gone, nothing on disk is touched; one undo step). ids: only those (the Missing Photos view's picks), else every missing photo. A photo whose disk isn't connected stays — it comes back with the disk → {removed, removable, driveOff, ids}",
+            always,
+            remove_missing
+        ),
         cmd!(
             "photo.relink",
             "Locate Photo",
