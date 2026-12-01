@@ -59,6 +59,7 @@ pub mod memory;
 pub mod merge;
 pub mod merge_find;
 pub mod merge_prefs;
+pub mod pano_hint;
 pub mod originals;
 pub mod people;
 pub mod places;
@@ -443,6 +444,8 @@ pub struct Session {
     pub merges_scope: Option<merge_find::Scope>,
     /// merges.: the finder looking on a worker thread ([`Session::merge_find_poll`]).
     pub merge_find_job: Option<merge_find::FindJob>,
+    /// merges.: the "merge as panorama?" suggestion for the selection ([`Session::pano_hint_check`]).
+    pub pano_hint: pano_hint::PanoHint,
     /// merges.: folders the automatic finder read this session (folder → fingerprint).
     pub merge_scanned: std::collections::BTreeMap<String, u64>,
     /// merges.: the defaults per kind (Settings ▸ merge.; the app sets them from its settings).
@@ -591,6 +594,7 @@ impl Session {
             tether: None,
             merges_scope: None,
             merge_find_job: None,
+            pano_hint: Default::default(),
             merge_scanned: Default::default(),
             merge_prefs: Default::default(),
             places: Default::default(),
