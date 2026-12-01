@@ -224,23 +224,38 @@ pub fn bin_factor(raw: &lightcraft_raw::RawImage, max_edge: usize) -> Option<usi
 
 /// A raw's camera RGB for a source of at most `max_edge`: its in-place Enhance result when this load asked for one
 /// ([`crate::enhance::with_enhanced`]), else the mosaic binned straight to about the size needed, or demosaiced.
-fn develop_source(raw: &lightcraft_raw::RawImage, max_edge: usize) -> Result<Rgb32f, String> {
+/// `wb` is the as-shot white balance (camera multipliers) and `m` the camera → working-space matrix, which the
+/// colour-moire filter judges colour by and keeps luminance with.
+fn develop_source(raw: &lightcraft_raw::RawImage, max_edge: usize, wb: [f32; 3], m: &[[f32; 3]; 3]) -> Result<Rgb32f, String> {
     if let Some(img) = crate::enhance::product_for_load(max_edge) {
         return Ok(img);
     }
-    let binned = match bin_factor(raw, max_edge) {
+    let bayer = raw.cfa.as_ref().is_some_and(|c| c.is_bayer());
+    // the working space's luminance as weights of white-balanced camera RGB
+    let luma = [0, 1, 2].map(|j| 0.2627 * m[0][j] + 0.678 * m[1][j] + 0.0593 * m[2][j]);
+    let k = bin_factor(raw, max_edge);
+    let binned = match k {
         Some(k) => raw.develop_binned(k, HIGHLIGHT_CLIP).map_err(|e| e.to_string())?,
         None => None,
     };
     match binned {
-        Some(img) => Ok(img),
+        Some(mut img) => {
+            // binning has no demosaic artefacts but cloth near the sensor's resolution still beats against the
+            // colour filter array into slow orange / teal bands (as in Camera Raw's own render, only stronger)
+            if bayer {
+                lightcraft_raw::suppress_colour_moire(&mut img, wb, luma, k.unwrap_or(1));
+            }
+            Ok(img)
+        }
         None => {
             let method = if max_edge <= 600 { lightcraft_raw::Method::Bilinear } else { lightcraft_raw::Method::Ahd };
             let mut img = raw.develop(method).map_err(|e| e.to_string())?;
             // A full-size Bayer demosaic speckles fine cloth and foliage with false colour (AHD flips its
-            // interpolation direction near the Nyquist limit); a colour-difference median removes it.
-            if method != lightcraft_raw::Method::Bilinear && raw.cfa.as_ref().is_some_and(|c| c.is_bayer()) {
+            // interpolation direction near the Nyquist limit); a colour-difference median removes it, and the
+            // moire filter after it the slow colour bands the same cloth makes (a suit shot without an AA filter).
+            if method != lightcraft_raw::Method::Bilinear && bayer {
                 lightcraft_raw::suppress_false_colour(&mut img, 2);
+                lightcraft_raw::suppress_colour_moire(&mut img, wb, luma, 1);
             }
             Ok(img)
         }
@@ -441,7 +456,7 @@ fn load_raw(
                 None => ch.camera_image(&m64, wb, gain)?,
             },
             None => {
-                let mut img = develop_source(&raw, max_edge)?;
+                let mut img = develop_source(&raw, max_edge, wb, &m)?;
                 stages.push(("develop", t0.elapsed()));
                 lightcraft_raw::highlight::reconstruct(&mut img, t.wb, HIGHLIGHT_CLIP);
                 stages.push(("highlights", t0.elapsed()));
@@ -618,7 +633,7 @@ fn load_adobe(
         Some((ch, Some((lm, lwb, lev)))) => ch.camera_image(&lm, lwb, 2f32.powf(lev as f32))?,
         Some((ch, None)) => ch.camera_image(&color.matrix, wb, gain)?,
         None => {
-            let mut img = develop_source(&raw, max_edge)?;
+            let mut img = develop_source(&raw, max_edge, wb, &m)?;
             lightcraft_raw::highlight::reconstruct(&mut img, color.wb, HIGHLIGHT_CLIP);
             img
         }
