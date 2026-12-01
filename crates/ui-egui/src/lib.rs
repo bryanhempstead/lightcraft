@@ -144,6 +144,8 @@ mod tests_paste_box;
 #[cfg(test)]
 mod tests_people;
 #[cfg(test)]
+mod tests_pick_mixed;
+#[cfg(test)]
 mod tests_places;
 #[cfg(test)]
 mod tests_publish;

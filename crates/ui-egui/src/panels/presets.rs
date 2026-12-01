@@ -78,14 +78,25 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let row_h = if thumbs { 54.0 } else { 22.0 };
     let scroll = ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        let mut groups: BTreeMap<String, Vec<Preset>> = BTreeMap::new();
+        // Only the open groups' presets are cloned (a preset is a settings tree and Adobe's stock list has hundreds:
+        // cloning them all every frame was most of the Develop panel's cost); a group holding stock presets is a
+        // stock group (shown in the UI language), even when user presets share its name; a group of user presets
+        // keeps its name.
+        let mut groups: BTreeMap<String, bool> = BTreeMap::new();
+        let mut rows: BTreeMap<String, Vec<Preset>> = BTreeMap::new();
         for p in &app.session.presets {
-            groups.entry(p.group.clone()).or_default().push(p.clone());
+            match groups.get_mut(&p.group) {
+                Some(builtin) => *builtin |= p.builtin,
+                None => {
+                    groups.insert(p.group.clone(), p.builtin);
+                }
+            }
+            if app.ui.preset_groups_open.contains(&p.group) {
+                rows.entry(p.group.clone()).or_default().push(p.clone());
+            }
         }
-        for (g, items) in groups {
-            // A group holding stock presets is a stock group (shown in the UI language), even
-            // when user presets share its name; a group of user presets keeps its name.
-            let builtin = items.iter().any(|p| p.builtin);
+        for (g, builtin) in groups {
+            let items = rows.remove(&g).unwrap_or_default();
             let open = app.ui.preset_groups_open.contains(&g);
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
             register(ui.ctx(), format!("presetGroup:{g}"), r);

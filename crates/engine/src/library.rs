@@ -104,7 +104,11 @@ struct PresetsFile {
 
 /// The session state `presets.json` is made of, as last written ([`Session::persist`]).
 struct PresetsSeen {
-    presets: Vec<lightcraft_develop::Preset>,
+    /// Only what `presets.json` holds of the presets: the user's own, and which stock ones are favourites. The
+    /// stock list (Adobe's 391 presets on Bryan's Mac, each a settings tree) is neither cloned nor compared on every
+    /// command: that was a 3-4 ms deep compare per arrow-key step.
+    user: Vec<lightcraft_develop::Preset>,
+    favorites: Vec<String>,
     profile_favorites: Vec<String>,
     profile_recent: Vec<String>,
     profile_hidden_groups: Vec<String>,
@@ -114,7 +118,8 @@ struct PresetsSeen {
 impl PresetsSeen {
     fn of(s: &Session) -> PresetsSeen {
         PresetsSeen {
-            presets: s.presets.clone(),
+            user: s.presets.iter().filter(|p| !p.builtin).cloned().collect(),
+            favorites: s.presets.iter().filter(|p| p.builtin && p.favorite).map(|p| p.id.clone()).collect(),
             profile_favorites: s.profile_favorites.clone(),
             profile_recent: s.profile_recent.clone(),
             profile_hidden_groups: s.profile_hidden_groups.clone(),
@@ -123,7 +128,8 @@ impl PresetsSeen {
     }
 
     fn matches(&self, s: &Session) -> bool {
-        self.presets == s.presets
+        self.user.iter().eq(s.presets.iter().filter(|p| !p.builtin))
+            && self.favorites.iter().eq(s.presets.iter().filter(|p| p.builtin && p.favorite).map(|p| &p.id))
             && self.profile_favorites == s.profile_favorites
             && self.profile_recent == s.profile_recent
             && self.profile_hidden_groups == s.profile_hidden_groups

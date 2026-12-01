@@ -14,6 +14,7 @@ pub mod adobe;
 pub mod album_parts;
 pub mod apple_photos;
 pub mod availability;
+pub mod background;
 pub mod backup;
 pub mod camera_match;
 mod camera_preview;
@@ -221,6 +222,11 @@ pub struct Session {
     /// from it even after ⌘- / ⇧-clicks moved the active photo (Bryan, 2026-11-23). See
     /// [`Session::sync_source`].
     pub sync_from: Option<PhotoId>,
+    /// The photo ⇧-click runs start from: the one clicked last (even when that ⌘-click took it out of the
+    /// selection), with the active photo right after that click. It holds only while the active photo is
+    /// still that one; anything else that moved the selection (arrow keys, other commands) drops it and ⇧-click
+    /// starts from the active photo again (`library.select` `mode: "range"`).
+    pub pick_anchor: Option<(PhotoId, Option<PhotoId>)>,
     /// The grid order for the current source/filter/sort (cached by catalog revision).
     /// Shared, so frontends can hold it across frames without copying ([`Session::visible_shared`]).
     visible: Arc<[PhotoId]>,
@@ -481,6 +487,7 @@ impl Session {
             sort: Sort::default(),
             selection: Selection::default(),
             sync_from: None,
+            pick_anchor: None,
             visible: Vec::new().into(),
             visible_key: None,
             visible_gen: 0,
@@ -619,6 +626,10 @@ impl Session {
         let r = guard::catch(&format!("`{id}`"), || f(self)).unwrap_or_else(|e| Err(EngineError::Other(e)));
         self.depth -= 1;
         let t_run = t0.elapsed();
+        if self.depth == 0 && (self.active() != was_active || self.interaction.is_some() || self.pending_log.len() > log_start) {
+            // another photo, a drag, an edit: the background scans (merge finder) give way for a moment
+            background::touch();
+        }
         if self.depth == 0 && self.active() != was_active {
             // another photo: a merge run (a crop session, a control's nudges) of the old one is over
             self.merge_run = None;
@@ -1483,6 +1494,8 @@ mod tests_segment;
 mod tests_settings_files;
 #[cfg(test)]
 mod tests_spots;
+#[cfg(test)]
+mod tests_step_persist;
 #[cfg(test)]
 mod tests_tether;
 #[cfg(test)]

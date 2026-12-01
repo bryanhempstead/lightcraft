@@ -28,6 +28,11 @@
 - [x] **Dust finder misses + apply exits** (Bryan's Leica L1003322 screenshot): multi-scale detector finds soft blobs,
   smears (one blob) and faint specks; corner count = blobs (4 on L1003322, 0 false hits on 3 wallpaper/texture shots);
   `apply.` clears the review and leaves the Remove tool. Restarted live (3rd, backup 2026-11-30 202647).
+- [x] **Filmstrip picking + stepping** (Bryan 11-30 eve): ⇧ runs from the last click and adds to ⌘ picks (grid,
+  filmstrip, merges; `tests_pick_mixed.rs`); a press drags only after 6 px (egui's 0.8 s hold-drag grabbed photos);
+  per-command persist no longer compares 391 stock presets; merge-find + dust count on their own 2-thread pool,
+  waiting while he steps. Arrow-key multi-second freezes NOT reproduced in a copy (load 55-180, swap ~10 GB at the
+  time) — if he still sees one, take `sample <pid>` during it. Live restart, backup 2026-12-01 003016.
 - Watch (older note, likely fixed by the new detector): dust detector found 12 "spots" on a patterned-wallpaper ISO 3200 GR shot — may be false hits on real photos.
   `tests_suggest` skip without the `enhance` feature: run them with `-p lightcraft-ui-egui -p lightcraft`.
 

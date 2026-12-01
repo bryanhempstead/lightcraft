@@ -907,15 +907,9 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
         }
         return;
     }
-    if resp.clicked() {
-        let m = ui.input(|i| i.modifiers);
-        let mode = if m.shift {
-            "range"
-        } else if m.command {
-            "toggle"
-        } else {
-            "replace"
-        };
+    let press = photo_press(ui, &resp, app.ui.dragging_photos.is_some());
+    if press == Some(Press::Click) {
+        let mode = pick_mode(ui.input(|i| i.modifiers));
         let _ = app.run("library.select", json!({"ids": [id.0], "mode": mode}));
     }
     if resp.double_clicked() {
@@ -929,7 +923,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
         }
     }
     // drag the selection (this photo joins it, or replaces it when it wasn't selected)
-    if resp.drag_started() {
+    if press == Some(Press::DragStart) {
         if !app.session.selection.contains(id) {
             let _ = app.run("library.select", json!({"ids": [id.0]}));
         }
@@ -991,6 +985,58 @@ fn folder_header(app: &mut LightcraftApp, ui: &mut egui::Ui, hr: Rect, b: &light
             let _ = app.run("library.browse", json!({"path": b.path, "subfolders": sub}));
         }
     });
+}
+
+/// Pick mode of a click on a photo, one answer for the grid, the filmstrip and the merge tiles:
+/// ⇧ (or ⌘⇧) = `range` (the run from the last click, added to what is picked), ⌘ = `toggle` (add or
+/// take away one), neither = `replace` (just this one).
+pub(crate) fn pick_mode(m: egui::Modifiers) -> &'static str {
+    if m.shift {
+        "range"
+    } else if m.command {
+        "toggle"
+    } else {
+        "replace"
+    }
+}
+
+/// How far (points) the pointer travels with the button down before a photo is picked up.
+pub(crate) const DRAG_START_PX: f32 = 6.0;
+
+/// What a press on a photo did this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Press {
+    /// A click, however slow: a press that never travelled [`DRAG_START_PX`] (egui calls a press held
+    /// past 0.8 s a drag even when the pointer never moved).
+    Click,
+    /// The pointer travelled [`DRAG_START_PX`] with the button down: pick the photos up.
+    DragStart,
+}
+
+/// Click or drag-start for a photo cell's response (`carrying`: photos are already picked up).
+pub(crate) fn photo_press(ui: &egui::Ui, resp: &egui::Response, carrying: bool) -> Option<Press> {
+    let ctx = ui.ctx();
+    let moved_key = egui::Id::new("photo-press-moved");
+    if resp.clicked() {
+        ctx.data_mut(|d| d.remove_temp::<bool>(moved_key));
+        return Some(Press::Click);
+    }
+    if resp.dragged() {
+        let (down, far) = ctx.input(|i| {
+            (i.pointer.any_down(), i.pointer.press_origin().zip(i.pointer.latest_pos()).is_some_and(|(a, b)| a.distance(b) >= DRAG_START_PX))
+        });
+        if far {
+            ctx.data_mut(|d| d.insert_temp(moved_key, true));
+            if down && !carrying {
+                return Some(Press::DragStart);
+            }
+        }
+        return None;
+    }
+    if resp.drag_stopped() && !ctx.data_mut(|d| d.remove_temp::<bool>(moved_key)).unwrap_or(false) {
+        return Some(Press::Click);
+    }
+    None
 }
 
 /// While photos are dragged: a badge at the pointer; the drag ends when the button is up
