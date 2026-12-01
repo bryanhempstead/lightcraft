@@ -394,6 +394,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, s: State<'_>, room: f32)
                 .min_scrolled_height(list_h + 40.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    crate::widgets::register(ui.ctx(), "scroll:exportSettings", ui.clip_rect());
                     // room for the scroll bar: rows never run under it
                     egui::Frame::NONE.inner_margin(egui::Margin { right: 14, ..Default::default() }).show(ui, |ui| {
                         if s.checked.is_empty() {
@@ -972,6 +973,8 @@ fn new_package(app: &LightcraftApp, o: &ExportOptions) -> lightcraft_engine::exp
 /// the folders ticked gallery. to Second Brain (a gallery with that name is updated).
 fn package(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
     let t = Tokens::get(ui.ctx());
+    // stacked rows 12 px apart (the dialog's own pitch is 8)
+    ui.spacing_mut().item_spacing.y = 12.0;
     let mut on = s.opts.package.is_some();
     row(ui, "", |ui| {
         if check(ui, "exportPackage", &mut on, "package.") {

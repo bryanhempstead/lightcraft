@@ -172,7 +172,7 @@ fn galleries_tab_offline_is_read_only_with_start() {
 }
 
 /// A folder of photos for a gallery made in Second Brain: gradients, landscape and portrait.
-fn page_folder(dir: &std::path::Path, n: usize) -> std::path::PathBuf {
+pub(crate) fn page_folder(dir: &std::path::Path, n: usize) -> std::path::PathBuf {
     let folder = dir.join("made in second brain");
     std::fs::create_dir_all(&folder).unwrap();
     for i in 0..n {

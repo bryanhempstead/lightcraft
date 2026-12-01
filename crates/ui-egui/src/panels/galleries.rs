@@ -1117,14 +1117,15 @@ fn photos(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     let names: Vec<String> = list.iter().map(|p| s(p, "name")).collect();
     egui::ScrollArea::vertical().auto_shrink(false).id_salt("gallery-photos").show(ui, |ui| {
+        register(ui.ctx(), "scroll:galleryPhotos", ui.clip_rect());
         let width = ui.available_width();
         let cols = (((width - PAD * 2.0 + 8.0) / (TILE + 8.0)).floor() as usize).max(1);
         let cell = ((width - PAD * 2.0 - (cols as f32 - 1.0) * 8.0) / cols as f32).max(60.0);
         ui.add_space(12.0);
-        let (area, _) = ui.allocate_exact_size(vec2(width, list.len().div_ceil(cols) as f32 * (cell + 8.0) + PAD), Sense::hover());
+        let (area, _) = ui.allocate_exact_size(vec2(width, list.len().div_ceil(cols) as f32 * (cell + 12.0) + PAD), Sense::hover());
         for (i, ph) in list.iter().enumerate() {
             let (row, col) = (i / cols, i % cols);
-            let r = Rect::from_min_size(area.min + vec2(PAD + col as f32 * (cell + 8.0), row as f32 * (cell + 8.0)), vec2(cell, cell));
+            let r = Rect::from_min_size(area.min + vec2(PAD + col as f32 * (cell + 8.0), row as f32 * (cell + 12.0)), vec2(cell, cell));
             if !ui.clip_rect().intersects(r) {
                 continue;
             }
@@ -1484,6 +1485,7 @@ pub fn right(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let ro = app.galleries.read_only();
         egui::ScrollArea::vertical().id_salt("gallery-settings").auto_shrink([false, false]).show(ui, |ui| {
+            register(ui.ctx(), "scroll:gallerySettings", ui.clip_rect());
             let open = side_title(ui, "Settings", &t);
             if open {
                 egui::Frame::NONE.inner_margin(egui::Margin::symmetric(18, 4)).show(ui, |ui| {
@@ -1499,7 +1501,7 @@ pub fn right(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                         egui::Checkbox::new(&mut f.downloads, egui::RichText::new(crate::i18n::tr("Downloads")).font(t.font(12.0))),
                     );
                     register(ui.ctx(), "check:galleryDownloads", r.rect);
-                    ui.add_space(8.0);
+                    ui.add_space(12.0);
                     let r = ui
                         .add_enabled(!ro, egui::Checkbox::new(&mut f.prints, egui::RichText::new(crate::i18n::tr("Print store")).font(t.font(12.0))));
                     register(ui.ctx(), "check:galleryPrints", r.rect);

@@ -1,5 +1,18 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 11-30 — galleries. like Second Brain + album package export (Claude, side session, branch claude/galleries, NOT merged)
+- [x] Galleries page: layout. editorial./classic./single., cover., feat. (★ highlights), prev. = live client-page preview
+  from the unsaved form (light./dark./clear.), client. opens the real page, mail. tokens + draft (copy./open.), new-gallery
+  name tokens {album} {client} {date} {count} {camera} with a live line (`gallery_names.rs`, `panels/gallery_page.rs`).
+- [x] Export dialog **Album Package**: <folder>/<album>/jpg (rendered), raw (originals), catalog (library.exportCatalog
+  pointing at the raw/ copies); per part a gallery. tick → `gallery.fromFolder` (same name = updated, keeps link/password/
+  picks; jpg gallery linked to library photos so picks map). Custom text + package name default to the album shown.
+  Second Brain offline → files written + notice. Bryan's choices: one album folder, update same-name gallery, raw = originals.
+- Tests: tests_export_package, tests_galleries, tests_export_dialog, tests_spacing_galleries (§15 measured audit, 4 fixes).
+- Known: `cargo xtask ci` wasm step red on main already (lightcraft_vision expression/sface configured out in cull.rs/people.rs
+  + getrandom wasm_js) — not from this branch. Catalog paths are absolute (moving the package folder needs re-pointing).
+  Only tested against the stand-in Second Brain, not the real one / LOT48.
+
 ## 11-30 — camera time sync, capture. panel, grid info. line (Claude, side session, branch claude/time-sync)
 - [x] **LR-LIB-CAMERASYNC** (Bryan's ask: date/time editable top right, camera/date/time on thumbnails with a checkbox,
   pick one camera's shot → sync.time. → another camera's shot → edit → apply moves that camera's photos). His answers:

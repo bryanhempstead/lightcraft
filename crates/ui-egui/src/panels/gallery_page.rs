@@ -275,6 +275,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let page = ui.available_rect_before_wrap();
     ui.painter().rect_filled(page, 0.0, bg);
     egui::ScrollArea::vertical().auto_shrink(false).id_salt("gallery-preview").show(ui, |ui| {
+        register(ui.ctx(), "scroll:galleryPage", ui.clip_rect());
         let width = ui.available_width();
         let view_h = ui.clip_rect().height();
         // hero: the cover across the whole width, the title bottom left
@@ -297,7 +298,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         p.add(egui::Shape::mesh(mesh));
         let title = if form.name.trim().is_empty() { s(&rec, "name") } else { form.name.trim().to_string() };
         let title_pos = pos2(hero.left() + SIDE, hero.bottom() - 26.0);
-        let sub_h = if form.client.trim().is_empty() { 0.0 } else { 26.0 };
+        let sub_h = if form.client.trim().is_empty() { 0.0 } else { 36.0 };
         let r = p.text(pos2(title_pos.x, title_pos.y - sub_h), Align2::LEFT_BOTTOM, title, t.semibold(34.0), Color32::WHITE);
         register(ui.ctx(), "gallery-page:title", r);
         if sub_h > 0.0 {
