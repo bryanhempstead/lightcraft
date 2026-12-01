@@ -1465,3 +1465,56 @@ fn settings_crop_ticks_and_orders_the_strip() {
     h.step();
     assert_eq!(previews(&mut h).len(), 5);
 }
+
+/// Bryan, 2026-11-30: "Moves, then snaps back". After choosing a wide aspect he dragged the photo
+/// down under the full-width frame; it followed the pointer, then on letting go the photo glided back
+/// to the middle and the frame jumped instead. As in Lightroom Classic the photo now stays where it
+/// was dropped under the frame: the crop's centre, size and angle, and the photo's place against the
+/// frame on screen, are the same after the release as on the last drag frame.
+#[test]
+fn a_hand_drag_leaves_the_photo_where_it_was_dropped() {
+    for angle in [0.0, 0.6] {
+        for aspect in [[21, 9], [16, 9]] {
+            for dy in [80.0f32, -60.0] {
+                let mut h = crop_tool(false);
+                if angle != 0.0 {
+                    exec(&mut h, "crop.straighten", json!({"angle": angle}));
+                }
+                exec(&mut h, "crop.applyPreview", json!({"aspect": aspect}));
+                for _ in 0..40 {
+                    h.step();
+                }
+                let tag = format!("angle {angle} aspect {aspect:?} dy {dy}");
+                let c = frame_centre(&h);
+                let start = geometry(&h);
+                press_and_move(&mut h, c, c + egui::vec2(0.0, dy));
+                let (photo_d, box_d) = (widget(&h, "cropPhoto"), widget(&h, "cropBox"));
+                let drag = geometry(&h);
+                assert!((drag.rect.center().y - start.rect.center().y).abs() > 0.01, "{tag}: the drag moved the crop");
+                release(&mut h, c + egui::vec2(0.0, dy));
+                for _ in 0..40 {
+                    h.step();
+                }
+                let (photo_r, box_r) = (widget(&h, "cropPhoto"), widget(&h, "cropBox"));
+                let after = geometry(&h);
+                assert!(
+                    (after.rect.center().x - drag.rect.center().x).abs() < 1e-6 && (after.rect.center().y - drag.rect.center().y).abs() < 1e-6,
+                    "{tag}: the crop stays where the drag left it: {drag:?} -> {after:?}"
+                );
+                assert!(
+                    (after.rect.width() - start.rect.width()).abs() < 1e-6 && (after.rect.height() - start.rect.height()).abs() < 1e-6,
+                    "{tag}: size kept: {start:?} -> {after:?}"
+                );
+                assert!((after.angle - start.angle).abs() < 1e-9, "{tag}: angle kept");
+                assert!((photo_r.center() - photo_d.center()).length() < 1.0, "{tag}: the photo jumped on release: {photo_d:?} -> {photo_r:?}");
+                assert!((box_r.center() - box_d.center()).length() < 1.0, "{tag}: the frame jumped on release: {box_d:?} -> {box_r:?}");
+                // the next hand drag carries on from where the photo was left (no jump when it starts)
+                let back = egui::vec2(0.0, -dy.signum() * 20.0);
+                press_and_move(&mut h, c, c + back);
+                let photo_2 = widget(&h, "cropPhoto");
+                assert!(((photo_2.center() - photo_r.center()) - back).length() < 1.5, "{tag}: the second drag jumped: {photo_r:?} -> {photo_2:?}");
+                release(&mut h, c + back);
+            }
+        }
+    }
+}

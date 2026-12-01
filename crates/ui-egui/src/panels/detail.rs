@@ -553,7 +553,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     let p = ui.painter_at(canvas);
     // the Crop tool shows the whole photo turned by the crop's angle under an upright frame
-    let crop_view = crop_tool.then(|| crop_view_of(app, ui.ctx(), img_rect, &d));
+    let crop_view = crop_tool.then(|| crop_view_of(app, ui.ctx(), img_rect, &d, id));
     if let Some(cv) = &crop_view {
         register(ui.ctx(), "cropPhoto", Rect::from_min_max(cv.screen(Point::new(0.0, 0.0)), cv.screen(Point::new(1.0, 1.0))));
         for (i, c) in cv.photo_corners().into_iter().enumerate() {
@@ -1456,6 +1456,8 @@ fn crop_exit_glide(app: &mut LightcraftApp, ui: &egui::Ui, img_rect: &mut Rect, 
         app.crop_exit = None;
         return;
     }
+    // (the hand's hold on the photo under the frame ends with the tool: [`crop_view_of`])
+    ui.ctx().data_mut(|m| m.remove::<CropHold>(egui::Id::new("crop-view-off").with("hold")));
     if let Some((pid, frame)) = app.crop_box_screen.take()
         && pid == id
         && !fullscreen
@@ -1526,18 +1528,71 @@ impl CropView {
     }
 }
 
-/// The Crop tool's view of the photo on `img` (and where a hand drag has taken it, gliding back
-/// afterwards).
-fn crop_view_of(app: &LightcraftApp, ctx: &egui::Context, img: Rect, d: &DevelopSettings) -> CropView {
-    let held = match &app.gesture {
-        Some(Gesture::CropPan { start, .. }) => Some(start.center()),
-        _ => None,
-    };
-    let c = d.crop.geometry.rect.center();
-    let target = held.map(|s| ((c.x - s.x) as f32, (c.y - s.y) as f32)).filter(|t| t.0.is_finite() && t.1.is_finite()).unwrap_or((0.0, 0.0));
-    // while the photo is held it follows the crop at once; let go and it glides home
-    let time = if held.is_some() { 0.0 } else { CROP_VIEW_GLIDE };
+/// Where the hand has left the photo under the frame in the Crop tool (Bryan, 2026-11-30: "moves, then
+/// snaps back"): after the drag lets go the photo stays put, as in Lightroom Classic, and the frame with it.
+/// It is kept until the crop is changed by something other than a gesture (a command, the wheel, undo),
+/// when the view glides home to the photo's own place.
+#[derive(Clone, Copy)]
+struct CropHold {
+    photo: PhotoId,
+    /// The photo's shift under the frame now (the straightened frame's units).
+    off: (f32, f32),
+    /// … what it was when the current hand drag began.
+    base: (f32, f32),
+    /// The crop's centre when the current hand drag began (none: no hand drag in progress).
+    pan: Option<(f64, f64)>,
+    /// The crop the hold belongs to, once the last gesture is over.
+    rect: Option<lightcraft_geom::Rect>,
+}
+
+/// The Crop tool's view of the photo on `img` (and where a hand drag has taken it, kept there afterwards).
+fn crop_view_of(app: &LightcraftApp, ctx: &egui::Context, img: Rect, d: &DevelopSettings, id: PhotoId) -> CropView {
     let key = egui::Id::new("crop-view-off");
+    let hold_key = key.with("hold");
+    let rect = d.crop.geometry.rect;
+    let c = rect.center();
+    let mut hold = ctx.data(|m| m.get_temp::<CropHold>(hold_key)).filter(|h| h.photo == id);
+    match &app.gesture {
+        Some(Gesture::CropPan { start, .. }) => {
+            let h = hold.get_or_insert(CropHold { photo: id, off: (0.0, 0.0), base: (0.0, 0.0), pan: None, rect: None });
+            let s = start.center();
+            if h.pan != Some((s.x, s.y)) {
+                h.base = h.off;
+                h.pan = Some((s.x, s.y));
+            }
+            h.off = (h.base.0 + (c.x - s.x) as f32, h.base.1 + (c.y - s.y) as f32);
+            h.rect = None;
+        }
+        Some(_) => {
+            // another crop gesture (an edge, a turn): the photo stays where it is while the frame changes
+            if let Some(h) = hold.as_mut() {
+                h.rect = None;
+            }
+        }
+        None => {
+            if let Some(h) = hold.as_mut() {
+                if let Some((sx, sy)) = h.pan.take() {
+                    // the hand let go: the last drag update may have come after the view was drawn
+                    h.off = (h.base.0 + (c.x - sx) as f32, h.base.1 + (c.y - sy) as f32);
+                    h.rect = None;
+                }
+                match h.rect {
+                    None => h.rect = Some(rect),
+                    Some(r) if r != rect => hold = None, // changed by something else: glide home
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    if let Some(h) = hold.filter(|h| h.off.0.is_finite() && h.off.1.is_finite()) {
+        ctx.data_mut(|m| m.insert_temp(hold_key, h));
+    } else {
+        hold = None;
+        ctx.data_mut(|m| m.remove::<CropHold>(hold_key));
+    }
+    let target = hold.map(|h| h.off).unwrap_or((0.0, 0.0));
+    // while the photo is held it follows the crop at once; let it go and it glides home
+    let time = if hold.is_some() { 0.0 } else { CROP_VIEW_GLIDE };
     let off = (ctx.animate_value_with_time(key.with("x"), target.0, time), ctx.animate_value_with_time(key.with("y"), target.1, time));
     CropView { rect: img, angle: d.crop.geometry.angle, off }
 }
