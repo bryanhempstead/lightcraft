@@ -177,15 +177,38 @@ pub fn body_of(s: &Session, p: &Photo) -> Body {
 
 /// The most of a file read for its serial number: the Exif of any camera file starts well inside.
 const HEADER_BYTES: u64 = 1 << 20;
+/// What is read first: a JPEG's Exif block (at most 64 KiB) and the first IFDs of nearly every raw are in it, and
+/// reading a thousand files' first megabyte each (an external drive's seek and a megabyte a file) was seconds.
+const HEADER_FIRST: u64 = 64 << 10;
 
 /// The serial the file header records (`Some("")`: it records none); `None` when the file can't be
 /// read (offline volume, moved): that says nothing about the serial, so it is never cached.
-fn read_serial(path: &str) -> Option<String> {
+pub(crate) fn read_serial(path: &str) -> Option<String> {
     use std::io::Read;
-    let f = std::fs::File::open(path).ok()?;
+    let mut f = std::fs::File::open(path).ok()?;
     let mut buf = Vec::new();
-    f.take(HEADER_BYTES).read_to_end(&mut buf).ok()?;
-    Some(lightcraft_meta::extract(&buf).serial_number.map(|v| v.trim().to_string()).unwrap_or_default())
+    (&mut f).take(HEADER_FIRST).read_to_end(&mut buf).ok()?;
+    let found = |buf: &[u8]| lightcraft_meta::extract(buf).serial_number.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    // the first 64 KiB are conclusive only for the body's own serial (Exif BodySerialNumber, which `extract` prefers):
+    // the camera serial of IFD0 can sit earlier in the file than a body serial further in, and one body would show as two
+    if body_serial_in(&buf).is_some()
+        && let Some(v) = found(&buf)
+    {
+        return Some(v);
+    }
+    // not in the first 64 KiB (a raw with its Exif further in, a camera that records none, or only the weaker tag
+    // so far): the rest of the first MiB
+    (&mut f).take(HEADER_BYTES - HEADER_FIRST).read_to_end(&mut buf).ok()?;
+    Some(found(&buf).unwrap_or_default())
+}
+
+/// The Exif BodySerialNumber that `bytes` (the start of a file) hold, if the Exif block is in them.
+fn body_serial_in(bytes: &[u8]) -> Option<String> {
+    let exif = lightcraft_meta::embedded(bytes).exif?;
+    let tiff = lightcraft_tiff::Tiff::parse(lightcraft_meta::strip_exif_header(&exif)).ok()?;
+    let v = tiff.exif()?.string(lightcraft_tiff::tags::BODY_SERIAL_NUMBER)?;
+    let v = v.trim();
+    (!v.is_empty() && !v.bytes().all(|b| b == b' ' || b == 0)).then(|| v.to_string())
 }
 
 fn file_of(p: &Photo) -> Option<&str> {
@@ -233,33 +256,51 @@ pub fn load_serials(s: &Session, photos: &[&Photo]) {
     if todo.is_empty() {
         return;
     }
-    let mut read: Vec<(usize, Option<String>)> = Vec::with_capacity(todo.len());
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8).min(todo.len());
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let out = std::sync::Mutex::new(&mut read);
-        std::thread::scope(|sc| {
-            for _ in 0..n {
-                sc.spawn(|| {
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(path) = todo.get(i) else { break };
-                        let v = read_serial(path);
-                        out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((i, v));
-                    }
-                });
-            }
-        });
-    }
-    #[cfg(target_arch = "wasm32")]
-    read.extend(todo.iter().enumerate().map(|(i, p)| (i, read_serial(p))));
-    let mut cache = s.serials.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    for (i, v) in read {
-        if let (Some(path), Some(v)) = (todo.get(i), v) {
+    read_into(&s.serials, &todo);
+}
+
+/// Read the headers of `todo` (several files at a time) into `cache`.
+fn read_into(cache: &std::sync::Mutex<HashMap<String, String>>, todo: &[&str]) {
+    let read = time_files::par_map(todo, |path| read_serial(path));
+    let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (path, v) in todo.iter().zip(read) {
+        if let Some(Some(v)) = v {
             cache.insert((*path).to_string(), v);
         }
     }
+}
+
+/// The header reads a shoot's camera sync will need, for a background thread ([`SerialWarm::run`]): started when the
+/// reference photo is clicked, they are done by the time the second photo is, instead of the dialog waiting for a
+/// thousand files on the UI thread.
+pub struct SerialWarm {
+    cache: std::sync::Arc<std::sync::Mutex<HashMap<String, String>>>,
+    paths: Vec<String>,
+}
+
+impl SerialWarm {
+    /// Read the headers (into the session's cache). Blocks; run it off the UI thread.
+    pub fn run(self) {
+        let todo: Vec<&str> = self.paths.iter().map(String::as_str).collect();
+        read_into(&self.cache, &todo);
+    }
+}
+
+/// The files of `anchor`'s shoot whose serial isn't known yet (`None`: nothing to read).
+pub fn serial_warm(s: &Session, anchor: PhotoId) -> Option<SerialWarm> {
+    let (_, ids) = shoot_of(s, anchor)?;
+    let cache = s.serials.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut seen = HashSet::new();
+    let paths: Vec<String> = ids
+        .iter()
+        .filter_map(|id| s.catalog.photo(*id))
+        .filter(|p| p.copy_of.is_none() && p.meta.serial.trim().is_empty() && !p.meta.camera.trim().is_empty())
+        .filter_map(|p| file_of(p))
+        .filter(|path| !cache.contains_key(*path) && seen.insert(*path))
+        .map(str::to_string)
+        .collect();
+    drop(cache);
+    (!paths.is_empty()).then(|| SerialWarm { cache: s.serials.clone(), paths })
 }
 
 /// The shoot `anchor` is in (as `library.shoots` defines shoots, removed ones included; the
@@ -267,15 +308,14 @@ pub fn load_serials(s: &Session, photos: &[&Photo]) {
 /// (deleted and browse-only ones left out; virtual copies and merge-hidden frames kept).
 pub fn shoot_of(s: &Session, anchor: PhotoId) -> Option<(String, Vec<PhotoId>)> {
     let cat = &s.catalog;
+    let photo = cat.photo(anchor)?;
     let mut best: Option<(usize, crate::cmd::shoots::ShootRow)> = None;
     for row in crate::cmd::shoots::list(s, true) {
-        let f = lightcraft_catalog::Filter {
-            library_folder: Some(row.shoot.path.clone()),
-            library_folder_only: !row.shoot.deep,
-            only: vec![anchor],
-            ..Default::default()
-        };
-        if cat.query(&f, &lightcraft_catalog::Sort::default()).is_empty() {
+        let f =
+            lightcraft_catalog::Filter { library_folder: Some(row.shoot.path.clone()), library_folder_only: !row.shoot.deep, ..Default::default() };
+        // is the anchor in this shoot's folder? (asked of the one photo: a query over the whole library for every
+        // shoot made this quadratic, a second and more with hundreds of shoots)
+        if !f.matches(photo, cat) {
             continue;
         }
         if best.as_ref().is_none_or(|(n, _)| row.shoot.count < *n) {
@@ -462,10 +502,13 @@ pub fn plan(s: &Session, p: &Value) -> Result<Plan> {
             targets = ids;
             plan.shoot = Some(name);
         }
-        // photos of the model whose serial the catalog doesn't know: read from their files
-        let same_model: Vec<&Photo> =
-            targets.iter().filter_map(|id| cat.photo(*id)).filter(|p| p.meta.camera.trim() == camera).map(|p| &**p).collect();
-        load_serials(s, &same_model);
+        // photos of the model whose serial the catalog doesn't know: read from their files (unless the anchor's body
+        // records no serial: it then matches every photo of its model, and no file is looked at for nothing)
+        if !mine.serial.is_empty() {
+            let same_model: Vec<&Photo> =
+                targets.iter().filter_map(|id| cat.photo(*id)).filter(|p| p.meta.camera.trim() == camera).map(|p| &**p).collect();
+            load_serials(s, &same_model);
+        }
         targets.retain(|id| cat.photo(*id).is_some_and(|p| is_body(s, &mine, p)));
         plan.reference = Some(r);
         plan.camera = Some(mine.label());
@@ -528,6 +571,22 @@ pub fn plan(s: &Session, p: &Value) -> Result<Plan> {
 /// collect the file patches (one per file: a virtual copy shares its master's).
 fn plan_writes(s: &Session, plan: &mut Plan, write_files: bool) {
     let cat = &s.catalog;
+    // the files to look into, once each (the first row of a file decides for its copies), planned several at a time:
+    // every one is opened and read for the place of its two times, which was seconds with a shoot's thousand files
+    let wanted: Vec<(&str, &str, &str)> = {
+        let mut seen = HashSet::new();
+        plan.rows
+            .iter()
+            .filter(|r| write_files && r.from.as_deref() != Some(r.to.as_str()))
+            .filter_map(|r| Some((cat.photo(r.id).and_then(|p| file_of(p))?, r.from.as_deref()?, r.to.as_str())))
+            .filter(|(path, _, _)| seen.insert(*path))
+            .collect()
+    };
+    let mut planned: HashMap<&str, std::result::Result<FilePatch, String>> = HashMap::new();
+    let results = time_files::par_map(&wanted, |(path, from, to)| time_files::plan_patch(path, from, to));
+    for ((path, _, _), r) in wanted.iter().zip(results) {
+        planned.insert(path, r.unwrap_or_else(|| Err("planning this file stopped unexpectedly".to_string())));
+    }
     // path → (from, to, outcome): the first row of a file decides for its copies
     let mut by_file: HashMap<String, (Option<String>, String, std::result::Result<(), String>)> = HashMap::new();
     let mut patches = Vec::new();
@@ -548,7 +607,7 @@ fn plan_writes(s: &Session, plan: &mut Plan, write_files: bool) {
                         Err(e) => Write::Sidecar(e.clone()),
                     },
                     Some(_) => why("a copy of the photo moves differently"),
-                    None => match time_files::plan_patch(path, from, &r.to) {
+                    None => match planned.remove(path).unwrap_or_else(|| time_files::plan_patch(path, from, &r.to)) {
                         Ok(patch) => {
                             by_file.insert(path.to_string(), (r.from.clone(), r.to.clone(), Ok(())));
                             patches.push(patch);
@@ -571,8 +630,9 @@ fn plan_writes(s: &Session, plan: &mut Plan, write_files: bool) {
 pub fn write_patches(s: &mut Session, patches: &[FilePatch]) -> (usize, Vec<(String, String)>) {
     let mut done = Vec::new();
     let mut failed = Vec::new();
-    for p in patches {
-        match p.apply() {
+    // several files at a time; the fsyncs are left to a background thread
+    for (p, r) in patches.iter().zip(time_files::apply_all(patches, &s.sync_errors)) {
+        match r {
             Ok(()) => done.push(p.reversed()),
             Err(e) => failed.push((p.path.clone(), e)),
         }

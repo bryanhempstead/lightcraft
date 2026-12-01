@@ -1125,6 +1125,10 @@ impl LightcraftApp {
             self.fonts_ready = true;
         }
         panels::notices::logic(self);
+        // a capture time written into a file whose flush to the drive failed (it runs in the background)
+        if let Some(first) = self.session.take_sync_errors().first() {
+            self.toast_soon(format!("sync.time: {first}"), 8.0);
+        }
         // closing the window (or Quit) with changes only in memory: retry, else ask first
         if ctx.input(|i| i.viewport().close_requested()) && !panels::notices::may_close(self) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);

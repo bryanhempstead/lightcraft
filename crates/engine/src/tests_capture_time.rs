@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::Session;
 
-fn temp_dir(tag: &str) -> std::path::PathBuf {
+pub(crate) fn temp_dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("lc-captime-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
@@ -174,7 +174,7 @@ fn exif_bytes(model: &str, serial: Option<&str>, dto: &str, dtd: Option<&str>) -
 }
 
 /// A DNG-shaped file (a TIFF stream with the camera's Exif) or a JPEG carrying it.
-fn camera_file(jpeg: bool, model: &str, serial: Option<&str>, dto: &str, dtd: Option<&str>) -> Vec<u8> {
+pub(crate) fn camera_file(jpeg: bool, model: &str, serial: Option<&str>, dto: &str, dtd: Option<&str>) -> Vec<u8> {
     let exif = exif_bytes(model, serial, dto, dtd);
     if !jpeg {
         // some picture bytes after the metadata, as in a real file
@@ -188,12 +188,21 @@ fn camera_file(jpeg: bool, model: &str, serial: Option<&str>, dto: &str, dtd: Op
 }
 
 /// `2026-06-13T14:34:12` as EXIF writes it.
-fn ex(iso: &str) -> String {
+pub(crate) fn ex(iso: &str) -> String {
     iso.replacen('-', ":", 2).replacen('T', " ", 1)
 }
 
 /// Add a photo whose file is `bytes` at `dir/folder/name` (the catalog's serial is `catalog_serial`).
-fn add_file(s: &mut Session, dir: &std::path::Path, folder: &str, name: &str, bytes: &[u8], camera: &str, catalog_serial: &str, at: &str) -> PhotoId {
+pub(crate) fn add_file(
+    s: &mut Session,
+    dir: &std::path::Path,
+    folder: &str,
+    name: &str,
+    bytes: &[u8],
+    camera: &str,
+    catalog_serial: &str,
+    at: &str,
+) -> PhotoId {
     let d = dir.join(folder);
     std::fs::create_dir_all(&d).unwrap();
     let path = d.join(name);
@@ -211,7 +220,7 @@ fn add_file(s: &mut Session, dir: &std::path::Path, folder: &str, name: &str, by
     id
 }
 
-fn path_of(s: &Session, id: PhotoId) -> String {
+pub(crate) fn path_of(s: &Session, id: PhotoId) -> String {
     match &s.catalog.photo(id).unwrap().source {
         Source::File { path } => path.clone(),
         Source::Demo { .. } => panic!("no file"),

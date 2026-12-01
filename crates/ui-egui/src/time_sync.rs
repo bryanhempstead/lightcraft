@@ -151,6 +151,28 @@ fn sync_time(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
         return Err("this photo records no capture time, so it can't be the reference".into());
     }
     app.ui.time_sync = Some(TimeSync { reference: a, notice: None, done: false });
+    // the shoot's file headers (camera serials) are read now, off the UI thread, while the other camera's photo is
+    // being picked: the dialog then opens without waiting for a thousand files
+    // (one at a time: another click while one runs would only read the same files again)
+    static WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARMING.load(std::sync::atomic::Ordering::Acquire)
+        && let Some(job) = lightcraft_engine::capture_time::serial_warm(&app.session, PhotoId(a))
+    {
+        WARMING.store(true, std::sync::atomic::Ordering::Release);
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                WARMING.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let started = std::thread::Builder::new().name("serial-warm".into()).spawn(move || {
+            let _done = Done;
+            lightcraft_engine::background::run(|| job.run());
+        });
+        if started.is_err() {
+            WARMING.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
     Ok(json!({"reference": a, "camera": camera_name(&pa.meta)}))
 }
 

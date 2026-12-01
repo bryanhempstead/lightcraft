@@ -470,23 +470,20 @@ impl Catalog {
             }
             best
         }
-        fn find<'a>(nodes: &'a [FolderNode], key: &str, depth: usize) -> Option<&'a FolderNode> {
+        // every folder of the tree by its identity, found once: looking each shoot up by walking the tree made
+        // this quadratic in the number of folders (500 shoot folders under one parent: a second a call)
+        fn index<'a>(nodes: &'a [FolderNode], depth: usize, out: &mut HashMap<String, &'a FolderNode>) {
             for n in nodes {
-                let k = folder_key(&n.path);
-                if k == key {
-                    return Some(n);
-                }
-                if depth < MAX_DEPTH
-                    && crate::query::folder_within(key, &n.path)
-                    && let Some(f) = find(&n.children, key, depth + 1)
-                {
-                    return Some(f);
+                out.entry(folder_key(&n.path)).or_insert(n);
+                if depth < MAX_DEPTH {
+                    index(&n.children, depth + 1, out);
                 }
             }
-            None
         }
+        let mut by_key: HashMap<String, &FolderNode> = HashMap::new();
+        index(&tree, 0, &mut by_key);
         for s in &mut shoots {
-            if let Some(n) = find(&tree, &folder_key(&s.path), 0) {
+            if let Some(n) = by_key.get(&folder_key(&s.path)) {
                 s.latest = newest(n, &own, s.deep, 0);
                 s.taken = newest(n, &own_taken, s.deep, 0);
             }

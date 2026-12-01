@@ -27,6 +27,40 @@ use lightcraft_tiff::ByteOrder;
 /// Length of an EXIF date-time value without its terminating NUL (`2026:06:13 14:34:12`).
 pub const LEN: usize = 19;
 
+/// `f` over `items`, a handful at a time and in order: the files of a shoot are opened, read and written (and
+/// each write waits for its own fsync) one after the other otherwise, which is seconds a thousand files on the
+/// UI thread. The calling thread works too, so a thread that can't start only makes it slower. An item whose `f`
+/// panicked is `None` (never run again: `f` may write files, and a second run would write them twice).
+pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<Option<R>> {
+    let one = |item: &T| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(item))).ok();
+    #[cfg(not(target_arch = "wasm32"))]
+    if items.len() >= 8 {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+        let next = AtomicUsize::new(0);
+        let out: std::sync::Mutex<Vec<Option<R>>> = std::sync::Mutex::new((0..items.len()).map(|_| None).collect());
+        let work = || {
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(i) else { break };
+                let r = one(item);
+                if let Some(slot) = out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(i) {
+                    *slot = r;
+                }
+            }
+        };
+        std::thread::scope(|sc| {
+            let handles: Vec<_> = (1..workers).filter_map(|_| std::thread::Builder::new().spawn_scoped(sc, work).ok()).collect();
+            work();
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+        return out.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    items.iter().map(one).collect()
+}
+
 /// What the first bytes of a file say it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -70,16 +104,21 @@ impl FilePatch {
 
     /// Write every edit's `to`, after checking that each place still holds its `from`. All or
     /// nothing: a mismatch writes nothing, and a write that fails half way puts the places already
-    /// written back.
+    /// written back. Returns once the bytes are on disk (fsynced).
     pub fn apply(&self) -> Result<(), String> {
-        self.apply_with(&mut |f, e| {
-            f.seek(SeekFrom::Start(e.offset)).map_err(|e| e.to_string())?;
-            f.write_all(&e.to).map_err(|e| e.to_string())
-        })
+        self.apply_with(&mut Self::write_edit, true).map(drop)
     }
 
-    /// [`Self::apply`] with `put` doing each edit's write (tests make one fail).
-    fn apply_with(&self, put: &mut dyn FnMut(&mut File, &Edit) -> Result<(), String>) -> Result<(), String> {
+    fn write_edit(f: &mut File, e: &Edit) -> Result<(), String> {
+        f.seek(SeekFrom::Start(e.offset)).map_err(|e| e.to_string())?;
+        f.write_all(&e.to).map_err(|e| e.to_string())
+    }
+
+    /// [`Self::apply`] with `put` doing each edit's write (tests make one fail). With `sync` false the file is not
+    /// fsynced and `Ok(true)` says so, for the caller to sync its path later (a handle kept open for it would be one
+    /// file descriptor per file of the shoot): the fsync (a full flush to the drive on a Mac) is
+    /// nearly all of the time a 19-byte write takes, a few ms a file.
+    fn apply_with(&self, put: &mut dyn FnMut(&mut File, &Edit) -> Result<(), String>, sync: bool) -> Result<bool, String> {
         let mut f = OpenOptions::new().read(true).write(true).open(&self.path).map_err(|e| e.to_string())?;
         let len = f.metadata().map_err(|e| e.to_string())?.len();
         for e in &self.edits {
@@ -98,7 +137,10 @@ impl FilePatch {
             done += 1;
         }
         if result.is_ok() {
-            return f.sync_all().map_err(|e| e.to_string());
+            if !sync {
+                return Ok(true); // written, not flushed: the caller syncs the path later (no handle is kept open)
+            }
+            return f.sync_all().map(|()| false).map_err(|e| e.to_string());
         }
         // a failed write: the places written before it, and the one that failed (it may be half
         // written), get their old time back (best effort)
@@ -108,7 +150,62 @@ impl FilePatch {
             }
         }
         let _ = f.sync_all();
-        result
+        result.map(|()| false)
+    }
+}
+
+/// Fsync failures of the background flush ([`apply_all`]): `path: why` lines, for the session to report.
+pub type SyncErrors = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+/// Apply `patches` (several files at a time, results in order). The files are fsynced afterwards by a background
+/// thread, not waited for: with a thousand files that wait was ten seconds of a frozen window, and the 19 bytes
+/// are in the file for every program the moment they are written (only a power cut in the next seconds can lose them).
+/// No file stays open meanwhile (the flush reopens each by path); a flush that fails is a line in `errors`.
+pub(crate) fn apply_all(patches: &[FilePatch], errors: &SyncErrors) -> Vec<Result<(), String>> {
+    let results = par_map(patches, |p| p.apply_with(&mut FilePatch::write_edit, false));
+    let mut later = Vec::new();
+    let out = patches
+        .iter()
+        .zip(results)
+        .map(|(p, r)| match r {
+            Some(Ok(sync)) => {
+                if sync {
+                    later.push(p.path.clone());
+                }
+                Ok(())
+            }
+            Some(Err(e)) => Err(e),
+            None => Err("the write stopped unexpectedly".to_string()),
+        })
+        .collect();
+    sync_later(later, errors.clone());
+    out
+}
+
+/// fsync the files at `paths` (reopened, one at a time) on a thread of their own, here when none can start.
+fn sync_later(paths: Vec<String>, errors: SyncErrors) {
+    if paths.is_empty() {
+        return;
+    }
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(paths));
+    let (theirs, their_errors) = (shared.clone(), errors.clone());
+    let started = std::thread::Builder::new().name("time-files-sync".into()).spawn(move || {
+        let paths = std::mem::take(&mut *theirs.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        sync_paths(&paths, &their_errors);
+    });
+    if started.is_err() {
+        let paths = std::mem::take(&mut *shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        sync_paths(&paths, &errors);
+    }
+}
+
+pub(crate) fn sync_paths(paths: &[String], errors: &SyncErrors) {
+    for path in paths {
+        if let Err(e) = File::open(path).and_then(|f| f.sync_all()) {
+            let line = format!("{path}: written, but not flushed to the drive ({e})");
+            eprintln!("time files: {line}");
+            errors.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(line);
+        }
     }
 }
 
@@ -327,15 +424,18 @@ mod tests {
             edits: vec![Edit { offset: 8, from: old, to: new }, Edit { offset: 8 + LEN as u64 + 2, from: old, to: new }],
         };
         let mut n = 0;
-        let r = patch.apply_with(&mut |f, e| {
-            n += 1;
-            if n == 2 {
-                return Err("disk full".into());
-            }
-            f.seek(SeekFrom::Start(e.offset)).map_err(|e| e.to_string())?;
-            f.write_all(&e.to).map_err(|e| e.to_string())
-        });
-        assert_eq!(r, Err("disk full".into()));
+        let r = patch.apply_with(
+            &mut |f, e| {
+                n += 1;
+                if n == 2 {
+                    return Err("disk full".into());
+                }
+                f.seek(SeekFrom::Start(e.offset)).map_err(|e| e.to_string())?;
+                f.write_all(&e.to).map_err(|e| e.to_string())
+            },
+            true,
+        );
+        assert_eq!(r.map(drop), Err("disk full".into()));
         assert_eq!(std::fs::read(&path).unwrap(), bytes, "the first write was put back");
         // and a normal apply writes both
         patch.apply().unwrap();
