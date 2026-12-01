@@ -1,5 +1,15 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-01 15:35 — coordination + disk (Claude, coordinator session, Bryan's ask)
+- Disk hit full again (2–9 GB free). Hogs: main target/debug 100G, target/agent-pano 42G, lc-step-grab/target 37G,
+  pensive-elbakyan 13G, lc-hsl 12G — all in use, so only merged idle lc-timesync + moire-1130 targets deleted (~1.8G).
+- Merge queue for the main session (only merger/restarter): step-grab, pano-suggest-1201, hsl-fix, Monogram dials
+  (pensive-elbakyan), galleries (galleries-solo / galleries-nas / export-page, uncommitted work in 2). Crop-knob session done.
+- Every side session told: delete your own target dir right after handoff. Main: after the final restart delete
+  target/debug/incremental + target/agent-*. tests_enhance::in_place_denoise… reported red by step-grab; passes on main for the main session (alone + full suite) — load/env flake.
+- Galleries session 15:40: removed lc-gal-nas, lc-akey + merged galleries branches. Still in progress, NOT ready to merge:
+  claude/galleries-solo (lc-galleries: two-way SB sync, then slideshow tab on the same branch) and claude/export-page (lc-export-page).
+
 ## 12-01 10:05 — main session: last night's work saved + live
 - Bryan: "i gave you all last night … it looks like you did nothing". Cause: the overnight tasks finished but the
   agent-hold gate (zoe.lightz's pending ask, another project) blocked every commit and restart, and the app was not
