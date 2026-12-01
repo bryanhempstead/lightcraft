@@ -211,15 +211,20 @@ fn vignette(s: &DevelopSettings) -> Option<Vig> {
 pub const SHARPEN_GAIN: f32 = 1.0;
 /// Capture sharpening, measured with Camera Raw (R07, `docs/lr-match.md` → Round 8;
 /// `oracle/make_detail.py sharp` + `sharp_ana.py`): gain `SHARPEN_AMOUNT_GAIN · (Amount/150)^SHARPEN_AMOUNT_EXP`
-/// on log luminance at the source's full size (refitted with the coring below on real raws, R07b:
-/// unchanged at Amount 40, stronger above it).
-pub const SHARPEN_AMOUNT_GAIN: f32 = 9.58;
-pub const SHARPEN_AMOUNT_EXP: f32 = 0.946;
+/// on log luminance at the source's full size (refitted with the coring below on real raws, R07b,
+/// and again with the tone factor and the kernel below, R07c: 5.13 at Amount 150, 1.8 at 40, exponent 0.8).
+pub const SHARPEN_AMOUNT_GAIN: f32 = 5.13;
+pub const SHARPEN_AMOUNT_EXP: f32 = 0.8;
 /// Noise-aware coring (R07b, `docs/lr-match.md` → Sharpening and noise): a change of `d` EV
 /// keeps `q⁴ / (1 + q⁴)` of itself, `q` = its size in L* at the local base brightness /
 /// `SHARPEN_CORE_L`, so the sharpener leaves fine noise in flat areas about as Camera Raw does
-/// (measured on 9 raws from 6 cameras) while edges keep their full overshoot.
-pub const SHARPEN_CORE_L: f32 = 0.75;
+/// (measured on 9 raws from 6 cameras) while edges keep their full overshoot. R07c: Camera Raw's own
+/// response on flat areas is linear (coherence ≥ 0.97), its shadows get less gain instead
+/// ([`SHARPEN_TONE_L`]), so the coring is gentler (0.75 → 0.35 L*).
+pub const SHARPEN_CORE_L: f32 = 0.35;
+/// Shadows are sharpened less ([`Sharpen::tone`]): full gain from this L* (of the tone-mapped base) up.
+pub const SHARPEN_TONE_L: f32 = 26.0;
+pub const SHARPEN_TONE_EXP: f32 = 0.9;
 /// Detail: differences beyond about `T0 + T1 · Detail/100` EV are damped.
 pub const SHARPEN_DETAIL_T0: f32 = 0.006;
 pub const SHARPEN_DETAIL_T1: f32 = 0.405;
@@ -232,7 +237,7 @@ pub const SHARPEN_MASK_K: f32 = 3.52;
 pub const SHARPEN_MASK_LO: f32 = -0.275;
 pub const SHARPEN_MASK_HI: f32 = 2.275;
 /// Gaussian sigma per unit of Radius, in the source's own pixels.
-pub const SHARPEN_SIGMA: f32 = 0.818;
+pub const SHARPEN_SIGMA: f32 = 1.0;
 /// Largest kernel half-width (taps each side): radii beyond ~1.6 source px are truncated there.
 pub const SHARPEN_TAPS: usize = 4;
 
@@ -311,6 +316,16 @@ impl Sharpen {
         let q = d.abs() * per_ev / SHARPEN_CORE_L;
         let q4 = (q * q * q * q).min(1e12);
         if q4.is_finite() { q4 / (1.0 + q4) } else { 1.0 }
+    }
+
+    /// How much of the sharpening a base of display luminance `y` keeps: Camera Raw sharpens
+    /// shadows less, about half the gain at L* 12 and nine tenths at L* 24 (flats and edges alike,
+    /// measured on four cameras), so `(L* / SHARPEN_TONE_L)^SHARPEN_TONE_EXP`, 1 from there up.
+    #[inline]
+    pub fn tone(y: f32) -> f32 {
+        let y = if y.is_finite() { y.clamp(0.0, 1.0) } else { 0.0 };
+        let l = if y > 0.008856 { 116.0 * y.cbrt() - 16.0 } else { 903.3 * y };
+        (l / SHARPEN_TONE_L).clamp(0.0, 1.0).powf(SHARPEN_TONE_EXP)
     }
 
     /// (blurred log luminance, smoothed gradient magnitude in EV per source px — 0 unless
@@ -680,7 +695,9 @@ impl FinishParams {
             clar,
             tex,
             dehaze,
-            sharpen: ((s.detail.sharpen_amount / 150.0).clamp(0.0, 2.0) as f32).powf(SHARPEN_AMOUNT_EXP) * SHARPEN_AMOUNT_GAIN,
+            sharpen: ((s.detail.sharpen_amount * info.adobe.map_or(1.0, crate::adobe::sharpness) as f64 / 150.0).clamp(0.0, 2.0) as f32)
+                .powf(SHARPEN_AMOUNT_EXP)
+                * SHARPEN_AMOUNT_GAIN,
             sharpen_mask: (s.detail.sharpen_masking / 100.0) as f32,
             sharp: Sharpen::new(s.detail.sharpen_radius, s.detail.sharpen_detail, px_per_long, info.native_long),
             air: air_pre * gain,
@@ -1085,7 +1102,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                 let (blur, grad) = fp.sharp.sample(&p.log_l.data, w, h, x, y, sharpen_mask > 0.0);
                 let raw = l_pre - blur;
                 let det = raw / (1.0 + raw.abs() / fp.sharp.t);
-                let m = sp * Sharpen::mask(sharpen_mask, grad);
+                let m = sp * Sharpen::mask(sharpen_mask, grad) * Sharpen::tone(tone.apply(crate::tone::GREY * (blur + ev).clamp(-20.0, 8.0).exp2()));
                 // (noise is judged on the change before Detail tames its halo)
                 delta += m * det * Sharpen::core(m * raw, blur);
             }
@@ -1536,8 +1553,14 @@ mod tests {
         assert_eq!(Sharpen::mask(0.0, 0.0), 1.0);
         assert!(Sharpen::mask(0.94, 1.0) > 0.99 && Sharpen::mask(0.94, 0.0) < 0.05);
         assert!(Sharpen::mask(0.3, 0.1) > 0.99 && Sharpen::mask(f32::NAN, 0.1).is_finite());
-        // coring: fine noise (0.02 EV ≈ 0.4 L* at grey) mostly goes, a 0.3 EV edge stays whole
-        assert!(Sharpen::core(0.02, 0.0) < 0.05 && Sharpen::core(0.3, 0.0) > 0.99);
+        // coring: fine noise (0.01 EV ≈ 0.15 L* at grey) mostly goes, a 0.3 EV edge stays whole
+        assert!(Sharpen::core(0.01, 0.0) < 0.05 && Sharpen::core(0.3, 0.0) > 0.99);
+        // shadows are sharpened less, from about half at L* 12 to whole by L* 26; never out of 0..=1
+        let y_of = |l: f32| ((l + 16.0) / 116.0).powi(3);
+        assert!((Sharpen::tone(y_of(12.0)) - 0.5).abs() < 0.12 && Sharpen::tone(y_of(40.0)) == 1.0 && Sharpen::tone(0.0) == 0.0);
+        for v in [f32::NAN, f32::INFINITY, -1.0, 1e30] {
+            assert!((0.0..=1.0).contains(&Sharpen::tone(v)), "{v}");
+        }
         // the same change in L* is cored alike in a shadow and a highlight
         let l = |ev: f32| 116.0 * (crate::tone::GREY * ev.exp2()).cbrt() - 16.0;
         let (dark, bright) = (-3.0f32, 1.5f32);

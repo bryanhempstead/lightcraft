@@ -1380,8 +1380,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let c = SHARPEN_MASK_C0 * exp(SHARPEN_MASK_K * min(sm, 1.0));
             mk = sstep(SHARPEN_MASK_LO * c, SHARPEN_MASK_HI * c, length(vec2<f32>(gx, gy)) / pf(F_SHARP_GN));
         }
+        // shadows are sharpened less (`finish::Sharpen::tone`), by the tone-mapped base's L*
+        let yo = clamp(tone_apply(GREY * exp2(clamp(acc + ev, -20.0, 8.0))), 0.0, 1.0);
+        var lo = 903.3 * yo;
+        if (yo > 0.008856) {
+            lo = 116.0 * pow(yo, 1.0 / 3.0) - 16.0;
+        }
+        let tw = pow(clamp(lo / SHARPEN_TONE_L, 0.0, 1.0), SHARPEN_TONE_EXP);
         // noise-aware coring in L* at the local base (`finish::Sharpen::core`)
-        let d = sp * raw * mk;
+        let d = sp * tw * raw * mk;
         let yb = GREY * exp2(clamp(acc, -20.0, 8.0));
         var per_ev = 626.1 * yb;
         if (yb > 0.008856) {
@@ -1389,7 +1396,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let q = abs(d) * per_ev / SHARPEN_CORE_L;
         let q4 = min(q * q * q * q, 1e12);
-        delta += sp * det * mk * (q4 / (1.0 + q4));
+        delta += sp * tw * det * mk * (q4 / (1.0 + q4));
     }
     // local Noise: smooth (or, negative, boost) small-amplitude detail, keep edges
     if (l_noise != 0.0 && pu(F_HAS_TEX) != 0u) {

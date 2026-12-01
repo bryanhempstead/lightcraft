@@ -163,7 +163,10 @@ pub struct NrColor {
     pub t: f32,
 }
 
-/// Colour noise reduction: how fast the mix towards the blurred chromaticity rises with Color.
+/// Colour noise reduction: how fast the mix towards the blurred chromaticity rises with Color. (Camera Raw
+/// cleans most of the fine chroma by Color 10 on nearly every camera, then keeps a camera- and photo-dependent
+/// floor. A mix of 10 fixed Color 10 on X-Trans / Sony / iPhone but over-cleaned M262 and R6 there, so it stays
+/// 4: R07c.)
 pub const NR_COLOR_MIX: f32 = 4.0;
 /// …and how much of the fine chromaticity Color Detail 100 keeps.
 pub const NR_COLOR_KEEP: f32 = 0.05;

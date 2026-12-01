@@ -115,6 +115,25 @@ fn looks() -> &'static Registry<String, Look> {
     R.get_or_init(Default::default)
 }
 
+fn sharpness_by_key() -> &'static RwLock<HashMap<u64, f32>> {
+    static R: OnceLock<RwLock<HashMap<u64, f32>>> = OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+/// Record camera base `key`'s baseline sharpening (the DNG `BaselineSharpness` Camera Raw scales the
+/// Amount by: Canon R6 1.2, Fujifilm X100F 1.9, Leica M 1.0; R07c). Values that are not finite or not
+/// in 0.25..=4 are ignored.
+pub fn register_sharpness(key: u64, sharpness: f32) {
+    if sharpness.is_finite() && (0.25..=4.0).contains(&sharpness) {
+        sharpness_by_key().write().unwrap_or_else(|e| e.into_inner()).insert(key, sharpness);
+    }
+}
+
+/// The baseline sharpening of camera base `key`; 1 when unknown.
+pub fn sharpness(key: u64) -> f32 {
+    sharpness_by_key().read().unwrap_or_else(|e| e.into_inner()).get(&key).copied().unwrap_or(1.0)
+}
+
 /// Make a camera base available under `key` (an invalid one is not registered).
 pub fn register_base(key: u64, base: Base) -> bool {
     if !base.valid() {

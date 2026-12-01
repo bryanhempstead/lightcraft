@@ -585,7 +585,12 @@ fn plain_photo_base(key: u64, hue_sat: &HsvTable, gain_ev: f64) -> u64 {
     let mut b = (*b).clone();
     b.hue_sat = Some(hue_sat.clone());
     b.hue_sat_ev = if gain_ev.is_finite() { gain_ev.clamp(-20.0, 20.0) as f32 } else { 0.0 };
-    if lightcraft_pipeline::adobe::register_base(k, b) { k } else { key }
+    if lightcraft_pipeline::adobe::register_base(k, b) {
+        lightcraft_pipeline::adobe::register_sharpness(k, lightcraft_pipeline::adobe::sharpness(key));
+        k
+    } else {
+        key
+    }
 }
 
 /// Parse the DCP at `path` and register its base. `as_profile`: the camera-profile id it renders
@@ -621,6 +626,7 @@ fn load_camera(path: &Path, as_profile: Option<&str>) -> Result<Camera, String> 
     if let Some(id) = as_profile {
         lightcraft_pipeline::adobe::register_base_profile(key, id);
     }
+    lightcraft_pipeline::adobe::register_sharpness(key, baseline_sharpness(&info.unique_model));
     register_standard_looks();
     Ok(Camera { key, path: path.to_path_buf(), info, profile, legacy })
 }
@@ -887,6 +893,26 @@ pub const MEASURED_EXPOSURE: &[(&str, u32, f64)] = &[
     ("Fujifilm X-T2", 500, -1.062),
     ("Fujifilm X100F", 0, -0.37),
 ];
+
+/// Camera Raw scales the sharpening Amount by the camera's DNG `BaselineSharpness` (`(model, value)`;
+/// R07c, `docs/lr-match.md` → Round 19): R6, X100F, iPhone 13 Pro and 17 Pro read from the
+/// Adobe-made DNGs in Bryan's Lightroom previews / ProRAWs; the X-T2 (same sensor family as the
+/// X100F) and A7S III values are what Camera Raw's own sharpening noise and edges at Amount 40 imply.
+/// Leica M and GR III DNGs carry 1.
+pub const BASELINE_SHARPNESS: &[(&str, f32)] = &[
+    ("Canon EOS R6", 1.2),
+    ("Sony ILCE-7SM3", 1.2),
+    ("Fujifilm X-T2", 1.9),
+    ("Fujifilm X100F", 1.9),
+    ("Apple iPhone 13 Pro", 1.5),
+    ("Apple iPhone 17 Pro", 1.5),
+];
+
+/// A camera's baseline sharpening (1 when the table does not know it).
+pub fn baseline_sharpness(unique_model: &str) -> f32 {
+    let m = lower(unique_model);
+    BASELINE_SHARPNESS.iter().find(|(k, _)| lower(k) == m).map_or(1.0, |(_, v)| *v)
+}
 
 /// A camera's exposure offset (EV) at `iso`: `adobe-exposure.json` in LightCraft's config folder
 /// (`{"Canon EOS R6": 0.3}`, or by ISO `{"Canon EOS R6": {"0": 0.19, "125": 0.3}}` — each value
