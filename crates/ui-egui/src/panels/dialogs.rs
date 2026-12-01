@@ -165,6 +165,9 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         Dialog::RemoveFolder { .. } => "Remove Folder from Library",
         Dialog::SamModel { .. } => "Download the SAM 3 Model?",
         Dialog::Backups { .. } => "Catalog Backups",
+        Dialog::MissingPhoto { .. } => "Missing Photo",
+        Dialog::RemoveMissing { .. } => "Remove Missing Photos",
+        Dialog::SyncFolder { .. } => "Synchronize Folder",
         Dialog::SendToPipeline { .. } => "send.to.pipeline.",
         Dialog::About => "About LightCraft",
         Dialog::Shortcuts => "Keyboard Shortcuts",
@@ -726,6 +729,11 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                             .color(t.text_dim),
                     );
                 }
+                Dialog::MissingPhoto { id } => crate::missing::photo_body(app, ui, *id),
+                Dialog::RemoveMissing { ids, drive_off } => crate::missing::remove_body(ui, ids.len(), *drive_off),
+                Dialog::SyncFolder { path, new_files, missing, import_new, remove_missing, .. } => {
+                    crate::missing::sync_body(ui, path, new_files.len(), *missing, import_new, remove_missing)
+                }
                 Dialog::LightroomSync { catalog, report, conflicts, error, .. } => {
                     crate::lr_sync::body(ui, catalog, report.as_ref(), conflicts, error.as_deref());
                 }
@@ -855,6 +863,9 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                     Dialog::SamModel { .. } if sam_running || sam_installed || sam_nowhere => "Close",
                     Dialog::SamModel { .. } => "Not Now",
                     Dialog::SendToPipeline { .. }
+                    | Dialog::MissingPhoto { .. }
+                    | Dialog::RemoveMissing { .. }
+                    | Dialog::SyncFolder { .. }
                     | Dialog::Merge { .. }
                     | Dialog::SyncSettings { .. }
                     | Dialog::PasteSettings { .. }
@@ -893,6 +904,19 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                         close = true;
                     }
                 }
+                // a missing photo's box: remove. next to locate. (not for a disk that isn't connected)
+                if let Dialog::MissingPhoto { id } = &dlg
+                    && crate::missing::gone(app, lightcraft_catalog::PhotoId(*id)) == Some(lightcraft_engine::cmd::missing::Gone::Deleted)
+                {
+                    let r = ui.button("remove.");
+                    crate::widgets::register(ui.ctx(), "button:dialogRemove", r.rect);
+                    if r.clicked() {
+                        if let Err(e) = crate::missing::remove_confirm(app, &[*id]) {
+                            app.toast(ui.ctx(), e);
+                        }
+                        close = true;
+                    }
+                }
                 let add_label;
                 let ok = match &dlg {
                     Dialog::Import { opts } => {
@@ -909,6 +933,9 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                     Dialog::Backups { pick: Some(_) } => "restore.",
                     Dialog::Backups { .. } => "",
                     Dialog::RemoveFolder { .. } => "Remove",
+                    Dialog::MissingPhoto { .. } => "locate.",
+                    Dialog::RemoveMissing { .. } => "remove.",
+                    Dialog::SyncFolder { .. } => "sync.",
                     Dialog::SendToPipeline { .. } => "ok.",
                     Dialog::SamModel { then: Some(_), .. } if sam_installed => "Continue",
                     Dialog::SamModel { .. } if sam_installed || sam_running || sam_nowhere => "",
@@ -1291,6 +1318,11 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             Ok(r)
         }
         Dialog::RemoveFolder { path, disk, .. } => app.run("library.removeFolder", json!({"path": path, "disk": disk})),
+        Dialog::MissingPhoto { id } => app.run("photo.locate", json!({"id": id})),
+        Dialog::RemoveMissing { ids, .. } => crate::missing::remove_confirm(app, ids),
+        Dialog::SyncFolder { path, subfolders, import_new, remove_missing, .. } => {
+            crate::missing::sync_confirm(app, path, *subfolders, *import_new, *remove_missing)
+        }
         Dialog::Backups { pick: Some(path) } => {
             let r = app.run("library.restoreBackup", json!({"path": path}))?;
             app.renderer.forget_all();

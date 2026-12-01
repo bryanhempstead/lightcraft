@@ -58,7 +58,7 @@ fn remove_keeping(s: &mut Session, label: &str, ids: &[PhotoId], p: &Value) -> R
 }
 
 /// Remove `ids` (and their virtual copies) from the library as one undo step.
-fn remove(s: &mut Session, label: &str, ids: &[PhotoId]) -> Result<usize> {
+pub(super) fn remove(s: &mut Session, label: &str, ids: &[PhotoId]) -> Result<usize> {
     let all = with_copies(s, ids);
     if all.is_empty() {
         return Ok(0);

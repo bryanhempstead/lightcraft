@@ -116,6 +116,22 @@ of it. Full standard: `../craftrules/standards/never-crash.md`
   Never weaken this check to make a commit pass — fix the attribution or remove the asset.
 - When in doubt about an asset's licence: don't use it.
 
+## Many sessions at once (Bryan, 2026-12-01: "working together and not undoing each other's work")
+Several Claude sessions work on LightCraft at the same time. So that none undoes another:
+- **One restarter.** Only the main LightCraft session restarts Bryan's app (port 7980, `~/Pictures/LightCraft Library`)
+  and merges side branches into main, one branch at a time with tests between. Everyone else: finish on your own branch
+  (worktree under `.claude/worktrees/<name>`, own `CARGO_TARGET_DIR=target/agent-<name>`), then send the main session
+  the branch name and what you checked. Never `app.quit` / relaunch / send input to the app on 7980.
+- **No extra windows.** Check your work headless (`ui.screenshot {"headless": true}`, `lightcraft-cli snapshot`, the
+  `Headless` test harness). A windowed test copy shows up in his Dock as a second or third LightCraft and he can't tell
+  which one is his. If a window is truly needed: own `--library` copy, own port 18000–19999, quit it as soon as you have
+  the screenshot.
+- **Look before you start.** Read `.agent/PROGRESS.md`, `git worktree list` and `git log main -20` for work on the same
+  feature or files; if another session owns it, message that session instead of starting a second copy.
+- **Never revert, stash or reformat someone else's uncommitted changes** on main; commit only your own files.
+- **Builds:** one cargo build at a time per session; with several sessions the Mac hit load 200 and every check took
+  an hour. Delete your target dir when your branch is merged (disk is shared).
+
 ## Running and looking at the app
 - `cargo run --release -p lightcraft -- --control 7980` opens the desktop app with the JSON-lines control server (see `docs/control-protocol.md`).
 - **Never send OS-level synthetic input** (osascript/System Events keystrokes or clicks, `cliclick`, accessibility
