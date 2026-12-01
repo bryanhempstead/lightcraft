@@ -120,8 +120,53 @@ fn dust_specks_are_candidates_applied_in_one_undo_step_and_synced() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Only specks inside the visible picture are offered: with a crop (and a straighten angle) the search leaves out what the
+/// crop cuts away, so no ring is drawn outside the photo. Before the fix `remove.detect` also listed specks above the crop.
+#[test]
+fn dust_candidates_stay_inside_the_crop() {
+    use crate::remove_detect::in_crop;
+    let dir = std::env::temp_dir().join(format!("lc-dust-crop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    // clear specks above, inside and below the crop used below
+    let discs = [(150.0, 100.0, 0.09), (400.0, 220.0, 0.07), (700.0, 150.0, 0.1), (300.0, 450.0, 0.08), (600.0, 400.0, 0.09), (800.0, 520.0, 0.09)];
+    std::fs::write(dir.join("src").join("a.png"), sky(&discs)).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("lib"), false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [dir.join("src").to_string_lossy()]})).unwrap();
+    let id = r["imported"][0].as_u64().unwrap();
+    s.execute("library.select", &json!({"ids": [id], "active": id})).unwrap();
+    let centres = |s: &mut Session| -> Vec<(f64, f64)> {
+        let r = s.execute("remove.detect", &json!({"dust": true, "people": false, "wires": false, "sensitivity": 50})).unwrap();
+        r["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|c| {
+                c["spots"].as_array().unwrap().iter().map(|sp| (sp["points"][0][0].as_f64().unwrap(), sp["points"][0][1].as_f64().unwrap()))
+            })
+            .collect()
+    };
+    let all = centres(&mut s);
+    assert!(all.len() >= 5 && all.iter().any(|p| p.1 < 0.3) && all.iter().any(|p| p.1 > 0.3), "{all:?}");
+    // a crop that starts at y 0.3 (the first and third specks are above it)
+    s.execute("crop.set", &json!({"rect": [0.0, 0.3, 1.0, 1.0], "angle": 0.0})).unwrap();
+    let crop = s.develop_of(PhotoId(id)).unwrap().crop.geometry;
+    let cropped = centres(&mut s);
+    assert!(!cropped.is_empty() && cropped.len() < all.len(), "{cropped:?}");
+    assert!(cropped.iter().all(|p| p.1 >= 0.3 && in_crop(&crop, 900.0, 600.0, p.0, p.1)), "{cropped:?}");
+    assert_eq!(cropped.len(), all.iter().filter(|p| p.1 >= 0.3).count(), "every speck inside the crop is still found");
+    // the same through a straightened crop: every candidate lies inside the turned rectangle
+    s.execute("crop.set", &json!({"rect": [0.15, 0.3, 0.85, 0.8], "angle": 8.0})).unwrap();
+    let crop = s.develop_of(PhotoId(id)).unwrap().crop.geometry;
+    let turned = centres(&mut s);
+    assert!(turned.len() < all.len(), "{turned:?}");
+    assert!(turned.iter().all(|p| in_crop(&crop, 900.0, 600.0, p.0, p.1)), "{turned:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The dust. suggestion: a background search counts the specks of the photo the Develop view shows (`remove.dustCount`),
-/// once per photo and spot list (a slider tick doesn't search again), and keeps its render for the review.
+/// once per photo and version of its settings (an edit makes the count stale and the next search follows it), and keeps its render for the review.
 #[test]
 fn the_dust_count_is_found_once_per_photo_and_spot_list() {
     let dir = std::env::temp_dir().join(format!("lc-dustcount-{}", std::process::id()));
@@ -152,13 +197,20 @@ fn the_dust_count_is_found_once_per_photo_and_spot_list() {
     let id_a = PhotoId(a);
     s.execute("library.select", &json!({"ids": [a], "active": a})).unwrap();
 
-    // current: no second search, and a slider tick doesn't start one
+    // current: no second search while the settings stay what they were
     let searches = s.dust_counts.searches;
     assert!(s.dust_count_job(id_a).is_none());
+    // an edit makes the count stale (it still reads, the card stays) and the next search counts the photo as it looks now:
+    // the card's number is what find.dust. (`remove.detect`) lists for it (before, the card kept the old count)
     s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.7})).unwrap();
-    assert!(s.dust_count_job(id_a).is_none(), "an edit that isn't a heal spot keeps the count");
-    assert_eq!(s.dust_counts.searches, searches);
-    assert!(s.dust_count(id_a).unwrap().1);
+    let r = s.execute("remove.dustCount", &json!({})).unwrap();
+    assert_eq!((r["ready"].clone(), r["current"].clone(), r["count"].clone()), (json!(true), json!(false), json!(n)), "{r}");
+    let r = s.execute("remove.dustCount", &json!({"compute": true})).unwrap();
+    assert_eq!((r["current"].clone(), r["pending"].clone()), (json!(true), json!(false)), "{r}");
+    assert_eq!(s.dust_counts.searches, searches + 1, "the edit searched again");
+    assert!(s.dust_count_job(id_a).is_none(), "and the count is current again");
+    let found = s.execute("remove.detect", &json!({"dust": true, "people": false, "wires": false})).unwrap();
+    assert_eq!(found["candidates"].as_array().unwrap().len() as u64, r["count"].as_u64().unwrap(), "the card and find.dust. agree");
 
     // the render the search made is the one the review uses (after an edit it is searched afresh there)
     s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.0})).unwrap();

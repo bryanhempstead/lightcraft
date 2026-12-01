@@ -366,7 +366,7 @@ pub struct LightcraftApp {
     /// The background dust search running now ([`suggest::dust_tick`]).
     pub dust_task: Option<std::sync::mpsc::Receiver<lightcraft_engine::remove_detect::DustCountDone>>,
     /// The photo the Develop view has shown since this time (seconds): its dust search waits for `dust_delay`.
-    pub dust_watch: Option<(lightcraft_catalog::PhotoId, f64)>,
+    pub dust_watch: Option<(lightcraft_catalog::PhotoId, f64, std::sync::Weak<lightcraft_develop::DevelopSettings>)>,
     /// How long a photo is shown before its dust search starts (seconds; tests set 0).
     pub dust_delay: f64,
     /// The merge. tab is open: the sidebar's folder / collection picks show their merges.

@@ -288,14 +288,20 @@ fn dust_is_found_in_the_background_and_reviewed_at_three_zooms() {
     let px = img.pixels[(apply.center().y.round() as usize) * img.width() + apply.left().round() as usize + 4];
     let (a, b) = ([px.r(), px.g(), px.b()], [t.accent.r(), t.accent.g(), t.accent.b()]);
     assert!(a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) < 4), "apply. is the accent {b:?}, got {a:?}");
-    // a slider tick doesn't search again, and the card stays
+    // an edit searches again once it has been quiet, the card stays meanwhile, and its count is what find.dust. lists
     let searches = h.app.session.dust_counts.searches;
     exec(&mut h, "develop.set", json!({"control": "light.exposure", "value": 0.4}));
-    for _ in 0..30 {
-        h.step();
-    }
-    assert_eq!(h.app.session.dust_counts.searches, searches, "an edit started no new search");
-    assert!(has(&h, "notice:dustHint") && h.app.dust_task.is_none());
+    assert!(has(&h, "notice:dustHint"), "the card stays while the new count is searched");
+    assert!(
+        h.step_until(Duration::from_secs(60), |h| h.app.session.dust_counts.searches > searches && h.app.dust_task.is_none()),
+        "an edit searches again"
+    );
+    assert!(has(&h, "notice:dustHint"));
+    let id = h.app.session.active().unwrap();
+    let (n, current) = h.app.session.dust_count(id).unwrap();
+    assert!(current, "the count follows the edit");
+    let r = exec(&mut h, "remove.detect", json!({"dust": true, "people": false, "wires": false, "sensitivity": 50}));
+    assert_eq!(r["candidates"].as_array().unwrap().len(), n, "the card and find.dust. agree after the edit");
     // the card is still there after all of it (the specks aren't healed yet)
     h.app.ui.right = RightPanel::Edit;
     h.settle(T);
@@ -304,6 +310,29 @@ fn dust_is_found_in_the_background_and_reviewed_at_three_zooms() {
     exec(&mut h, "remove.dust", json!({}));
     exec(&mut h, "remove.apply", json!({"all": true, "generative": false}));
     assert!(h.step_until(Duration::from_secs(60), |h| !h.app.widgets.iter().any(|(w, _)| w == "notice:dustHint") && h.app.dust_task.is_none()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// find.dust. opens the Remove tool and keeps it open: run with the tool already open (it toggled it closed, "Remove Off"),
+/// or twice in a row, the panel stays and the review is listed.
+#[test]
+fn find_dust_opens_the_remove_tool_and_never_closes_it() {
+    let (mut h, dir) = dusty();
+    h.app.ui.right = RightPanel::Edit;
+    exec(&mut h, "remove.dust", json!({}));
+    assert_eq!(h.app.ui.right, RightPanel::Remove, "opens the tool from Edit");
+    assert_eq!(h.app.ui.tool, "remove");
+    // already open: stays open (the old toggle said "Remove Off" and went back to Edit)
+    let r = exec(&mut h, "remove.dust", json!({}));
+    assert_eq!(h.app.ui.right, RightPanel::Remove, "stays open when it already was");
+    assert_eq!(h.app.ui.tool, "remove");
+    assert!(!r["candidates"].as_array().unwrap().is_empty(), "{r}");
+    // opened by hand first, then find.dust.
+    h.app.ui.right = RightPanel::Edit;
+    exec(&mut h, "panel.remove", json!({}));
+    assert_eq!(h.app.ui.right, RightPanel::Remove);
+    exec(&mut h, "remove.dust", json!({}));
+    assert_eq!(h.app.ui.right, RightPanel::Remove);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

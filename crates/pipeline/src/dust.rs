@@ -33,6 +33,14 @@ const MAX_DIMMING: f32 = -0.35;
 /// The sharpest edge a speck of dust can have ([`Blob::sharp`]), for blobs clearly darker than the noise.
 const MAX_SHARP: f32 = 3.5;
 
+/// The steepest slope (brightness per pixel, at a 0.7 px blur) allowed in the ring around a speck ([`context`]): a speck
+/// on smooth sky has none (sensor noise and gentle gradients stay below ~0.02); a lamp post, wire, roof line or any small
+/// structured object next to it has several times that, and a blob right beside such an edge is part of the object.
+const MAX_EDGE_NEARBY: f32 = 0.025;
+/// A blob this dark (against the surroundings) with an edge this steep is a dark object, not a soft low-contrast speck.
+const SOFT_PEAK: f32 = 0.10;
+const SOFT_SHARP: f32 = 2.0;
+
 /// Most circles one elongated smear is healed with.
 const MAX_CHAIN: usize = 8;
 
@@ -117,18 +125,28 @@ pub fn detect(img: &Rgba8, sensitivity: f32) -> Vec<DustSpot> {
     // kept one is part of it
     blobs.sort_by(|p, q| p.scale.cmp(&q.scale).then(q.z.total_cmp(&p.z)));
     let mut kept: Vec<Blob> = Vec::new();
+    // blobs thrown out as not dust: what a bigger scale finds on the same thing (a lamp's head again as a mid blob) goes too
+    let mut rejected: Vec<Blob> = Vec::new();
     for b in blobs {
-        if kept.iter().any(|k| k.covers(b.cx, b.cy, 1.2)) {
+        if kept.iter().any(|k| k.covers(b.cx, b.cy, 1.2)) || rejected.iter().any(|k| k.covers(b.cx, b.cy, 1.2)) {
             continue;
         }
         if let Some((dim, shift)) = neutral(img, &b) {
             // dust shadows a colour, it doesn't change it, and it never darkens more than about a third
             if shift > 0.03 + 0.15 * dim.abs() || dim < MAX_DIMMING {
+                rejected.push(b);
                 continue;
             }
         }
         // a clearly dark thing with a sharp edge is detail (a thin line, a hole, an eye): dust is out of focus
         if b.peak >= 0.08 && b.sharp > MAX_SHARP {
+            rejected.push(b);
+            continue;
+        }
+        // dust is a soft, low-contrast blob on a smooth area: not a dark thing with a steep edge, and not one sitting beside a
+        // strong edge (the street lamp's head and pole against the sky)
+        if (b.peak >= SOFT_PEAK && b.sharp > SOFT_SHARP) || context(&fine, w, h, &b) > MAX_EDGE_NEARBY {
+            rejected.push(b);
             continue;
         }
         kept.push(b);
@@ -140,6 +158,26 @@ pub fn detect(img: &Rgba8, sensitivity: f32) -> Vec<DustSpot> {
     out.sort_by(|a, b| b.strength.total_cmp(&a.strength));
     out.truncate(MAX_SPOTS);
     out
+}
+
+/// The steepest slope in the ring around a blob (from just outside it to a few times its size): how much edge is next to it.
+fn context(fine: &Plane, w: usize, h: usize, b: &Blob) -> f32 {
+    let (r0, r1) = (b.a * 1.5 + 2.0, b.a * 4.0 + 14.0);
+    let (x0, x1) = (((b.cx - r1).floor().max(1.0)) as usize, ((b.cx + r1).ceil().min(w as f32 - 2.0)) as usize);
+    let (y0, y1) = (((b.cy - r1).floor().max(1.0)) as usize, ((b.cy + r1).ceil().min(h as f32 - 2.0)) as usize);
+    let f = |x: usize, y: usize| fine.data.get(y * w + x).copied().unwrap_or(0.0);
+    let mut grad = 0.0f32;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let d = (x as f32 - b.cx).hypot(y as f32 - b.cy);
+            if d < r0 || d > r1 {
+                continue;
+            }
+            let (gx, gy) = (0.5 * (f(x + 1, y) - f(x - 1, y)), 0.5 * (f(x, y + 1) - f(x, y - 1)));
+            grad = grad.max(gx.hypot(gy));
+        }
+    }
+    grad
 }
 
 /// The heal circles of one blob: one for a roundish blob, a chain along the major axis for a smear.
@@ -596,6 +634,40 @@ mod tests {
             .collect();
         let found = detect(&Rgba8 { width: w, height: h, data }, 100.0);
         assert!(found.is_empty(), "{found:?}");
+    }
+
+    /// A street lamp against the sky (a dark head with a long thin pole hanging from it) is an object, not dust, even when
+    /// its head alone looks like a soft blob; soft specks elsewhere in the same sky are still found.
+    #[test]
+    fn a_street_lamp_against_the_sky_is_not_dust() {
+        let (w, h) = (1600usize, 900usize);
+        let specks = [(300.0f32, 200.0f32, 6.0f32), (1250.0, 700.0, 5.0)];
+        let (hx, hy) = (900.0f32, 400.0f32);
+        let data: Vec<[u8; 4]> = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f32, (i / w) as f32);
+                let mut v = 0.80 - 0.15 * (y / h as f32);
+                for (cx, cy, r) in specks {
+                    v -= 0.05 * (-((x - cx).powi(2) + (y - cy).powi(2)) / (2.0 * r * r)).exp();
+                }
+                // the head: a soft dark bar about 18 x 9 px; the pole: 2 px wide, running down from its right end
+                let head = (-(((x - hx) / 9.0).powi(2) + ((y - hy) / 4.5).powi(2)) / 2.0).exp();
+                let pole = if y > hy && x > hx + 5.0 { (-((x - hx - 8.0) / 1.0).powi(2) / 2.0).exp() } else { 0.0 };
+                v -= 0.14 * head + 0.09 * pole;
+                let b = (v.clamp(0.0, 1.0) * 255.0) as u8;
+                [(b as f32 * 0.8) as u8, (b as f32 * 0.9) as u8, b, 255]
+            })
+            .collect();
+        let img = Rgba8 { width: w, height: h, data };
+        for s in [0.0, 50.0, 100.0] {
+            let found = detect(&img, s);
+            let lamp = |sp: &DustSpot| (sp.x * w as f64 - hx as f64).abs() < 120.0 && sp.y * h as f64 > hy as f64 - 40.0;
+            assert!(!found.iter().any(lamp), "sens {s}: the lamp was taken for dust: {found:?}");
+            for (cx, cy, _) in specks {
+                let near = |sp: &DustSpot| (sp.x * w as f64 - cx as f64).abs() < 6.0 && (sp.y * h as f64 - cy as f64).abs() < 6.0;
+                assert!(found.iter().any(near), "sens {s}: speck {cx},{cy} lost: {found:?}");
+            }
+        }
     }
 
     #[test]

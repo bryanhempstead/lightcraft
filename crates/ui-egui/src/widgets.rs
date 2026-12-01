@@ -104,6 +104,18 @@ pub fn heic_by_macos(reason: &str) -> bool {
     decoded_by_macos(reason) && (r.contains("heic") || r.contains("heif"))
 }
 
+/// The loupe pill's short line for a preview-only photo: the same plain words as the Edit panel's notice for a HEIC
+/// (never "decoded by macOS", Bryan, 2026-11-30), the embedded-JPEG line for a raw shown from its preview.
+pub fn preview_only_pill_text(reason: &str) -> String {
+    if heic_by_macos(reason) {
+        return crate::i18n::tr("HEIC photo — edited as a processed image, not a raw").to_string();
+    }
+    if decoded_by_macos(reason) {
+        return crate::i18n::tr("Raw not supported yet — edited as a processed image").to_string();
+    }
+    crate::i18n::tr_format!("Preview only — editing the camera's embedded JPEG ({})", preview_only_variant(reason))
+}
+
 /// What a preview-only raw means for the user (see `Photo::preview_only`).
 pub fn preview_only_explanation(reason: &str) -> String {
     if heic_by_macos(reason) {
@@ -1093,6 +1105,13 @@ mod notice_tests {
             assert!(text.starts_with("HEIC photo: edited as a processed image, not a raw"), "{text}");
             assert!(!text.contains("no built-in decoder"), "{text}");
         }
+        // the loupe pill says it in the same plain words, never "decoded by macOS"
+        for reason in ["decoded by macOS (HEIC file)", "decoded by macOS (no native decoder for this raw: unsupported raw variant: X)"] {
+            let pill = preview_only_pill_text(reason);
+            assert!(!pill.to_lowercase().contains("macos") && !pill.contains("embedded JPEG"), "{pill}");
+        }
+        assert!(preview_only_pill_text("decoded by macOS (HEIC file)").starts_with("HEIC photo"));
+        assert!(preview_only_pill_text("Nikon lossy after split NEF (x)").contains("embedded JPEG (Nikon lossy after split NEF)"));
         let raw = "decoded by macOS (no native decoder for this raw: unsupported raw variant: X)";
         assert!(!heic_by_macos(raw));
         assert!(preview_only_explanation(raw).contains("macOS"));
