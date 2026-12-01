@@ -587,6 +587,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     return Err(bad("library.select", format!("no such photo {}", id.0)));
                 }
                 s.end_interaction()?;
+                let first = ids.first().copied();
+                let mut range_anchor = None;
                 // the photo the selection grows from: kept while ⌘- / ⇧-clicks add to it
                 let before = s.selection.active.filter(|_| s.selection.ids.len() == 1).or(s.sync_from.filter(|r| s.selection.contains(*r)));
                 match mode {
@@ -603,13 +605,22 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     "toggle" => ids.into_iter().for_each(|id| s.selection.toggle(id)),
                     "range" => {
+                        // ⇧-click: the run from the photo clicked last (not the active one: a ⌘-click that took
+                        // a photo out leaves the active photo somewhere else) to this one, added to what is picked
                         let vis = s.visible_cloned();
-                        if let Some(id) = ids.first() {
-                            s.selection.extend_to(*id, &vis);
+                        if let Some(id) = first {
+                            let held = s.pick_anchor.filter(|(a, active)| *active == s.selection.active && vis.contains(a)).map(|(a, _)| a);
+                            range_anchor = held.or(s.selection.active);
+                            s.selection.extend_from(range_anchor, id, &vis);
                         }
                     }
                     other => return Err(bad("library.select", format!("unknown mode `{other}`"))),
                 }
+                // what the next ⇧-click starts from: the photo clicked now (a ⇧-click keeps the one it ran from)
+                s.pick_anchor = match mode {
+                    "range" => range_anchor.map(|a| (a, s.selection.active)),
+                    _ => first.map(|id| (id, s.selection.active)),
+                };
                 s.sync_from = if mode == "replace" { s.selection.active } else { before.or(s.selection.active) };
                 s.active_mask = None;
                 s.active_spot = None;

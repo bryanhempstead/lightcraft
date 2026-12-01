@@ -1355,6 +1355,28 @@ pub fn look_all(plan: &Plan, mut load: impl FnMut(PhotoId) -> Option<Thumb>, can
     Some((found, looked))
 }
 
+/// [`look_all`] as background work: on the background pool ([`crate::background::run`]: its decodes and searches
+/// never take the global pool's threads from the interactive renders), and held back before each frame while the
+/// user is interacting ([`crate::background::wait_quiet`]).
+pub fn look_in_background(
+    plan: &Plan,
+    mut load: impl FnMut(PhotoId) -> Option<Thumb> + Send,
+    cancelled: impl Fn() -> bool + Send + Sync,
+) -> Option<(Vec<Candidate>, bool)> {
+    crate::background::run(|| {
+        look_all(
+            plan,
+            |id| {
+                if !crate::background::wait_quiet(&cancelled) {
+                    return None;
+                }
+                load(id)
+            },
+            &cancelled,
+        )
+    })
+}
+
 /// A link that can join two panorama positions: verified, shifted, overlapping 15–60 %.
 fn pano_link(l: &Link) -> bool {
     l.rel == Relation::Shifted && (MIN_PANO_OVERLAP..=MAX_PANO_OVERLAP).contains(&l.overlap)
@@ -1754,7 +1776,7 @@ impl Session {
                     // one run's frames at a time: memory stays one run's worth
                     let load =
                         |id: PhotoId| work.get(&id).and_then(|src| crate::memory::in_background(|| src.load()).ok()).and_then(|img| Thumb::of(&img));
-                    look_all(&plan, load, || c.load(Ordering::Relaxed))
+                    look_in_background(&plan, load, || c.load(Ordering::Relaxed))
                 }));
                 if let Ok(Some(found)) = r {
                     let _ = tx.send(found);
@@ -2188,6 +2210,34 @@ mod tests {
         assert_eq!(c0.reasons[0], "3 frames in 1 s");
         assert_eq!(c0.reasons[1], "exposures 0 / \u{2212}2 / +2");
         assert!(plan.looks.is_empty(), "{:?}", plan.looks);
+    }
+
+    /// The background finder loads and compares frames on the background pool, never the global rayon pool the
+    /// interactive renders use (a half-hour scan kept every core busy and arrow-key stepping slow).
+    #[test]
+    fn the_background_finder_runs_on_the_background_pool() {
+        let mut cat = Catalog::new();
+        for (k, t) in ["10:00:00", "10:00:03"].iter().enumerate() {
+            for (j, (s, b)) in [("1/125", 0.0), ("1/500", -2.0), ("1/30", 2.0)].iter().enumerate() {
+                photo(&mut cat, &format!("b{k}{j}.dng"), &format!("2026-11-01T{t}"), s, Some(*b));
+            }
+        }
+        let ids: Vec<PhotoId> = cat.photos().map(|p| p.id).collect();
+        let plan = plan(&cat, &ids);
+        assert_eq!(plan.to_load().len(), 6);
+        let seen = std::sync::Mutex::new(Vec::new());
+        let load = |_: PhotoId| {
+            use rayon::prelude::*;
+            // what a raw decode does: a parallel loop; which threads does it get?
+            let names: Vec<String> = (0..32).into_par_iter().map(|_| std::thread::current().name().unwrap_or("").to_string()).collect();
+            seen.lock().unwrap().extend(names);
+            None
+        };
+        let found = look_in_background(&plan, load, || false);
+        assert!(found.is_some());
+        let names = seen.into_inner().unwrap();
+        assert_eq!(names.len(), 6 * 32, "every frame was loaded");
+        assert!(names.iter().all(|n| n.starts_with("lc-background-")), "{names:?}");
     }
 
     #[test]

@@ -1491,14 +1491,7 @@ pub(crate) fn frame_card(app: &mut LightcraftApp, ui: &mut egui::Ui, place: &str
         let _ = app.run("library.select", json!({"ids": [pid.0]}));
         let _ = app.run("view.detail", json!({}));
     } else if resp.clicked() {
-        let m = ui.input(|i| i.modifiers);
-        let mode = if m.shift {
-            "range"
-        } else if m.command {
-            "toggle"
-        } else {
-            "replace"
-        };
+        let mode = crate::panels::grid::pick_mode(ui.input(|i| i.modifiers));
         let _ = app.run("library.select", json!({"ids": [pid.0], "mode": mode}));
     }
 }
@@ -1847,9 +1840,10 @@ pub(crate) fn pick_group(
             (Some(a), Some(b)) => {
                 let (lo, hi) = (a.min(b), a.max(b));
                 let range: Vec<u64> = order.get(lo..=hi).unwrap_or(&[]).iter().flat_map(|(_, f)| ids(f)).collect();
-                app.run("library.select", json!({"ids": range}))
+                // added to what is picked (⌘-click one group, ⇧-click on to another: both stay)
+                app.run("library.select", json!({"ids": range, "mode": "add"}))
             }
-            _ => app.run("library.select", json!({"ids": ids(frames)})),
+            _ => app.run("library.select", json!({"ids": ids(frames), "mode": "add"})),
         }
     } else if m.command {
         let picked: Vec<u64> = frames.iter().filter(|f| app.session.selection.contains(**f)).map(|p| p.0).collect();

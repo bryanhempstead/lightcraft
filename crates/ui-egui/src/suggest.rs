@@ -281,7 +281,8 @@ pub fn dust_tick(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) {
     let Some(job) = app.session.dust_count_job(id) else { return };
     let (tx, rx) = std::sync::mpsc::channel();
     let work = move || {
-        let _ = tx.send(job.run());
+        // on the background pool: the search's decode and render don't take the interactive renders' threads
+        let _ = tx.send(lightcraft_engine::background::run(|| job.run()));
     };
     match std::thread::Builder::new().name("dust-count".into()).spawn(work) {
         Ok(_) => app.dust_task = Some(rx),

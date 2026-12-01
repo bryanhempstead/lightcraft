@@ -626,6 +626,20 @@ pub fn warm_up_in_background(models_root: &Path) {
     #[cfg(feature = "enhance")]
     {
         static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static LOOKED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        // the UI calls this every frame: once started there is nothing to look for, and until then the models
+        // folder (a stat per model file, on the UI thread, on a disk that may be swapping) is looked at every
+        // few seconds, not every frame
+        if STARTED.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        {
+            let mut looked = LOOKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if looked.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5)) {
+                return;
+            }
+            *looked = Some(std::time::Instant::now());
+        }
         let any = lightcraft_enhance::models::MODELS.iter().any(|m| lightcraft_enhance::models::installed(models_root, m.id).is_some());
         if any && !STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             let _ = std::thread::Builder::new().name("enhance-warm-up".into()).spawn(|| {

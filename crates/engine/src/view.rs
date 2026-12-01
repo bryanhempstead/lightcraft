@@ -135,7 +135,12 @@ impl Selection {
     }
     /// Shift-click: select the range between the active photo and `id` in `order`.
     pub fn extend_to(&mut self, id: PhotoId, order: &[PhotoId]) {
-        let anchor = self.active.unwrap_or(id);
+        self.extend_from(self.active, id, order);
+    }
+    /// ⇧-click: the run between `anchor` (the active photo when none) and `id` in `order`, added to the
+    /// selection; `id` becomes active. An anchor that is not in `order` leaves just `id` picked.
+    pub fn extend_from(&mut self, anchor: Option<PhotoId>, id: PhotoId, order: &[PhotoId]) {
+        let anchor = anchor.or(self.active).unwrap_or(id);
         let (Some(a), Some(b)) = (order.iter().position(|x| *x == anchor), order.iter().position(|x| *x == id)) else {
             *self = Selection::single(id);
             return;

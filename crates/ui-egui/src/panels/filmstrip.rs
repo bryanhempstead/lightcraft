@@ -302,20 +302,14 @@ fn cells(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                     p.galley(pos2(br.min.x + 17.0, br.center().y - g.size().y / 2.0), g, Color32::WHITE);
                 }
             }
-            if resp.clicked() {
-                let m = ui.input(|i| i.modifiers);
-                let mode = if m.command {
-                    "toggle"
-                } else if m.shift {
-                    "range"
-                } else {
-                    "replace"
-                };
+            let press = super::grid::photo_press(ui, &resp, app.ui.dragging_photos.is_some());
+            if press == Some(super::grid::Press::Click) {
+                let mode = super::grid::pick_mode(ui.input(|i| i.modifiers));
                 let _ = app.run("library.select", json!({"ids": [id.0], "mode": mode}));
                 let now = app.session.selection.active;
                 ui.ctx().data_mut(|d| d.insert_temp(clicked_key, now));
             }
-            if resp.drag_started() {
+            if press == Some(super::grid::Press::DragStart) {
                 if !app.session.selection.contains(*id) {
                     let _ = app.run("library.select", json!({"ids": [id.0]}));
                 }
