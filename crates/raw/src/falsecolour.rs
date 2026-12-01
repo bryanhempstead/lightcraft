@@ -435,7 +435,9 @@ mod tests {
             let (b, a) = (band_sd(&left(&base)), band_sd(&left(&out)));
             eprintln!("{pat}: slow colour bands sd {b:.4} -> {a:.4}");
             assert!(b > 0.03, "{pat}: the weave must make colour bands ({b:.4})");
-            assert!(a < b * 0.2, "{pat}: {b:.4} -> {a:.4}");
+            // MOIRE_STRENGTH 0.4 tones the bands down to Camera Raw's level (the real jacket: 2.61 -> 1.81, Camera Raw
+            // 1.78) rather than wiping them; the local Moire slider clears the rest
+            assert!(a < b * 0.75, "{pat}: {b:.4} -> {a:.4}");
             // the panel keeps its colour on both sides of the edge (relative R-G, B-G of the means away from it)
             let mean = |i: &Rgb32f, x0: usize, x1: usize| {
                 let (mut r, mut g, mut bl, mut n) = (0.0, 0.0, 0.0, 0.0);
