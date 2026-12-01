@@ -231,7 +231,9 @@ fn is_inside_x(r: Rect, b: Rect) -> bool {
 
 /// A gallery with seven photos, a client, an email, a password and prints on, open in the tab.
 pub(crate) fn open_gallery() -> (crate::headless::Headless, Store, String, crate::tests_library2::TempDir) {
-    let dir = temp("spacing-galleries");
+    // one folder per call: tests run side by side and `temp` clears its folder first
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = temp(&format!("spacing-galleries-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let folder = crate::tests_galleries::page_folder(&dir.0, 7);
     let mut s = lightcraft_engine::Session::with_demo();
     let store = crate::tests_galleries::own_galleries(&mut s, &dir.0);

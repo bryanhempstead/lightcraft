@@ -44,6 +44,7 @@ pub mod gallery_names;
 pub mod gallery_nas;
 pub mod gallery_server;
 pub mod gallery_store;
+pub mod gallery_sync;
 pub mod genremove;
 pub mod guard;
 pub mod imageio;

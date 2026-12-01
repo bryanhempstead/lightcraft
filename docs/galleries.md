@@ -55,6 +55,36 @@ then Second Brain's `local-defaults.js`, read at runtime) — and only for a ses
   that errors ("LOT48 is not mounted, open it in Finder first").
 - No NAS configured at all: `publish.` says "no NAS set up" and the links stay local / LAN.
 
+## Sync with Second Brain
+
+LightCraft and Second Brain each keep their own galleries and each works with the other closed, missing or its share
+(LOT48) unmounted. When both are there, the two lists are kept in step both ways: a gallery made, renamed, hearted or
+removed in one shows up in the other. Code: `crates/engine/src/gallery_sync.rs`; command `gallery.sync {now?}`.
+
+- **The two files**: ours (`<settings>/galleries/galleries.json`) and Second Brain's
+  `~/Library/Application Support/second-brain/client/galleries.json` (`client` is a link onto LOT48). Second Brain reads its
+  file on every call (no cache), so writing it in its own shape is all it takes. Its Client tab lists galleries when it is
+  opened or refreshed (no timer): a change made here shows there the next time the tab is opened.
+- **The merge** is three-way per gallery `id` and per top-level field against the last synced snapshot
+  (`<galleries dir>/sync-base.json`): changed on one side only, that side wins; changed on both, the newer wins (we stamp
+  `updatedAt` on every record we write; Second Brain doesn't, so its changes count as made when its file was last written;
+  a tie goes to LightCraft); the client's picks (`selected`) and hidden photos (`hidden`) are merged as sets, so a heart
+  from either side is never lost. New on one side: added to the other, matched by `id` so never twice. Deleted on one
+  side and untouched on the other: deleted; deleted on one side and changed on the other: kept and put back. A side that
+  suddenly has no galleries left (after three or more) is not believed. Unknown keys ride along both ways; records
+  without an `id` are left alone.
+- **Never loses anything**: Second Brain's file is only written after it was read and parsed (a damaged one is left as it
+  is, with a notice on the chip), atomically (temp + rename, `.bak` first), through the link to the file it points at, and
+  not at all if it changed while we worked (the next run does it). A share that doesn't answer is "waiting", never
+  "empty". Every access to it runs on a helper thread with a timeout; the UI never waits on it.
+- **When it runs**: at app start; about a second after every write of ours; every ten seconds when Second Brain's file
+  changed size or time (SMB sends no events) and while its share isn't answering; once a minute anyway. A session with a
+  `galleries_dir` of its own (tests, scripts) has no Second Brain to sync with unless `second_brain_dir` says so.
+- **The chip**: `sync.` in the tab's header with the state beside it: "in step", "waiting for LOT48 …", "⚠ why". A click
+  syncs now. With no Second Brain on this Mac there is no chip. When a sync changed our galleries the tab reads them again.
+- **What isn't shared**: the page cache, `activity.json` (views, downloads) and print orders stay per app; the client's
+  hearts still come from LOT48 on each side (`gallery_nas::pull_picks`) and the sync only reconciles the two stores.
+
 ## What isn't built yet
 
 - Videos, PDF / 3D / audio viewers in the page, print orders and the print shop (`allowPrints` is forced off in the page), proofs,
@@ -172,7 +202,7 @@ LOT48.
 `crates/engine/src/tests_galleries.rs` (store, commands, and the page server over real TCP on a loopback port: page, wrong key,
 password gate and lockout, hearts via POST `/select` landing in the store and flagging library photos through
 `gallery.picks` / `applyPicks`, 500 px thumbnails, path traversal refused, unknown keys surviving an edit, the Second Brain
-import), `gallery_store.rs` / `gallery_server.rs` / `gallery_media.rs` / `gallery_html.rs` unit tests, and
+import), `gallery_store.rs` / `gallery_server.rs` / `gallery_media.rs` / `gallery_html.rs` unit tests, `gallery_sync.rs` (the merge rules, a share that is gone, a damaged file, the background thread), and
 `crates/ui-egui/src/tests_galleries.rs` (the tab with no Second Brain at all: lists, creates from a folder, edits and saves,
 `prev.` and `client.` work). Every test points the session at a temp `galleries_dir`; none reads or writes the real settings
 folder or Second Brain's files.
@@ -180,5 +210,5 @@ folder or Second Brain's files.
 ## Not yet
 
 See *What isn't built yet* above: videos and the other viewers, print orders, proofs,
-the slideshow editor and sending mail. Second Brain's own client tab keeps its galleries and keeps working; the two share
-only the one-time import and the data format.
+the slideshow editor and sending mail. Second Brain's own client tab keeps its galleries and keeps working; the two are kept
+in step by the sync above.

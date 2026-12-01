@@ -555,3 +555,54 @@ fn an_unmounted_lot48_is_a_note_for_picks_and_an_error_for_publish_never_a_hang(
     // pull: false never looks at the share
     assert!(s.execute("gallery.picks", &json!({"id": id, "pull": false})).unwrap()["pullNote"].is_null());
 }
+
+#[test]
+fn a_heart_made_in_second_brain_reaches_our_store_and_flags_the_photo() {
+    let t = tmp("sync-heart");
+    let mut s = session(&t);
+    let ids: Vec<u64> = s.catalog.photos().take(3).map(|p| p.id.0).collect();
+    let folder = t.0.join("shoot").join("Ann Wedding");
+    let made = s
+        .execute("gallery.create", &json!({"ids": ids, "name": "Ann Wedding", "folder": folder.to_string_lossy(), "export": {"longEdge": 96}}))
+        .unwrap();
+    let gid = made["gallery"].as_str().unwrap().to_string();
+    // Second Brain's galleries file, as a stand-in on a temp folder
+    let sb = t.0.join("sb").join("client").join("galleries.json");
+    std::fs::create_dir_all(sb.parent().unwrap()).unwrap();
+    let st = store(&t);
+    crate::gallery_sync::sync_once(&st, &sb).unwrap();
+    let read = || -> Value { serde_json::from_slice(&std::fs::read(&sb).unwrap()).unwrap() };
+    assert_eq!(read()["galleries"][0]["id"], gid.as_str(), "the gallery made here is in Second Brain's file, link key and all");
+    assert_eq!(read()["galleries"][0]["token"], st.get(&gid).unwrap().unwrap()["token"]);
+
+    // the client hearts a photo on Second Brain's link: its file gets the pick
+    let lk = crate::galleries::link(&s.catalog, &gid).unwrap();
+    let name = lk.file_of(ids[0]).unwrap().to_string();
+    let mut theirs = read();
+    theirs["galleries"][0]["selected"] = json!([name]);
+    std::fs::write(&sb, theirs.to_string()).unwrap();
+    crate::gallery_sync::sync_once(&st, &sb).unwrap();
+
+    // here: the pick is in the store (nothing to pull: this is the Second Brain path) and flags the photo
+    let p = s.execute("gallery.picks", &json!({"id": gid, "pull": false})).unwrap();
+    assert_eq!(p["selected"], json!([name]), "{p}");
+    s.execute("gallery.applyPicks", &json!({"id": gid, "flag": "pick"})).unwrap();
+    assert_eq!(s.catalog.photo(lightcraft_catalog::PhotoId(ids[0])).unwrap().flag, lightcraft_catalog::Flag::Pick);
+    assert_ne!(s.catalog.photo(lightcraft_catalog::PhotoId(ids[1])).unwrap().flag, lightcraft_catalog::Flag::Pick);
+}
+
+#[test]
+fn gallery_sync_has_nothing_to_do_without_a_second_brain_and_never_blocks() {
+    let t = tmp("sync-off");
+    let mut s = session(&t);
+    // a session with a galleries folder of its own never looks at the real Second Brain
+    assert!(crate::galleries::sb_galleries_file(&s).is_none());
+    let r = s.execute("gallery.sync", &json!({"now": true})).unwrap();
+    assert_eq!(r["state"], "off", "{r}");
+    // pointed at a Second Brain folder it is on, and says how it is going without waiting for it
+    s.second_brain_dir = Some(t.0.join("sb"));
+    std::fs::create_dir_all(t.0.join("sb").join("client")).unwrap();
+    let r = s.execute("gallery.sync", &json!({"now": true})).unwrap();
+    assert!(["off", "in_step", "waiting"].contains(&r["state"].as_str().unwrap()), "{r}");
+    crate::gallery_sync::stop(&t.0.join("galleries"));
+}

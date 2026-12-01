@@ -162,6 +162,28 @@ pub fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> Result<(), Strin
     Ok(())
 }
 
+/// The key every write of ours stamps on a record it changed (ms since 1970).
+pub const UPDATED: &str = "updatedAt";
+
+/// Two records differ in anything but their `updatedAt`.
+fn differs(a: &serde_json::Map<String, Value>, b: &serde_json::Map<String, Value>) -> bool {
+    let keys = a.keys().chain(b.keys()).filter(|k| *k != UPDATED);
+    keys.into_iter().any(|k| a.get(k) != b.get(k))
+}
+
+/// Put `updatedAt` on every record of `after` that is new or differs from its record in `before`.
+fn stamp_changed(before: &[Value], after: &mut [Value]) {
+    let old: HashMap<&str, &serde_json::Map<String, Value>> = before.iter().filter_map(|g| Some((g.get("id")?.as_str()?, g.as_object()?))).collect();
+    let now = now_ms();
+    for g in after.iter_mut() {
+        let Some(map) = g.as_object_mut() else { continue };
+        let Some(id) = map.get("id").and_then(Value::as_str).map(str::to_string) else { continue };
+        if old.get(id.as_str()).is_none_or(|o| differs(o, map)) {
+            map.insert(UPDATED.into(), json!(now));
+        }
+    }
+}
+
 /// The galleries (and what goes with them) in one folder.
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -258,8 +280,20 @@ impl Store {
     }
 
     /// Change the list under the lock and save it (atomically). `f` sees every entry of
-    /// `galleries`, objects or not, and every unknown key of each stays as it was.
+    /// `galleries`, objects or not, and every unknown key of each stays as it was. Every record `f`
+    /// added or changed gets `updatedAt` (ms): the sync with Second Brain ([`crate::gallery_sync`])
+    /// decides which side's edit is newer from it.
     pub fn edit<R>(&self, f: impl FnOnce(&mut Vec<Value>) -> R) -> Result<R, String> {
+        self.edit_inner(true, |l| (f(l), true))
+    }
+
+    /// [`Store::edit`] for the sync: nothing is stamped (the records carry the time of the edit that
+    /// made them) and `f` says whether the list changed, so an unchanged list isn't written again.
+    pub(crate) fn edit_synced<R>(&self, f: impl FnOnce(&mut Vec<Value>) -> (R, bool)) -> Result<R, String> {
+        self.edit_inner(false, f)
+    }
+
+    fn edit_inner<R>(&self, stamp: bool, f: impl FnOnce(&mut Vec<Value>) -> (R, bool)) -> Result<R, String> {
         self.ensure_imported();
         let _g = lock();
         let mut root = self.read_root()?;
@@ -269,13 +303,19 @@ impl Store {
             *entry = json!([]);
         }
         let Some(list) = entry.as_array_mut() else { return Err("galleries.json has no list".into()) };
-        let r = f(list);
-        self.write_root(&root)?;
+        let before = if stamp { list.clone() } else { Vec::new() };
+        let (r, write) = f(list);
+        if stamp {
+            stamp_changed(&before, list);
+        }
+        if write {
+            self.write_root(&root)?;
+        }
         Ok(r)
     }
 
     /// Change one gallery's record (a JSON object) → the record afterwards; `None` when there is no
-    /// such gallery (nothing is written then).
+    /// such gallery (nothing is written then). A record that changed gets `updatedAt`.
     pub fn update(&self, id: &str, f: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Result<Option<Value>, String> {
         self.ensure_imported();
         let _g = lock();
@@ -283,7 +323,11 @@ impl Store {
         let Some(list) = root.get_mut("galleries").and_then(Value::as_array_mut) else { return Ok(None) };
         let Some(rec) = list.iter_mut().find(|g| g.get("id").and_then(Value::as_str) == Some(id)) else { return Ok(None) };
         let Some(map) = rec.as_object_mut() else { return Ok(None) };
+        let before = map.clone();
         f(map);
+        if differs(&before, map) {
+            map.insert(UPDATED.into(), json!(now_ms()));
+        }
         let out = Value::Object(map.clone());
         self.write_root(&root)?;
         Ok(Some(out))

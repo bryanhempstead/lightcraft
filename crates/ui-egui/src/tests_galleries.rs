@@ -484,3 +484,44 @@ fn expiry_dates_round_trip() {
     }
     let _: Value = json!(null);
 }
+
+#[test]
+fn galleries_tab_shows_the_sync_chip_and_reads_again_when_second_brain_changes() {
+    let dir = temp("galleries-sync");
+    let mut s = lightcraft_engine::Session::with_demo();
+    let store = own_galleries(&mut s, &dir.0);
+    // a stand-in for Second Brain's folder: sync is on only when the session points at one
+    let sb_file = dir.0.join("sb").join("client").join("galleries.json");
+    std::fs::create_dir_all(sb_file.parent().unwrap()).unwrap();
+    s.second_brain_dir = Some(dir.0.join("sb"));
+    add_gallery(&store, "Made here", "/x");
+    let mut h = headless(s);
+    h.app.run("view.galleries", json!({})).unwrap();
+    wait(&mut h);
+    assert!(!widgets(&mut h).iter().any(|w| w == "button:galleriesSync"), "no chip until the sync runs");
+    // the sync starts (the desktop app does this at launch): the chip says how it is going
+    let sync_dir = lightcraft_engine::galleries::store_dir(&h.app.session).unwrap();
+    lightcraft_engine::galleries::sync_with_second_brain(&h.app.session, true).unwrap();
+    let t0 = std::time::Instant::now();
+    while lightcraft_engine::gallery_sync::status(&sync_dir).state != "in_step" {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(20), "{:?}", lightcraft_engine::gallery_sync::status(&sync_dir));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    settle(&mut h);
+    assert!(widgets(&mut h).iter().any(|w| w == "button:galleriesSync"), "the sync. chip");
+    shot(&mut h, "galleries-sync-chip.png");
+    // Second Brain makes a gallery: the next sync brings it in and the tab shows it without a refresh. click
+    let mut theirs: Value = serde_json::from_slice(&std::fs::read(&sb_file).unwrap()).unwrap();
+    theirs["galleries"].as_array_mut().unwrap().push(json!({"id": "sbmade0001", "token": "t", "name": "Made in Second Brain", "folder": "/y"}));
+    std::fs::write(&sb_file, theirs.to_string()).unwrap();
+    click(&mut h, "button:galleriesSync");
+    let t0 = std::time::Instant::now();
+    while h.app.galleries.list.len() < 2 {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(20), "the tab never showed it");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        settle(&mut h);
+        wait(&mut h);
+    }
+    assert!(h.app.galleries.list.iter().any(|g| g["name"] == "Made in Second Brain"));
+    lightcraft_engine::gallery_sync::stop(&sync_dir);
+}

@@ -38,6 +38,7 @@ use crate::export::{Conflict, Destination, ExportOptions, PreparedExport};
 use crate::gallery_media as media;
 use crate::gallery_server::{self, ServerConfig};
 use crate::gallery_store::{Store, now_ms, random_hex};
+use crate::gallery_sync;
 
 /// Catalog records: `gallery.link.<gallery id>` → [`GalleryLink`].
 pub const LINK_PREFIX: &str = "gallery.link.";
@@ -109,8 +110,15 @@ pub fn store_dir(s: &crate::Session) -> Option<PathBuf> {
 /// in its usual place too (a session pointed at a folder of its own never reads the real one).
 pub fn store_for(s: &crate::Session) -> Result<Store, String> {
     let dir = store_dir(s).ok_or("no settings folder to keep the galleries in")?;
+    Ok(Store::new(dir).with_import(second_brain_for_galleries(s)))
+}
+
+/// The Second Brain folder this session's galleries are copied from and kept in step with, by the
+/// same rule as [`store_for`]: the session's / the environment's, else the usual place only for a
+/// session on the real store (a session pointed at a folder of its own never touches the real one).
+pub fn second_brain_for_galleries(s: &crate::Session) -> Option<PathBuf> {
     let explicit = s.galleries_dir.is_some() || env_dir("LIGHTCRAFT_GALLERIES_DIR").is_some();
-    let from = if cfg!(target_arch = "wasm32") {
+    if cfg!(target_arch = "wasm32") {
         None
     } else if s.second_brain_dir.is_some() || env_dir("LIGHTCRAFT_SECOND_BRAIN_DIR").is_some() {
         crate::sb_api::sb_dir(s.second_brain_dir.as_deref())
@@ -118,8 +126,27 @@ pub fn store_for(s: &crate::Session) -> Result<Store, String> {
         None
     } else {
         crate::sb_api::sb_dir(None)
-    };
-    Ok(Store::new(dir).with_import(from))
+    }
+}
+
+/// Second Brain's galleries file (`<userData>/client/galleries.json`) that LightCraft's is kept in
+/// step with ([`crate::gallery_sync`]); `None` when this session has no Second Brain to sync with.
+pub fn sb_galleries_file(s: &crate::Session) -> Option<PathBuf> {
+    second_brain_for_galleries(s).map(|d| d.join("client").join(crate::gallery_store::FILE))
+}
+
+/// `gallery.sync`: start keeping LightCraft's galleries and Second Brain's in step (a second call
+/// finds it running), `now` syncs right away → `{state, note, lastSyncAt, generation}`; `state` is
+/// `off` when this session has no Second Brain. Never waits for the share.
+pub fn sync_with_second_brain(s: &crate::Session, now: bool) -> Result<Value, String> {
+    let store = store_for(s)?;
+    if let Some(file) = sb_galleries_file(s) {
+        gallery_sync::start(&store, file);
+        if now {
+            gallery_sync::sync_now(store.dir());
+        }
+    }
+    Ok(gallery_sync::status(store.dir()).to_json())
 }
 
 /// How this session's page server listens: `gallery_port` (0 = any free port), else
@@ -141,8 +168,13 @@ pub fn start_server_in_background(s: &crate::Session) {
         return;
     }
     let (Ok(store), cfg) = (store_for(s), server_config(s)) else { return };
+    let sb_file = sb_galleries_file(s);
     let _ = std::thread::Builder::new().name("gallery-start".into()).spawn(move || {
         store.ensure_imported();
+        // and from here on the two apps' galleries are kept in step (each still works alone)
+        if let Some(file) = sb_file {
+            gallery_sync::start(&store, file);
+        }
         if let Err(e) = gallery_server::ensure(&store, &cfg) {
             log::warn!("galleries: {e}");
         }

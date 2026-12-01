@@ -312,6 +312,17 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         cmd!(
+            "gallery.sync",
+            "Sync Galleries with Second Brain",
+            [],
+            None,
+            "{now?: bool (sync right away instead of at the next turn)} → {state: off|in_step|waiting|problem, note, lastSyncAt, generation}: keeps LightCraft's galleries and Second Brain's in step both ways (changes merged per gallery and field, newer wins, nothing deleted that the other side changed); `off` = no Second Brain here. Returns at once: the work runs in the background, a dead LOT48 only shows as `waiting`",
+            always,
+            |s, p| {
+                galleries::sync_with_second_brain(s, p.get("now").and_then(Value::as_bool).unwrap_or(false)).map_err(|e| bad("gallery.sync", e))
+            }
+        ),
+        cmd!(
             query "gallery.link",
             "Gallery Link",
             [],

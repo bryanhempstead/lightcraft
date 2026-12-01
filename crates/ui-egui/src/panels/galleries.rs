@@ -111,6 +111,9 @@ pub struct GalleriesRuntime {
     /// Published galleries whose LOT48 copy couldn't be read at the last pull → why (a quiet note on the card; the
     /// picks saved here stay).
     pub nas_notes: HashMap<String, String>,
+    /// The generation of the sync with Second Brain the lists were last read at: a newer one means the
+    /// sync changed our galleries, so the tab reads them again.
+    pub sync_gen: u64,
     thumbs: HashMap<String, Thumb>,
 }
 
@@ -802,9 +805,20 @@ fn toast_err(app: &mut LightcraftApp, ctx: &egui::Context, r: Result<Value, Stri
 
 // ---------- drawing
 
-fn poll(app: &mut LightcraftApp, _ctx: &egui::Context) {
+fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     if !app.galleries.loaded {
         refresh(app);
+    }
+    // the sync with Second Brain changed our galleries (or is about to say how it is going): read again
+    if let Some(dir) = lightcraft_engine::galleries::store_dir(&app.session) {
+        let st = lightcraft_engine::gallery_sync::status(&dir);
+        if st.generation != app.galleries.sync_gen && !app.tasks.is_running(LISTING) {
+            app.galleries.sync_gen = st.generation;
+            refresh(app);
+        }
+        if st.state != "off" {
+            ctx.request_repaint_after(std::time::Duration::from_secs(2));
+        }
     }
 }
 
@@ -836,6 +850,7 @@ fn header(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if text_button(&mut right, "galleriesRefresh", "refresh.", false).on_hover_text(crate::i18n::tr("Read the galleries again")).clicked() {
         refresh(app);
     }
+    sync_chip(app, &mut right);
     let busy = app.tasks.is_running(LISTING) || app.tasks.is_running(MAKING) || app.tasks.is_running(PUBLISHING);
     if busy {
         right.label(egui::RichText::new("…").font(t.font(13.0)).color(t.text_dim));
@@ -885,6 +900,28 @@ fn header(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         if rest > 40.0 {
             child.add_sized(vec2(rest, 20.0), egui::Label::new(egui::RichText::new(sub).font(t.font(12.0)).color(t.text_dim)).truncate());
         }
+    }
+}
+
+/// `sync.` + how the sync with Second Brain is going ("in step", "waiting for LOT48 …", "⚠ why"); a
+/// click syncs now. Nothing at all when this Mac has no Second Brain: LightCraft stands alone.
+/// (Drawn right to left.)
+fn sync_chip(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let Some(dir) = lightcraft_engine::galleries::store_dir(&app.session) else { return };
+    let st = lightcraft_engine::gallery_sync::status(&dir);
+    if st.state == "off" {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    let (text, color) = match st.state {
+        "problem" => (format!("⚠ {}", st.note), t.caution),
+        _ => (st.note.clone(), t.text_dim),
+    };
+    let short: String = if text.chars().count() > 34 { format!("{}…", text.chars().take(33).collect::<String>()) } else { text.clone() };
+    ui.label(egui::RichText::new(short).font(t.font(12.0)).color(color));
+    let tip = format!("{} — {}", crate::i18n::tr("Keeps these galleries and Second Brain's in step; click to sync now"), text);
+    if text_button(ui, "galleriesSync", "sync.", false).on_hover_text(tip).clicked() {
+        lightcraft_engine::gallery_sync::sync_now(&dir);
     }
 }
 
