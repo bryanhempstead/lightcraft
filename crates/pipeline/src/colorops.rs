@@ -48,6 +48,27 @@ pub fn band_weights(h: f32) -> [f32; 8] {
     w
 }
 
+/// The two neighbouring colour-mixer bands the targeted adjustment tool moves for a colour (OkLCh,
+/// hue in radians) and how a drag splits between them (the shares sum to 1). Lightroom Classic
+/// moves at most two neighbouring sliders, more of the one that acts more on that colour. The
+/// shares come from Camera Raw's measured tables when available (the bands that really move that
+/// colour in the render, [`crate::colortab::band_response`]), else from the built-in band windows.
+pub fn targeted_bands(l: f32, c: f32, h: f32) -> [(usize, f32); 2] {
+    // the Mixer picks by hue: a near-grey sample still picks the bands of its hue
+    let measured =
+        crate::colortab::band_response(l, c.max(0.06), h).map(|r| r[1]).filter(|r| r.iter().all(|v| v.is_finite()) && r.iter().sum::<f32>() > 1e-4);
+    let r = measured.unwrap_or_else(|| band_weights(h));
+    let top = (0..8).fold(0, |b, i| if r[i] > r[b] { i } else { b });
+    let (prev, next) = ((top + 7) % 8, (top + 1) % 8);
+    let nb = if r[prev] > r[next] { prev } else { next };
+    let sum = r[top] + r[nb];
+    // a neighbour that barely acts gets nothing (its share goes to the main band)
+    if sum.is_nan() || sum <= 0.0 || r[nb] / sum < 0.05 {
+        return [(top, 1.0), (nb, 0.0)];
+    }
+    [(top, r[top] / sum), (nb, r[nb] / sum)]
+}
+
 /// A colour-grading wheel as an OkLab offset (a, b) and a lightness shift.
 #[derive(Clone, Copy, Debug)]
 pub struct WheelK {
@@ -456,6 +477,44 @@ mod tests {
         // at a band centre, that band dominates
         let w = band_weights(band_hues()[5]);
         assert!(w[5] > 0.99);
+    }
+
+    /// OkLCh of an sRGB colour (0..255).
+    fn lch_of_srgb(c: [u8; 3]) -> [f32; 3] {
+        let lin = c.map(|v| lightcraft_color::transfer::srgb_to_linear(v as f32 / 255.0));
+        lab_to_lch(oklab_from_2020(SRGB.to_space(&REC2020).apply_f32(lin)))
+    }
+
+    #[test]
+    fn targeted_bands_pick_the_band_of_a_known_colour() {
+        // saturated patches: the band named after the colour moves most (as Lightroom's tool)
+        let chart: [(usize, [u8; 3]); 8] = [
+            (0, [215, 35, 35]),
+            (1, [235, 125, 25]),
+            (2, [230, 215, 40]),
+            (3, [45, 165, 55]),
+            (4, [35, 195, 180]),
+            (5, [40, 75, 215]),
+            (6, [125, 50, 205]),
+            (7, [205, 45, 170]),
+        ];
+        for (band, rgb) in chart {
+            let [l, c, h] = lch_of_srgb(rgb);
+            let [(top, k), (nb, j)] = targeted_bands(l, c, h);
+            assert_eq!(top, band, "{rgb:?}: {top} {k} / {nb} {j}");
+            assert!(k >= 0.5 && (k + j - 1.0).abs() < 1e-5, "{rgb:?}: {k} {j}");
+            assert!(nb == (top + 1) % 8 || nb == (top + 7) % 8, "{rgb:?}: neighbour {nb}");
+        }
+        // a brown sits between orange and yellow, orange the larger share (Lightroom: −20 / −8)
+        let [l, c, h] = lch_of_srgb([150, 95, 45]);
+        let [(top, k), (nb, _)] = targeted_bands(l, c, h);
+        assert_eq!((top, nb), (1, 2), "{k}");
+        // a grey still picks by its (faint) hue and never yields NaN
+        let [l, c, h] = lch_of_srgb([128, 128, 132]);
+        let w = targeted_bands(l, c, h);
+        assert!(w.iter().all(|(_, k)| k.is_finite()));
+        let w = targeted_bands(f32::NAN, f32::NAN, f32::NAN);
+        assert!(w.iter().all(|(i, k)| *i < 8 && k.is_finite()), "{w:?}");
     }
 
     #[test]

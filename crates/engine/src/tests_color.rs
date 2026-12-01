@@ -127,11 +127,20 @@ fn targeted_adjustment_on_curve_and_mixer() {
     // a second step moves the same point
     s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.5, "y": 0.35, "delta": 12.75})).unwrap();
     assert_eq!(active_dev(&s).curve.master.len(), 3);
-    // colour mixer: the purple sky's bands lose saturation, the dominant one by the full delta
+    // colour mixer: the sky's (at most two neighbouring) bands lose saturation, split by how much
+    // each acts on that colour (as Lightroom Classic)
     let r = s.execute("develop.targeted", &json!({"target": "sat", "x": 0.5, "y": 0.1, "delta": -30})).unwrap();
-    let o = r.as_object().unwrap();
-    assert!(!o.is_empty() && o.keys().all(|k| k.starts_with("mixer.") && k.ends_with(".sat")), "{r}");
-    assert!(o.values().any(|v| v.as_f64() == Some(-30.0)), "{r}");
-    assert!(o.values().all(|v| v.as_f64().unwrap() < 0.0));
+    let o: Vec<f64> = r
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(k, _)| *k != "sample")
+        .map(|(k, v)| {
+            assert!(k.starts_with("mixer.") && k.ends_with(".sat"), "{r}");
+            v.as_f64().unwrap()
+        })
+        .collect();
+    assert!(!o.is_empty() && o.len() <= 2, "{r}");
+    assert!(o.iter().all(|v| *v < 0.0) && (o.iter().sum::<f64>() + 30.0).abs() < 1e-6, "{r}");
     assert!(s.execute("develop.targeted", &json!({"target": "nope", "x": 0.5, "y": 0.5, "delta": 1})).is_err());
 }

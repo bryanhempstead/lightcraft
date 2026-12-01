@@ -1517,6 +1517,8 @@ mod tests_spots;
 #[cfg(test)]
 mod tests_step_persist;
 #[cfg(test)]
+mod tests_targeted;
+#[cfg(test)]
 mod tests_tether;
 #[cfg(test)]
 mod tests_validate_dng;

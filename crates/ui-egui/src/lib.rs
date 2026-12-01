@@ -174,6 +174,8 @@ mod tests_switch_library;
 #[cfg(test)]
 mod tests_unsaved;
 #[cfg(test)]
+mod tests_targeted_drag;
+#[cfg(test)]
 mod tests_zoom;
 
 use std::sync::mpsc::{Receiver, Sender};

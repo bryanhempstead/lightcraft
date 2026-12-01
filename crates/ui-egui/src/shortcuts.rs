@@ -38,6 +38,11 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("Alt+7", "keyword.toggleFromSet", r#"{"index": 7}"#),
     ("Alt+8", "keyword.toggleFromSet", r#"{"index": 8}"#),
     ("Alt+9", "keyword.toggleFromSet", r#"{"index": 9}"#),
+    // Lightroom Classic's targeted adjustment keys (Julieanne Kost's LrC shortcuts: ⌘⌥⇧H / S / L);
+    // ⌘⌥⇧T stays the toolbar here
+    ("Cmd+Alt+Shift+H", "tool.targetedAdjustment", r#"{"target": "hue"}"#),
+    ("Cmd+Alt+Shift+S", "tool.targetedAdjustment", r#"{"target": "saturation"}"#),
+    ("Cmd+Alt+Shift+L", "tool.targetedAdjustment", r#"{"target": "luminance"}"#),
 ];
 
 pub fn parse(s: &str) -> Option<(Modifiers, Key)> {

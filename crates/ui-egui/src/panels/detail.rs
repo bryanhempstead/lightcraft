@@ -71,10 +71,12 @@ pub enum Gesture {
     Eye {
         a: Point,
     },
-    /// Targeted adjustment drag from `at` (normalized); `acc` = vertical travel not yet applied.
+    /// Targeted adjustment drag from `at` (normalized), pressed at screen point `origin`; `sent`
+    /// = the whole slider steps of the travel already applied (up / right = more).
     Targeted {
         at: Point,
-        acc: f32,
+        origin: egui::Pos2,
+        sent: f32,
     },
 }
 
@@ -1672,25 +1674,34 @@ fn quick_name(q: lightcraft_engine::media::QuickSource) -> &'static str {
     }
 }
 
-/// Targeted adjustment tool: dragging up/down on the photo raises/lowers the tone-curve region or
-/// the colour-mixer bands under the press point (`develop.targeted`, one call per whole step, all
-/// in one interaction = one undo step).
+/// Targeted adjustment tool: dragging up/down (or right/left, as Lightroom Classic) on the photo
+/// raises/lowers the tone-curve region or the colour-mixer bands under the press point
+/// (`develop.targeted`, sent at each whole slider step; the colour mixer gets the whole drag from
+/// its start so the smaller of its two bands keeps its share; one interaction = one undo step).
 fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap, target: &str) {
     if resp.drag_started()
         && let Some(q) = resp.interact_pointer_pos()
     {
         let _ = app.run("develop.beginInteraction", json!({"label": "Targeted Adjustment"}));
-        app.gesture = Some(Gesture::Targeted { at: map.norm(q), acc: 0.0 });
+        app.gesture = Some(Gesture::Targeted { at: map.norm(origin), origin, sent: 0.0 });
     }
     if resp.dragged()
-        && let Some(Gesture::Targeted { at, acc }) = &mut app.gesture
+        && let Some(q) = resp.interact_pointer_pos()
+        && let Some(Gesture::Targeted { at, origin, sent }) = &mut app.gesture
+        // the press point, not where egui's drag threshold was crossed: the whole travel counts
+        let origin = resp.ctx.input(|i| i.pointer.press_origin()).unwrap_or(q);
     {
-        *acc -= resp.drag_delta().y * 0.5;
-        let step = acc.trunc();
-        if step != 0.0 {
-            *acc -= step;
+        let d = q - *origin;
+        let whole = ((d.x - d.y) * TARGETED_UNITS_PER_POINT).trunc();
+        if whole != *sent {
+            let step = whole - *sent;
+            *sent = whole;
             let at = *at;
-            let mut p = json!({"target": target, "x": at.x, "y": at.y, "delta": step});
+            let mut p = if target == "curve" {
+                json!({"target": target, "x": at.x, "y": at.y, "delta": step})
+            } else {
+                json!({"target": target, "x": at.x, "y": at.y, "delta": whole, "fromStart": true})
+            };
             if target == "curve" && app.ui.curve_channel != "parametric" {
                 p["channel"] = json!(app.ui.curve_channel);
             }
@@ -1708,6 +1719,9 @@ fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap
 pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcraft_pipeline::Overlay {
     use lightcraft_pipeline::{MaskView, Overlay};
     if app.ui.fullscreen {
+/// Targeted adjustment drag sensitivity: slider units per screen point of travel.
+pub(crate) const TARGETED_UNITS_PER_POINT: f32 = 0.5;
+
         return Overlay::None;
     }
     // Alt/Option-drag on Exposure / Highlights / Whites, Shadows / Blacks, Sharpening, Noise

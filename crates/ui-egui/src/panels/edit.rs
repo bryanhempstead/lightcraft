@@ -1300,7 +1300,7 @@ fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
         let mut pick = None;
         egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 20, top: 6, bottom: 2 }).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
-            pick = crate::widgets::segmented(ui, "hslTab", &[("HSL", "hsl"), ("Color", "color")], Some(usize::from(!hsl_tab)), 2);
+            pick = crate::widgets::segmented(ui, "hslTab", &[("hsl.", "hsl"), ("clr.", "color")], Some(usize::from(!hsl_tab)), 2);
         });
         match pick {
             Some(0) if !hsl_tab => app.ui.mixer_mode = "hue".into(),
@@ -1312,26 +1312,21 @@ fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
     if !bw && hsl_tab {
         let mut pick = None;
         let cur = attrs.iter().position(|a| *a == app.ui.mixer_mode);
-        egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 20, top: 2, bottom: 4 }).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 20, top: 6, bottom: 4 }).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
-            pick = crate::widgets::segmented(
-                ui,
-                "hslAttr",
-                &[("Hue", "hue"), ("Saturation", "saturation"), ("Luminance", "luminance"), ("All", "all")],
-                cur,
-                2,
-            );
+            pick =
+                crate::widgets::segmented(ui, "hslAttr", &[("hue.", "hue"), ("sat.", "saturation"), ("lum.", "luminance"), ("all.", "all")], cur, 4);
         });
         if let Some(i) = pick {
             app.ui.mixer_mode = attrs[i].to_string();
         }
         // targeted adjustment for the attribute shown
         let (key, tip) = match app.ui.mixer_mode.as_str() {
-            "saturation" => ("sat", "Saturation"),
-            "luminance" => ("lum", "Luminance"),
-            _ => ("hue", "Hue"),
+            "saturation" => ("sat", "sat."),
+            "luminance" => ("lum", "lum."),
+            _ => ("hue", "hue."),
         };
-        egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 20, top: 0, bottom: 2 }).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 20, top: 4, bottom: 2 }).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let tool = format!("tat:{key}");
                 let active = app.ui.tool == tool;
@@ -1342,7 +1337,7 @@ fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
                     vec2(24.0, 24.0),
                     active,
                     true,
-                    "Targeted adjustment: drag up/down on the photo",
+                    "Targeted adjustment: drag up/down on the photo (⌘⌥⇧H / S / L); Esc to leave",
                 );
                 if r.clicked() {
                     app.ui.tool = if active { String::new() } else { tool };
@@ -1395,7 +1390,7 @@ fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
             ui.spacing_mut().item_spacing.x = 6.0;
             let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
             paint(ui.painter(), r, Icon::Target, t.icon);
-            let items: &[(&str, &str)] = if bw { &[("lum", "B&W Mix")] } else { &[("hue", "Hue"), ("sat", "Saturation"), ("lum", "Luminance")] };
+            let items: &[(&str, &str)] = if bw { &[("lum", "b&w.")] } else { &[("hue", "hue."), ("sat", "sat."), ("lum", "lum.")] };
             for (k, label) in items {
                 let tool = format!("tat:{k}");
                 let active = app.ui.tool == tool;
@@ -1411,7 +1406,7 @@ fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
     if bw {
         ui.horizontal(|ui| {
             ui.add_space(12.0);
-            if crate::widgets::text_button(ui, "bwAuto", crate::i18n::tr("Auto"), false)
+            if crate::widgets::text_button(ui, "bwAuto", "auto.", false)
                 .on_hover_text(crate::i18n::tr("Set the mix from the photo's colors"))
                 .clicked()
             {

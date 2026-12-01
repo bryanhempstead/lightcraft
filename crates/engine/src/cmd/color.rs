@@ -8,8 +8,7 @@
 
 use lightcraft_color::perceptual::{lab_to_lch, oklab_from_2020};
 use lightcraft_color::spline::NaturalCurve;
-use lightcraft_color::transfer::srgb_to_linear;
-use lightcraft_color::{PROPHOTO, REC2020, SRGB};
+use lightcraft_color::{PROPHOTO, REC2020};
 use lightcraft_develop::{DevelopSettings, MAX_POINT_COLORS, MIXER_BANDS, PointColor, ToneCurve, Treatment, controls};
 use lightcraft_geom::Point;
 use serde_json::{Value, json};
@@ -47,12 +46,6 @@ pub(crate) fn probe(s: &mut Session, c: &str, x: f64, y: f64, neutral: impl FnOn
         }
     }
     Ok(acc.map(|v| v / n))
-}
-
-/// sRGB-encoded → OkLCh (lightness, chroma, hue in radians) via linear Rec.2020.
-pub(crate) fn encoded_to_oklch(e: [f32; 3]) -> [f32; 3] {
-    let lin = SRGB.to_space(&REC2020).apply_f32(e.map(srgb_to_linear));
-    lab_to_lch(oklab_from_2020(lin))
 }
 
 /// Linear ProPhoto → OkLCh (lightness, chroma, hue in radians).
@@ -145,25 +138,43 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         "hue" | "sat" | "lum" => {
-            // the hue the colour mixer sees there (the mixer and everything after it neutralized)
-            let e = probe(s, c, x, y, |d| {
-                d.mixer = Default::default();
-                d.bw_mix = Default::default();
-                after_mixer_neutral(d);
-            })?;
-            let [_, _, h] = encoded_to_oklch(e);
-            let w = lightcraft_pipeline::colorops::band_weights(h);
-            let top = w.iter().cloned().fold(0.0f32, f32::max).max(1e-6);
+            // the colour the mixer sees there: linear ProPhoto at the mixer's input (the mixer, the
+            // B&W mix and everything after them neutralized), averaged over a small area, never
+            // clipped to sRGB (a clipped saturated colour reads as the wrong hue)
+            let rgb = {
+                let mut n = d.clone();
+                n.mixer = Default::default();
+                n.bw_mix = Default::default();
+                after_mixer_neutral(&mut n);
+                let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad(c, e))?;
+                let info = s.source_info(id);
+                lightcraft_pipeline::point_color_cr::sample(&src, &info, &n, x, y).ok_or_else(|| bad(c, "nothing to sample there"))?
+            };
+            let [l, ch, h] = pp_to_oklch(rgb);
             let bw = d.treatment == Treatment::Bw || d.profile.id == "lc.mono";
             label = if bw { "B&W Mix" } else { "Color Mixer" };
-            for (i, band) in MIXER_BANDS.iter().enumerate() {
-                let k = (w[i] / top) as f64;
+            // Lightroom moves the two neighbouring bands the colour sits between, more of the
+            // nearer one. `fromStart`: `delta` is the whole drag so far, applied to the values at
+            // the start of the interaction (whole slider steps, nothing lost to rounding)
+            let from_start = p.get("fromStart").and_then(Value::as_bool).unwrap_or(false);
+            let base = match &s.interaction {
+                Some(i) if from_start && i.photo == id => (*i.original).clone(),
+                _ => d.clone(),
+            };
+            for (i, k) in lightcraft_pipeline::colorops::targeted_bands(l, ch, h) {
+                let Some(band) = MIXER_BANDS.get(i) else { continue };
                 if k < 0.05 {
                     continue;
                 }
                 let ctl = if bw { format!("bw.{band}") } else { format!("mixer.{band}.{target}") };
-                nudge(&mut changed, &mut d, &ctl, delta * k);
+                let mut v = controls::get(&base, &ctl).unwrap_or(0.0) + delta * k as f64;
+                if from_start {
+                    v = v.round();
+                }
+                controls::set(&mut d, &ctl, v);
+                changed.insert(ctl.clone(), json!(controls::get(&d, &ctl)));
             }
+            changed.insert("sample".into(), json!({"hue": (h as f64).to_degrees().rem_euclid(360.0), "chroma": ch, "lum": l}));
         }
         _ => return Err(bad(c, "target must be curve, hue, sat or lum")),
     }
@@ -216,7 +227,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Targeted Adjustment",
             [],
             None,
-            "{target: curve|hue|sat|lum, x, y (normalized image coords), delta (slider units; point curves: output levels 0..255), channel?: parametric|master|red|green|blue (curve)} — adjusts the curve region / color-mixer bands under the point; returns the changed controls",
+            "{target: curve|hue|sat|lum, x, y (normalized image coords), delta (slider units; point curves: output levels 0..255), channel?: parametric|master|red|green|blue (curve), fromStart?: bool (hue/sat/lum: delta is the whole drag, applied to the values when develop.beginInteraction started, rounded to whole steps)} — adjusts the curve region / the two neighbouring color-mixer bands the colour under the point sits between (as Lightroom Classic); returns the changed controls and the sampled colour (`sample`: OkLCh hue in degrees, chroma, lightness)",
             has_active,
             targeted
         ),

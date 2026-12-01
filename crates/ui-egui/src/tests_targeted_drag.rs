@@ -1,0 +1,122 @@
+//! The colour mixer's targeted adjustment tool driven like a person does it (Bryan 11-30: "pick a
+//! color and drag up and down … it just doesnt work and doesnt even pick the right color"): press
+//! on a red patch of a chart and drag up / down in the loupe. As Lightroom Classic: the red band
+//! (and at most one neighbour) moves, up = more, whole slider steps, the panel shows the moved
+//! sliders, and the drag is one undo step. Spec: docs/hsl.md.
+
+use serde_json::{Value, json};
+
+use crate::headless::Headless;
+use crate::tests_library2::{T, headless, settle};
+
+/// A chart of 8 saturated patches (red, orange, yellow, green / aqua, blue, purple, magenta).
+fn chart_session(tag: &str) -> lightcraft_engine::Session {
+    const CHART: [[u8; 3]; 8] =
+        [[215, 35, 35], [235, 125, 25], [230, 215, 40], [45, 165, 55], [35, 195, 180], [40, 75, 215], [125, 50, 205], [205, 45, 170]];
+    let (w, h) = (400usize, 200usize);
+    let data: Vec<[u8; 4]> = (0..w * h)
+        .map(|i| {
+            let c = CHART[(i % w) * 4 / w + 4 * ((i / w) * 2 / h)];
+            [c[0], c[1], c[2], 255]
+        })
+        .collect();
+    let png = lightcraft_codecs::encode_png(
+        &lightcraft_codecs::EncodeImage::rgba8(&lightcraft_raster::Rgba8 { width: w, height: h, data }),
+        &Default::default(),
+    )
+    .unwrap();
+    let dir = std::env::temp_dir().join(format!("lc-tat-ui-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src").join("chart.png"), png).unwrap();
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    s.open_library(dir.join("lib"), false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [dir.join("src").to_string_lossy()]})).unwrap();
+    let id = r["imported"][0].as_u64().unwrap();
+    s.execute("library.select", &json!({"ids": [id], "active": id})).unwrap();
+    s
+}
+
+fn req(h: &mut Headless, method: &str, params: Value) -> Value {
+    let r = h.request(method, params, T);
+    assert_eq!(r["ok"], true, "{method}: {r}");
+    r["result"].clone()
+}
+
+fn pointer(h: &mut Headless, kind: &str, x: f64, y: f64) {
+    req(h, "ui.pointer", json!({"events": [{"kind": kind, "x": x, "y": y}]}));
+    settle(h);
+}
+
+/// `LIGHTCRAFT_TEST_SHOTS=<dir>`: save a screenshot to look at.
+fn shot(h: &mut Headless, name: &str) {
+    if let Some(dir) = std::env::var_os("LIGHTCRAFT_TEST_SHOTS") {
+        settle(h);
+        let path = std::path::Path::new(&dir).join(name);
+        req(h, "ui.screenshot", json!({"path": path.to_string_lossy(), "headless": true}));
+    }
+}
+
+fn mixer(h: &Headless) -> lightcraft_develop::Mixer {
+    h.app.session.develop_of(h.app.session.active().unwrap()).unwrap().mixer
+}
+
+/// Press at `(x, y)` (normalized image coords) and drag vertically by `dy` screen points in steps.
+fn drag(h: &mut Headless, x: f64, y: f64, dy: f64) {
+    let img_h = h.app.image_rect.unwrap().height() as f64;
+    pointer(h, "down", x, y);
+    for i in 1..=10 {
+        pointer(h, "move", x, y + dy / img_h * i as f64 / 10.0);
+    }
+    pointer(h, "up", x, y + dy / img_h);
+}
+
+#[test]
+fn dragging_up_on_red_raises_red_saturation_and_nothing_else_in_one_undo_step() {
+    let mut h = headless(chart_session("red"));
+    req(&mut h, "ui.set", json!({"view": "detail", "right": "edit", "leftPanel": false}));
+    settle(&mut h);
+    req(&mut h, "engine.execute", json!({"command": "tool.targetedAdjustment", "params": {"target": "saturation"}}));
+    settle(&mut h);
+    assert_eq!(h.app.ui.tool, "tat:sat");
+    // up 60 points = +30 slider units, on the red patch (top-left)
+    drag(&mut h, 0.125, 0.25, -60.0);
+    let m = mixer(&h);
+    let sats: Vec<f64> = m.bands().iter().map(|b| b.sat).collect();
+    assert!(m.red.sat >= 15.0, "red moved most: {sats:?}");
+    assert!(sats.iter().all(|v| v.fract() == 0.0 && *v >= 0.0), "whole steps, up = more: {sats:?}");
+    assert!((sats.iter().sum::<f64>() - 30.0).abs() <= 1.0, "the drag's travel: {sats:?}");
+    let moved: Vec<usize> = (0..8).filter(|&i| sats[i] != 0.0).collect();
+    assert!(moved.iter().all(|&i| i == 0 || i == 1 || i == 7), "only red and a neighbour: {sats:?}");
+    assert!(m.bands().iter().all(|b| b.hue == 0.0 && b.lum == 0.0), "saturation only");
+    // the panel is on Saturation and shows the moved slider
+    assert_eq!(h.app.ui.mixer_mode, "saturation");
+    shot(&mut h, "tat-red-sat.png");
+    // down undoes the direction
+    drag(&mut h, 0.125, 0.25, 20.0);
+    assert!(mixer(&h).red.sat < m.red.sat, "down = less");
+    // never a step per slider unit: undo goes back to the first drag's result, or (back-to-back
+    // tweaks of the same sliders merge, LightCraft's undo rule) straight to the start
+    req(&mut h, "engine.execute", json!({"command": "edit.undo", "params": {}}));
+    settle(&mut h);
+    if !mixer(&h).is_neutral() {
+        assert_eq!(mixer(&h).red.sat, m.red.sat);
+        req(&mut h, "engine.execute", json!({"command": "edit.undo", "params": {}}));
+        settle(&mut h);
+        assert!(mixer(&h).is_neutral(), "the first drag was one step");
+    }
+}
+
+#[test]
+fn dragging_on_the_blue_patch_moves_blue_luminance_down() {
+    let mut h = headless(chart_session("blue"));
+    req(&mut h, "ui.set", json!({"view": "detail", "right": "edit", "leftPanel": false}));
+    settle(&mut h);
+    req(&mut h, "engine.execute", json!({"command": "tool.targetedAdjustment", "params": {"target": "luminance"}}));
+    settle(&mut h);
+    drag(&mut h, 0.375, 0.75, 40.0);
+    let m = mixer(&h);
+    assert!(m.blue.lum <= -10.0, "{:?}", m.bands());
+    assert_eq!(m.red.lum, 0.0);
+    assert_eq!(m.yellow.lum, 0.0);
+}

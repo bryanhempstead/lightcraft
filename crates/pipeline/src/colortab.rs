@@ -109,6 +109,29 @@ pub fn for_settings(s: &DevelopSettings) -> Option<Vec<f32>> {
     Some(acc)
 }
 
+/// How strongly each colour-mixer band's slider (at +100) changes a colour (OkLCh, hue in
+/// radians), from the measured tables: `[hue, saturation, luminance][band]` as the size of the
+/// change (|Δhue|, |ln chroma ratio|, |Δlightness|). `None` when the measured data is unavailable.
+/// The targeted adjustment tool splits a drag over the bands by these (the bands that really move
+/// that colour in the render).
+pub fn band_response(l: f32, c: f32, h: f32) -> Option<[[f32; 8]; 3]> {
+    let t = stored();
+    if t.len() != NOPS {
+        return None;
+    }
+    let mut out = [[0f32; 8]; 3];
+    for (p, row) in out.iter_mut().enumerate() {
+        for (i, r) in row.iter_mut().enumerate() {
+            let op = t.get(p * 8 + i)?;
+            // both directions: some bands act more one way than the other
+            let up = lookup(op.get(3)?, l, c, h);
+            let down = lookup(op.first()?, l, c, h);
+            *r = 0.5 * (up.get(p)?.abs() + down.get(p)?.abs());
+        }
+    }
+    Some(out)
+}
+
 #[inline]
 fn axis(a: &[f32], x: f32) -> (usize, f32) {
     let n = a.len();
