@@ -1,5 +1,17 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-01 evening — spots card beside denoise (Claude, side session, branch `claude/spots-card`, NOT merged)
+Bryan: "with the noise area also have the spot removal thing be there as well, especially if you detect dust spots or
+sensor marks or stuff on the lens". Reuses the 11-30 dust card (`suggest.rs`, `remove.dustCount`, `remove.dust`); no second finder.
+- [x] Beside the denoise. card the spots card always shows: `… spots` while the background search runs, a full-strength
+  card with a quiet `0 spots`, review. opens Remove. Alone it still needs ≥ 1 spot. Detail ▸ Noise Reduction: `spots. N`
+  under denoise. (`edit::spots_row`). Test `the_spots_card_sits_beside_the_denoise_card_even_at_zero` (+ spacing, shots).
+- [x] Finder on 272 of his photos (23 raws f/5.6–f/13 + 249 JPEGs, clones): no real dust or lens marks in the 23 raws;
+  16 edge/vignette false hits removed (wide blob on the border = vignette); `MAX_DIMMING` −0.35 → −0.40 keeps 30 %-dark
+  sharp specks on bright sky. Synthetic smudges 15–60 px found on smooth sky.
+- [ ] Gap: faint big smudges (40–60 px, 3–8 %) on mottled cloud are missed; loosening adds cloud/skin false hits. Needs a
+  "same spot across the shoot" check (library-level).
+
 ## 12-01 20:50 — main session: evening batch live
 - Merged + live (20:48 start, main a74785fe3): export page (e19ccbd30), left off per folder (563be002d), ⇧+wheel run pick
   (a74785fe3), denoise-remove restores NR (5af576758), storage session's dev debug-info trim (04e2de3b2).
