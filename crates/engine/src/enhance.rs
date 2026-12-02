@@ -303,7 +303,8 @@ impl EnhanceJob {
             "seconds": out.timings.iter().map(|(k, v)| (k.to_string(), json!((v * 100.0).round() / 100.0))).collect::<serde_json::Map<_, _>>(),
         });
         let metadata = if raw.metadata == lightcraft_meta::Metadata::default() { metadata } else { raw.metadata.clone() };
-        let photo = EnhancedPhoto { id, image: out.image, color: raw.color.clone(), orientation: raw.orientation, metadata, info: Value::Null };
+        let color = dng_color(&raw);
+        let photo = EnhancedPhoto { id, image: out.image, color, orientation: raw.orientation, metadata, info: Value::Null };
         let preview = match &self.preview {
             Some(pv) => {
                 let before = raw.develop(lightcraft_raw::Method::Ahd).map_err(|e| e.to_string())?;
@@ -341,6 +342,17 @@ fn crop_raw(raw: &lightcraft_raw::RawImage, rect: [f64; 4]) -> std::result::Resu
     Ok(out)
 }
 
+/// The colour tags of the DNG an enhanced `raw` is written as (camera RGB stays camera RGB): the file's own tags,
+/// a vendor raw's white balance as the `AsShotNeutral` its DNG needs ([`lightcraft_merge::camera_color`]), and the
+/// Adobe render's exposure offset for such a raw ([`crate::adobe::vendor_raw_exposure`]), so the enhanced photo
+/// reads the Temp / Tint and renders the exposure of its source. A DNG source passes through unchanged.
+#[cfg(feature = "enhance")]
+pub(crate) fn dng_color(raw: &lightcraft_raw::RawImage) -> lightcraft_raw::ColorData {
+    let mut color = lightcraft_merge::camera_color(raw);
+    color.baseline_exposure += crate::adobe::vendor_raw_exposure(&raw.info());
+    color
+}
+
 /// Render camera RGB (from `raw`'s decode) with `settings` as the library shows it, at most `side` pixels: through
 /// a linear DNG, so the colour model is exactly the photo's own.
 #[cfg(feature = "enhance")]
@@ -352,13 +364,13 @@ fn render_crop(
     side: usize,
 ) -> std::result::Result<lightcraft_raster::Rgba8, String> {
     let small = lightcraft_raster::resample::fit(img, side, side, lightcraft_raster::resample::Filter::Box);
-    let color = lightcraft_merge::FrameColor::Camera(Box::new(raw.color.clone()));
+    let color = dng_color(raw);
     let dng = lightcraft_merge::write_linear_dng(
         &small,
-        &color,
+        &lightcraft_merge::FrameColor::Camera(Box::new(color.clone())),
         raw.orientation,
         metadata,
-        raw.color.baseline_exposure,
+        color.baseline_exposure,
         lightcraft_merge::DngSamples::Half,
     )
     .map_err(|e| e.to_string())?;

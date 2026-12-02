@@ -65,6 +65,7 @@ pub mod memory;
 pub mod merge;
 pub mod merge_find;
 pub mod merge_prefs;
+pub mod merge_redo;
 pub mod originals;
 pub mod pano_hint;
 pub mod people;
@@ -84,6 +85,8 @@ pub mod slideshow;
 pub mod slideshow_draw;
 pub mod slideshow_render;
 pub mod smart;
+pub mod thumb_cache;
+mod tile_drop;
 pub mod time_files;
 pub mod trash;
 pub mod video;
@@ -342,6 +345,9 @@ pub struct Session {
     /// The last delete that moved files to the Trash, for Put Back Last Delete after the undo
     /// history has moved on (the library's `last-delete.json`, so it survives a reopen).
     pub last_delete: Option<trash::LastDelete>,
+    /// Disk-cache tiles that leave with the photos `photo.deleteFromDisk` just trashed: deleted at
+    /// the end of that top-level command if its removal was saved, dropped if not ([`tile_drop`]).
+    pub(crate) tile_drops: Vec<lightcraft_preview::Hash128>,
     /// Files the last undo couldn't bring back from the Trash (emptied, or their path taken):
     /// `edit.undo` reports them.
     pub not_back: Vec<String>,
@@ -397,6 +403,9 @@ pub struct Session {
     pub dust_view: remove_detect::DustView,
     /// How many dust specks a background search found in each photo the Develop view showed (the dust. suggestion).
     pub dust_counts: remove_detect::DustCounts,
+    /// The merges. groups that made a merged photo, by that photo ([`Session::merge_group_of`]), worked out again only
+    /// when the library's lists changed (not at every develop tweak).
+    pub(crate) merge_by_result: std::sync::Mutex<Option<((u64, usize), std::sync::Arc<std::collections::HashMap<PhotoId, merge_find::MergeGroup>>)>>,
     /// People, AI culling and AI search: models, indexes, background runs.
     pub vision: vision::Vision,
     /// The People view's caches (face clusters, the last view).
@@ -481,6 +490,9 @@ pub struct Session {
     pub places: places::Places,
     /// Favorites kept safe: hearted photos' originals copied to the keep folder ([`fav_keep`]).
     pub fav_keep: fav_keep::FavKeep,
+    /// The targeted colour tool's last sample: (photo, x, y, the neutralized settings it was taken with, OkLCh) —
+    /// hovering, arrow-key steps and the drag that follows share one render.
+    pub(crate) targeted_probe: Option<(PhotoId, f64, f64, DevelopSettings, [f32; 3])>,
 }
 
 impl Default for Session {
@@ -564,6 +576,7 @@ impl Session {
             gallery_loopback: false,
             gallery_nas: None,
             last_delete: None,
+            tile_drops: Vec::new(),
             not_back: Vec::new(),
             file_notes: Vec::new(),
             serials: Default::default(),
@@ -590,6 +603,7 @@ impl Session {
             remove_found: remove_detect::Found::default(),
             dust_view: remove_detect::DustView::default(),
             dust_counts: remove_detect::DustCounts::default(),
+            merge_by_result: std::sync::Mutex::new(None),
             vision: vision::Vision::default(),
             people_cache: people::PeopleCache::default(),
             active_spot: None,
@@ -630,6 +644,7 @@ impl Session {
             merge_prefs: merge_prefs::MergePrefs::headless(),
             places: Default::default(),
             fav_keep: Default::default(),
+            targeted_probe: None,
         }
     }
 
@@ -734,8 +749,16 @@ impl Session {
                 && produced
                 && r.is_ok()
             {
+                // not saved: the tiles of the photos this command removed stay
+                self.finish_tile_drops(false);
                 return Err(e);
             }
+        }
+        if self.depth == 0 {
+            // saved = the log took every queued change (`persist` cleared the queue); no library
+            // (nothing is saved anywhere) or anything still queued means nothing is deleted
+            let saved = self.library.is_some() && self.pending_log.is_empty();
+            self.finish_tile_drops(saved);
         }
         r
     }
@@ -863,6 +886,16 @@ impl Session {
         let tail = self.undo.split_off(self.undo.len() - n);
         let ops = tail.into_iter().rev().map(|e| e.op).collect();
         self.undo.push(UndoEntry { label: label.to_string(), op: Op::Batch { ops }, folder: None, trashed: Vec::new(), files: Vec::new() });
+    }
+
+    /// Run `work`, a command that commits step by step, and fold what it committed into ONE undo step labelled `label`
+    /// whether it succeeded or not (an error half way leaves a single step that takes back what was done, never a
+    /// loose run of them). Returns `work`'s result.
+    pub fn one_undo_step<T>(&mut self, label: &str, work: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+        let from = self.undo.len();
+        let r = work(self);
+        self.merge_undo(self.undo.len().saturating_sub(from), label);
+        r
     }
 
     /// Apply without recording undo (interactive previews).
@@ -1498,6 +1531,8 @@ mod tests_dng_export;
 #[cfg(test)]
 mod tests_dust;
 #[cfg(test)]
+mod tests_edit_in_roundtrip;
+#[cfg(test)]
 mod tests_edit_runs;
 #[cfg(test)]
 mod tests_enhance;
@@ -1513,6 +1548,8 @@ mod tests_export_lr;
 mod tests_export_package;
 #[cfg(test)]
 mod tests_faces_auto;
+#[cfg(test)]
+mod tests_crop_warp;
 #[cfg(test)]
 mod tests_fav_keep;
 #[cfg(test)]
@@ -1541,6 +1578,12 @@ mod tests_map;
 mod tests_merge;
 #[cfg(test)]
 mod tests_merge_delete;
+#[cfg(test)]
+mod tests_merge_real;
+#[cfg(test)]
+mod tests_merge_redo;
+#[cfg(test)]
+mod tests_merge_wb;
 #[cfg(test)]
 mod tests_merges;
 #[cfg(test)]
@@ -1587,6 +1630,10 @@ mod tests_sync_speed;
 mod tests_targeted;
 #[cfg(test)]
 mod tests_tether;
+#[cfg(test)]
+mod tests_thumb_cache;
+#[cfg(test)]
+mod tests_thumb_delete;
 #[cfg(test)]
 mod tests_validate_dng;
 #[cfg(test)]

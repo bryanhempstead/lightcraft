@@ -143,3 +143,56 @@ fn a_drag_samples_the_colour_once_not_at_every_step() {
     s.execute("develop.endInteraction", &json!({})).unwrap();
     assert!(s.interaction.is_none());
 }
+
+/// The controls a `develop.targetedPreview` names.
+fn previewed(r: &Value) -> Vec<String> {
+    r["controls"].as_array().unwrap().iter().map(|c| c["control"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn the_preview_names_the_sliders_a_drag_would_move_and_changes_nothing() {
+    let mut s = chart_session("preview");
+    for (i, (name, _)) in CHART.iter().enumerate() {
+        let (x, y) = centre(i);
+        let pre = s.execute("develop.targetedPreview", &json!({"target": "hue", "x": x, "y": y})).unwrap();
+        assert!(s.develop_of(s.active().unwrap()).unwrap().mixer.is_neutral(), "{name}: a preview changes nothing");
+        let hover = previewed(&pre);
+        let r = s.execute("develop.targeted", &json!({"target": "hue", "x": x, "y": y, "delta": 20})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(!hover.is_empty() && hover.len() <= 2, "{name}: {pre}");
+        assert!(hover.contains(&format!("mixer.{name}.hue")), "{name}'s own band is shown: {pre}");
+        // what moves is what was shown (a share too small for a whole step at delta 20 may not move)
+        assert!(moved(&r).iter().all(|(k, _)| hover.contains(k)), "{name}: {pre} vs {r}");
+    }
+    // black & white: the B&W mix's sliders
+    s.execute("develop.treatment", &json!({"bw": true})).unwrap();
+    let (x, y) = centre(5);
+    let pre = s.execute("develop.targetedPreview", &json!({"target": "lum", "x": x, "y": y})).unwrap();
+    assert!(previewed(&pre).iter().all(|c| c.starts_with("bw.")) && !previewed(&pre).is_empty(), "{pre}");
+    assert!(s.execute("develop.targetedPreview", &json!({"target": "curve", "x": x, "y": y})).is_err());
+}
+
+#[test]
+fn arrow_steps_move_the_main_band_one_step_and_a_run_is_one_undo_step() {
+    let mut s = chart_session("arrows");
+    let red = s.execute("develop.targetedPreview", &json!({"target": "sat", "x": centre(0).0, "y": centre(0).1})).unwrap();
+    let red_hue = red["sample"]["hue"].as_f64().unwrap();
+    let (x, y) = centre(5);
+    // the hover took the blue patch's sample: the arrow presses and the drag reuse it (a fresh sample
+    // would pick blue; the poisoned one says red)
+    s.execute("develop.targetedPreview", &json!({"target": "sat", "x": x, "y": y})).unwrap();
+    s.targeted_probe.as_mut().expect("hover keeps its sample").4[2] = (red_hue as f32).to_radians();
+    for _ in 0..3 {
+        s.execute("develop.targeted", &json!({"target": "sat", "x": x, "y": y, "delta": 1, "round": true, "merge": true})).unwrap();
+    }
+    let d = s.develop_of(s.active().unwrap()).unwrap();
+    assert!(d.mixer.bands().iter().all(|b| b.sat.fract() == 0.0 && b.hue == 0.0 && b.lum == 0.0), "whole steps, only saturation");
+    assert_eq!(mixer_value(&s, "mixer.red.sat"), 3.0, "three presses = three steps for the main band");
+    assert_eq!(mixer_value(&s, "mixer.blue.sat"), 0.0, "the sample was reused, not taken again");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.develop_of(s.active().unwrap()).unwrap().mixer.is_neutral(), "a run of arrow presses is one undo step");
+    // the photo changed under the sample (exposure): a fresh sample, blue again
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+    let r = s.execute("develop.targeted", &json!({"target": "sat", "x": x, "y": y, "delta": 10, "round": true})).unwrap();
+    assert!(r.get("mixer.blue.sat").is_some(), "{r}");
+}

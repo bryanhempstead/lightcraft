@@ -182,6 +182,9 @@ pub struct MergeTask {
     rx: Receiver<Result<MergeOutput, String>>,
     /// merges.: the group it merges and the frames it was given.
     pub group: Option<(String, Vec<PhotoId>)>,
+    /// Merge again (Develop's merge. drop-down): the merged photo whose frames these are; the
+    /// result is a new photo in its place ([`lightcraft_engine::Session::finish_remerge`]).
+    pub remerge: Option<PhotoId>,
 }
 
 /// merges.: a group waiting to be merged (`merge.mergeGroups` in the app runs them one at a time
@@ -273,6 +276,9 @@ pub struct MergeState {
     pub after_ask: Option<PhotoId>,
     /// The keep. thumbnails: the one last clicked (⇧-click extends a run from it).
     pub keep_anchor: Option<usize>,
+    /// The Merge box opened by Develop's merge. drop-down: the merged photo and the frames it
+    /// shows. Confirmed with those frames, the merge is a re-merge of that photo.
+    pub remerge: Option<(PhotoId, Vec<PhotoId>)>,
 }
 
 /// The kinds the Merge… dialog switches between: (command, button label, hover text).
@@ -334,7 +340,7 @@ fn spawn(app: &LightcraftApp, options: &MergeDialog, ids: &[PhotoId], preview: b
     std::thread::Builder::new().name("photo-merge".into()).spawn(work).map_err(|e| e.to_string())?;
     #[cfg(target_arch = "wasm32")]
     work();
-    Ok(MergeTask { preview, job, options: options.clone(), progress, cancel, rx, group: None })
+    Ok(MergeTask { preview, job, options: options.clone(), progress, cancel, rx, group: None, remerge: None })
 }
 
 /// merges.: merge a group on the worker with its options (the merge. page's, else its kind's
@@ -468,11 +474,32 @@ pub fn skip_group(app: &mut LightcraftApp) -> Result<Value, String> {
     Ok(json!({"skipped": skipped, "next": r}))
 }
 
+/// Develop's merge. drop-down ▸ options.: the Merge box on `frames`, the original frames of the merged photo `old`,
+/// with the options `params` it was merged with (`command` its kind). Confirmed, the merge makes a new photo in
+/// the old one's place ([`lightcraft_engine::Session::finish_remerge`]); cancelled, nothing changed.
+pub fn open_remerge(app: &mut LightcraftApp, old: PhotoId, command: &str, params: Value, frames: Vec<PhotoId>) -> Result<Value, String> {
+    let r = open_ids(app, command, frames.clone())?;
+    if command != "merge.take"
+        && let Some(crate::state::Dialog::Merge { opts }) = app.ui.dialog.as_mut()
+    {
+        // (the options it was merged with; a field the recipe lacks keeps the box's default)
+        let mut o: MergeDialog = serde_json::from_value(params).map_err(|e| format!("the merge's options can't be read: {e}"))?;
+        o.command = command.to_string();
+        // (the frames of a merged photo are already tucked away: never stacked again)
+        o.stack = false;
+        o.keep = None;
+        *opts = o;
+    }
+    app.merge.remerge = Some((old, frames));
+    Ok(json!({"photos": r["photos"], "from": old.0, "command": command}))
+}
+
 fn open_ids(app: &mut LightcraftApp, command: &str, ids: Vec<PhotoId>) -> Result<Value, String> {
     if ids.len() < 2 {
         return Err("select at least 2 photos to merge".into());
     }
     app.merge.dialog_groups.clear();
+    app.merge.remerge = None;
     app.merge.ids = ids;
     app.merge.error = None;
     app.merge.preview = None;
@@ -605,7 +632,13 @@ pub fn start_final(app: &mut LightcraftApp, opts: &MergeDialog) -> Result<Value,
         t.cancel.store(true, Ordering::Relaxed);
     }
     let ids = app.merge.ids.clone();
-    let task = spawn(app, opts, &ids, false)?;
+    let mut task = spawn(app, opts, &ids, false)?;
+    // (the box Develop's merge. drop-down opened, on its frames: a new photo in the merged one's place)
+    if let Some((old, frames)) = app.merge.remerge.take()
+        && frames == ids
+    {
+        task.remerge = Some(old);
+    }
     app.merge.final_task = Some(task);
     remember_last(app, opts);
     Ok(json!({"started": true, "photos": ids.len()}))
@@ -619,6 +652,8 @@ pub fn start_last(app: &mut LightcraftApp, command: &str) -> Result<Value, Strin
         return Err("select at least 2 photos to merge".into());
     }
     app.merge.ids = ids;
+    // (a Merge Again box that was cancelled must not turn this merge into a re-merge)
+    app.merge.remerge = None;
     let opts = app.merge.last.get(command).cloned().unwrap_or_else(|| MergeDialog::for_command(command));
     start_final(app, &opts)
 }
@@ -653,6 +688,8 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             }
         }
         None => {
+            // the Merge box is closed (confirmed: `start_final` took it; cancelled: it is no re-merge now)
+            app.merge.remerge = None;
             if let Some(t) = app.merge.preview_task.take() {
                 t.cancel.store(true, Ordering::Relaxed);
             }
@@ -687,7 +724,11 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             Ok(r) => {
                 let Some(t) = app.merge.final_task.take() else { return };
                 let what = t.options.what();
-                match r.map_err(lightcraft_engine::EngineError::Other).and_then(|out| app.session.finish_merge(&t.job, out)) {
+                let finish = |app: &mut LightcraftApp, out| match t.remerge {
+                    Some(old) => app.session.finish_remerge(&t.job, out, old),
+                    None => app.session.finish_merge(&t.job, out),
+                };
+                match r.map_err(lightcraft_engine::EngineError::Other).and_then(|out| finish(app, out)) {
                     Ok(v) => {
                         // merges.: the frames are hidden, the merged photo goes where they were; the after-merge view
                         // gets this merge only when that worked

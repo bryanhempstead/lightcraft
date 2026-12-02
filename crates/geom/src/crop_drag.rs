@@ -73,6 +73,24 @@ impl CropHandle {
 /// - with `aspect`, the frame keeps that shape on every handle (when `start` had it);
 /// - the drag stops at the image edge instead of pushing the frame around, and slides along it.
 pub fn drag_crop(start: CropGeometry, handle: CropHandle, grab: Point, pointer: Point, w: f64, h: f64, aspect: Option<f64>) -> CropGeometry {
+    drag_crop_within(start, handle, grab, pointer, w, h, aspect, &|_| true)
+}
+
+/// [`drag_crop`] that also stays inside `fits`: the caller's test of a frame (rectangle + angle, normalized
+/// in the straightened frame) — on a warped photo (perspective, Upright, lens distortion with Constrain
+/// Crop) the picture is not the whole rotated rectangle. The dragged edges stop where `fits` stops being
+/// true, the opposite ones stay, with an aspect lock too. A start that doesn't fit is not held to it.
+#[allow(clippy::too_many_arguments)]
+pub fn drag_crop_within(
+    start: CropGeometry,
+    handle: CropHandle,
+    grab: Point,
+    pointer: Point,
+    w: f64,
+    h: f64,
+    aspect: Option<f64>,
+    fits: &dyn Fn(CropGeometry) -> bool,
+) -> CropGeometry {
     let sane = |v: f64| v.is_finite();
     let r0 = start.rect;
     if ![w, h, grab.x, grab.y, pointer.x, pointer.y, start.angle, r0.x0, r0.y0, r0.x1, r0.y1].iter().copied().all(sane)
@@ -97,13 +115,18 @@ pub fn drag_crop(start: CropGeometry, handle: CropHandle, grab: Point, pointer: 
     let aspect = aspect.map(|a| a.clamp(1.0 / MAX_RATIO, MAX_RATIO));
     // Unrotated, the frame must be exactly inside the image (`is_within_image` tolerates 1e-6, which
     // would leak out as a sliver past the edge and, after any clamp, a shifted ratio).
-    let feasible = |r: Rect| {
+    let in_image = |r: Rect| {
         if base.angle == 0.0 {
             r.x0 >= 0.0 && r.y0 >= 0.0 && r.x1 <= w && r.y1 <= h
         } else {
             CropGeometry { rect: r.scale(1.0 / w, 1.0 / h), angle: base.angle }.is_within_image(w, h)
         }
     };
+    // the caller's own limit (a warped photo's picture is not the whole rotated rectangle): held only
+    // when the drag starts inside it, so a crop that already sticks out is never frozen by it
+    let limited = fits(base);
+    let ok = |r: Rect| !limited || fits(CropGeometry { rect: r.scale(1.0 / w, 1.0 / h), angle: base.angle });
+    let feasible = |r: Rect| in_image(r) && ok(r);
     let min_side = MIN_CROP_FRACTION * w.min(h);
 
     let out = match (handle, aspect) {
@@ -130,7 +153,9 @@ pub fn drag_crop(start: CropGeometry, handle: CropHandle, grab: Point, pointer: 
             let (lo, hi) = (crate::Vec2::new(mid(lo.x, hi.x), mid(lo.y, hi.y)), crate::Vec2::new(mid_hi(lo.x, hi.x), mid_hi(lo.y, hi.y)));
             let u = back.apply_vec(crate::Vec2::new(dx, dy));
             let moved = turn.apply_vec(crate::Vec2::new(u.x.clamp(lo.x, hi.x), u.y.clamp(lo.y, hi.y)));
-            let r = sr.translate(moved);
+            // (a warped photo: only as far as the picture goes)
+            let at = |t: f64| sr.translate(crate::Vec2::new(moved.x * t, moved.y * t));
+            let r = at(bisect(0.0, 1.0, |t| ok(at(t))));
             if base.angle == 0.0 {
                 // exactly inside, as the other handles leave it
                 Rect::new(r.x0.max(0.0), r.y0.max(0.0), r.x1.min(w), r.y1.min(h))
@@ -233,8 +258,23 @@ pub fn drag_crop(start: CropGeometry, handle: CropHandle, grab: Point, pointer: 
 /// The same guarantees as [`drag_crop`] hold for any input: the result lies inside the rotated
 /// image and the drag stops at the image edge instead of pushing the centre around.
 pub fn drag_crop_centred(start: CropGeometry, handle: CropHandle, grab: Point, pointer: Point, w: f64, h: f64, aspect: Option<f64>) -> CropGeometry {
+    drag_crop_centred_within(start, handle, grab, pointer, w, h, aspect, &|_| true)
+}
+
+/// [`drag_crop_centred`] that also stays inside `fits` (see [`drag_crop_within`]).
+#[allow(clippy::too_many_arguments)]
+pub fn drag_crop_centred_within(
+    start: CropGeometry,
+    handle: CropHandle,
+    grab: Point,
+    pointer: Point,
+    w: f64,
+    h: f64,
+    aspect: Option<f64>,
+    fits: &dyn Fn(CropGeometry) -> bool,
+) -> CropGeometry {
     if handle == CropHandle::Move {
-        return drag_crop(start, handle, grab, pointer, w, h, aspect);
+        return drag_crop_within(start, handle, grab, pointer, w, h, aspect, fits);
     }
     let r0 = start.rect;
     if ![w, h, grab.x, grab.y, pointer.x, pointer.y, start.angle, r0.x0, r0.y0, r0.x1, r0.y1].iter().copied().all(f64::is_finite)
@@ -253,13 +293,18 @@ pub fn drag_crop_centred(start: CropGeometry, handle: CropHandle, grab: Point, p
     let sr = base.rect_px(w, h);
     let c = sr.center();
     let (dx, dy) = (((pointer.x - grab.x) * w).clamp(-2.0 * w, 2.0 * w), ((pointer.y - grab.y) * h).clamp(-2.0 * h, 2.0 * h));
-    let feasible = |r: Rect| {
+    let in_image = |r: Rect| {
         if base.angle == 0.0 {
             r.x0 >= 0.0 && r.y0 >= 0.0 && r.x1 <= w && r.y1 <= h
         } else {
             CropGeometry { rect: r.scale(1.0 / w, 1.0 / h), angle: base.angle }.is_within_image(w, h)
         }
     };
+    // the caller's own limit (a warped photo's picture is not the whole rotated rectangle): held only
+    // when the drag starts inside it, so a crop that already sticks out is never frozen by it
+    let limited = fits(base);
+    let ok = |r: Rect| !limited || fits(CropGeometry { rect: r.scale(1.0 / w, 1.0 / h), angle: base.angle });
+    let feasible = |r: Rect| in_image(r) && ok(r);
     let min_side = MIN_CROP_FRACTION * w.min(h);
     let centred = |hw: f64, hh: f64| Rect::new(c.x - hw, c.y - hh, c.x + hw, c.y + hh);
     let (mx0, mx1, my0, my1) = sides(handle);
@@ -682,5 +727,50 @@ mod tests {
                 prop_assert!(g.rect.x0.is_finite() && g.rect.y1.is_finite());
             }
         }
+    }
+
+    // Feature: the caller's own limit (a warped photo's picture is smaller than the rotated rectangle)
+    //   Scenario: every handle, pulled out, stops at the limit and leaves the opposite edges alone
+    #[test]
+    fn given_a_limit_when_any_handle_is_pulled_out_then_it_stops_at_the_limit_and_the_rest_stays() {
+        // the picture ends at y = 0.8 (a bottom edge higher than the photo's) and at x = 0.9
+        let fits = |g: CropGeometry| g.rect.y1 <= 0.8 + 1e-9 && g.rect.x1 <= 0.9 + 1e-9;
+        let start = geo(0.3, 0.3, 0.6, 0.6);
+        for (hd, from, to, kept) in [
+            (Bottom, p(0.45, 0.6), p(0.45, 1.5), [Some(0.3), Some(0.3), Some(0.6), None]),
+            (BottomRight, p(0.6, 0.6), p(1.5, 1.5), [Some(0.3), Some(0.3), None, None]),
+            (Right, p(0.6, 0.45), p(1.5, 0.45), [Some(0.3), Some(0.3), None, Some(0.6)]),
+            (Top, p(0.45, 0.3), p(0.45, -1.0), [Some(0.3), None, Some(0.6), Some(0.6)]),
+        ] {
+            for aspect in [None, Some(1.5)] {
+                let g = drag_crop_within(start, hd, from, to, W, H, aspect, &fits);
+                let r = g.rect;
+                assert!(fits(g), "{hd:?} {aspect:?}: stayed inside the limit: {r:?}");
+                // [x0, y0, x1, y1] that must not move (with a lock an edge handle may slide the other axis)
+                let now = [r.x0, r.y0, r.x1, r.y1];
+                let slides = |i: usize| {
+                    aspect.is_some() && ((matches!(hd, Bottom | Top) && i.is_multiple_of(2)) || (matches!(hd, Right | Left) && i % 2 == 1))
+                };
+                let anchored = kept.iter().enumerate().filter(|(i, k)| k.is_some() && !slides(*i));
+                for (i, k) in anchored {
+                    assert!(near(now[i], k.unwrap_or_default()), "{hd:?} {aspect:?}: edge {i} moved: {r:?}");
+                }
+            }
+        }
+        // …right up to the limit, not short of it
+        let g = drag_crop_within(start, Bottom, p(0.45, 0.6), p(0.45, 1.5), W, H, None, &fits);
+        assert!(near(g.rect.y1, 0.8), "{:?}", g.rect);
+        // without the limit the same drag runs to the photo's edge
+        assert!(near(drag(start, Bottom, p(0.45, 0.6), p(0.45, 1.5), None).rect.y1, 1.0));
+        // a start that already sticks out is not frozen by it
+        let out = geo(0.3, 0.3, 0.6, 0.95);
+        let g = drag_crop_within(out, Top, p(0.45, 0.3), p(0.45, 0.4), W, H, None, &fits);
+        assert!(near(g.rect.y0, 0.4) && near(g.rect.y1, 0.95), "{:?}", g.rect);
+        // move: slides only as far as the limit allows
+        let g = drag_crop_within(start, Move, p(0.45, 0.45), p(0.45, 1.45), W, H, None, &fits);
+        assert!(near(g.rect.y1, 0.8) && near(g.rect.height(), 0.3), "{:?}", g.rect);
+        // centred drags too
+        let g = drag_crop_centred_within(start, Bottom, p(0.45, 0.6), p(0.45, 1.5), W, H, None, &fits);
+        assert!(fits(g) && g.rect.y1 > 0.7, "{:?}", g.rect);
     }
 }

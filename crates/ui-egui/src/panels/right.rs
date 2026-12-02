@@ -1471,8 +1471,14 @@ pub(crate) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 lightcraft_catalog::Source::File { path } => path.clone(),
                 lightcraft_catalog::Source::Demo { .. } => crate::i18n::tr("Generated demo photo").into(),
             };
-            ui.add(egui::Label::new(egui::RichText::new(path).size(12.0).color(t.text_label)).truncate());
-            if crate::menus::ui_enabled(app, "app.showInFinder") {
+            let reveal = crate::menus::ui_enabled(app, "app.showInFinder");
+            // (the path stops 8 px before the reveal button, never under it)
+            let w = (ui.available_width() - if reveal { 28.0 + ui.spacing().item_spacing.x } else { 8.0 }).max(20.0);
+            ui.scope(|ui| {
+                ui.set_max_width(w);
+                ui.add(egui::Label::new(egui::RichText::new(path).size(12.0).color(t.text_label)).truncate());
+            });
+            if reveal {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if crate::widgets::icon_button(ui, "infoReveal", Icon::Folder, vec2(20.0, 20.0), false, true, crate::menus::reveal_label())
                         .clicked()
@@ -1482,6 +1488,7 @@ pub(crate) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 });
             }
         });
+        crate::fav_keep_ui::info_line(app, ui, p.id);
         // the folder's arrow: every photo of that folder (Lightroom's field arrow)
         let folder = lightcraft_catalog::columns::values(&p, &app.session.catalog, "folder").into_iter().find(|f| !f.is_empty());
         if let Some(f) = folder {

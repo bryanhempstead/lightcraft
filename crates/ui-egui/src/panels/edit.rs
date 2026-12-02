@@ -126,14 +126,16 @@ pub fn classic_section(id: &str) -> &str {
 /// HSL / Color, Color Grading, Detail, Lens Corrections, Transform, Effects, Calibration.
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let t = Tokens::get(ui.ctx());
-    let d = app.session.develop_of(id).unwrap_or_default();
-    // a raw shown from its embedded JPEG (preview only) gets the rendered-file white balance scale
-    let raw = app.session.catalog.photo(id).is_some_and(|p| p.develops_raw() && !p.relative_wb());
-    let mut d = d;
-    if d.wb.mode == WbMode::AsShot && app.session.catalog.photo(id).is_some_and(|p| p.relative_wb()) {
+    let mut d = app.session.develop_of(id).unwrap_or_default();
+    // The white balance rows follow the decoded source (`Session::shown_wb`): on As Shot its as-shot
+    // white, not the numbers stored at import, and the Kelvin scale only where that white is absolute
+    // (a raw shown from its embedded JPEG, or one the decoder reads relatively, has the rendered-file scale).
+    let shown = app.session.shown_wb(id, &d);
+    let raw = shown.absolute;
+    if (d.wb.temp, d.wb.tint) != (shown.temp, shown.tint) {
         let wb = &mut std::sync::Arc::make_mut(&mut d).wb;
-        wb.temp = 6500.0;
-        wb.tint = 0.0;
+        wb.temp = shown.temp;
+        wb.tint = shown.tint;
     }
     let preview_only = app.session.catalog.photo(id).and_then(|p| p.preview_only.clone());
     if let Some(why) = &preview_only {

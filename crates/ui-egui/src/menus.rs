@@ -199,6 +199,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // frame the Enhance / Merge previews (what dragging and the wheel do over them)
     ("enhance.view", "Frame Enhance Preview", None, ""),
     ("merge.view", "Frame Merge Preview", None, ""),
+    ("merge.remergeOptions", "Merge Again…", None, "Photo>Photo Merge"),
     ("merge.hintPano", "Merge Suggested Panorama", None, ""),
     ("merge.hintNo", "Don't Suggest This Panorama", None, ""),
     ("dialog.mergeHdr", "HDR…", Some("Ctrl+H"), "Photo>Photo Merge"),
@@ -654,6 +655,9 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         return Some(r);
     }
     if let Some(r) = crate::pano_hint::run_command(app, id, p) {
+        return Some(r);
+    }
+    if let Some(r) = crate::remerge::run_command(app, id, p) {
         return Some(r);
     }
     if let Some(r) = crate::panels::galleries::run_command(app, id, p) {
@@ -2497,7 +2501,7 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
             return Some(r);
         }
         "app.export" => crate::control::export_active(app, p),
-        "app.showInFinder" => show_in_finder(app),
+        "app.showInFinder" => show_in_finder(app, p),
         "app.discord" | "app.website" | "app.github" | "app.artcraft" | "app.help" | "app.feedback" => {
             let url = crate::links::url_of(id).unwrap_or(crate::links::WEBSITE);
             crate::links::open(app, url)
@@ -2517,6 +2521,7 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
             app.session.active().is_some() || s == "panel.close" || crate::panels::order::COMMANDS.contains(&s)
         }
         "dialog.syncSettings" => app.session.selection.ids.len() > 1,
+        "merge.remergeOptions" => app.session.active().is_some_and(|id| app.session.merge_recipe(id).is_some()) && app.merge.final_task.is_none(),
         "dialog.publish" => matches!(app.session.source, lightcraft_engine::LibrarySource::Published(_)),
         "dialog.exportToPhotos" => app.session.active().is_some() && lightcraft_engine::apple_photos::available(),
         "app.export" | "dialog.export" | "dialog.createPreset" | "dialog.rename" | "dialog.captureTime" | "dialog.copySettings" => {
@@ -2875,11 +2880,20 @@ pub fn reveal_label() -> &'static str {
 }
 
 /// Reveal the active photo's original in the system file manager.
-fn show_in_finder(app: &mut LightcraftApp) -> Result<Value, String> {
+/// `{kept: true}` reveals the photo's kept copy (favorites keeper, Info ▸ kept.) instead of the original.
+fn show_in_finder(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     let id = app.session.active().ok_or("no photo selected")?;
     let path = match app.session.catalog.photo(id).map(|p| p.source.clone()) {
         Some(lightcraft_engine::catalog::Source::File { path }) => path,
         _ => return Err("this photo has no file (demo scene)".into()),
+    };
+    let path = if p.get("kept").and_then(Value::as_bool).unwrap_or(false) {
+        match app.session.fav_keep_photo(id) {
+            Some(lightcraft_engine::fav_keep::PhotoKeep::Kept { path, .. }) => path,
+            _ => return Err("this photo has no kept copy yet".into()),
+        }
+    } else {
+        path
     };
     let reveal = app.services.reveal.as_mut().ok_or("not available here")?;
     reveal(&path)?;

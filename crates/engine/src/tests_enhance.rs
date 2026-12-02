@@ -207,3 +207,72 @@ fn lens_blur_and_depth_range_follow_the_depth_map() {
     let job = s.render_job(pid, 192, 192, false, false).unwrap();
     assert!(job.run().rendered.is_ok());
 }
+
+/// A vendor raw's white balance lives in multipliers beside the colour tags; the DNG an enhanced
+/// photo is written as needs it as `AsShotNeutral`, or it reads daylight (Bryan 2026-11-24 for the
+/// merge, +7 where the frames read -7). A DNG source keeps its tags bit for bit.
+#[cfg(feature = "enhance")]
+#[test]
+fn an_enhanced_vendor_raws_dng_reads_the_sources_temp_and_tint() {
+    use lightcraft_raw::*;
+    let raw_of = |format: RawFormat, wb: Option<[f32; 3]>, neutral: Option<[f64; 3]>, model: &str| {
+        let cm = lightcraft_color::Mat3([[0.9, -0.3, -0.1], [-0.4, 1.2, 0.1], [-0.05, 0.15, 0.7]]);
+        let fm = lightcraft_color::bradford(lightcraft_color::D65, lightcraft_color::D50).mul(&lightcraft_color::SRGB.to_xyz());
+        RawImage {
+            format,
+            width: 32,
+            height: 24,
+            cpp: 3,
+            data: RawData::F32(vec![0.3; 32 * 24 * 3]),
+            cfa: None,
+            bits: 16,
+            black: BlackLevel::uniform(0.0),
+            white: vec![1.0],
+            active_area: Rect::new(0, 0, 32, 24),
+            crop: Rect::new(0, 0, 32, 24),
+            orientation: Orientation::Normal,
+            color: ColorData {
+                illuminant: [21, 0],
+                color_matrix: [Some(cm), None],
+                forward_matrix: [Some(fm), None],
+                as_shot_neutral: neutral,
+                baseline_exposure: 0.25,
+                ..Default::default()
+            },
+            wb_multipliers: wb,
+            linearized: false,
+            opcodes: OpcodeLists::default(),
+            metadata: lightcraft_meta::Metadata { make: Some("Nowhere".into()), model: Some(model.into()), iso: Some(200), ..Default::default() },
+        }
+    };
+    let white = |raw: &RawImage| lightcraft_color::cct::xy_to_temp_tint(lightcraft_raw::color::as_shot_white_xy(raw));
+    let written = |raw: &RawImage| {
+        let color = crate::enhance::dng_color(raw);
+        let img = lightcraft_raster::Rgb32f::from_fn(32, 24, |x, y| [0.2 + x as f32 / 64.0, 0.3, 0.1 + y as f32 / 48.0]);
+        let bytes = lightcraft_merge::write_linear_dng(
+            &img,
+            &lightcraft_merge::FrameColor::Camera(Box::new(color)),
+            Orientation::Normal,
+            &raw.metadata,
+            0.0,
+            lightcraft_merge::DngSamples::Half,
+        )
+        .unwrap();
+        decode(&bytes).unwrap()
+    };
+    for format in [RawFormat::Raf, RawFormat::Arw, RawFormat::Cr3, RawFormat::Nef] {
+        let vendor = raw_of(format, Some([2.0, 1.0, 1.6]), None, "Unlisted 9000");
+        let (st, si) = white(&vendor);
+        assert!((st - 6504.0).abs() > 300.0 || si.abs() > 3.0, "{format:?}: a white that is not daylight, or the test proves nothing: {st} {si}");
+        let (et, ei) = white(&written(&vendor));
+        assert!((st - et).abs() <= 1.0 && (si - ei).abs() <= 0.1, "{format:?}: source {st} K / {si}, enhanced {et} K / {ei}");
+        // the same camera for which no Adobe profile is installed: the exposure is the file's own
+        assert_eq!(crate::enhance::dng_color(&vendor).baseline_exposure, 0.25);
+    }
+    // a DNG source: its tags pass through untouched
+    let dng = raw_of(RawFormat::Dng, None, Some([0.5, 1.0, 0.625]), "Unlisted 9000");
+    assert_eq!(crate::enhance::dng_color(&dng), dng.color);
+    let (st, si) = white(&dng);
+    let (et, ei) = white(&written(&dng));
+    assert!((st - et).abs() <= 1.0 && (si - ei).abs() <= 0.1, "{st} {si} / {et} {ei}");
+}

@@ -261,6 +261,42 @@ fn merges_specs() -> Vec<CommandSpec> {
                 s.merge_show_in(&ids, only)
             }
         ),
+        cmd!(
+            "merge.remerge",
+            "Merge Again",
+            [],
+            None,
+            "{id?: a merged photo (the active one), options?: {the merge's options, camelCase, over the ones it was made with: projection, deghost, align, autoCrop, boundaryWarp, fillEdges, autoSettings, bracket …}} — Develop's merge. drop-down: merges the photo's original frames again with these options → a NEW photo (`<name>-Pano-2.dng` …) in its place (merges. kind, albums); the old one stays; the new one takes its rating, flag, label, title, caption, copyright, keywords, normal albums and develop settings except crop, transform, masks and spots; one undo step; works by id whatever photo is active. Missing or offline frames, or the same bytes as a photo already in the library, refuse with a message and change nothing → {id, path, from, …}",
+            always,
+            |s, p| {
+                let id = p
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .map(PhotoId)
+                    .or_else(|| s.active())
+                    .ok_or_else(|| bad("merge.remerge", "no merged photo: pass `id`"))?;
+                let options = p.get("options").cloned().unwrap_or_else(|| json!({}));
+                s.remerge_now(id, &options)
+            }
+        ),
+        cmd!(
+            query "merge.recipe",
+            "Merge Recipe",
+            [],
+            None,
+            "{id?: a merged photo (the active one)} → {id, command, params, frames: [photo id], available: bool, problem?} — what the photo was made from (`recipe: null` when nothing is remembered of it)",
+            always,
+            |s, p| {
+                let id = p.get("id").and_then(Value::as_u64).map(PhotoId).or_else(|| s.active()).ok_or_else(|| bad("merge.recipe", "no photo: pass `id`"))?;
+                Ok(match s.merge_recipe(id) {
+                    None => json!({"id": id.0, "recipe": null}),
+                    Some(r) => {
+                        let problem = s.remerge_frames(id).err().map(|e| e.to_string());
+                        json!({"id": id.0, "command": r.command, "params": r.params, "frames": r.frames, "available": problem.is_none(), "problem": problem})
+                    }
+                })
+            }
+        ),
     ]
 }
 

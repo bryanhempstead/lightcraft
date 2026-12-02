@@ -347,6 +347,23 @@ pub(crate) fn pick_slider(ctx: &egui::Context, id: &str) {
     ctx.data_mut(|m| m.insert_temp(egui::Id::new(PICKED), (id.to_string(), pass)));
 }
 
+/// The targeted adjustment tool's hover (Lightroom highlights the slider a drag would move): the
+/// control ids, stamped with the pass they were last set in (so they fade out the moment the loupe
+/// stops setting them: the pointer left the photo, the tool was turned off).
+const TARGETED_HOVER: &str = "targeted-hover";
+
+/// The loupe's call each pass while the pointer is on the photo with a targeted tool armed.
+pub fn set_targeted_hover(ctx: &egui::Context, controls: &[String]) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|m| m.insert_temp(egui::Id::new(TARGETED_HOVER), (controls.to_vec(), pass)));
+}
+
+/// Whether the targeted tool's hover names control `id` (set this pass or the one before).
+pub fn targeted_hover_has(ctx: &egui::Context, id: &str) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|m| m.get_temp::<(Vec<String>, u64)>(egui::Id::new(TARGETED_HOVER))).is_some_and(|(c, at)| at + 1 >= pass && c.iter().any(|x| x == id))
+}
+
 /// Note `id` as drawn this pass; returns the previous pass's order (complete).
 fn note_order(ctx: &egui::Context, id: &str) -> Vec<String> {
     let pass = ctx.cumulative_pass_nr();
@@ -367,6 +384,15 @@ pub fn slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label_
     let w = ui.available_width();
     let classic = classic_rows(ui.ctx());
     let (row, _) = ui.allocate_exact_size(vec2(w, if classic { CLASSIC_SLIDER_H } else { t.slider_row_h }), Sense::hover());
+    // the targeted tool's hover: the sliders a drag at the pointer would move are tinted
+    if targeted_hover_has(ui.ctx(), spec.id) {
+        // (8 px in from the panel's edges; rows of two neighbouring bands join into one band)
+        ui.painter().rect_filled(
+            Rect::from_min_max(pos2(row.left() + 8.0, row.top()), pos2(row.right() - 10.0, row.bottom())),
+            4.0,
+            t.accent.gamma_multiply(0.22),
+        );
+    }
     let (label_rect, track_rect, value_rect) = if classic {
         // Lightroom Classic: "Exposure ───o─── +0.35" on one row
         // (the right padding leaves room for the panel's scroll bar)

@@ -1612,8 +1612,10 @@ fn say(app: &mut crate::LightcraftApp, text: impl Into<String>) {
 /// Show a control's value after a nudge / MIDI move ("Exposure +0.35").
 fn hud(app: &mut crate::LightcraftApp, control: &str) {
     let Some(spec) = lightcraft_develop::controls::find(control) else { return };
-    let Some(id) = app.session.active() else { return };
-    let v = app.session.develop_of(id).and_then(|d| lightcraft_develop::controls::get(&d, control)).unwrap_or(spec.default);
+    if app.session.active().is_none() {
+        return;
+    }
+    let v = current_value(app, control).unwrap_or(spec.default);
     let text = format!("{} {}", crate::i18n::tr(spec.label), spec.format(v));
     say(app, text);
 }
@@ -2101,9 +2103,9 @@ fn dial_value(control: &str, cur: f64, d: f64, line: Option<(f64, f64)>) -> f64 
 fn current_value(app: &crate::LightcraftApp, control: &str) -> Option<f64> {
     let id = app.session.active()?;
     let d = app.session.develop_of(id)?;
-    if matches!(control, "wb.temp" | "wb.tint") && d.wb.mode == lightcraft_develop::WbMode::AsShot {
-        let info = app.session.source_info(id);
-        return Some(if control == "wb.temp" { info.as_shot_temp } else { info.as_shot_tint });
+    if matches!(control, "wb.temp" | "wb.tint") {
+        let wb = app.session.shown_wb(id, &d);
+        return Some(if control == "wb.temp" { wb.temp } else { wb.tint });
     }
     lightcraft_develop::controls::get(&d, control)
 }
