@@ -23,6 +23,9 @@ pub enum ViewMode {
     Map,
     /// The galleries. tab (LC-GALLERIES): Second Brain's client galleries.
     Galleries,
+    /// The export. tab (LC-EXPORT-PAGE): the photos to export, every export option and the
+    /// albums and folders to take them from, on one page.
+    Export,
 }
 
 /// Lightroom Classic's modules: Library (grid, loupe, compare, survey; organising) and Develop
@@ -46,7 +49,8 @@ impl Module {
             | ViewMode::Survey
             | ViewMode::People
             | ViewMode::Map
-            | ViewMode::Galleries => Some(Module::Library),
+            | ViewMode::Galleries
+            | ViewMode::Export => Some(Module::Library),
             ViewMode::Detail | ViewMode::Reference => None,
         }
     }
@@ -1220,6 +1224,9 @@ pub struct UiState {
     pub reference: Option<u64>,
     /// The Map module's view: centre and zoom (kept between sessions).
     pub map: MapUi,
+    /// The export. tab: pane widths, the source and its unchecked photos, metadata sets, options
+    /// (kept between sessions).
+    pub export_page: crate::export_page::PagePrefs,
     /// Transient toast text, expiry (seconds of app time), and optional colour-label styling.
     #[serde(skip)]
     pub toast: Option<(String, f64, Option<lightcraft_catalog::ColorLabel>)>,
@@ -1712,6 +1719,7 @@ impl Default for UiState {
             compare: None,
             reference: None,
             map: MapUi::default(),
+            export_page: Default::default(),
             toast: None,
             toast_undo: None,
             delete_kept: None,
@@ -1785,7 +1793,7 @@ impl UiState {
             self.view = ViewMode::Detail;
         }
         // (the map is a module of its own: Library goes back to the grid or loupe from it)
-        if self.module == Module::Library && !matches!(self.view, ViewMode::Map | ViewMode::Galleries) {
+        if self.module == Module::Library && !matches!(self.view, ViewMode::Map | ViewMode::Galleries | ViewMode::Export) {
             self.library_view = self.view;
         }
     }
@@ -1832,6 +1840,7 @@ impl UiState {
         if !WHEEL_STEPS.contains(&self.wheel_step) {
             self.wheel_step = 25;
         }
+        self.export_page = std::mem::take(&mut self.export_page).sanitized();
         self.loupe_overlay = std::mem::take(&mut self.loupe_overlay).sanitized();
         self.settings = std::mem::take(&mut self.settings).migrated();
         if !crate::state::PREVIEW_EDGES.contains(&self.settings.preview_edge) {

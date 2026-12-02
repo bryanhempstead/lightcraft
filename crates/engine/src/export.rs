@@ -847,6 +847,10 @@ pub struct ExportOptions {
     pub remove_people: bool,
     /// Write Keywords as Lightroom Hierarchy (`lr:hierarchicalSubject`, full `a|b|c` paths).
     pub keyword_hierarchy: bool,
+    /// Keywords added to every exported file besides the photo's own (the export. page's
+    /// metadata sets); written wherever the Metadata policy writes keywords.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_keywords: Vec<String>,
     /// Text watermark (none when absent or the text is empty).
     pub watermark: Option<Watermark>,
     /// Output colour space (AVIF is always sRGB: its muxer cannot embed a profile).
@@ -1172,6 +1176,7 @@ impl Default for ExportOptions {
             remove_location: false,
             remove_people: false,
             keyword_hierarchy: false,
+            extra_keywords: Vec::new(),
             watermark: None,
             color_space: OutputSpace::Srgb,
             icc_profile: None,
@@ -1185,6 +1190,9 @@ impl Default for ExportOptions {
         }
     }
 }
+
+/// The most keywords `extraKeywords` takes (a metadata set is a handful; this stops a runaway list).
+pub const MAX_EXTRA_KEYWORDS: usize = 500;
 
 /// The `app.export` params that are not export options: which photos, where to, a preset to start
 /// from, and the desktop app's background flag.
@@ -1229,6 +1237,7 @@ pub const OPTION_PARAMS: &[&str] = &[
     "removeLocation",
     "removePeople",
     "keywordHierarchy",
+    "extraKeywords",
     "watermark",
     "colorSpace",
     "bitDepth",
@@ -1365,6 +1374,11 @@ impl ExportOptions {
                     int(k, v, 0, 999_999)?;
                 }
                 "package" => crate::export_package::PackageOptions::validate(cmd, v)?,
+                "extraKeywords" => {
+                    if !v.as_array().is_some_and(|a| a.len() <= MAX_EXTRA_KEYWORDS && a.iter().all(Value::is_string)) {
+                        return Err(bad(format!("`{k}` must be an array of at most {MAX_EXTRA_KEYWORDS} keywords (strings)")));
+                    }
+                }
                 "video" => {
                     let ok = v.as_object().is_some_and(|o| o.keys().all(|x| matches!(x.as_str(), "include" | "format" | "quality")))
                         && serde_json::from_value::<crate::video::VideoExport>(v.clone()).is_ok();
@@ -1552,6 +1566,19 @@ impl ExportOptions {
             remove_location: p.get("removeLocation").and_then(Value::as_bool).unwrap_or(d.remove_location),
             remove_people: p.get("removePeople").and_then(Value::as_bool).unwrap_or(d.remove_people),
             keyword_hierarchy: p.get("keywordHierarchy").and_then(Value::as_bool).unwrap_or(d.keyword_hierarchy),
+            extra_keywords: p
+                .get("extraKeywords")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    let mut out: Vec<String> = Vec::new();
+                    for k in a.iter().filter_map(Value::as_str).map(str::trim).filter(|k| !k.is_empty()) {
+                        if out.len() < MAX_EXTRA_KEYWORDS && !out.iter().any(|x| x.eq_ignore_ascii_case(k)) {
+                            out.push(k.to_string());
+                        }
+                    }
+                    out
+                })
+                .unwrap_or(d.extra_keywords),
             watermark: match p.get("watermark") {
                 Some(Value::String(t)) => Some(Watermark { text: t.clone(), ..Default::default() }),
                 Some(v @ Value::Object(_)) => serde_json::from_value(v.clone()).ok(),
@@ -2218,8 +2245,14 @@ pub fn export_keywords_with(
             &empty
         }
     };
-    let kws: Vec<String> =
+    let mut kws: Vec<String> =
         photo.meta.keywords.iter().filter(|k| !(o.remove_people && cat.keyword_info(k).is_some_and(|i| i.person))).cloned().collect();
+    // the export. page's metadata sets: on every file, once (a photo that has the keyword keeps one)
+    for k in &o.extra_keywords {
+        if !kws.iter().any(|x| x.eq_ignore_ascii_case(k)) {
+            kws.push(k.clone());
+        }
+    }
     let ek = cat.export_keywords(&kws);
     let mut flat = ek.flat;
     if !o.remove_people {
