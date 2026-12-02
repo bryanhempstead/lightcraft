@@ -1591,6 +1591,8 @@ mod tests_metadata_status;
 #[cfg(test)]
 mod tests_missing;
 #[cfg(test)]
+mod tests_multi_exposure;
+#[cfg(test)]
 mod tests_naming;
 #[cfg(test)]
 mod tests_organize;

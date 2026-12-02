@@ -43,6 +43,7 @@ fn tag_of(command: &str) -> &'static str {
         "merge.hdrPanorama" => "hdr.panorama.",
         "merge.focus" => "focus.stack.",
         "merge.take" => "take.",
+        "merge.multiExposure" => "multi.exposure.",
         _ => "hdr.",
     }
 }

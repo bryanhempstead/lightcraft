@@ -73,6 +73,7 @@ pub fn params_of(kind: &MergeKind, finish: &MergeFinish) -> Value {
             put(&mut v, "base", json!(take.base));
             put(&mut v, "swaps", serde_json::to_value(&take.swaps).unwrap_or(json!([])));
         }
+        MergeKind::MultiExposure { multi } => put(&mut v, "layers", serde_json::to_value(&multi.layers).unwrap_or(json!([]))),
     }
     v
 }

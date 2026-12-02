@@ -252,7 +252,7 @@ Keys are the Mac ones (⌘ = Cmd, ⌥ = Alt, ⇧ = Shift, ⌃ = Ctrl); on Window
 
 ### Photo
 
-101 items, 44 with keys.
+102 items, 44 with keys.
 
 | item | keys | command |
 |---|---|---|
@@ -308,6 +308,7 @@ Keys are the Mac ones (⌘ = Cmd, ⌥ = Alt, ⇧ = Shift, ⌃ = Ctrl); on Window
 | Photo Merge ▸ HDR Panorama… |  | `dialog.mergeHdrPanorama` |
 | Photo Merge ▸ Focus Stack… | `⌃⌥F` | `dialog.mergeFocus` |
 | Photo Merge ▸ Best Take… | `⌃⌥T` | `dialog.mergeTake` |
+| Photo Merge ▸ Multiple Exposure… |  | `dialog.mergeMulti` |
 | Photo Merge ▸ Merge… | `⌘⇧M` | `dialog.merge` |
 | Auto Settings | `⇧A` | `develop.auto` |
 | Black & White | `V` | `develop.treatment` |

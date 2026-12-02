@@ -8,6 +8,7 @@
 //!   multi-band blending, boundary warp, auto crop, fill edges).
 //! - [`focus`]: photos focused at different distances → one photo sharp throughout (focus stacking).
 //! - [`take`]: Best Take — each person's face from the frame picked for them, onto one frame.
+//! - [`multi`]: multiple exposure — layers with blend modes, opacity, a place and a mask, composited in linear light.
 //! - [`output`]: results as linear DNGs (16-bit float for HDR) with the source's colour tags.
 //!
 //! Every algorithm here is our own implementation from published papers (cited in each module);
@@ -21,6 +22,7 @@ pub mod focus;
 pub mod frame;
 pub mod hdr;
 pub mod linalg;
+pub mod multi;
 pub mod output;
 pub mod pano;
 pub mod ransac;
@@ -30,6 +32,7 @@ pub mod take;
 pub use focus::{FocusOptions, FocusResult, merge_focus};
 pub use frame::{Frame, FrameColor, camera_color, load_frame};
 pub use hdr::{Deghost, HdrOptions, HdrResult, merge_hdr};
+pub use multi::{Blend, Layer, Mask, MaskShape, MultiOptions, MultiResult};
 pub use output::{DngSamples, write_linear_dng};
 pub use pano::{PanoOptions, PanoResult, Projection, stitch};
 pub use take::{FaceSwap, TakeOptions, TakeResult, best_take};

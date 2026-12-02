@@ -1296,6 +1296,7 @@ fn group_block(
                 MergeType::Stack => "focus.stack. — focused near to far → one photo sharp throughout",
                 MergeType::HdrPano => "hdr.panorama. — a bracket at each position → merged, then stitched",
                 MergeType::Sequence => "sequence. — shots fired back to back: grouped, never merged",
+                MergeType::MultiExposure => "multi.exposure. — layers blended into one photo",
             };
             if ui.selectable_label(k == g.kind, crate::i18n::tr(what)).clicked() {
                 let _ = app.run("merge.setKind", json!({"id": g.id, "kind": k.id()}));

@@ -441,15 +441,23 @@ pub enum MergeType {
     /// Not a merge: shots fired back to back with slight movement (a wedding's candids), grouped
     /// and never merged (`sequence.`).
     Sequence,
+    /// A photo made of layers (multiple exposure): never found, only made by hand (`merge.multiExposure`); the photos
+    /// it was made of stay visible.
+    MultiExposure,
 }
 
 impl MergeType {
+    /// The kinds a merges. group can be (a multi.exposure. is made by hand, never found).
     pub const ALL: [MergeType; 5] = [MergeType::Hdr, MergeType::Pano, MergeType::Stack, MergeType::HdrPano, MergeType::Sequence];
-    /// The kinds a Photo Merge makes a photo of (all but [`MergeType::Sequence`]).
+    /// The kinds a Photo Merge makes a photo of from a merges. group (not a sequence., not a multi.exposure.).
     pub const MERGES: [MergeType; 4] = [MergeType::Hdr, MergeType::Pano, MergeType::Stack, MergeType::HdrPano];
     /// A sequence is grouped, never merged.
     pub fn is_merge(self) -> bool {
         self != MergeType::Sequence
+    }
+    /// Found by the finder and listed as a group to review (all but [`MergeType::MultiExposure`]).
+    pub fn is_found(self) -> bool {
+        self != MergeType::MultiExposure
     }
     /// `hdr`, `pano`, `stack`, `hdrPano` (commands, records).
     pub fn id(self) -> &'static str {
@@ -459,6 +467,7 @@ impl MergeType {
             MergeType::Stack => "stack",
             MergeType::HdrPano => "hdrPano",
             MergeType::Sequence => "sequence",
+            MergeType::MultiExposure => "multiExposure",
         }
     }
     /// The label on thumbnails and buttons: `hdr.`, `panorama.`, `focus.stack.`, `hdr.panorama.`.
@@ -469,6 +478,7 @@ impl MergeType {
             MergeType::Stack => "focus.stack.",
             MergeType::HdrPano => "hdr.panorama.",
             MergeType::Sequence => "sequence.",
+            MergeType::MultiExposure => "multi.exposure.",
         }
     }
     /// The Photo Merge command that makes it.
@@ -480,6 +490,7 @@ impl MergeType {
             MergeType::HdrPano => "merge.hdrPanorama",
             // never merged: the command that "makes" it only stacks and groups
             MergeType::Sequence => "sequence.mark",
+            MergeType::MultiExposure => "merge.multiExposure",
         }
     }
     /// From an id, a tag or a Photo Merge kind (`hdr`, `pano.`, `panorama`, `focus`, `hdrPanorama`, `hdr.pano.`, `sequence.`).
@@ -490,6 +501,7 @@ impl MergeType {
             "stack" | "focus" | "focusstack" => Some(MergeType::Stack),
             "hdrpano" | "hdrpanorama" => Some(MergeType::HdrPano),
             "sequence" | "seq" => Some(MergeType::Sequence),
+            "multiexposure" | "multi" | "double" | "doubleexposure" => Some(MergeType::MultiExposure),
             _ => None,
         }
     }

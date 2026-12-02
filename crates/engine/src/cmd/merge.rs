@@ -24,7 +24,10 @@ fn run(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
     if !bool_or(p, "preview", false) {
         return s.merge_now(kind, finish, &ids);
     }
-    let job = s.plan_merge(kind, finish, &ids, true)?;
+    let mut job = s.plan_merge(kind, finish, &ids, true)?;
+    if let Some(edge) = p.get("edge").and_then(Value::as_u64) {
+        job.preview = Some((edge as usize).clamp(64, 2048));
+    }
     let out = job.run(&|_, _| true).map_err(|e| bad(id, e))?;
     let mut info = out.info;
     if let (Some(path), Some(img)) = (str_param(p, "previewPath"), &out.preview) {
@@ -343,6 +346,15 @@ fn base_specs() -> Vec<CommandSpec> {
             "{ids?, align=true, autoSettings=true, stack=false, keep?: [photo ids that stay visible, out of the stack], preview=false, previewPath?} — photos focused at different distances → one DNG sharp throughout (`<name>-Focus.dng`)",
             can_merge,
             |s, p| run(s, "merge.focus", p)
+        ),
+        cmd!(
+            "merge.multiExposure",
+            "Multiple Exposure",
+            [],
+            None,
+            "{ids?: the photos (two or more; the selection), layers?: [{frame: index into ids (0), blend: normal|screen|multiply|overlay|softLight|lighten|darken|difference|add, opacity: 0..1, visible: true, x: 0.5, y: 0.5 (the layer's centre, fractions of the canvas), scale: 1 (1 = covers the canvas), rotation: 0 (degrees clockwise), flip: false, mask: {startHidden: false, invert: false, shapes: [{kind: linear, from: [x, y], to: [x, y]} | {kind: radial, center: [x, y], radius, feather: 0..1, invert} | {kind: stroke, points: [[x, y]…], radius, hardness: 0..1, reveal: bool}]}}] (bottom first; coordinates of a mask are the layer's own 0..1; omitted: every photo a layer, mixed equally like a film double exposure), preview=false, edge?: 64..2048 (preview size), previewPath?} — the photos laid over each other as layers in linear light → `<name>-Multi.dng` next to the first photo, imported and selected, tagged multi.exposure. (listed on the merge. page); the photos stay visible; the recipe is kept (merge.recipe) so it can be opened again and changed with merge.remerge {id, options: {layers}}; one undo step",
+            can_merge,
+            |s, p| run(s, "merge.multiExposure", p)
         ),
         cmd!(
             "merge.faces",

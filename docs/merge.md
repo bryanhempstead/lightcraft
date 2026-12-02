@@ -294,6 +294,56 @@ panoramas, brackets or focus stacks and are never merged. They form a `sequence.
   cancel or a failure removes only what that run made and never a file that was there. Quitting the app
   cancels running exports: the encoder is killed and waited for, the work folder removed (a short wait).
 
+## multi.exposure. — multiple / double exposure (Bryan's request, 2026-11-24; built 12-02)
+
+Pick two or more photos and lay them over each other as layers: *Photo Merge ▸ Multiple Exposure…*
+(`dialog.mergeMulti`), the `multi.` chip on the selection bar, or `multi.` in the Merge box's kind row
+(`merge.` stays one box; it widens to three columns: the layers, the live preview, the controls).
+`crates/merge/src/multi.rs` (L3, no UI) is the compositor, `crates/engine/src/merge.rs` runs it as one more
+merge kind (`MergeKind::MultiExposure`), `crates/ui-egui/src/multi_exposure.rs` is the editor.
+
+- **Layers.** Listed top first; click picks one, ⌘-click adds / takes off, ⇧-click picks the run from the last
+  click, all. / none.; a drag on a row moves the picked layers together; up. / dn. / add. (lay the photo on again)
+  / del.; the eye (on.) shows or hides a layer. A new box starts as a film double exposure: layer *i* at
+  opacity 1/(i+1), so every photo counts equally.
+- **Per layer.** blend (normal. screen. multiply. overlay. soft.light. lighten. darken. difference. add.),
+  opacity, position (x. y., drag on the preview), scale, rotate, flip. All of them act on every picked layer.
+- **Masks.** linear. (drag from where it is hidden to where it shows), radial. (drag from the middle out; feather
+  and invert), hide. / show. brush (radius slider, soft edge); clr. / inv. / undo. A mask lives in the layer's own
+  0–1 coordinates, so it follows the layer when it moves, scales or turns.
+- **Result.** `merge.` makes a half-float linear DNG (`<first photo>-Multi.dng`, Rec.2020, white balanced) next
+  to the first photo, in its folder and albums, **with the originals still visible** (a multiple exposure does not
+  replace them: no `Photo.merge` hiding, no merges. group). It is tagged `multi.exposure.` in the grid, listed
+  on the merge page under the merged photos (in scope like any merge: `merge_find::view` scans for the tag) and
+  its recipe is kept (`merge.recipe.<id>`: the photo ids and the layers JSON). One undo step.
+- **Again.** `merge.recipe {id}` reads it back; the `merge.` drop-down on the photo ▸ options. (or
+  `merge.remergeOptions`) reopens the editor on the original photos with the layers as they were; confirming
+  makes a NEW `<name>-Multi-2.dng` that takes the old one's place (albums, rating, labels, metadata, develop
+  settings), the old one stays (one undo step). A photo that is gone says which one and nothing changes.
+- **Removing the result** (remove., Delete Photo, Delete Permanently, Empty Recently Deleted) leaves the
+  originals alone (they were never hidden) and takes it off the merge page; undo brings it back.
+- **How it blends.** Everything is brought into linear Rec.2020 first (raw frames: camera matrix at the
+  as-shot white and the baseline exposure; other photos: their profile). *normal.* mixes in linear light (50 %
+  of two photos is their linear average), *add.* adds light; the other modes use the W3C formulas on sRGB-encoded
+  values (clipped to 0–1; above 1 the encoding continues linearly), soft light is Photoshop's variant, ported
+  from PhotoCraft (`crates/color/src/blend.rs`, NOTICE). Layers are composited with W3C alpha-over, then over
+  black. NaN / inf are replaced by 0; at most 16 layers, 64 shapes, 4096 brush points per mask (extras dropped,
+  a bad photo index is an error).
+- **Resolution independence.** The canvas is the first layer's photo (long photos capped at 40 MP); a layer's
+  position is in canvas fractions (centre), scale 1 = it just covers the canvas, rotation in degrees clockwise;
+  masks are drawn at 1024 px on the long edge whatever the photo. The preview is the same compositor at a
+  smaller canvas (`merge.multiExposure {preview: true, edge}`), so it equals the saved photo (tested at two sizes);
+  decoded preview frames are cached (12 at a time) so a slider only re-blends.
+- **Commands.** `merge.multiExposure {ids?, layers?, preview?, edge?}` (engine; `layers` JSON as above, one
+  object per layer: `frame` (index into `ids`), `visible`, `blend`, `opacity`, `x`, `y`, `scale`, `rotation`,
+  `flip`, `mask {startHidden, invert, shapes: [{kind: linear|radial|stroke, …}]}`); the editor's own UI
+  commands `merge.multiSet {layers}`, `merge.multiPick {layers, mode}`, `merge.multiTool {tool}`,
+  `merge.multiShape`, widgets `button:multiLayer-<i>`, `multiEye-<i>`, `multiBlend-<id>`, `multiTool-<id>`.
+- **Not yet / unproven.** The editor sits in the Merge box, not as a page of its own; TIFF output (DNG only);
+  brush strokes are drawn one at a time (no pressure); the rendered look of the linear DNG was checked on two
+  pairs of his photos as copies (tone and white balance match the frames), not against another editor's
+  double exposure; the merges. page lists results but its group tools (merge. / send.back. …) do not apply to them.
+
 ## A merged photo that is removed or deleted
 
 Removing a merged photo (remove., Delete Photo ▸ Remove / Trash, Delete Permanently, Empty Recently Deleted

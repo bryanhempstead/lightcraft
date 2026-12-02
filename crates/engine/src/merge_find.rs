@@ -441,6 +441,31 @@ impl Scope {
         }
     }
 
+    /// Whether a photo (a merged one made by hand, not part of any group) belongs to this scope: it is in the
+    /// folder (or inside it, `deep`), or in the collection.
+    pub fn holds_photo(&self, cat: &Catalog, p: &Photo) -> bool {
+        match self {
+            Scope::All => true,
+            Scope::Folder { path, deep } => {
+                let root = lightcraft_catalog::query::folder_key(path);
+                let Some(folder) = lightcraft_catalog::local::folder_of(p).filter(|f| !f.is_empty()) else { return false };
+                if root.is_empty() {
+                    false
+                } else if *deep {
+                    lightcraft_catalog::query::folder_within(&folder, &root)
+                } else {
+                    folder.trim_end_matches('/') == root.trim_end_matches('/')
+                }
+            }
+            Scope::Album { id } => match cat.album(*id) {
+                Some(a) if a.folder => false,
+                Some(a) if a.is_smart() => cat.album_contains(*id, p),
+                Some(a) => a.photos.contains(&p.id),
+                None => false,
+            },
+        }
+    }
+
     /// The photos the finder looks at for this scope (library photos).
     fn photos(&self, cat: &Catalog) -> Vec<PhotoId> {
         match self {
@@ -522,6 +547,13 @@ pub fn view(cat: &Catalog, scope: &Scope) -> Vec<ViewRun> {
                 }
             }
             GroupState::Dismissed => {}
+        }
+    }
+    // multi.exposure. photos are made by hand, not found: no group holds them, the mark on the photo lists them
+    for p in cat.photos() {
+        if p.merge.and_then(|m| m.kind) == Some(MergeType::MultiExposure) && !p.deleted && !p.local && scope.holds_photo(cat, p) && seen.insert(p.id)
+        {
+            merged.push((date(p.id), p.id));
         }
     }
     open.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.key.cmp(&b.1.key)));

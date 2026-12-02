@@ -123,7 +123,8 @@ impl MergePrefs {
             MergeType::Hdr => &self.hdr,
             MergeType::HdrPano => &self.hdr_panorama,
             MergeType::Stack => &self.focus_stack,
-            MergeType::Sequence => &self.sequence,
+            // (a multi.exposure. is made by hand: it has no defaults of its own and is never found)
+            MergeType::Sequence | MergeType::MultiExposure => &self.sequence,
         }
     }
     /// Whether a group of `kind` found with `confidence` is shown: at least [`MergePrefs::show_from`]
@@ -137,7 +138,7 @@ impl MergePrefs {
             MergeType::Hdr => &mut self.hdr,
             MergeType::HdrPano => &mut self.hdr_panorama,
             MergeType::Stack => &mut self.focus_stack,
-            MergeType::Sequence => &mut self.sequence,
+            MergeType::Sequence | MergeType::MultiExposure => &mut self.sequence,
         }
     }
     /// A kind's defaults as `merge.*` parameters (`autoSettings`, `stack`, `autoCrop`,
