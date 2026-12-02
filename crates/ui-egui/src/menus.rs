@@ -2497,7 +2497,7 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
             return Some(r);
         }
         "app.export" => crate::control::export_active(app, p),
-        "app.showInFinder" => show_in_finder(app),
+        "app.showInFinder" => show_in_finder(app, p),
         "app.discord" | "app.website" | "app.github" | "app.artcraft" | "app.help" | "app.feedback" => {
             let url = crate::links::url_of(id).unwrap_or(crate::links::WEBSITE);
             crate::links::open(app, url)
@@ -2875,11 +2875,20 @@ pub fn reveal_label() -> &'static str {
 }
 
 /// Reveal the active photo's original in the system file manager.
-fn show_in_finder(app: &mut LightcraftApp) -> Result<Value, String> {
+/// `{kept: true}` reveals the photo's kept copy (favorites keeper, Info ▸ kept.) instead of the original.
+fn show_in_finder(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     let id = app.session.active().ok_or("no photo selected")?;
     let path = match app.session.catalog.photo(id).map(|p| p.source.clone()) {
         Some(lightcraft_engine::catalog::Source::File { path }) => path,
         _ => return Err("this photo has no file (demo scene)".into()),
+    };
+    let path = if p.get("kept").and_then(Value::as_bool).unwrap_or(false) {
+        match app.session.fav_keep_photo(id) {
+            Some(lightcraft_engine::fav_keep::PhotoKeep::Kept { path, .. }) => path,
+            _ => return Err("this photo has no kept copy yet".into()),
+        }
+    } else {
+        path
     };
     let reveal = app.services.reveal.as_mut().ok_or("not available here")?;
     reveal(&path)?;

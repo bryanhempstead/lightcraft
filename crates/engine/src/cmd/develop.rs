@@ -2,7 +2,7 @@
 
 use lightcraft_catalog::{Op, PhotoId, Version};
 use lightcraft_develop::{DevelopSettings, Preset, Section, SettingsGroup, Treatment, Upright, WbMode, controls};
-use lightcraft_geom::{CropGeometry, CropHandle, Point, Rect, drag_crop, drag_crop_centred};
+use lightcraft_geom::{CropGeometry, CropHandle, Point, Rect, drag_crop_centred_within, drag_crop_within};
 use serde_json::{Value, json};
 
 use super::copy_subsets::{groups_param, masks_param, merge_masks_param, paste_base};
@@ -790,6 +790,19 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 let from_centre = p.get("centre").and_then(Value::as_bool).unwrap_or(false);
                 let keep_shape = p.get("lock").and_then(Value::as_bool).unwrap_or(false);
+                // Constrain Crop on a warped photo (perspective, Upright, lens distortion): the dragged edges stop
+                // where the picture ends, the others stay — not the whole frame shrunk about its centre afterwards
+                let warp_frame = s.develop_of(id).filter(|d| d.geometry.constrain_crop).and_then(|d| {
+                    let photo = s.catalog.photo(id)?;
+                    Some(lightcraft_pipeline::geometry::Frame::with_lens(
+                        photo.width.max(1) as usize,
+                        photo.height.max(1) as usize,
+                        &d,
+                        false,
+                        photo.embedded_lens.as_ref(),
+                    ))
+                });
+                let fits = |g: CropGeometry| warp_frame.as_ref().is_none_or(|f| f.crop_inside_source(g));
                 edit_crop(s, "crop.drag", "Crop", |d| {
                     let start = CropGeometry { rect: given.unwrap_or(d.crop.geometry.rect), angle: d.crop.geometry.angle };
                     // A locked crop keeps the shape it has: the lock stores a width:height tuple whose
@@ -797,9 +810,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     // (`lock`: ⇧ held on a handle holds the shape for this drag only, the stored lock stays off)
                     let ratio = (d.crop.aspect.is_some() || keep_shape).then(|| start.rect_px(w, h).aspect()).filter(|a| a.is_finite() && *a > 0.0);
                     d.crop.geometry = if from_centre {
-                        drag_crop_centred(start, handle, from, to, w, h, ratio)
+                        drag_crop_centred_within(start, handle, from, to, w, h, ratio, &fits)
                     } else {
-                        drag_crop(start, handle, from, to, w, h, ratio)
+                        drag_crop_within(start, handle, from, to, w, h, ratio, &fits)
                     };
                     Ok(())
                 })

@@ -485,6 +485,9 @@ pub struct Session {
     pub places: places::Places,
     /// Favorites kept safe: hearted photos' originals copied to the keep folder ([`fav_keep`]).
     pub fav_keep: fav_keep::FavKeep,
+    /// The targeted colour tool's last sample: (photo, x, y, the neutralized settings it was taken with, OkLCh) —
+    /// hovering, arrow-key steps and the drag that follows share one render.
+    pub(crate) targeted_probe: Option<(PhotoId, f64, f64, DevelopSettings, [f32; 3])>,
 }
 
 impl Default for Session {
@@ -635,6 +638,7 @@ impl Session {
             merge_prefs: Default::default(),
             places: Default::default(),
             fav_keep: Default::default(),
+            targeted_probe: None,
         }
     }
 
@@ -1526,6 +1530,8 @@ mod tests_export_lr;
 mod tests_export_package;
 #[cfg(test)]
 mod tests_faces_auto;
+#[cfg(test)]
+mod tests_crop_warp;
 #[cfg(test)]
 mod tests_fav_keep;
 #[cfg(test)]

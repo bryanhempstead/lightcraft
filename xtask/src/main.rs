@@ -29,6 +29,8 @@ commands:
   parity [--write]
                   check docs/parity.md (every cmd:/ctl: id and path it cites exists) and print the
                   Lightroom parity summary; --write refreshes the summary table in the document
+  shortcuts       rewrite docs/shortcuts.md (every menu and key, from the app's own menu and keymap data); the
+                  test `shortcuts_page_is_current` (in ci's test step) fails when it is stale
   wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates (+ the web app)
   web [--serve [port]] [--dev]
                   build the browser app (apps/lightcraft-web) into <target>/web/;
@@ -49,6 +51,7 @@ fn main() -> ExitCode {
         Some("assets") => assets::run(&root()),
         Some("bench") => bench::run(&root(), &rest),
         Some("parity") => parity::run(&root(), rest.contains(&"--write")),
+        Some("shortcuts") => cmd_shortcuts(),
         Some("wasm") => cmd_wasm(),
         Some("web") => web::run(&rest),
         Some("ci") => cmd_ci(),
@@ -171,6 +174,23 @@ pub fn metadata() -> Result<serde_json::Value, String> {
         return Err(format!("cargo metadata failed:\n{}", String::from_utf8_lossy(&out.stderr)));
     }
     serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata: bad JSON: {e}"))
+}
+
+/// Rewrite `docs/shortcuts.md`: the page is built inside the UI crate (it needs the menu and keymap
+/// data), so this runs its test in write mode.
+fn cmd_shortcuts() -> Result<(), String> {
+    let status = cargo()
+        .current_dir(root())
+        .env("LIGHTCRAFT_WRITE_SHORTCUTS", "1")
+        .args(["test", "-p", "lightcraft-ui-egui", "--lib", "shortcuts_page_is_current"])
+        .status()
+        .map_err(|e| format!("cargo: {e}"))?;
+    if status.success() {
+        println!("docs/shortcuts.md written");
+        Ok(())
+    } else {
+        Err("cargo test failed".into())
+    }
 }
 
 fn cmd_layers() -> Result<(), String> {

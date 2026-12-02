@@ -51,8 +51,8 @@ Legend: **V** = seen in a source below, **I** = inferred / from memory, not veri
   (before: per-step deltas of 1 unit, so a 0.3 share became fractional values).
 - One drag = one undo step (`develop.beginInteraction` / `endInteraction`). The tool stays on until Esc,
   Done or the target icon.
-- ⌘⌥⇧H / ⌘⌥⇧S / ⌘⌥⇧L arm the tool and open HSL on that tab. ⌘⌥⇧T stays *Toolbar* here; ⌘⌥⇧G (B&W) not
-  bound yet.
+- ⌘⌥⇧H / ⌘⌥⇧S / ⌘⌥⇧L arm the tool and open HSL on that tab. ⌘⌥⇧G arms the B&W mix's target (12-02; a
+  colour photo has none, so it says so). ⌘⌥⇧T stays *Toolbar* here.
 
 - 12-01, second pass (Bryan: "its still trash"): on his 20 MP raws every step of a drag (each 2 points)
   re-rendered the photo at 1024 px to sample the colour, so a short drag took seconds to play out and
@@ -77,7 +77,14 @@ Legend: **V** = seen in a source below, **I** = inferred / from memory, not veri
   re-rendered a 1024 px sample); after, 1.6 s with the Mac at load ~95 (one sample at the press). When a
   targeted colour drag starts, the HSL sliders scroll into view.
 
-Not done: Up/Down arrow keys while hovering; hover highlight of the slider that would move; ⌘⌥⇧G.
+12-02: with the pointer resting on the photo (0.18 s, on the photo itself, not the margin) the slider(s) a drag
+there would move are tinted in the panel (`develop.targetedPreview` → `widgets::targeted_hover_has`; a B&W photo
+tints its B&W mix sliders). ↑ / ↓ while hovering move them one whole step at that colour (⇧: ten; `develop.targeted`
+with `round` + `merge`, so a run of presses is one undo step). The colour sample is kept per spot and settings
+(`Session::targeted_probe`), so hover, arrows and the drag that follows share one render. Unverified: Lightroom's
+own step size for the arrows (1 / 10 is from the tone-curve tool's habit) and whether it tints one slider or two.
+
+Not done: ⌘⌥⇧T (tone curve; T is the toolbar here).
 
 Tests: `crates/engine/src/tests_targeted.rs` (each chart patch picks its own band, at most one neighbour;
 whole steps + one undo step; crop / rotation sampling), `crates/ui-egui/src/tests_targeted_drag.rs` (real

@@ -358,7 +358,14 @@ files committed. Commit on `main` and push to origin. Upstream (storytold) chang
   `AppSettings.favKeep` (true) + `favKeepDir` (LOT48); only the desktop app with saved settings writes
   (`LightcraftApp::fav_keep_live`, off with --memory / LIGHTCRAFT_NO_PREFS and in every test). Tests: engine
   `tests_fav_keep.rs` (11), ui `tests_fav_keep.rs` (2). Left: not tried on the real LOT48 / Bryan's library (first
-  launch copies every existing heart — check the log `favorites:` lines); no Info-panel "kept at" line yet.
+  launch copies every existing heart — check the log `favorites:` lines); Info panel: one quiet `kept.` line under File Path (12-02, branch claude/small-items): the kept copy's path (click = reveal it through `app.showInFinder {kept: true}`), or waiting (· LOT48 is offline) / failed · why.
+- [x] (engineer, 2026-12-02, branch `claude/small-items`, NOT merged) **Small items**: (2) HSL targeted tool: ⌘⌥⇧G arms
+  the B&W mix target (`tool.targetedAdjustment {target:"bw"}`); hovering the photo tints the sliders a drag would move
+  (`develop.targetedPreview`), ↑/↓ step the main band (⇧ = 10, a run = one undo step). (3) Crop: the crop drag clamp now
+  knows the warp (`drag_crop_within` + `Frame::crop_inside_source`), so with Constrain on a warped photo the dragged edge
+  stops where the picture ends and the opposite edge never moves (tests `tests_crop_warp.rs`, ui `tests_crop_drag.rs`).
+  (4) `cargo xtask shortcuts` writes `docs/shortcuts.md` from the menus + keymap defaults; test
+  `shortcuts_page_is_current` fails when stale. Not tried in the real app or on Bryan's library.
 - [ ] (mergepage agent, 2026-11-24, branch `agent-mergepage`, worktree ~/crafts/lc-mergepage, NOT merged) **merge. page,
   Settings ▸ merge., layouts per screen, the Merge box for groups** (work order items 2 + 3 and Bryan's later asks).
   Page (`merge_page.rs`; on when the merge. tab shows a merges. view): left = sidebar, shoot/folder rows count their OPEN

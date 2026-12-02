@@ -51,6 +51,7 @@ pub mod recheck;
 pub mod render;
 pub mod sb_pipeline;
 pub mod shortcuts;
+pub mod shortcuts_page;
 pub mod softpaint;
 pub mod state;
 pub mod suggest;
@@ -99,6 +100,8 @@ mod tests_export_page;
 mod tests_eyedropper;
 #[cfg(test)]
 mod tests_fav_keep;
+#[cfg(test)]
+mod tests_shortcuts_page;
 #[cfg(test)]
 mod tests_filmstrip;
 #[cfg(test)]
