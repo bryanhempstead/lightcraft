@@ -1,5 +1,20 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-02 08:35 — main session: PAUSED (Bryan: pause by 10am, continue tonight). Nothing below is merged or live
+No builds or workers running. **Disk filled at ~08:05** (colour worker wrote 86 GB of raw float renders + 32 GB agent target);
+Bryan OK'd deleting our renders/targets; 130 GB free after, catalog untouched (last write 05:58). Next time: cap worker disk use.
+- `claude/pale-1202` (~/crafts/lc-pale, WIP 147129de4): raw grid tiles were averaged to 512 px BEFORE profile + tone, so small
+  saturated details went pale (6912 ΔE 1.67 → 0.59 with a 1536 px source). Last edit in files.rs NOT compiled; clippy + review open.
+  86 existing tiles would re-render when viewed (the standing "no re-render" rule: ask Bryan first). Evidence: LightCraft/compare/2026-12-02-pale.
+- `claude/small-1202` (~/crafts/lc-sequences, WIP fd17cf184): one is_bw, soft-deleted merge shows its frames, loader cancel test.
+  Quick Develop WB fix decodes on the UI thread and refuses offline raws: fix before merge. Run full ui-egui; review. Denoise runs on
+  Bayer only, so "denoise merged raws" must denoise frames BEFORE the merge (not started).
+- `claude/colour-1202` (~/crafts/lc-colour): airlight p99.5 rejected, Shadows+ knobs already at the bank optimum, no Contrast gap on
+  the bank; only lead = airlight q .98 (small, mixed). Remove the LIGHTCRAFT_AIR hook. Notes + scripts: LightCraft/compare/2026-12-02-colour.
+- Second Brain `agent-mergepage` (~/second-brain-mergepage 5a29d35): finished, reviewed, main merged in, tests green; not in SB main.
+  Needs a real merge tried + SB restart (Bryan's OK).
+- Not started: dust "same spot across the shoot", devices macro ids. cargo xtask wasm on main e64e8af30: rc 0.
+
 ## 12-02 06:00 — main session: multiple exposure LIVE (main f06dad355, catalog format 14)
 - [x] LC-MERGE-MULTI-EXPOSURE merged (editor = a mode of the Merge box, opened from merges. / selection bar / kind row;
   DNG only; reopenable recipe). Reviewed, all findings fixed, full UI + engine + catalog + merge suites green, wasm ok.
