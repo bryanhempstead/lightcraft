@@ -267,7 +267,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let active = app.session.selection.active;
     // bring the active photo into view when it changes (keyboard, click, command) or the grid
     // comes back on screen; otherwise the scroll position is the user's
-    let scroll_to: Option<Rect> = if follow_active(ui.ctx(), egui::Id::new("grid-follow-active"), active) {
+    let scroll_to: Option<Rect> = if follow_active(ui.ctx(), egui::Id::new("grid-follow-active"), active, list_id(app)).0 {
         active.and_then(|a| ids.iter().position(|x| *x == a)).and_then(|i| lay.cells.get(i).copied()).filter(|r| r.is_positive())
     } else {
         None
@@ -333,14 +333,29 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 /// the strip was not drawn on the previous pass (view switch, panel shown again). Otherwise the
 /// scroll position is the user's: time passing, finished renders, edits to the photo or a released
 /// scroll bar never move it (issue #11).
-pub(crate) fn follow_active(ctx: &egui::Context, key: egui::Id, active: Option<PhotoId>) -> bool {
+///
+/// `list` names the photo list on screen ([`list_id`]): a different list (a folder opened, a
+/// "left off." jump) keeps the scroll offset of the old one, which points somewhere else in the new
+/// one, so the strip follows the active photo again. The second value says the list changed.
+pub(crate) fn follow_active(ctx: &egui::Context, key: egui::Id, active: Option<PhotoId>, list: u64) -> (bool, bool) {
     let pass = ctx.cumulative_pass_nr();
-    let last: Option<(Option<PhotoId>, u64)> = ctx.data(|d| d.get_temp(key));
-    ctx.data_mut(|d| d.insert_temp(key, (active, pass)));
+    let last: Option<(Option<PhotoId>, u64, u64)> = ctx.data(|d| d.get_temp(key));
+    ctx.data_mut(|d| d.insert_temp(key, (active, pass, list)));
     match last {
-        Some((was, drawn)) => was != active || drawn + 1 < pass,
-        None => true,
+        Some((was, drawn, was_list)) => (was != active || drawn + 1 < pass || was_list != list, was_list != list),
+        None => (true, false),
     }
+}
+
+/// A fingerprint of the list the strips show: the source (which folder, album…) and the number of
+/// "left off." jumps, so opening another folder or jumping back brings the active photo into view
+/// even when the active photo itself stayed the same.
+pub(crate) fn list_id(app: &LightcraftApp) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    crate::leftoff::source_key(app).hash(&mut h);
+    app.left_off.reveal.hash(&mut h);
+    h.finish()
 }
 
 /// Height of a date header row (points).

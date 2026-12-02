@@ -1,5 +1,20 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-01 evening — "left off" per folder (Claude, side session, branch claude/leftoff-folder, NOT merged)
+Bryan: clicking back on a folder "jump[ed] way ahead" of the photo being edited, and left off. "went to all photos and took
+me somewhere more random".
+- [x] **Strips follow a new list**: `grid::follow_active` now also takes a list fingerprint (`grid::list_id` = source +
+  left-off jump count). Opening another folder (or All Photos) with the same active photo used to keep the old scroll
+  offset, which pointed elsewhere in the new list; now grid and filmstrip bring the active photo into view, and a stale
+  filmstrip click no longer holds the strip still in the new list. A click on the strip still never scrolls it.
+- [x] **left off. stays in the open folder**: `leftoff::resume` with a folder open goes to the photo remembered there
+  (`remembered()`: this folder, one inside it or around it); into the subfolder that visit was in (a shoot's camera
+  folder), never to a folder beside it or to All Photos. Nothing remembered → "Nothing to go back to in this folder yet".
+  All Photos / albums and the launch resume keep the library-wide last spot.
+- Tests: `tests_leftoff_folder.rs` (5, all fail with the fixes off). ui-egui lib: all pass bar two crop timing tests that
+  pass alone. Not checked in his live app yet (needs merge + restart).
+- Merge note: claude/export-page also edits `leftoff::resume`'s view match (ViewMode::Export arms) — small overlap.
+
 ## 12-01 — galleries run on their own + two-way sync with Second Brain (Claude, galleries side session, branch claude/galleries-solo)
 - [x] Own store `~/Library/Application Support/LightCraft/galleries/galleries.json` (Second Brain's shape, imported once), own
   client-page server (port 8798+, Second Brain's page template), `folder.` → gallery, no offline/read-only state.

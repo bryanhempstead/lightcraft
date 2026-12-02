@@ -74,6 +74,8 @@ pub struct Tracker {
     pub(crate) user_select: bool,
     /// The photo `enter_develop` picked because none was active ([`note_auto_select`]).
     auto: Option<PhotoId>,
+    /// How often "left off." jumped: the strips bring the active photo into view again each time.
+    pub(crate) reveal: u32,
 }
 
 /// How long after a new spot `ui.json` is written (seconds).
@@ -299,7 +301,7 @@ fn resume_at_launch(app: &mut LightcraftApp) {
     }
     let keep_view = app.ui.settings.startup_view != crate::state::StartupView::Last;
     let (view, right, module) = (app.ui.view, app.ui.right, app.ui.module);
-    match resume(app) {
+    match resume_in(app, false) {
         Ok(_) => {
             if keep_view {
                 // (a saved Develop module under a grid start-up view: the grid is the Library's)
@@ -316,9 +318,34 @@ fn resume_at_launch(app: &mut LightcraftApp) {
 
 /// `view.resumeLastLeftOff`: back to the last photo worked on — its folder or album, the photo and
 /// the view (grid, loupe or editing).
+///
+/// With a folder open it stays in that folder: the photo remembered there (in it, in a folder
+/// inside it or around it), never somewhere else in the library (Bryan, 2026-12-01).
 pub fn resume(app: &mut LightcraftApp) -> Result<Value, String> {
+    resume_in(app, true)
+}
+
+/// [`resume`]; `in_folder` false (launch) goes to the library's last spot even from a folder.
+fn resume_in(app: &mut LightcraftApp, in_folder: bool) -> Result<Value, String> {
     let lib = library_key(app);
-    let spot = match app.ui.left_off.last.clone().filter(|s| s.library == lib) {
+    let here = source_key(app);
+    let in_this_folder = if in_folder && (here.starts_with("folder:") || here.starts_with("libraryFolder:")) {
+        let id = remembered(app, &here).ok_or("Nothing to go back to in this folder yet")?;
+        // the visit that left it: its view (this one when nothing says), and its folder when that is
+        // inside this one (a shoot's camera folder), as before; never a folder around or beside it
+        let visit = (app.ui.left_off.per_source.values()).filter(|s| s.library == lib && s.photo == id.0).max_by_key(|s| s.at).cloned();
+        let inside = |s: &Spot| {
+            let (kind, path) = here.split_once(':').unwrap_or_default();
+            s.source.split_once(':').is_some_and(|(k, p)| k == kind && lightcraft_catalog::query::folder_within(p, path))
+        };
+        let source = visit.as_ref().filter(|s| inside(s)).map_or_else(|| here.clone(), |s| s.source.clone());
+        let view = visit.map_or_else(|| view_name(app), |s| s.view);
+        Some(Spot { library: lib.clone(), source, photo: id.0, view, at: 0 })
+    } else {
+        None
+    };
+    app.left_off.reveal = app.left_off.reveal.wrapping_add(1);
+    let spot = match in_this_folder.or_else(|| app.ui.left_off.last.clone().filter(|s| s.library == lib)) {
         Some(s) => s,
         None => {
             // nothing recorded in this library yet: the engine's resume point (Lightroom's last edit)

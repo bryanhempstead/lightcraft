@@ -217,12 +217,12 @@ fn cells(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
     // a vertical mouse wheel scrolls the strip sideways (horizontal trackpad scrolls still work)
     child.style_mut().always_scroll_the_only_direction = true;
     // only a new active photo (or the strip appearing) scrolls it; see `grid::follow_active`
-    let follow = super::grid::follow_active(child.ctx(), egui::Id::new("film-follow-active"), active);
+    let (follow, new_list) = super::grid::follow_active(child.ctx(), egui::Id::new("film-follow-active"), active, super::grid::list_id(app));
     // the photo last picked by a click on the strip itself
     let clicked_key = egui::Id::new("film-clicked");
     let mut clicked: Option<lightcraft_catalog::PhotoId> = child.ctx().data(|d| d.get_temp(clicked_key)).flatten();
-    if clicked.is_some() && clicked != active {
-        // the active photo moved on some other way (a key, the loupe): the strip follows again
+    if clicked.is_some() && (clicked != active || new_list) {
+        // the active photo moved on some other way (a key, the loupe), or another folder opened: the strip follows again
         clicked = None;
         child.ctx().data_mut(|d| d.remove::<Option<lightcraft_catalog::PhotoId>>(clicked_key));
     }
