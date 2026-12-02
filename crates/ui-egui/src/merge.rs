@@ -52,6 +52,10 @@ pub struct MergeDialog {
     /// re-renders the preview ([`same_render`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep: Option<Vec<u64>>,
+    /// Multiple exposure: the layers, bottom first (an index into the merged photos, a blend mode, opacity, a
+    /// place and a mask each). Empty for the other kinds.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<lightcraft_merge::Layer>,
 }
 
 /// One person in a best take.
@@ -95,6 +99,7 @@ impl Default for MergeDialog {
             people: Vec::new(),
             crop: None,
             keep: None,
+            layers: Vec::new(),
         }
     }
 }
@@ -133,6 +138,7 @@ impl MergeDialog {
             "merge.hdrPanorama" => "HDR Panorama Merge Preview",
             "merge.focus" => "Focus Stack Merge Preview",
             "merge.take" => "Best Take Merge Preview",
+            "merge.multiExposure" => "Multiple Exposure Preview",
             _ => "HDR Merge Preview",
         }
     }
@@ -143,6 +149,7 @@ impl MergeDialog {
             "merge.hdrPanorama" => "HDR panorama",
             "merge.focus" => "Focus stack",
             "merge.take" => "Best take",
+            "merge.multiExposure" => "Multiple exposure",
             _ => "HDR",
         }
     }
@@ -236,6 +243,9 @@ pub struct MergeState {
     pub error: Option<String>,
     /// Options whose preview failed (not retried until they change).
     pub failed_options: Option<MergeDialog>,
+    /// A multiple exposure's changes come as a drag of a slider or of the picture: its new preview waits for this
+    /// long without another change (the options it waits for, and when it starts).
+    pub preview_due: Option<(MergeDialog, web_time::Instant)>,
     /// The last finished merge (`{id, path, …}`).
     pub last_result: Option<Value>,
     /// Photos the dialog merges (the selection when it opened).
@@ -279,15 +289,22 @@ pub struct MergeState {
     /// The Merge box opened by Develop's merge. drop-down: the merged photo and the frames it
     /// shows. Confirmed with those frames, the merge is a re-merge of that photo.
     pub remerge: Option<(PhotoId, Vec<PhotoId>)>,
+    /// The multiple exposure editor: the layers picked, the tool, the brush.
+    pub multi: crate::multi_exposure::MultiUi,
 }
 
 /// The kinds the Merge… dialog switches between: (command, button label, hover text).
-pub const KINDS: [(&str, &str, &str); 5] = [
+pub const KINDS: [(&str, &str, &str); 6] = [
     ("merge.hdr", "hdr.", "HDR — exposure brackets (the same view shot darker and brighter) → one photo with the whole range"),
     ("merge.panorama", "panorama.", "Panorama — overlapping photos → one wide photo"),
     ("merge.hdrPanorama", "hdr.panorama.", "HDR panorama — a bracket at each position → merged, then stitched"),
     ("merge.focus", "focus.", "Focus stack — the same view focused near to far → one photo sharp throughout"),
     ("merge.take", "take.", "Best take — a burst or group shot: pick, per person, the photo their face comes from"),
+    (
+        "merge.multiExposure",
+        "multi.",
+        "Multiple exposure — the photos as layers laid over each other: blend mode, opacity, place and a mask for each",
+    ),
 ];
 
 /// Best take: find the people in the merged photos (tagged faces, else Apple Vision) and start
@@ -530,6 +547,9 @@ fn open_ids(app: &mut LightcraftApp, command: &str, ids: Vec<PhotoId>) -> Result
         opts.people.clear(); // other photos than last time
         load_faces(app, &mut opts);
     }
+    if command == crate::multi_exposure::COMMAND {
+        crate::multi_exposure::start(app, &mut opts);
+    }
     app.ui.dialog = Some(crate::state::Dialog::Merge { opts });
     Ok(json!({"photos": app.merge.ids.len()}))
 }
@@ -545,6 +565,7 @@ fn kind_command(k: lightcraft_catalog::MergeType) -> &'static str {
         K::HdrPano => "merge.hdrPanorama",
         // (never merged: group_kind leaves sequences out)
         K::Sequence => "merge.panorama",
+        K::MultiExposure => "merge.multiExposure",
     }
 }
 
@@ -592,6 +613,11 @@ pub fn set_view(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
 /// Keep a started merge's options for Merge with Last Settings: all but the crop frame, which
 /// belongs to the photos it was dragged on.
 pub(crate) fn remember_last(app: &mut LightcraftApp, opts: &MergeDialog) {
+    // (a multiple exposure's layers belong to the photos it was made of, and Merge… must not start opening on it: the
+    // kind used last is the last of the found kinds)
+    if opts.command == crate::multi_exposure::COMMAND {
+        return;
+    }
     app.merge.last.insert(opts.command.clone(), MergeDialog { crop: None, keep: None, ..opts.clone() });
     app.merge.last_kind = Some(opts.command.clone());
 }
@@ -658,6 +684,9 @@ pub fn start_last(app: &mut LightcraftApp, command: &str) -> Result<Value, Strin
     start_final(app, &opts)
 }
 
+/// How long a multiple exposure's options must stay as they are before its preview is made again.
+pub const MULTI_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(140);
+
 /// Per frame: keep the preview in sync with the dialog's options, collect finished jobs.
 pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     let p3 = app.renderer.display_p3;
@@ -674,15 +703,32 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                 if let Some(t) = app.merge.preview_task.take() {
                     t.cancel.store(true, Ordering::Relaxed);
                 }
-                let ids = app.merge.ids.clone();
-                match spawn(app, opts, &ids, true) {
-                    Ok(t) => {
-                        app.merge.error = None;
-                        app.merge.preview_task = Some(t);
-                    }
-                    Err(e) => {
-                        app.merge.error = Some(e);
-                        app.merge.failed_options = Some(opts.clone());
+                // (a multiple exposure is changed by dragging: the preview starts when the changes pause)
+                let now = web_time::Instant::now();
+                let wait = if opts.command == crate::multi_exposure::COMMAND && app.merge.preview.is_some() {
+                    let due = match &app.merge.preview_due {
+                        Some((o, at)) if same_render(o, opts) => *at,
+                        _ => now + MULTI_DEBOUNCE,
+                    };
+                    app.merge.preview_due = Some((opts.clone(), due));
+                    due.checked_duration_since(now).filter(|d| !d.is_zero())
+                } else {
+                    None
+                };
+                if let Some(d) = wait {
+                    ctx.request_repaint_after(d);
+                } else {
+                    app.merge.preview_due = None;
+                    let ids = app.merge.ids.clone();
+                    match spawn(app, opts, &ids, true) {
+                        Ok(t) => {
+                            app.merge.error = None;
+                            app.merge.preview_task = Some(t);
+                        }
+                        Err(e) => {
+                            app.merge.error = Some(e);
+                            app.merge.failed_options = Some(opts.clone());
+                        }
                     }
                 }
             }
@@ -797,6 +843,11 @@ pub fn preview_box(ctx: &egui::Context) -> egui::Vec2 {
 /// The dialog's content width: the preview, the gap, the options.
 pub fn dialog_width(ctx: &egui::Context) -> f32 {
     preview_box(ctx).x + GAP + OPTIONS_W
+}
+
+/// [`dialog_width`] of the box for `opts` (multi.exposure. has the layers beside the preview too).
+pub fn dialog_width_for(ctx: &egui::Context, opts: &MergeDialog) -> f32 {
+    if opts.command == crate::multi_exposure::COMMAND { crate::multi_exposure::dialog_width(ctx) } else { dialog_width(ctx) }
 }
 
 /// The width / height ratio (in pixels) a Crop-strip aspect id locks the frame to, for a picture of
@@ -947,6 +998,9 @@ fn paint_crop(ui: &egui::Ui, pane: egui::Rect, g: &CropGeo) {
 /// The dialog body: its title, the preview (with the crop frame over it) on the left, the options on
 /// the right.
 pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) {
+    if opts.command == crate::multi_exposure::COMMAND {
+        return crate::multi_exposure::body(app, ui, opts);
+    }
     let t = crate::theme::Tokens::get(ui.ctx());
     let pbox = preview_box(ui.ctx());
     ui.set_width(dialog_width(ui.ctx()));
@@ -1033,30 +1087,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
         // options
         ui.vertical(|ui| {
             ui.set_width(OPTIONS_W);
-            // the kind: switch between the merges without closing the dialog
-            ui.label(egui::RichText::new(crate::i18n::tr("merge.")).color(t.text_label));
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
-                for (cmd, label, tip) in KINDS {
-                    let r =
-                        crate::widgets::text_button(ui, &format!("mergeKind-{cmd}"), label, opts.command == cmd).on_hover_text(crate::i18n::tr(tip));
-                    if r.clicked() && opts.command != cmd {
-                        // this kind's defaults (Settings ▸ merge.)
-                        let keep = opts.keep.take();
-                        *opts = MergeDialog::from_prefs(cmd, &app.ui.settings.merge);
-                        // (the keep. ticks stay as they were)
-                        if let Some(k) = keep {
-                            opts.stack = k.len() < app.merge.ids.len();
-                            opts.keep = Some(k);
-                        }
-                        app.merge.crop_aspect = None;
-                        if cmd == "merge.take" {
-                            opts.people.clear();
-                            load_faces(app, opts);
-                        }
-                    }
-                }
-            });
+            kind_switcher(app, ui, opts);
             ui.add_space(12.0);
             if opts.command == "merge.take" {
                 take_picker(app, ui, opts);
@@ -1086,6 +1117,36 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
                 crate::widgets::register(ui.ctx(), "label:mergeReview", r.rect);
             }
         });
+    });
+}
+
+/// The kind: switch between the merges without closing the dialog.
+pub(crate) fn kind_switcher(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) {
+    let t = crate::theme::Tokens::get(ui.ctx());
+    ui.label(egui::RichText::new(crate::i18n::tr("merge.")).color(t.text_label));
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+        for (cmd, label, tip) in KINDS {
+            let r = crate::widgets::text_button(ui, &format!("mergeKind-{cmd}"), label, opts.command == cmd).on_hover_text(crate::i18n::tr(tip));
+            if r.clicked() && opts.command != cmd {
+                // this kind's defaults (Settings ▸ merge.)
+                let keep = opts.keep.take();
+                *opts = MergeDialog::from_prefs(cmd, &app.ui.settings.merge);
+                // (the keep. ticks stay as they were)
+                if let Some(k) = keep {
+                    opts.stack = k.len() < app.merge.ids.len();
+                    opts.keep = Some(k);
+                }
+                app.merge.crop_aspect = None;
+                if cmd == "merge.take" {
+                    opts.people.clear();
+                    load_faces(app, opts);
+                }
+                if cmd == crate::multi_exposure::COMMAND {
+                    crate::multi_exposure::start(app, opts);
+                }
+            }
+        }
     });
 }
 
@@ -1556,7 +1617,7 @@ const BRACKET: lightcraft_develop::ControlSpec = lightcraft_develop::ControlSpec
 
 /// A slider row lined up with the checkboxes above and below it (the slider widget pads its row
 /// for the side panels: 24 pt in, 22 out; Classic rows 12 and 20).
-fn num(ui: &mut egui::Ui, spec: &lightcraft_develop::ControlSpec, v: &mut f64) -> bool {
+pub(crate) fn num(ui: &mut egui::Ui, spec: &lightcraft_develop::ControlSpec, v: &mut f64) -> bool {
     let (pad_l, pad_r) = if crate::widgets::classic_rows(ui.ctx()) { (12.0, 20.0) } else { (24.0, 22.0) };
     let at = ui.cursor().min;
     let w = ui.available_width();

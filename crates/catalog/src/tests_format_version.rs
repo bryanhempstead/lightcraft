@@ -363,3 +363,41 @@ fn captured_original_is_only_a_time_the_photo_had() {
     assert!(!c.photo(id2).unwrap().captured_changed);
     drop(u1);
 }
+
+/// v14: a photo made as a multiple exposure carries `MergeType::MultiExposure`, a strict enum an older build can't
+/// read: this build writes format 14 and an older one (13) must call such a library "newer", never "corrupt".
+#[test]
+fn v14_multi_exposure_mark_is_a_newer_format_for_older_builds() {
+    const { assert!(VERSION >= 14, "MergeType::MultiExposure is format 14") };
+    let mut c = Catalog::new();
+    let op = photo(&mut c);
+    c.apply(op).unwrap();
+    let id = c.photos().next().unwrap().id;
+    let mark = MergeMark { kind: Some(MergeType::MultiExposure), ..Default::default() };
+    let set = Op::SetMerge { id, merge: Some(mark) };
+    c.apply(set.clone()).unwrap();
+    // it round-trips through a snapshot
+    let back: Catalog = serde_json::from_str(&c.to_snapshot()).unwrap();
+    assert_eq!(back.photo(id).unwrap().merge.and_then(|m| m.kind), Some(MergeType::MultiExposure));
+    // a log with the op under a snapshot of format 14 replays
+    let mut base = Catalog::new();
+    let op = photo(&mut base);
+    base.apply(op).unwrap();
+    let m = MemStore::new();
+    m.set(
+        SNAPSHOT,
+        format!("{{\"format\":\"lightcraft-catalog\",\"version\":{VERSION},\"seq\":1,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes(),
+    );
+    m.set(LOG, format!("{}\n", encode_record(2, &set)).into_bytes());
+    let (_, loaded, _) = Journal::open(Box::new(m)).unwrap();
+    assert_eq!(loaded.photo(id).unwrap().merge.and_then(|m| m.kind), Some(MergeType::MultiExposure));
+    // what an older build sees: the same record with a kind it doesn't know is refused as newer, untouched
+    let body = serde_json::to_string(&set).unwrap().replace("multiExposure", "aKindFromTheFuture");
+    let m = MemStore::new();
+    m.set(
+        SNAPSHOT,
+        format!("{{\"format\":\"lightcraft-catalog\",\"version\":{VERSION},\"seq\":1,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes(),
+    );
+    m.set(LOG, format!("{{\"seq\":2,\"crc\":{},\"op\":{body}}}\n", crc32fast::hash(body.as_bytes())).into_bytes());
+    assert_refused_untouched(&m);
+}

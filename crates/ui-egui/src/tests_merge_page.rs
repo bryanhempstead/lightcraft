@@ -24,7 +24,7 @@ fn key(h: &mut Headless, k: &str, cmd: bool) {
 /// The wave fixture on the merge. page, its shoot picked: (pano group, hdr group, shoot path).
 fn page(tag: &str) -> (Headless, std::path::PathBuf, MergeGroup, MergeGroup) {
     let (mut h, dir) = wave_fixture(tag);
-    assert!(h.step_until(Duration::from_secs(60), |h| merge_find::groups(&h.app.session.catalog).len() == 2), "found both");
+    assert!(h.step_until(Duration::from_secs(240), |h| merge_find::groups(&h.app.session.catalog).len() == 2), "found both");
     let gs = merge_find::groups(&h.app.session.catalog);
     let pano = gs.iter().find(|g| g.kind == MergeType::Pano).expect("the panorama").clone();
     let hdr = gs.iter().find(|g| g.kind == MergeType::Hdr).expect("the bracket").clone();

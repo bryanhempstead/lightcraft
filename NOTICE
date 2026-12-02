@@ -124,3 +124,8 @@ also embed the fonts listed in https://github.com/storytold/craft-fonts/blob/mai
 (the Japanese fonts BIZ UDPGothic, BIZ UDMincho and Shippori Mincho; the web build embeds only BIZ
 UDPGothic Regular), under the SIL Open Font License 1.1. Release packages include each font's
 licence as OFL-<family>.txt.
+
+The blend-mode formulas in crates/merge/src/multi.rs (multiply, screen, overlay, soft light, lighten,
+darken, difference, add) follow the W3C Compositing and Blending spec; the soft-light variant is ported
+from PhotoCraft's crates/color/src/blend.rs (MIT OR Apache-2.0, the PhotoCraft contributors), a sibling
+project under the same licences.

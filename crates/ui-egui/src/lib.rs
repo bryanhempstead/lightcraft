@@ -42,6 +42,7 @@ pub mod merge;
 pub mod merge_page;
 pub mod merges;
 pub mod missing;
+pub mod multi_exposure;
 pub mod overlay_pins;
 pub mod pan_zoom;
 pub mod panels;
@@ -154,6 +155,8 @@ mod tests_metadata_views;
 mod tests_missing_badge;
 #[cfg(test)]
 mod tests_monogram;
+#[cfg(test)]
+mod tests_multi_exposure;
 #[cfg(test)]
 mod tests_offline;
 #[cfg(test)]

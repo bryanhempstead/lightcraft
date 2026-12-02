@@ -75,6 +75,7 @@ pub fn run_ui(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Val
         }
         "merge.sendBackPicked" => send_back_picked(app),
         "merge.skipGroup" => crate::merge::skip_group(app),
+        "merge.multiSet" | "merge.multiPick" | "merge.multiTool" | "merge.multiShape" => return crate::multi_exposure::run_ui(app, id, p),
         "merge.after" => after_action(app, p),
         "merge.pickAll" => {
             let ids: Vec<u64> = shown(app).iter().flat_map(|g| g.frames.iter().map(|p| p.0)).collect();

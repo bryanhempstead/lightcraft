@@ -427,7 +427,11 @@ fn queue(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
         .filter_map(|v| v.as_str().map(str::to_string))
         .collect();
     let kind = match p.get("kind").and_then(Value::as_str).filter(|k| !k.starts_with("auto")) {
-        Some(k) => Some(MergeType::parse(k).ok_or_else(|| format!("merge.mergeGroups: kind `{k}` is hdr, pano, stack or hdrPano"))?),
+        Some(k) => Some(MergeType::parse_found(k).ok_or_else(|| {
+            format!(
+                "merge.mergeGroups: kind `{k}` is hdr, pano, stack or hdrPano (a multi.exposure. is made from photos picked, not from a found group)"
+            )
+        })?),
         None => None,
     };
     let only: Vec<PhotoId> =
@@ -582,6 +586,16 @@ fn bar_buttons(app: &mut LightcraftApp, row: &mut egui::Ui) {
         } else if let Err(e) = app.run("merge.dismiss", json!({"ids": ids})) {
             app.toast(&ctx, e);
         }
+    }
+    // multi.: the picked photos laid over each other as layers (a multiple exposure is made from photos, not from a group)
+    if crate::widgets::text_button(row, "mergesMulti", "multi.", false)
+        .on_hover_text(crate::i18n::tr(
+            "Multiple exposure: the picked photos (two or more) as layers with blend modes and masks, into a new photo. The photos stay where they are",
+        ))
+        .clicked()
+        && let Err(e) = crate::merge::open(app, "merge.multiExposure")
+    {
+        app.toast(&ctx, e);
     }
     gap(row);
     let results = picked_results(app);
@@ -1296,6 +1310,7 @@ fn group_block(
                 MergeType::Stack => "focus.stack. — focused near to far → one photo sharp throughout",
                 MergeType::HdrPano => "hdr.panorama. — a bracket at each position → merged, then stitched",
                 MergeType::Sequence => "sequence. — shots fired back to back: grouped, never merged",
+                MergeType::MultiExposure => "multi.exposure. — layers blended into one photo",
             };
             if ui.selectable_label(k == g.kind, crate::i18n::tr(what)).clicked() {
                 let _ = app.run("merge.setKind", json!({"id": g.id, "kind": k.id()}));

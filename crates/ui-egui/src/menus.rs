@@ -207,6 +207,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("dialog.mergeHdrPanorama", "HDR Panorama…", None, "Photo>Photo Merge"),
     ("dialog.mergeFocus", "Focus Stack…", Some("Ctrl+Alt+F"), "Photo>Photo Merge"),
     ("dialog.mergeTake", "Best Take…", Some("Ctrl+Alt+T"), "Photo>Photo Merge"),
+    ("dialog.mergeMulti", "Multiple Exposure…", None, "Photo>Photo Merge"),
     ("dialog.merge", "Merge…", Some("Cmd+Shift+M"), "Photo>Photo Merge"),
     ("merge.hdrLast", "HDR with Last Settings", Some("Ctrl+Shift+H"), "Photo>Photo Merge"),
     ("merge.panoramaLast", "Panorama with Last Settings", Some("Ctrl+Shift+M"), "Photo>Photo Merge"),
@@ -1829,6 +1830,7 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         "dialog.mergeHdrPanorama" => crate::merge::open(app, "merge.hdrPanorama"),
         "dialog.mergeFocus" => crate::merge::open(app, "merge.focus"),
         "dialog.mergeTake" => crate::merge::open(app, "merge.take"),
+        "dialog.mergeMulti" => crate::merge::open(app, "merge.multiExposure"),
         "dialog.enhance" => {
             let r = crate::enhance::open(app);
             // from the denoise. prompt: Denoise ticked, the rest as last time

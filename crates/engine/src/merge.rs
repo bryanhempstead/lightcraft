@@ -10,9 +10,9 @@
 
 use std::sync::Arc;
 
-use lightcraft_catalog::{PhotoId, Source};
+use lightcraft_catalog::{MergeMark, MergeType, Op, PhotoId, Source};
 use lightcraft_develop::DevelopSettings;
-use lightcraft_merge::{Deghost, FocusOptions, Frame, HdrOptions, PanoOptions, Projection, TakeOptions};
+use lightcraft_merge::{Deghost, FocusOptions, Frame, HdrOptions, MultiOptions, PanoOptions, Projection, TakeOptions};
 use lightcraft_pipeline::{Quality, RenderRequest, SourceInfo};
 use lightcraft_raster::{Rgb32f, Rgba8};
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,11 @@ pub enum MergeKind {
     Take {
         take: TakeOptions,
     },
+    /// Multiple exposure: the photos as layers with blend modes, opacity, a place and masks, laid over each
+    /// other in linear light (`merge.multiExposure`). The photos stay visible.
+    MultiExposure {
+        multi: MultiOptions,
+    },
 }
 
 impl MergeKind {
@@ -56,6 +61,7 @@ impl MergeKind {
             MergeKind::HdrPanorama { .. } => "HDR-Pano",
             MergeKind::Focus { .. } => "Focus",
             MergeKind::Take { .. } => "Take",
+            MergeKind::MultiExposure { .. } => "Multi",
         }
     }
     /// The command that makes this kind (`merge.hdr` …).
@@ -66,6 +72,7 @@ impl MergeKind {
             MergeKind::HdrPanorama { .. } => "merge.hdrPanorama",
             MergeKind::Focus { .. } => "merge.focus",
             MergeKind::Take { .. } => "merge.take",
+            MergeKind::MultiExposure { .. } => "merge.multiExposure",
         }
     }
     /// What the library tags a photo this merge makes with (`None`: Take makes a plain photo).
@@ -77,11 +84,14 @@ impl MergeKind {
             MergeKind::HdrPanorama { .. } => Some(MergeType::HdrPano),
             MergeKind::Focus { .. } => Some(MergeType::Stack),
             MergeKind::Take { .. } => None,
+            MergeKind::MultiExposure { .. } => Some(MergeType::MultiExposure),
         }
     }
     fn min_photos(&self) -> usize {
         match self {
             MergeKind::HdrPanorama { .. } => 4,
+            // (the photos the layers use: one photo can be laid over itself)
+            MergeKind::MultiExposure { .. } => 1,
             _ => 2,
         }
     }
@@ -116,6 +126,9 @@ pub struct MergeJob {
     /// `Some(edge)`: preview at that frame size; `None`: the full-resolution merge.
     pub preview: Option<usize>,
     pub read: ByteReader,
+    /// Something the merge changed from what was asked, said in the result (`notice`): a multiple exposure that
+    /// uses fewer photos than it was given.
+    pub notice: Option<String>,
 }
 
 /// What a merge produced.
@@ -256,6 +269,61 @@ impl MergeJob {
                 // the sources' own range, like a panorama
                 (r.image, r.color, r.orientation, r.metadata, r.baseline_exposure, lightcraft_merge::DngSamples::U16, None, info, None)
             }
+            MergeKind::MultiExposure { multi } => {
+                let opts = if multi.layers.is_empty() { MultiOptions::equal(self.sources.len()) } else { multi.clone() };
+                let n = self.sources.len();
+                // (the fraction compose last reported: the loader repeats it to ask whether the merge was cancelled)
+                let last = std::sync::atomic::AtomicU32::new(0);
+                let p0 = sub(0.0, 0.9);
+                let track = |f: f32, s: &str| {
+                    last.store(f.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                    p0(f, s)
+                };
+                let alive = || p0(f32::from_bits(last.load(std::sync::atomic::Ordering::Relaxed)), "Reading photos");
+                let load = |i: usize| -> lightcraft_merge::Result<Frame> {
+                    let (_, path) = self
+                        .sources
+                        .get(i)
+                        .ok_or_else(|| lightcraft_merge::MergeError::Mismatch(format!("a layer uses photo {i}, but {n} photos were given")))?;
+                    let decode = || -> lightcraft_merge::Result<Frame> {
+                        if !alive() {
+                            return Err(lightcraft_merge::MergeError::Cancelled);
+                        }
+                        let bytes = (self.read)(path).map_err(lightcraft_merge::MergeError::Decode)?;
+                        if !alive() {
+                            return Err(lightcraft_merge::MergeError::Cancelled);
+                        }
+                        let mut f = lightcraft_merge::load_frame(&bytes, self.preview, true)
+                            .map_err(|e| lightcraft_merge::MergeError::Decode(format!("{path}: {e}")))?;
+                        if let Ok(info) = lightcraft_raw::probe_info(&bytes) {
+                            f.baseline_exposure += crate::adobe::vendor_raw_exposure(&info);
+                        }
+                        Ok(f)
+                    };
+                    // (a preview is made again at every change in the editor: the frames it decoded are kept, so only the
+                    // blending is redone; and a photo another preview is decoding right now is waited for, not decoded twice)
+                    match self.preview.and_then(|edge| preview_key(path, edge)) {
+                        Some(key) => decode_once(&key, &alive, decode),
+                        None => decode(),
+                    }
+                };
+                let r = lightcraft_merge::multi::compose(&opts, &load, 40.0, &track).map_err(err)?;
+                let mut info = json!({"layers": r.layers});
+                if let Some(n) = &self.notice {
+                    info["notice"] = json!(n);
+                }
+                (
+                    r.image,
+                    lightcraft_merge::multi::working_color(),
+                    lightcraft_geom::Orientation::Normal,
+                    r.metadata,
+                    0.0,
+                    lightcraft_merge::DngSamples::Half,
+                    None,
+                    info,
+                    None,
+                )
+            }
             MergeKind::Take { take } => {
                 let frames = self.load(false, progress, (0.0, 0.4))?;
                 let p = sub(0.4, 0.9);
@@ -268,7 +336,7 @@ impl MergeJob {
             return Err("cancelled".into());
         }
         let mut metadata = metadata;
-        if self.finish.stack {
+        if self.finish.stack && !matches!(self.kind, MergeKind::MultiExposure { .. }) {
             let names: Vec<&str> =
                 self.sources.iter().map(|(_, p)| std::path::Path::new(p).file_name().and_then(|n| n.to_str()).unwrap_or(p)).collect();
             metadata.caption = Some(format!("Merged from {}", names.join(", ")));
@@ -284,6 +352,76 @@ impl MergeJob {
         progress(1.0, "Done");
         Ok(MergeOutput { dng, preview, crop, info })
     }
+}
+
+/// A preview's decoded photo: where it came from (path, size and date of the file) and the preview edge.
+pub(crate) type PreviewKey = (String, usize, u64, Option<std::time::SystemTime>);
+
+fn preview_key(path: &str, edge: usize) -> Option<PreviewKey> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((path.to_string(), edge, m.len(), m.modified().ok()))
+}
+
+/// The newest few decoded previews (a multiple exposure's editor re-blends at every change).
+static PREVIEW_FRAMES: std::sync::Mutex<Vec<(PreviewKey, Frame)>> = std::sync::Mutex::new(Vec::new());
+const PREVIEW_KEPT: usize = 12;
+
+fn preview_cached(key: &PreviewKey) -> Option<Frame> {
+    let g = PREVIEW_FRAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.iter().find(|(k, _)| k == key).map(|(_, f)| f.clone())
+}
+
+/// The previews being decoded right now, and the signal that one of them is done.
+static PREVIEW_INFLIGHT: std::sync::Mutex<Vec<PreviewKey>> = std::sync::Mutex::new(Vec::new());
+static PREVIEW_DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+struct Decoding(PreviewKey);
+
+impl Drop for Decoding {
+    fn drop(&mut self) {
+        let mut g = PREVIEW_INFLIGHT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.retain(|k| *k != self.0);
+        PREVIEW_DONE.notify_all();
+    }
+}
+
+/// The decoded preview frame of `key`: the kept one, or the result of `decode` (kept for next time). When another
+/// preview is decoding the same photo, wait for it (a short wait at a time, so `alive()` false ends it) and use its frame.
+pub(crate) fn decode_once(
+    key: &PreviewKey,
+    alive: &dyn Fn() -> bool,
+    decode: impl FnOnce() -> lightcraft_merge::Result<Frame>,
+) -> lightcraft_merge::Result<Frame> {
+    let guard = loop {
+        if let Some(f) = preview_cached(key) {
+            return Ok(f);
+        }
+        let mut g = PREVIEW_INFLIGHT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !g.contains(key) {
+            g.push(key.clone());
+            break Decoding(key.clone());
+        }
+        let _ = PREVIEW_DONE.wait_timeout(g, std::time::Duration::from_millis(40));
+        if !alive() {
+            return Err(lightcraft_merge::MergeError::Cancelled);
+        }
+    };
+    // (it may have been kept between the look above and taking the place)
+    if let Some(f) = preview_cached(key) {
+        return Ok(f);
+    }
+    let f = decode()?;
+    preview_keep(key.clone(), &f);
+    drop(guard);
+    Ok(f)
+}
+
+fn preview_keep(key: PreviewKey, f: &Frame) {
+    let mut g = PREVIEW_FRAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.retain(|(k, _)| *k != key);
+    g.push((key, f.clone()));
+    let extra = g.len().saturating_sub(PREVIEW_KEPT);
+    g.drain(..extra);
 }
 
 fn pano_info(r: &lightcraft_merge::PanoResult, sources: &[(PhotoId, String)]) -> Value {
@@ -387,6 +525,12 @@ pub fn parse(id: &str, p: &Value) -> Result<(MergeKind, MergeFinish)> {
                 swaps: serde_json::from_value(p.get("swaps").cloned().unwrap_or(json!([]))).map_err(|e| bad(format!("swaps: {e}")))?,
             },
         },
+        "merge.multiExposure" => MergeKind::MultiExposure {
+            multi: match p.get("layers").filter(|v| !v.is_null()) {
+                Some(v) => MultiOptions { layers: serde_json::from_value(v.clone()).map_err(|e| bad(format!("layers: {e}")))? }.sanitized(),
+                None => MultiOptions::default(),
+            },
+        },
         "merge.focus" => MergeKind::Focus { focus: FocusOptions { align: p.get("align").and_then(Value::as_bool).unwrap_or(true) } },
         _ => MergeKind::HdrPanorama { hdr, pano, bracket: p.get("bracket").and_then(Value::as_u64).unwrap_or(0) as usize },
     };
@@ -415,6 +559,37 @@ fn parse_crop(v: Option<&Value>) -> std::result::Result<Option<[f64; 4]>, String
     Ok(Some(c))
 }
 
+/// The layers of a multiple exposure over `sources` (the photos given): sanitized, with photo numbers counted
+/// among the photos the layers use, in the order the layers first use them; those photos; and a notice when some of
+/// the photos given have no layer (more than [`lightcraft_merge::multi::MAX_LAYERS`] photos, or layers dropped).
+fn multi_plan(multi: &MultiOptions, sources: Vec<(PhotoId, String)>) -> Result<(MultiOptions, Vec<(PhotoId, String)>, Option<String>)> {
+    let given = sources.len();
+    let mut layers = if multi.layers.is_empty() { MultiOptions::equal(given).layers } else { multi.sanitized().layers };
+    let mut used: Vec<usize> = Vec::new();
+    for l in layers.iter_mut() {
+        if l.frame >= given {
+            return Err(EngineError::Other(format!("a layer uses photo {}, but {given} photos were given", l.frame)));
+        }
+        let at = match used.iter().position(|u| *u == l.frame) {
+            Some(at) => at,
+            None => {
+                used.push(l.frame);
+                used.len() - 1
+            }
+        };
+        l.frame = at;
+    }
+    let picked: Vec<(PhotoId, String)> = used.iter().filter_map(|i| sources.get(*i).cloned()).collect();
+    let notice = (picked.len() < given).then(|| {
+        format!(
+            "{} of the {given} photos are used: the others have no layer (a multiple exposure has at most {} layers)",
+            picked.len(),
+            lightcraft_merge::multi::MAX_LAYERS
+        )
+    });
+    Ok((MultiOptions { layers }, picked, notice))
+}
+
 impl Session {
     /// Plan a merge of `ids` (catalog order of the given ids is kept).
     pub fn plan_merge(&self, kind: MergeKind, finish: MergeFinish, ids: &[PhotoId], preview: bool) -> Result<MergeJob> {
@@ -426,6 +601,19 @@ impl Session {
                 Source::Demo { .. } => return Err(EngineError::Other(format!("{} is a demo photo; Photo Merge needs photo files", p.file_name))),
             }
         }
+        if sources.len() < kind.min_photos().max(2) {
+            return Err(EngineError::Other(format!("select at least {} photos to merge", kind.min_photos().max(2))));
+        }
+        // a multiple exposure: the layers made safe, and only the photos they use are the job's (in layer order, so the
+        // first one is the bottom layer's photo: its file, folder, size and capture data are the result's)
+        let (kind, finish, sources, notice) = match kind {
+            MergeKind::MultiExposure { multi } => {
+                let (multi, sources, notice) = multi_plan(&multi, sources)?;
+                let finish = MergeFinish { stack: false, keep: Vec::new(), ..finish };
+                (MergeKind::MultiExposure { multi }, finish, sources, notice)
+            }
+            kind => (kind, finish, sources, None),
+        };
         if sources.len() < kind.min_photos() {
             return Err(EngineError::Other(format!("select at least {} photos to merge", kind.min_photos())));
         }
@@ -433,12 +621,21 @@ impl Session {
             Some(r) => r.clone(),
             None => Arc::new(|path: &str| std::fs::read(path).map_err(|e| format!("{path}: {e}"))),
         };
-        Ok(MergeJob { kind, finish, sources, preview: preview.then_some(PREVIEW_EDGE), read })
+        Ok(MergeJob { kind, finish, sources, preview: preview.then_some(PREVIEW_EDGE), read, notice })
     }
 
     /// Write a finished (non-preview) merge next to its first source, import it, select it and
     /// apply Auto Settings / the auto crop. Returns `{id, path, …info}`.
     pub fn finish_merge(&mut self, job: &MergeJob, out: MergeOutput) -> Result<Value> {
+        // a multiple exposure is made in one go: importing it, tagging it and its settings are one undo step
+        if matches!(job.kind, MergeKind::MultiExposure { .. }) {
+            return self.one_undo_step("Multiple Exposure", |s| s.finish_merge_steps(job, out));
+        }
+        self.finish_merge_steps(job, out)
+    }
+
+    fn finish_merge_steps(&mut self, job: &MergeJob, out: MergeOutput) -> Result<Value> {
+        let multi = matches!(job.kind, MergeKind::MultiExposure { .. });
         let first = &job.sources.first().ok_or_else(|| EngineError::Other("nothing merged".into()))?.1;
         // a new file under a free name (never replacing one), complete and synced before it appears
         let path = lightcraft_catalog::safe_file::write_new_unique(&mut output_names(first, job.kind.suffix()), &out.dng)
@@ -467,7 +664,8 @@ impl Session {
                 if removed { "The file it wrote was removed again." } else { "The file it wrote could not be removed; it is next to the sources." }
             )));
         };
-        if job.finish.stack {
+        // (a multiple exposure never stacks: its photos stay where they are, visible)
+        if job.finish.stack && !multi {
             // (the ones kept out of it stay where they are, visible)
             let sources: Vec<PhotoId> = job.sources.iter().map(|(p, _)| *p).filter(|p| !job.finish.keep.contains(&p.0)).collect();
             if !sources.is_empty()
@@ -478,10 +676,17 @@ impl Session {
         }
         // what it was made from, so Develop's merge. drop-down can merge again with other options
         self.record_merge_recipe(id, job);
+        if multi {
+            // tagged multi.exposure. (the merges. view lists it); its photos stay as they are, visible
+            self.commit(
+                "Multiple Exposure",
+                Op::SetMerge { id, merge: Some(MergeMark { into: None, kind: Some(MergeType::MultiExposure), only_merges: false }) },
+            )?;
+        }
         self.selection = crate::Selection::single(id);
         if job.finish.auto_settings {
             self.execute("develop.auto", &json!({}))?;
-        } else if let Some(src) = job.sources.first().and_then(|(p, _)| self.develop_of(*p)) {
+        } else if !multi && let Some(src) = job.sources.first().and_then(|(p, _)| self.develop_of(*p)) {
             // the merged photo looks like its frames: their first frame's tone / color / detail /
             // effects, nothing tied to that frame's geometry (crop, lens, transforms, masks, spots)
             use lightcraft_develop::SettingsGroup as G;

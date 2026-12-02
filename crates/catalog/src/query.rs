@@ -89,7 +89,7 @@ pub struct Filter {
     pub imported: Option<String>,
     /// Imported at or after this time (ISO; Recently Added).
     pub imported_from: Option<String>,
-    /// Photo Merge results: `hdr`, `panorama`, `hdrPanorama` or `any` (see [`merged_kind`]).
+    /// Photo Merge results: `hdr`, `panorama`, `hdrPanorama`, `focus`, `multiExposure` or `any` (see [`merged_kind`]).
     pub merged: Option<String>,
     /// A folder on disk: its files only (browsed ones too); `subfolders` includes everything below.
     pub folder: Option<String>,
@@ -731,7 +731,7 @@ pub(crate) fn key_within(p: &str, r: &str) -> bool {
 
 /// The kind of Photo Merge result a file is, from the name merges give it (`IMG_1-HDR.dng`,
 /// `IMG_1-Pano.dng`, `IMG_1-HDR-Pano.dng`, `IMG_1-Focus.dng` — also the names other raw editors
-/// use): `hdr`, `panorama`, `hdrPanorama` or `focus`.
+/// use, and `IMG_1-Multi.dng` of a multiple exposure): `hdr`, `panorama`, `hdrPanorama`, `focus` or `multiExposure`.
 pub fn merged_kind(file_name: &str) -> Option<&'static str> {
     let stem = file_name.rsplit_once('.').map_or(file_name, |(s, _)| s).to_ascii_lowercase();
     let stem = stem.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-' || c == ' ');
@@ -743,6 +743,8 @@ pub fn merged_kind(file_name: &str) -> Option<&'static str> {
         Some("panorama")
     } else if stem.ends_with("-focus") {
         Some("focus")
+    } else if stem.ends_with("-multi") {
+        Some("multiExposure")
     } else {
         None
     }

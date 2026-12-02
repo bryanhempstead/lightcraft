@@ -314,6 +314,7 @@ const SELECTION_ACTIONS: &[(&str, &str, &str)] = &[
     ("panorama.", "dialog.mergePanorama", "Panorama — overlapping photos → one wide photo (⌃M)"),
     ("focus.", "dialog.mergeFocus", "Focus stack — focused near to far → sharp throughout (⌃⌥F)"),
     ("take.", "dialog.mergeTake", "Best take — pick each person's face from the photo you like (⌃⌥T)"),
+    ("multi.", "dialog.mergeMulti", "Multiple exposure — the photos as layers laid over each other, a blend mode, opacity, place and mask for each"),
     ("stack.", "stack.group", "Stack the selected photos (⌘G)"),
 ];
 

@@ -441,6 +441,31 @@ impl Scope {
         }
     }
 
+    /// Whether a photo (a merged one made by hand, not part of any group) belongs to this scope: it is in the
+    /// folder (or inside it, `deep`), or in the collection.
+    pub fn holds_photo(&self, cat: &Catalog, p: &Photo) -> bool {
+        match self {
+            Scope::All => true,
+            Scope::Folder { path, deep } => {
+                let root = lightcraft_catalog::query::folder_key(path);
+                let Some(folder) = lightcraft_catalog::local::folder_of(p).filter(|f| !f.is_empty()) else { return false };
+                if root.is_empty() {
+                    false
+                } else if *deep {
+                    lightcraft_catalog::query::folder_within(&folder, &root)
+                } else {
+                    folder.trim_end_matches('/') == root.trim_end_matches('/')
+                }
+            }
+            Scope::Album { id } => match cat.album(*id) {
+                Some(a) if a.folder => false,
+                Some(a) if a.is_smart() => cat.album_contains(*id, p),
+                Some(a) => a.photos.contains(&p.id),
+                None => false,
+            },
+        }
+    }
+
     /// The photos the finder looks at for this scope (library photos).
     fn photos(&self, cat: &Catalog) -> Vec<PhotoId> {
         match self {
@@ -522,6 +547,13 @@ pub fn view(cat: &Catalog, scope: &Scope) -> Vec<ViewRun> {
                 }
             }
             GroupState::Dismissed => {}
+        }
+    }
+    // multi.exposure. photos are made by hand, not found: no group holds them, the mark on the photo lists them
+    for p in cat.photos() {
+        if p.merge.and_then(|m| m.kind) == Some(MergeType::MultiExposure) && !p.deleted && !p.local && scope.holds_photo(cat, p) && seen.insert(p.id)
+        {
+            merged.push((date(p.id), p.id));
         }
     }
     open.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.key.cmp(&b.1.key)));
@@ -2288,7 +2320,7 @@ impl Session {
             }
             let k = kind.unwrap_or(g.kind);
             if !k.is_merge() {
-                failed.push(json!({"group": id, "error": "a sequence. is never merged: preview. it, sync. it or export. it (sequence.export)"}));
+                failed.push(json!({"group": id, "error": if k == MergeType::MultiExposure { "a multi.exposure. is made from photos picked (merge.multiExposure), not from a found group" } else { "a sequence. is never merged: preview. it, sync. it or export. it (sequence.export)" }}));
                 continue;
             }
             let mut params = self.merge_prefs.params(k);
@@ -2467,6 +2499,14 @@ impl Session {
         Ok(json!({"thumbs": out}))
     }
 
+    /// The photos among `ids` (merged photo ids) that are multiple exposures.
+    fn multi_exposure_photos(&self, ids: &[Value]) -> Vec<PhotoId> {
+        ids.iter()
+            .filter_map(|v| v.as_u64().map(PhotoId))
+            .filter(|id| self.catalog.photo(*id).and_then(|p| p.merge).and_then(|m| m.kind) == Some(MergeType::MultiExposure))
+            .collect()
+    }
+
     /// The merged groups named by `ids` (group ids or merged photo ids).
     pub fn merged_groups_of(&self, ids: &[Value]) -> Vec<MergeGroup> {
         let all = groups(&self.catalog);
@@ -2489,6 +2529,13 @@ impl Session {
     /// Unmerge: the frames show again; the group is open again; the merged photo stays (an
     /// ordinary photo with its tag). One undo step.
     pub fn merge_unmerge(&mut self, ids: &[Value]) -> Result<Value> {
+        // a multiple exposure never hid its photos and has no group: say so rather than answer "0 unmerged"
+        if let Some(p) = self.multi_exposure_photos(ids).first() {
+            return Err(EngineError::Other(format!(
+                "photo {} is a multi.exposure.: the photos it was made from were never hidden, so there is nothing to unmerge (merge.remerge changes its layers; remove it to get rid of it)",
+                p.0
+            )));
+        }
         let mut ops = Vec::new();
         let mut shown = 0;
         let gs = self.merged_groups_of(ids);
@@ -2519,6 +2566,14 @@ impl Session {
     /// (merges. only). One undo step.
     pub fn merge_show_in(&mut self, ids: &[Value], only_merges: bool) -> Result<Value> {
         let mut ops = Vec::new();
+        // a multiple exposure has no group: its photo's own mark says where it shows
+        for id in self.multi_exposure_photos(ids) {
+            if let Some(p) = self.catalog.photo(id)
+                && let Some(mark) = p.merge.filter(|m| m.only_merges != only_merges)
+            {
+                ops.push(Op::SetMerge { id, merge: Some(MergeMark { only_merges, ..mark }) });
+            }
+        }
         for g in self.merged_groups_of(ids) {
             let Some(r) = g.result else { continue };
             let Some(p) = self.catalog.photo(r) else { continue };

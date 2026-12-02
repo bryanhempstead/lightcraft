@@ -1,5 +1,13 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-02 — main session: multiple exposure on main, NOT live
+- [x] LC-MERGE-MULTI-EXPOSURE merged (editor = a mode of the Merge box, opened from merges. / selection bar / kind row;
+  DNG only; reopenable recipe). Reviewed, all findings fixed, full UI + engine + catalog + merge suites green, wasm ok.
+- **Catalog format 14.** Build app AND `lightcraft-cli` together at the next restart (Second Brain runs
+  target/release/lightcraft-cli): don't build release before that. Restart needs Bryan's OK.
+- Open: loader cancel check unproven; no TIFF; not tried in his real library; origin/claude/asshot must renumber to 15.
+- Merge-page tests waited 60 s for the finder and failed in full runs under load: now 240 s.
+
 ## 12-02 03:10 — main session: merge fixes, sequences, small items, WB rows; tests kept off Bryan's real photos
 - [x] **command_sweep reached real photos (fixed).** `library.migrateLightroom` with no parameters took his real
   Lightroom catalog into the test's demo library; every later command then ran on real paths. Each run rewrote
@@ -359,7 +367,7 @@ Orchestrator reads this first on the 27th. Rust: every brief's Done-when include
 - [x] **9b · Develop crop bottom-edge drag moves the whole crop** (warped pano) — done 11-24 (Claude). Cause: `crop_overlay` picked the handle from the pointer at `drag_started` (already moved), so a quick drag off the edge tick landed inside → Move. Now picks from `press_origin`, and the whole edge (8 px) is grabbable, cursor too. Test `tests_crop_drag.rs` (plain + perspective-warped, tick / along the edge, slow / one-step). Left: try on a real merged pano (needs.you).
 - [ ] **9c · `merge.` drop-down at top of Develop for merged photos** (change options → re-merge) — engineer, then reviewer. Done when: re-merge from the drop-down makes a new result with the changed option; screenshot + spacing audit.
 - [ ] **9d · Edit In → PhotoCraft → back keeps every setting** — builder (verify only, report diffs). Done when: before/after settings dump is identical, or the differing keys are listed here.
-- [ ] **8 · multiple exposure (`multi.exposure.` merge kind)** — big: `/effort xhigh`. scout first: PhotoCraft (~/crafts/photocraft) layer + blend-mode code we can reuse. Then engineer in slices (layers/blend/opacity → transform → mask → DNG/TIFF + recipe). Done when per slice: a test + a rendered result looked at.
+- [~] **8 · multiple exposure (`multi.exposure.` merge kind)** — built 12-02 on branch claude/multi-exposure (Claude engineer, not yet merged): `crates/merge/src/multi.rs` compositor, `merge.multiExposure` + recipe/remerge, masks (linear / radial / brush), editor in the Merge box (`crates/ui-egui/src/multi_exposure.rs`); docs/merge.md "multi.exposure.". Phase 2 (review fixes + layout) done, uncommitted. Catalog format is now 14 (MergeType::MultiExposure); unmerged origin/claude/asshot also took 14, so whichever merges second renumbers to 15. Left: TIFF output, own page, his eyes on a real double exposure. Original brief: — big: `/effort xhigh`. scout first: PhotoCraft (~/crafts/photocraft) layer + blend-mode code we can reuse. Then engineer in slices (layers/blend/opacity → transform → mask → DNG/TIFF + recipe). Done when per slice: a test + a rendered result looked at.
 - [ ] **SB merge page** (branch `agent-mergepage`, ~/second-brain-mergepage) — engineer finishes layout./aspect./per.row. + merge box; reviewer vs LightCraft's merge page; orchestrator merges + one SB restart with his OK.
 
 Bryan wants LightCraft to replace Lightroom Classic for him: same shortcuts, presets, catalog data, devices.

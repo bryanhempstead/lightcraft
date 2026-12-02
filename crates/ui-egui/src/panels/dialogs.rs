@@ -210,7 +210,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             Dialog::ExportExisting { .. } => 460.0,
             Dialog::CaptureTime { mode, .. } if mode == crate::capture_time_dialog::SYNC => 480.0,
             Dialog::CaptureTime { .. } => 520.0,
-            Dialog::Merge { .. } => crate::merge::dialog_width(ctx),
+            Dialog::Merge { opts } => crate::merge::dialog_width_for(ctx, opts),
             _ => 380.0,
         })
         .show(ctx, |ui| {
