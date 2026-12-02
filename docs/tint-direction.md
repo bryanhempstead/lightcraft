@@ -25,3 +25,7 @@ The CPU and GPU consume the same `wb_matrix_for` result. RAW white-point inferen
 ## Existing edits
 
 Before this change the sign was the other way round, so a saved non-zero custom Tint (a catalog edit, a preset, history) now renders with the opposite green/magenta shift; As Shot, Auto and the presets that compute their values are unaffected, and re-running Auto or the picker gives values in the new convention. Tint values imported from Lightroom XMP (`crs:Tint`) were rendered the wrong way round before and now render as in Lightroom. No saved values are rewritten.
+
+## As Shot rows
+
+On As Shot the Develop panel's Temp / Tint rows (and the dial, console and `develop.controls` readings) show the as-shot white of the decoded source, `Session::shown_wb`, the same white the render and `develop.set` / `adjust` use (a Kelvin scale where the decoder's as-shot white is absolute, such as Adobe-profile RAF / CR3 / ARW; 6500 / 0 where it is relative); until the source is decoded they show the numbers stored at import. Nothing stored changes.

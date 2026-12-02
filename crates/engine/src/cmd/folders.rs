@@ -82,9 +82,12 @@ fn sync(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     let new: Vec<String> = on_disk.into_iter().filter(|f| !known.contains(&lightcraft_catalog::query::folder_key(f))).collect();
+    // dryRun only looks: nothing is imported and nothing leaves the library, whatever else is asked
+    let dry = bool_or(p, "dryRun", false);
+    let import = !dry && bool_or(p, "import", true);
     let mut imported = 0;
     let mut failed = Vec::new();
-    if !new.is_empty() && !bool_or(p, "dryRun", false) {
+    if !new.is_empty() && import {
         let r = import_with(s, &new, &ImportOptions { mode: ImportMode::Add, ..Default::default() })?;
         imported = r.imported.len();
         failed = r.failed.into_iter().take(50).collect();
@@ -98,12 +101,12 @@ fn sync(s: &mut Session, p: &Value) -> Result<Value> {
         .unzip();
     // Lightroom's "Remove missing photos from catalog": the folder is on a connected disk (it was
     // found above), so these files are gone, not unplugged; one undo step
-    let removed_missing = if bool_or(p, "removeMissing", false) && !missing_ids.is_empty() {
+    let removed_missing = if !dry && bool_or(p, "removeMissing", false) && !missing_ids.is_empty() {
         super::delete::remove(s, "Remove Missing Photos", &missing_ids)?
     } else {
         0
     };
-    let new_files: Vec<&String> = if bool_or(p, "dryRun", false) { new.iter().take(MAX_LISTED).collect() } else { Vec::new() };
+    let new_files: Vec<&String> = if !import { new.iter().take(MAX_LISTED).collect() } else { Vec::new() };
     Ok(json!({
         "path": folder,
         "new": new.len(),
@@ -345,7 +348,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Synchronize Folder",
             [],
             None,
-            "{path, subfolders?: bool (default: Show Photos in Subfolders), dryRun?: bool (only look: `newFiles` lists them, for a background import), removeMissing?: bool (Lightroom's \"Remove missing photos from catalog\": the folder's photos whose file is gone leave the library, one undo step; a folder that isn't found, e.g. a disk that isn't connected, is an error and removes nothing)} — add the files in the folder the library doesn't have yet (in place) and report its photos whose file is gone → {new, newFiles, imported, failed, missing, removedMissing, missingFiles}",
+            "{path, subfolders?: bool (default: Show Photos in Subfolders), dryRun?: bool (only look: `newFiles` lists them; imports and removes nothing), import?: bool (default true; false: `newFiles` lists the new files instead of importing them, for a background import), removeMissing?: bool (Lightroom's \"Remove missing photos from catalog\": the folder's photos whose file is gone leave the library, one undo step; a folder that isn't found, e.g. a disk that isn't connected, is an error and removes nothing)} — add the files in the folder the library doesn't have yet (in place) and report its photos whose file is gone → {new, newFiles, imported, failed, missing, removedMissing, missingFiles}",
             always,
             sync
         ),

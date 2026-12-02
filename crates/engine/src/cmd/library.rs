@@ -1653,6 +1653,42 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(report)
             }
         ),
+        cmd!(
+            query "library.thumbPaths",
+            "Cached Thumbnail Paths",
+            [],
+            None,
+            "{paths?: [absolute file path], ids?: [photo id], size?: grid|loupe (default grid)} → [{path?, id, thumb, edge}] — one entry per asked photo, in order (paths first, then ids; a path no library photo has, or an id that is not a photo id, gives id null / thumb null in its place), the absolute path of its JPEG already in the thumbnail cache for its current edits, or thumb null. At most 1000 photos (paths + ids together) per call, more is an error. Never renders. grid: the largest cached of 512/384/256/128 px (edge = that long edge); loupe: the loupe's last render (edge null, and `cropped`: true when it has the crop applied, false for the uncropped view, null when nothing is cached). Read-only: it writes and touches nothing. Read the file right away: a later edit, delete or the cache's size limit removes it",
+            always,
+            |s, p| {
+                let strs = |k: &str| -> Result<Vec<String>> {
+                    match p.get(k) {
+                        None | Some(Value::Null) => Ok(vec![]),
+                        Some(Value::Array(a)) => a.iter().map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad("library.thumbPaths", format!("`{k}` is a list of paths")))).collect(),
+                        Some(_) => Err(bad("library.thumbPaths", format!("`{k}` is a list"))),
+                    }
+                };
+                let paths = strs("paths")?;
+                let ids: Vec<Option<PhotoId>> = match p.get("ids") {
+                    None | Some(Value::Null) => vec![],
+                    Some(Value::Array(a)) => a.iter().map(|v| v.as_u64().map(PhotoId)).collect(),
+                    Some(_) => return Err(bad("library.thumbPaths", "`ids` is a list of photo ids")),
+                };
+                if paths.is_empty() && ids.is_empty() {
+                    return Err(bad("library.thumbPaths", "give `paths` or `ids`"));
+                }
+                let max = crate::thumb_cache::MAX_THUMB_ASKS;
+                if paths.len() + ids.len() > max {
+                    return Err(bad("library.thumbPaths", format!("{} photos asked about at once, at most {max} (`paths` and `ids` together)", paths.len() + ids.len())));
+                }
+                let size = match str_param(p, "size").unwrap_or("grid") {
+                    "grid" => crate::thumb_cache::ThumbSize::Grid,
+                    "loupe" => crate::thumb_cache::ThumbSize::Loupe,
+                    other => return Err(bad("library.thumbPaths", format!("`size` is grid or loupe, not {other}"))),
+                };
+                s.thumb_paths(&paths, &ids, size)
+            }
+        ),
         // ---- persistence
         cmd!(query "library.info", "Library Info", [], None, "{}", always, |s, _| {
             let photos = s.catalog.len();

@@ -128,8 +128,7 @@ fn plan(app: &LightcraftApp, control: &str) -> Result<Plan, String> {
         "profile.amount" if !lightcraft_engine::presets::profile_has_amount(&d.profile.id) => return Err(no("the photo's profile has no amount")),
         "wb.temp" | "wb.tint" => {
             // a rendered file shows relative sliders with ids of their own (`Basic`)
-            let raw = app.session.catalog.photo(id).is_some_and(|ph| ph.develops_raw() && !ph.relative_wb());
-            if !raw {
+            if !app.session.shown_wb(id, &d).absolute {
                 p.pick = Some(format!("{control}Rel"));
             }
         }

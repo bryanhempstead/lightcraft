@@ -189,7 +189,7 @@ pub fn remove_confirm(app: &mut LightcraftApp, ids: &[u64]) -> Result<Value, Str
 /// OK in the Synchronize Folder box: import the new files (in the background) and/or remove the
 /// photos whose file is gone (one undo step).
 pub fn sync_confirm(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>, import_new: bool, remove_missing: bool) -> Result<Value, String> {
-    let mut params = json!({"path": path, "dryRun": true, "removeMissing": remove_missing});
+    let mut params = json!({"path": path, "import": false, "removeMissing": remove_missing});
     if let Some(b) = subfolders {
         params["subfolders"] = json!(b);
     }
