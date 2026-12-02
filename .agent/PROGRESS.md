@@ -1,5 +1,13 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-01 — ⇧+wheel picks a run of photos (Claude, side session, branch `claude/shift-wheel`, NOT merged)
+Bryan 12-01 (wheel stepping works for him): "if i hit shift and scroll i want to be able to mass select them like that
+too". ⇧ + wheel over the photo (Steps Photos mode, same gates: Fit, no tool / brush / Crop / panel) steps one photo
+and picks the run from the photo clicked last (as ⇧-click; else the current one) on top of what was picked; scrolling
+back shrinks the run; any other pick ends it (`detail::shift_wheel_step`, `UiState::wheel_run`). macOS sends a mouse's
+⇧-wheel as a horizontal scroll: either axis counts while ⇧ is held. Plain wheel unchanged. `library.select`'s `range`
+mode only adds, so the run is kept in the UI and set with `replace`, the anchor first (the next ⇧-click runs from it).
+Tests `tests_wheel_photos.rs` (⇧×3 from photo 1 → 1–4, back ×1 → 1–3, vertical + sideways, a ⇧ burst, zoomed / Crop).
 ## 12-01 evening — "left off" per folder (Claude, side session, branch claude/leftoff-folder, NOT merged)
 Bryan: clicking back on a folder "jump[ed] way ahead" of the photo being edited, and left off. "went to all photos and took
 me somewhere more random".
@@ -80,7 +88,7 @@ me somewhere more random".
   re-picking the set: no card. Tests: tests_pano_hint.rs (5), tests_merge_dialog.rs (aspect: 3 new), tests_merges.rs (3).
 - Not done: card isn't offered in Develop (kept out of the way while editing); not seen in his live app (main session
   merges + restarts).
-## 12-01 — next-photo delay, grab on click, wheel steps photos (Claude, side session, branch `claude/step-grab`, NOT merged)
+## 12-01 — next-photo delay, grab on click, wheel steps photos (Claude, side session, branch `claude/step-grab`, merged 7fc64b268; Bryan: wheel works)
 Bryan 12-01: "still dealing with the next photo delay and grab photo bug … nothing i asked for yesterday was actually
 done". Both reproduced in a release build (port 18741) on an APFS clone of his library, his real M262 DNGs
 (Erika and Connor wedding), load 120–220 (other sessions compiling) — before and after on fresh photos, interleaved.

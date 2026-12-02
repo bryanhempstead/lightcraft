@@ -965,6 +965,10 @@ pub struct UiState {
     /// distance so far, a photo was stepped) — one burst steps one photo.
     #[serde(skip)]
     pub wheel_burst: (f64, f32, bool),
+    /// A ⇧-wheel run over the photo: (the photo it runs from, what was picked before it, the photo
+    /// it reached) — scrolling back shrinks the run, anything else picked ends it.
+    #[serde(skip)]
+    pub wheel_run: Option<(lightcraft_catalog::PhotoId, Vec<lightcraft_catalog::PhotoId>, lightcraft_catalog::PhotoId)>,
     /// LRC-VIEW-LOUPEOVERLAY: grid, guides, layout image, composition guides and frames on the
     /// loupe outside the crop tool.
     pub loupe_overlay: LoupeOverlay,
@@ -1644,6 +1648,7 @@ impl Default for UiState {
             wheel_step: 25,
             wheel_mouse: false,
             wheel_burst: (f64::NEG_INFINITY, 0.0, false),
+            wheel_run: None,
             loupe_overlay: LoupeOverlay::default(),
             zoom_anim: false,
             before_after: BeforeAfter::Off,
