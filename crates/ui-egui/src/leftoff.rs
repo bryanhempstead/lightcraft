@@ -135,6 +135,7 @@ fn view_name(app: &LightcraftApp) -> String {
         ViewMode::People => "people",
         ViewMode::Map => "map",
         ViewMode::Galleries => "galleries",
+        ViewMode::Export => "export",
         ViewMode::Detail | ViewMode::Reference if app.ui.module == crate::state::Module::Develop => "edit",
         ViewMode::Reference => "edit",
         ViewMode::Detail => "detail",
@@ -380,6 +381,9 @@ pub fn resume(app: &mut LightcraftApp) -> Result<Value, String> {
         }
         "galleries" => {
             let _ = app.run("view.galleries", json!({}));
+        }
+        "export" => {
+            let _ = app.run("view.export", json!({}));
         }
         // Develop: the loupe with the develop panels
         "edit" => {

@@ -282,6 +282,27 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.library", "Library", Some("Cmd+Alt+1"), "Window"),
     ("view.develop", "Develop", Some("Cmd+Alt+2"), "Window"),
     ("view.map", "Map", Some("Cmd+Alt+3"), "Window"),
+    // LC-EXPORT-PAGE: the export. tab (the photos, every export option and the albums and folders on one page)
+    ("view.export", "Export", Some("Cmd+Alt+5"), "Window"),
+    ("exportPage.full", "Export Page: Full Screen Pane", None, ""),
+    ("exportPage.divider", "Export Page: Move Divider", None, ""),
+    ("exportPage.reset", "Export Page: Reset Layout", None, ""),
+    ("exportPage.source", "Export Page: Choose Source", None, ""),
+    ("exportPage.pick", "Export Page: Check Photos", None, ""),
+    ("exportPage.dates", "Export Page: Check Capture Dates", None, ""),
+    ("exportPage.add", "Export Page: Add Photos", None, ""),
+    ("exportPage.setTick", "Export Page: Tick Metadata Set", None, ""),
+    ("exportPage.setEdit", "Export Page: Edit Metadata Set", None, ""),
+    ("exportPage.setNew", "Export Page: New Metadata Set", None, ""),
+    ("exportPage.setDelete", "Export Page: Delete Metadata Set", None, ""),
+    ("exportPage.locationSave", "Export Page: Save Location", None, ""),
+    ("exportPage.locationRename", "Export Page: Rename Location", None, ""),
+    ("exportPage.locationRemove", "Export Page: Remove Location", None, ""),
+    ("exportPage.locationMove", "Export Page: Move Location", None, ""),
+    ("exportPage.locationUse", "Export Page: Use Location", None, ""),
+    ("exportPage.export", "Export Page: Export Checked Photos", None, ""),
+    ("exportPage.again", "Export Page: Repeat a Recent Export", None, ""),
+    ("exportPage.openFolder", "Export Page: Open Export Folder", None, ""),
     // LC-GALLERIES: the galleries. tab (LightCraft's own client galleries; engine: gallery.*)
     ("view.galleries", "Galleries", Some("Cmd+Alt+4"), "Window"),
     ("galleries.refresh", "Refresh Galleries", None, ""),
@@ -378,9 +399,12 @@ pub fn enter_library(app: &mut LightcraftApp, view: Option<ViewMode>) {
     let v = view.unwrap_or(app.ui.library_view);
     app.ui.module = Module::Library;
     // (Library from the map goes back to the grid: the map is a module of its own)
-    app.ui.view =
-        if v == ViewMode::Reference || (view.is_none() && matches!(v, ViewMode::Map | ViewMode::Galleries)) { ViewMode::PhotoGrid } else { v };
-    if !matches!(app.ui.view, ViewMode::Map | ViewMode::Galleries) {
+    app.ui.view = if v == ViewMode::Reference || (view.is_none() && matches!(v, ViewMode::Map | ViewMode::Galleries | ViewMode::Export)) {
+        ViewMode::PhotoGrid
+    } else {
+        v
+    };
+    if !matches!(app.ui.view, ViewMode::Map | ViewMode::Galleries | ViewMode::Export) {
         app.ui.library_view = app.ui.view;
     }
     // Develop's on-canvas tools end with it
@@ -592,7 +616,7 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     }
     // another module tab: the merge. tab is left, and Library shows the folder / collection the
     // merges were of (not the merges. view)
-    if matches!(id, "view.library" | "view.develop" | "view.map" | "view.galleries") {
+    if matches!(id, "view.library" | "view.develop" | "view.map" | "view.galleries" | "view.export") {
         let was = std::mem::take(&mut app.merge_tab);
         if was && app.session.source == lightcraft_engine::LibrarySource::Merges {
             use lightcraft_engine::merge_find::Scope;
@@ -623,6 +647,9 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         return Some(r);
     }
     if let Some(r) = crate::panels::galleries::run_command(app, id, p) {
+        return Some(r);
+    }
+    if let Some(r) = crate::export_page::run_command(app, id, p) {
         return Some(r);
     }
     if let Some(r) = crate::panels::order::run_command(app, id, p) {
@@ -906,7 +933,7 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
             Ok(json!({"zoom": app.ui.map.zoom}))
         }
         "view.places" => {
-            if app.ui.module != Module::Library || matches!(app.ui.view, ViewMode::Map | ViewMode::Galleries) {
+            if app.ui.module != Module::Library || matches!(app.ui.view, ViewMode::Map | ViewMode::Galleries | ViewMode::Export) {
                 let _ = app.run("view.library", json!({}));
             }
             crate::panels::places::open(app, p)

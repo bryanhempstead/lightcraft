@@ -24,11 +24,11 @@ use crate::theme::Tokens;
 /// Width of the whole dialog body.
 pub const DIALOG_W: f32 = 960.0;
 /// Width of the preset list.
-const PRESETS_W: f32 = 230.0;
+pub(crate) const PRESETS_W: f32 = 230.0;
 /// Width of the right-aligned field labels in the sections.
 const LABEL_W: f32 = 132.0;
 /// One control height for every row.
-const ROW_H: f32 = 24.0;
+pub(crate) const ROW_H: f32 = 24.0;
 /// Long edge of the before-export preview.
 const PREVIEW_EDGE: u32 = 480;
 
@@ -53,9 +53,15 @@ pub struct State<'a> {
     pub album: &'a mut String,
 }
 
+/// The photos the export takes: the selection in the dialog, the checked photos while the
+/// export. page draws these sections (`export_page` sets them for the frame).
+pub fn targets(app: &LightcraftApp) -> Vec<lightcraft_catalog::PhotoId> {
+    if app.export_page.drawing { app.export_page.targets.clone() } else { app.session.targets(&json!({})) }
+}
+
 /// "Export One File" / "Export 12 Files" (Lightroom's title), for the photos the export takes.
 pub fn title(app: &LightcraftApp) -> String {
-    match app.session.targets(&json!({})).len() {
+    match targets(app).len() {
         0 | 1 => "Export One File".into(),
         n => crate::i18n::tr_format!("Export {n} Files", n = n),
     }
@@ -76,7 +82,7 @@ pub fn location_summary(o: &ExportOptions, dir: &str) -> String {
 }
 
 /// `~/Pictures/Out` for a path under the home folder.
-fn short_path(p: &str) -> String {
+pub(crate) fn short_path(p: &str) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
     match p.strip_prefix(home.as_str()).filter(|_| !home.is_empty()) {
         Some(rest) => format!("~{rest}"),
@@ -232,10 +238,11 @@ pub fn video_summary(o: &ExportOptions, videos: usize) -> String {
 }
 
 /// The file name the export would give the active photo (File Naming's summary and Example).
-fn example_name(app: &LightcraftApp, o: &ExportOptions) -> String {
-    let id = app.session.targets(&json!({})).first().copied().or_else(|| app.session.active());
+pub(crate) fn example_name(app: &LightcraftApp, o: &ExportOptions) -> String {
+    let all = targets(app);
+    let id = all.first().copied().or_else(|| app.session.active());
     match id.and_then(|i| app.session.catalog.photo(i)) {
-        Some(p) => o.file_name_in(p, 1, app.session.targets(&json!({})).len().max(1)),
+        Some(p) => o.file_name_in(p, 1, all.len().max(1)),
         None => format!("Untitled.{}", o.format.extension()),
     }
 }
@@ -243,7 +250,7 @@ fn example_name(app: &LightcraftApp, o: &ExportOptions) -> String {
 // ------------------------------------------------------------------------------- widgets
 
 /// A right-aligned field label then `add` (one row, one control height).
-fn row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+pub(crate) fn row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let t = Tokens::get(ui.ctx());
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -259,7 +266,7 @@ fn row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) 
 }
 
 /// A popup menu of `options` (`combo:{id}`, items `button:{id}-{i}`); true when it changed.
-fn combo<V: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, width: f32, options: &[(V, &str)], value: &mut V) -> bool {
+pub(crate) fn combo<V: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, width: f32, options: &[(V, &str)], value: &mut V) -> bool {
     let shown = options.iter().find(|(v, _)| v == value).map_or("", |(_, l)| l);
     let before = *value;
     let r = egui::ComboBox::from_id_salt(format!("export-{id}")).width(width).selected_text(crate::i18n::tr(shown)).show_ui(ui, |ui| {
@@ -276,14 +283,21 @@ fn combo<V: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, width: f32, options: 
 }
 
 /// A registered checkbox (`check:{id}`).
-fn check(ui: &mut egui::Ui, id: &str, on: &mut bool, label: &str) -> bool {
+pub(crate) fn check(ui: &mut egui::Ui, id: &str, on: &mut bool, label: &str) -> bool {
     let r = ui.checkbox(on, crate::i18n::tr(label));
     crate::widgets::register(ui.ctx(), format!("check:{id}"), r.rect);
     r.changed()
 }
 
 /// A small number field (`field:{id}`).
-fn number<N: egui::emath::Numeric>(ui: &mut egui::Ui, id: &str, v: &mut N, range: std::ops::RangeInclusive<N>, speed: f64, suffix: &str) -> bool {
+pub(crate) fn number<N: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    id: &str,
+    v: &mut N,
+    range: std::ops::RangeInclusive<N>,
+    speed: f64,
+    suffix: &str,
+) -> bool {
     let r = ui.add_sized([72.0, ROW_H], egui::DragValue::new(v).range(range).speed(speed).suffix(suffix));
     crate::widgets::register(ui.ctx(), format!("field:{id}"), r.rect);
     r.changed()
@@ -305,7 +319,7 @@ fn set_memo_text(ui: &egui::Ui, key: &str, v: String) {
 
 /// A section: its header (triangle, title, the summary on the right; click to open or close,
 /// `section:export-{id}`) and, when open, `add` below it. Open states are remembered.
-fn section(ui: &mut egui::Ui, id: &str, title: &str, summary: &str, default_open: bool, add: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn section(ui: &mut egui::Ui, id: &str, title: &str, summary: &str, default_open: bool, add: impl FnOnce(&mut egui::Ui)) {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
     let (r, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
@@ -345,7 +359,8 @@ fn section(ui: &mut egui::Ui, id: &str, title: &str, summary: &str, default_open
     if open {
         ui.add_space(4.0);
         egui::Frame::NONE.inner_margin(egui::Margin { left: 8, right: 8, top: 4, bottom: 8 }).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
+            // 8 px between a dialog's rows; the export. page asks for 12 (DESIGN.md §15)
+            ui.spacing_mut().item_spacing.y = ui.data(|d| d.get_temp::<f32>(egui::Id::new("export-row-pitch"))).unwrap_or(8.0);
             add(ui);
         });
     }
@@ -354,22 +369,17 @@ fn section(ui: &mut egui::Ui, id: &str, title: &str, summary: &str, default_open
 
 // ------------------------------------------------------------------------------- the dialog
 
-/// Draw the dialog's body (`room` = the height its lists may take). Returns what a button asked.
-pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, s: State<'_>, room: f32) -> Action {
-    let mut s = s;
+/// Export To: Hard Drive, Email, CD/DVD, Apple Photos (and what the choice does).
+pub(crate) fn service_row(ui: &mut egui::Ui, opts: &mut ExportOptions) {
     let t = Tokens::get(ui.ctx());
-    ui.set_width(DIALOG_W);
-    ui.spacing_mut().interact_size.y = ROW_H;
-    let mut action = Action::None;
-    // Export To (Hard Drive / Email / CD/DVD / Apple Photos)
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.label(egui::RichText::new(crate::i18n::tr("Export To:")).color(t.text_label));
         let photos = lightcraft_engine::apple_photos::available();
         let services: Vec<(ExportService, &str)> =
             ExportService::ALL.iter().copied().filter(|(x, _)| photos || *x != ExportService::Photos).collect();
-        combo(ui, "exportService", 160.0, &services, &mut s.opts.service);
-        let note = match s.opts.service {
+        combo(ui, "exportService", 160.0, &services, &mut opts.service);
+        let note = match opts.service {
             ExportService::HardDrive => "",
             ExportService::Email => "Written to a temporary folder and attached to a new Mail message — nothing is sent.",
             ExportService::Disc => "LightCraft burns no discs: the files go to the folder below, ready to burn.",
@@ -379,6 +389,16 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, s: State<'_>, room: f32)
             ui.label(egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
         }
     });
+}
+
+/// Draw the dialog's body (`room` = the height its lists may take). Returns what a button asked.
+pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, s: State<'_>, room: f32) -> Action {
+    let mut s = s;
+    ui.set_width(DIALOG_W);
+    ui.spacing_mut().interact_size.y = ROW_H;
+    let mut action = Action::None;
+    // Export To (Hard Drive / Email / CD/DVD / Apple Photos)
+    service_row(ui, s.opts);
     ui.add_space(8.0);
     let list_h = room.max(240.0);
     ui.horizontal_top(|ui| {
@@ -495,7 +515,7 @@ fn lightroom_plugins() -> Vec<String> {
 
 // ------------------------------------------------------------------------------- the preset list
 
-fn presets_pane(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>, h: f32) {
+pub(crate) fn presets_pane(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>, h: f32) {
     let t = Tokens::get(ui.ctx());
     ui.label(egui::RichText::new(crate::i18n::tr("Preset:")).color(t.text_label));
     let tree = app.session.export_preset_tree();
@@ -794,7 +814,7 @@ fn preset_menu(app: &mut LightcraftApp, ui: &egui::Ui, s: &mut State<'_>, what: 
 
 /// With presets checked (Lightroom's multi-batch export): each exports with its own settings into
 /// a subfolder named after it under one parent folder.
-fn several(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
+pub(crate) fn several(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
     let t = Tokens::get(ui.ctx());
     ui.label(
         egui::RichText::new(format!(
@@ -826,7 +846,7 @@ fn several(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
 }
 
 /// The folder field with its choose. button.
-fn folder_field(app: &mut LightcraftApp, ui: &mut egui::Ui, dir: &mut String) {
+pub(crate) fn folder_field(app: &mut LightcraftApp, ui: &mut egui::Ui, dir: &mut String) {
     ui.spacing_mut().item_spacing.x = 8.0;
     let w = (ui.available_width() - 80.0).max(120.0);
     let r = ui.add_sized([w, ROW_H], egui::TextEdit::singleline(dir).hint_text(crate::i18n::tr("Folder")));
@@ -841,14 +861,10 @@ fn folder_field(app: &mut LightcraftApp, ui: &mut egui::Ui, dir: &mut String) {
 
 // ------------------------------------------------------------------------------- the sections
 
-fn settings(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
+pub(crate) fn settings(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
     let rendered = s.opts.format.is_rendered();
-    let videos = app
-        .session
-        .targets(&json!({}))
-        .iter()
-        .filter(|id| app.session.catalog.photo(**id).is_some_and(|p| p.kind == lightcraft_catalog::MediaKind::Video))
-        .count();
+    let videos =
+        targets(app).iter().filter(|id| app.session.catalog.photo(**id).is_some_and(|p| p.kind == lightcraft_catalog::MediaKind::Video)).count();
     let loc = location_summary(s.opts, s.dir);
     section(ui, "location", "Export Location", &loc, true, |ui| location(app, ui, s));
     if matches!(s.opts.service, ExportService::HardDrive | ExportService::Disc) {
@@ -894,7 +910,7 @@ fn settings(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
     section(ui, "preview", "Preview (LightCraft)", &pv, false, |ui| preview(app, ui, s));
 }
 
-fn location(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
+pub(crate) fn location(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
     let t = Tokens::get(ui.ctx());
     let choices: Vec<(ExportTo, &str)> = ExportTo::ALL.to_vec();
     row(ui, "Export To:", |ui| combo(ui, "exportTo", 300.0, &choices, &mut s.opts.export_to));
@@ -971,7 +987,7 @@ fn new_package(app: &LightcraftApp, o: &ExportOptions) -> lightcraft_engine::exp
 
 /// Album Package: one export that writes `<folder>/<name>/jpg`, `raw` and `catalog`, and sends
 /// the folders ticked gallery. to Second Brain (a gallery with that name is updated).
-fn package(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
+pub(crate) fn package(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
     let t = Tokens::get(ui.ctx());
     // stacked rows 12 px apart (the dialog's own pitch is 8)
     ui.spacing_mut().item_spacing.y = 12.0;
@@ -1024,7 +1040,7 @@ fn package(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
     });
 }
 
-fn naming(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>, example: &str) {
+pub(crate) fn naming(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>, example: &str) {
     let t = Tokens::get(ui.ctx());
     let mut on = memo_bool(ui, "rename", s.opts.naming.trim() != "{name}");
     row(ui, "", |ui| {
@@ -1102,7 +1118,7 @@ fn video(ui: &mut egui::Ui, o: &mut ExportOptions, videos: usize) {
     }
 }
 
-fn file_settings(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
+pub(crate) fn file_settings(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
     use lightcraft_engine::export::OutputSpace as C;
     let t = Tokens::get(ui.ctx());
     let before = s.opts.format;
@@ -1279,7 +1295,7 @@ fn file_settings(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) 
 
 /// The Color Space popup: sRGB, Display P3, AdobeRGB (1998), ProPhoto RGB, Rec. 2020, then
 /// Other: ColorMatch RGB and the RGB profiles installed on this Mac (E08).
-fn color_space(ui: &mut egui::Ui, o: &mut ExportOptions) {
+pub(crate) fn color_space(ui: &mut egui::Ui, o: &mut ExportOptions) {
     use lightcraft_engine::export::OutputSpace as C;
     let shown = match o.icc_profile.as_deref() {
         None => space_label(o.color_space).to_string(),
@@ -1334,7 +1350,7 @@ fn color_space(ui: &mut egui::Ui, o: &mut ExportOptions) {
     crate::widgets::register(ui.ctx(), "combo:exportIccProfile", r.response.rect);
 }
 
-fn sizing(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
+pub(crate) fn sizing(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
     let t = Tokens::get(ui.ctx());
     let r = &mut *s.resize;
     let mut fit = !*s.full_size;
@@ -1409,7 +1425,7 @@ fn sizing(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
         );
     });
     // what the active photo comes out at (LightCraft)
-    let id = app.session.targets(&json!({})).first().copied();
+    let id = targets(app).first().copied();
     if let Some(p) = id.and_then(|i| app.session.catalog.photo(i)) {
         let o = ExportOptions { resize: (!*s.full_size).then_some(*s.resize), ..s.opts.clone() };
         let (w, h) = lightcraft_engine::export::output_size(p, &o);
@@ -1423,7 +1439,7 @@ fn sizing(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
     }
 }
 
-fn sharpening(ui: &mut egui::Ui, o: &mut ExportOptions) {
+pub(crate) fn sharpening(ui: &mut egui::Ui, o: &mut ExportOptions) {
     let mut on = o.sharpen != SharpenFor::None;
     row(ui, "", |ui| {
         if check(ui, "exportSharpenFor", &mut on, "Sharpen For:") {
@@ -1468,7 +1484,7 @@ fn sharpening(ui: &mut egui::Ui, o: &mut ExportOptions) {
     });
 }
 
-fn metadata(ui: &mut egui::Ui, o: &mut ExportOptions) {
+pub(crate) fn metadata(ui: &mut egui::Ui, o: &mut ExportOptions) {
     let t = Tokens::get(ui.ctx());
     if o.format == F::Original {
         row(ui, "", |ui| {
@@ -1764,14 +1780,23 @@ type Slot = Arc<Mutex<Option<Result<(lightcraft_engine::export::Preview, (usize,
 /// The preview / estimate for the dialog's current settings: rendered on a worker thread when
 /// the settings, the photo or the catalog change (never per frame); `None` until it is in.
 pub fn estimate(app: &mut LightcraftApp, ctx: &egui::Context, s: &State<'_>) -> Option<PreviewOut> {
+    let id = targets(app).first().copied().or_else(|| app.session.active())?;
+    estimate_for(app, ctx, s, id, 0)
+}
+
+/// [`estimate`] for photo `id`; `lane` keeps several photos' renders apart (the export page samples
+/// a few of the checked photos; lane 0 is the dialog's own).
+pub fn estimate_for(app: &mut LightcraftApp, ctx: &egui::Context, s: &State<'_>, id: lightcraft_catalog::PhotoId, lane: usize) -> Option<PreviewOut> {
     use std::hash::{Hash, Hasher};
-    let id = app.session.targets(&json!({})).first().copied().or_else(|| app.session.active())?;
     let p = params(s);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (p.to_string(), id.0, app.session.catalog.revision).hash(&mut h);
     let key = h.finish();
-    let done_id = egui::Id::new("export-preview-done");
-    let slot_id = egui::Id::new("export-preview-slot");
+    let (done_id, slot_id) = if lane == 0 {
+        (egui::Id::new("export-preview-done"), egui::Id::new("export-preview-slot"))
+    } else {
+        (egui::Id::new(("export-preview-done", lane)), egui::Id::new(("export-preview-slot", lane)))
+    };
     if let Some((k, out)) = ctx.data(|d| d.get_temp::<(u64, PreviewOut)>(done_id))
         && k == key
     {

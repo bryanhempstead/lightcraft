@@ -17,6 +17,8 @@ pub mod dial;
 pub mod display_p3;
 pub mod enhance;
 pub mod export_dialog;
+pub mod export_page;
+pub mod export_sets;
 pub mod export_task;
 pub mod eyedropper;
 pub mod fav_keep_ui;
@@ -89,6 +91,8 @@ mod tests_enhance_view;
 mod tests_esc_tools;
 #[cfg(test)]
 mod tests_export_dialog;
+#[cfg(test)]
+mod tests_export_page;
 #[cfg(test)]
 mod tests_eyedropper;
 #[cfg(test)]
@@ -173,6 +177,8 @@ mod tests_sb_pipeline;
 mod tests_scroll;
 #[cfg(test)]
 mod tests_shoots;
+#[cfg(test)]
+mod tests_spacing_export_page;
 #[cfg(test)]
 mod tests_spacing_galleries;
 #[cfg(test)]
@@ -320,6 +326,8 @@ pub struct LightcraftApp {
     pub places: panels::places::PlacesRuntime,
     /// The galleries. tab: Second Brain's client galleries as last read (LC-GALLERIES).
     pub galleries: panels::galleries::GalleriesRuntime,
+    /// The export. tab (LC-EXPORT-PAGE): the checked photos, the source, the options in hand.
+    pub export_page: export_page::Runtime,
     /// The Loupe's video playback (LR-VID-PLAY).
     pub video: video_ui::VideoView,
     /// Per-catalog-revision caches of library-wide results the panels show every frame
@@ -540,6 +548,7 @@ impl LightcraftApp {
             map: Default::default(),
             places: Default::default(),
             galleries: Default::default(),
+            export_page: Default::default(),
             video: Default::default(),
             canvas_rect: None,
             image_rect: None,
@@ -1391,9 +1400,14 @@ impl LightcraftApp {
             panels::topbar::show(self, ui);
         }
         panels::library_problem::banner(self, ui);
-        panels::filmstrip::show(self, ui);
+        // (the export. tab is one page of its own: no filmstrip, side panels or toolbar)
+        let on_export = self.ui.view == state::ViewMode::Export;
+        if !on_export {
+            panels::filmstrip::show(self, ui);
+        }
         let develop = self.ui.module == state::Module::Develop;
-        if self.ui.right_panel {
+        if on_export {
+        } else if self.ui.right_panel {
             if develop {
                 panels::right::show(self, ui);
             } else if self.ui.view == state::ViewMode::Galleries {
@@ -1404,7 +1418,8 @@ impl LightcraftApp {
                 panels::library_right::show(self, ui);
             }
         }
-        if self.ui.left_panel {
+        if on_export {
+        } else if self.ui.left_panel {
             if develop {
                 panels::develop_left::show(self, ui);
             } else if self.ui.view == state::ViewMode::Map {
@@ -1416,7 +1431,7 @@ impl LightcraftApp {
             }
         }
         // (the galleries. tab has no grid toolbar: its actions are in its own header)
-        if self.ui.toolbar && self.ui.view != state::ViewMode::Galleries {
+        if self.ui.toolbar && !matches!(self.ui.view, state::ViewMode::Galleries | state::ViewMode::Export) {
             panels::bottombar::show(self, ui);
         }
         let t = theme::Tokens::get(&ctx);
@@ -1435,6 +1450,7 @@ impl LightcraftApp {
             state::ViewMode::People => panels::people::show(self, ui),
             state::ViewMode::Map => panels::map::show(self, ui),
             state::ViewMode::Galleries => panels::galleries::show(self, ui),
+            state::ViewMode::Export => export_page::show(self, ui),
         });
         // the identity plate: over the panels and the photo area, under dialogs and menus
         identity::paint(self, ui, canvas.response.rect);
