@@ -1385,7 +1385,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Quick Develop",
             [],
             None,
-            "{control: develop control id, delta, ids?} — add `delta` to the control on every target photo (each from its own value; Quick Develop) in one undo step → {changed}",
+            "{control: develop control id, delta, ids?} — add `delta` to the control on every target photo (each from its own value; Quick Develop) in one undo step; a white balance step on a raw that can't be decoded is skipped → {changed, skipped}",
             has_selection,
             |s, p| {
                 let c = "develop.quickAdjust";
@@ -1393,30 +1393,32 @@ pub fn specs() -> Vec<CommandSpec> {
                 let spec = controls::find(&ctl).ok_or_else(|| bad(c, format!("unknown control `{ctl}`")))?;
                 let delta = f64_req(p, "delta", c)?;
                 let label = format!("Quick Develop: {}", spec.label);
-                let ops: Vec<Op> = s
-                    .targets(p)
-                    .into_iter()
-                    .filter_map(|id| s.develop_of(id).map(|d| (id, d)))
-                    .filter_map(|(id, d)| {
-                        let mut nd = (*d).clone();
-                        if nd.wb.mode == WbMode::AsShot && (ctl == "wb.temp" || ctl == "wb.tint") {
-                            let info = s.source_info(id);
-                            nd.wb.temp = info.as_shot_temp;
-                            nd.wb.tint = info.as_shot_tint;
-                        }
-                        let v = controls::get(&nd, &ctl).unwrap_or(spec.default);
-                        controls::set(&mut nd, &ctl, v + delta);
-                        if ctl == "wb.temp" || ctl == "wb.tint" {
-                            nd.wb.mode = WbMode::Custom;
-                        }
-                        s.develop_op(id, nd, &label)
-                    })
-                    .collect();
+                // a step from As Shot starts at the decoder's white (a raw not decoded yet is decoded now, not
+                // stepped from the catalog's stand-in numbers, which would jump when the decode arrives)
+                let (mut skipped, mut ops) = (Vec::new(), Vec::new());
+                for id in s.targets(p) {
+                    let Some(d) = s.develop_of(id) else { continue };
+                    let mut nd = (*d).clone();
+                    if nd.wb.mode == WbMode::AsShot && (ctl == "wb.temp" || ctl == "wb.tint") {
+                        let Some(info) = s.decoded_source_info(id) else {
+                            skipped.push(id.0);
+                            continue;
+                        };
+                        nd.wb.temp = info.as_shot_temp;
+                        nd.wb.tint = info.as_shot_tint;
+                    }
+                    let v = controls::get(&nd, &ctl).unwrap_or(spec.default);
+                    controls::set(&mut nd, &ctl, v + delta);
+                    if ctl == "wb.temp" || ctl == "wb.tint" {
+                        nd.wb.mode = WbMode::Custom;
+                    }
+                    ops.extend(s.develop_op(id, nd, &label));
+                }
                 let n = ops.len();
                 if n > 0 {
                     s.commit(&label, Op::Batch { ops })?;
                 }
-                Ok(json!({"changed": n}))
+                Ok(json!({"changed": n, "skipped": skipped}))
             }
         ),
         cmd!(

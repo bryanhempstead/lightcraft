@@ -427,6 +427,16 @@ impl MediaCache {
 
     /// The facts of photo `id`'s cached sources: the decoder's when one has them, else `header`
     /// (with a smart preview's stored camera tone curve).
+    /// The decoder's facts for `id` are cached (a header-only stand-in is not).
+    fn has_decoder_facts(&self, id: PhotoId) -> bool {
+        self.thumbs
+            .peek(&id)
+            .into_iter()
+            .chain(self.previews.iter().filter(|e| e.0 == id).map(|e| &e.1))
+            .chain(self.full.iter().filter(|e| e.0 == id).map(|e| &e.1))
+            .any(|s| s.info.is_some())
+    }
+
     fn source_facts(&self, id: PhotoId, header: SourceInfo) -> SourceInfo {
         let cached = || {
             self.thumbs
@@ -1535,6 +1545,17 @@ impl crate::Session {
         ShownWb { temp, tint, absolute }
     }
 
+    /// [`Self::source_info`] with the decoder's facts: a raw developed from its sensor data is decoded first
+    /// (once, then cached) when they are not known yet, since the catalog's header numbers are only a stand-in
+    /// for its as-shot white. `None`: the file can't be decoded, so only the stand-in exists.
+    pub fn decoded_source_info(&mut self, id: PhotoId) -> Option<SourceInfo> {
+        let needs = self.catalog.photo(id).is_some_and(|p| p.develops_raw() && matches!(p.source, Source::File { .. }));
+        if needs && !self.media.has_decoder_facts(id) {
+            self.source_now(id, SourceLevel::Preview).ok()?;
+        }
+        Some(self.source_info(id))
+    }
+
     /// The source proxy for pixel-statistics commands (auto tone/WB), loading synchronously.
     pub fn source_now(&mut self, id: PhotoId, level: SourceLevel) -> Result<Arc<Rgb32f>, String> {
         let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
@@ -1949,6 +1970,30 @@ mod tests {
         let list = s.execute("develop.controls", &serde_json::json!({})).unwrap();
         let value = |c: &str| list.as_array().unwrap().iter().find(|v| v["id"] == c).map(|v| v["value"].as_f64().unwrap()).unwrap();
         assert_eq!((value("wb.temp"), value("wb.tint")), (4170.0, 1.0));
+    }
+
+    /// Quick Develop in the grid on a raw nobody has decoded yet: the catalog's stand-in white (4106 K here, the
+    /// decoder reads 4170 K) is not the number the step may start from, or the white jumps when the decode arrives.
+    /// The step waits for the decode (nothing to decode here, so the photo is left alone), then goes from the real one.
+    #[test]
+    fn quick_develop_white_balance_does_not_step_from_the_catalogs_stand_in_numbers() {
+        use lightcraft_develop::WbMode;
+        let (mut s, id) = raw_session("DNG", (4106.0, -7.0));
+        let q = |s: &mut crate::Session| s.execute("develop.quickAdjust", &serde_json::json!({"control": "wb.temp", "delta": 100.0})).unwrap();
+        let before = s.develop_of(id).unwrap().wb;
+        let r = q(&mut s);
+        assert_eq!((r["changed"].as_u64(), r["skipped"].clone()), (Some(0), serde_json::json!([1])), "{r}");
+        assert_eq!(s.develop_of(id).unwrap().wb, before, "nothing was stepped from the stand-in white");
+        // an exposure step needs no white: it goes ahead
+        let e = s.execute("develop.quickAdjust", &serde_json::json!({"control": "light.exposure", "delta": 0.5})).unwrap();
+        assert_eq!(e["changed"], 1);
+        // decoded: the step starts at the decoder's white
+        let info = SourceInfo { raw: true, as_shot_temp: 4170.0, as_shot_tint: 1.0, relative_wb: false, ..Default::default() };
+        decoded(&mut s, id, info);
+        let r = q(&mut s);
+        assert_eq!(r["changed"], 1, "{r}");
+        let d = s.develop_of(id).unwrap();
+        assert_eq!((d.wb.mode, d.wb.temp, d.wb.tint), (WbMode::Custom, 4270.0, 1.0));
     }
 
     /// A RAF / CR3 / ARW the DNG SDK decodes with an Adobe profile has an absolute as-shot white

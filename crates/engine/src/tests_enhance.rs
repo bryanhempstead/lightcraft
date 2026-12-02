@@ -276,3 +276,24 @@ fn an_enhanced_vendor_raws_dng_reads_the_sources_temp_and_tint() {
     let (et, ei) = white(&written(&dng));
     assert!((st - et).abs() <= 1.0 && (si - ei).abs() <= 0.1, "{st} {si} / {et} {ei}");
 }
+
+/// Why Settings ▸ merge. has no "denoise merged raws": a merged photo is a linear DNG (already demosaiced, three
+/// samples per pixel), and Enhance's Denoise works on the Bayer mosaic of a raw file, so it can't run on a merge.
+#[test]
+fn a_merged_dng_is_not_a_mosaic_so_denoise_cannot_run_on_it() {
+    let dng = lightcraft_merge::synth::bracket_dngs(64, 48, &[0.0, 1.0]).unwrap().remove(0);
+    let raw = lightcraft_raw::decode(&dng).unwrap();
+    // the test Enhance applies before Denoise (`lightcraft_enhance::job::bayer`)
+    assert!(!(raw.cpp == 1 && raw.cfa.as_ref().is_some_and(lightcraft_raw::Cfa::is_bayer)), "cpp {}", raw.cpp);
+    if !crate::enhance::AVAILABLE {
+        return;
+    }
+    let dir = temp_dir("merged");
+    std::fs::write(dir.join("merged-HDR.dng"), &dng).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [dir.join("merged-HDR.dng").to_string_lossy()]})).unwrap();
+    let id = r["imported"][0].as_u64().unwrap();
+    let r = s.execute("photo.enhance", &json!({"ids": [id], "denoise": 30}));
+    assert!(r.map(|v| v["photos"][0]["ok"] != true).unwrap_or(true), "Denoise on a linear DNG must be refused");
+    let _ = std::fs::remove_dir_all(&dir);
+}

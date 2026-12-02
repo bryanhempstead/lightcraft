@@ -878,6 +878,40 @@ impl Catalog {
         ops
     }
 
+    /// The merge marks that go with `SetDeleted { deleted }` on `ids` (Recently Deleted, not for good): a merged photo
+    /// that goes there shows the frames it replaced again (`merge.into` cleared, the rest of their mark kept; a frame
+    /// that is deleted too stays deleted), and one that comes back folds them again, the frames its merged group
+    /// still lists that are in the library and not folded into another merge. The group record is not touched (a
+    /// merged group whose photo is deleted isn't shown as merged). Add them to the same batch: one undo step each way.
+    pub fn soft_delete_merge_ops(&self, ids: &[PhotoId], deleted: bool) -> Vec<Op> {
+        let set: std::collections::HashSet<PhotoId> = ids.iter().copied().collect();
+        let mut ops = Vec::new();
+        if deleted {
+            for p in self.photos.values() {
+                let Some(m) = p.merge else { continue };
+                if !set.contains(&p.id) && m.into.is_some_and(|r| set.contains(&r)) {
+                    let mark = MergeMark { into: None, ..m };
+                    ops.push(Op::SetMerge { id: p.id, merge: (!mark.is_empty()).then_some(mark) });
+                }
+            }
+            return ops;
+        }
+        for (_, v) in self.records_with_prefix(MERGE_GROUP_PREFIX) {
+            let Some(r) = v.get("result").and_then(|r| r.as_u64()).map(PhotoId).filter(|r| set.contains(r)) else { continue };
+            if v.get("state").and_then(|s| s.as_str()) != Some("merged") || !self.photos.get(&r).is_some_and(|p| p.deleted) {
+                continue;
+            }
+            for f in v.get("photos").and_then(|a| a.as_array()).into_iter().flatten().filter_map(|f| f.as_u64()).map(PhotoId) {
+                let Some(p) = self.photos.get(&f).filter(|p| !p.deleted && !set.contains(&p.id)) else { continue };
+                let m = p.merge.unwrap_or_default();
+                if m.into.is_none() {
+                    ops.push(Op::SetMerge { id: f, merge: Some(MergeMark { into: Some(r), ..m }) });
+                }
+            }
+        }
+        ops
+    }
+
     // ---- persistence
 
     /// Full snapshot as JSON.

@@ -363,7 +363,11 @@ Removing a merged photo (remove., Delete Photo ▸ Remove / Trash, Delete Perman
 — every route through `delete_photos_permanently_ops`) shows its frames again (`merge.into` cleared, the rest
 of their mark kept) and its group goes back to open, as merge.unmerge does, in the same undo step: undo
 brings the merged photo back and hides the frames again. Frames removed in the same call stay removed. A merged
-photo in Recently Deleted (soft delete) leaves its frames hidden until it is restored or the list is emptied.
+photo in Recently Deleted (soft delete: `photo.delete`) shows its frames again too (`merge.into` cleared; the group
+record stays, and a merged group whose photo is deleted is not shown as merged), and `photo.restore` (or an import that
+restores it) folds them again, each in the same undo step as the delete / restore
+(`Catalog::soft_delete_merge_ops`, no new catalog field: the group record remembers the frames). A frame the user
+deleted too stays deleted; a frame folded into another merge meanwhile is left alone by the restore.
 A library that an older version left with frames hidden for a merged photo that no longer exists is repaired
 when it opens (`Session::heal_merge_marks`, saved like any change; a target that exists, even in Recently
 Deleted, is left alone).

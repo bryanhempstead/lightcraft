@@ -222,7 +222,7 @@ fn targeted_bands_at(
     y: f64,
 ) -> Result<(bool, Vec<(&'static str, f32)>, [f32; 3])> {
     let sample = targeted_color(s, c, id, d, x, y)?;
-    let bw = d.treatment == Treatment::Bw || d.profile.id == "lc.mono";
+    let bw = d.is_bw();
     let bands = lightcraft_pipeline::colorops::targeted_bands(sample[0], sample[1], sample[2])
         .into_iter()
         .filter(|(_, k)| *k >= 0.05)

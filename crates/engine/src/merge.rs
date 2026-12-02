@@ -357,7 +357,7 @@ impl MergeJob {
 /// A preview's decoded photo: where it came from (path, size and date of the file) and the preview edge.
 pub(crate) type PreviewKey = (String, usize, u64, Option<std::time::SystemTime>);
 
-fn preview_key(path: &str, edge: usize) -> Option<PreviewKey> {
+pub(crate) fn preview_key(path: &str, edge: usize) -> Option<PreviewKey> {
     let m = std::fs::metadata(path).ok()?;
     Some((path.to_string(), edge, m.len(), m.modified().ok()))
 }
@@ -366,13 +366,13 @@ fn preview_key(path: &str, edge: usize) -> Option<PreviewKey> {
 static PREVIEW_FRAMES: std::sync::Mutex<Vec<(PreviewKey, Frame)>> = std::sync::Mutex::new(Vec::new());
 const PREVIEW_KEPT: usize = 12;
 
-fn preview_cached(key: &PreviewKey) -> Option<Frame> {
+pub(crate) fn preview_cached(key: &PreviewKey) -> Option<Frame> {
     let g = PREVIEW_FRAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     g.iter().find(|(k, _)| k == key).map(|(_, f)| f.clone())
 }
 
 /// The previews being decoded right now, and the signal that one of them is done.
-static PREVIEW_INFLIGHT: std::sync::Mutex<Vec<PreviewKey>> = std::sync::Mutex::new(Vec::new());
+pub(crate) static PREVIEW_INFLIGHT: std::sync::Mutex<Vec<PreviewKey>> = std::sync::Mutex::new(Vec::new());
 static PREVIEW_DONE: std::sync::Condvar = std::sync::Condvar::new();
 
 struct Decoding(PreviewKey);
