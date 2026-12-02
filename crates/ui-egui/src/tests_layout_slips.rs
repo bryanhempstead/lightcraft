@@ -665,6 +665,14 @@ fn bottom_bar_controls_share_one_height_and_keep_clear_of_the_pill() {
             if let Some(d) = to_pill {
                 assert!(d >= 8.0 - 0.5, "{tag}: a control is {d} px from the pill: {bar:?} {pill:?}");
             }
+            // inside the pill: the first star and the heart sit 10 px or more from its ends, the same on both sides
+            // (Bryan 12-01: the heart touched the right edge)
+            if let (Some((_, outer)), Some(content)) = (all.iter().find(|(i, _)| i == "pill:rating"), pill) {
+                let (l, r) = (content.left() - outer.left(), outer.right() - content.right());
+                eprintln!("MEASURE rating pill {tag}: {l:.1} px left, {r:.1} px right");
+                assert!(l >= 10.0 - 0.5 && r >= 10.0 - 0.5, "{tag}: pill margins {l} / {r}: {outer:?} {content:?}");
+                assert!((l - r).abs() <= 4.0, "{tag}: uneven pill margins {l} / {r}");
+            }
         }
     }
 }
