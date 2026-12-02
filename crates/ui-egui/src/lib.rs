@@ -120,6 +120,8 @@ mod tests_labels;
 #[cfg(test)]
 mod tests_layout_slips;
 #[cfg(test)]
+mod tests_leftoff_folder;
+#[cfg(test)]
 mod tests_leftoff_restart;
 #[cfg(test)]
 mod tests_library2;
