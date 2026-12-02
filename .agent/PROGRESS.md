@@ -1,5 +1,15 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-01 21:45 — main session: dust card + slideshow live, wasm green
+- Merged + live (21:42 start, main c51dede8d): spots card beside denoise (71acaa2d5), slideshow tab (0fe429ed7),
+  LC-WASM fix (c51dede8d: vision `shared` module, enhance candle native-only, web Services hooks).
+- Checked on merged main: engine --features enhance lib 857 ok; vision/enhance/pipeline ok; ui-egui suggest/slideshow/
+  export_page/galleries/spacing/wheel/leftoff 79 ok; clippy (vision, enhance, engine, pipeline, ui-egui, web, lightcraft)
+  clean; fmt; parity; `xtask wasm` all ok. Live: "1 spot" card on L1008698, slideshow. tab lists his galleries.
+- Saved stranded subagent work: claude/blacks-knee (Sony dark-key knee for Blacks, 42e19d13d, pushed). Render change —
+  needs the Camera Raw bank check (≤0.2 ΔE worse per slider) before merging. Other agent-a* worktrees: landed/stale.
+- Still queued: agent-previews (previews session is producing the no-sweep clone proof).
+
 ## 12-01 evening — spots card beside denoise (Claude, side session, branch `claude/spots-card`, NOT merged)
 Bryan: "with the noise area also have the spot removal thing be there as well, especially if you detect dust spots or
 sensor marks or stuff on the lens". Reuses the 11-30 dust card (`suggest.rs`, `remove.dustCount`, `remove.dust`); no second finder.
