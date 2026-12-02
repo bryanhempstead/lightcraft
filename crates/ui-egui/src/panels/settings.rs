@@ -1351,6 +1351,17 @@ fn crop_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
 
 // ------------------------------------------------------------------------------------- merge.
 
+/// A kind's `find:` (on / off) and `show from:` (the surest-from floor for this kind) rows.
+fn kind_find_rows(ui: &mut egui::Ui, t: &Tokens, pre: &str, p: &mut lightcraft_engine::merge_prefs::KindPrefs) {
+    use lightcraft_engine::merge_find::Confidence as C;
+    row(ui, t, "find:", |ui| {
+        choices(ui, &format!("{pre}-find"), &[(true, "on."), (false, "off.")], &mut p.find);
+    });
+    row(ui, t, "show from:", |ui| {
+        choices(ui, &format!("{pre}-showFrom"), &[(C::Maybe, "maybe."), (C::Likely, "likely."), (C::Sure, "sure.")], &mut p.show_from);
+    });
+}
+
 /// Settings ▸ merge. (Bryan, 2026-11-24: "pick and choose by default for the different types of
 /// merges"): when merges are found and from which confidence they show; per kind where the merged
 /// photo shows, stack, auto settings, auto crop, projection, deghost, the originals.
@@ -1382,6 +1393,11 @@ fn merge_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         });
         hint(ui, t, "Groups less sure than this are not shown (the confidence. filter on the merge. page starts here).");
+        hint(
+            ui,
+            t,
+            "Switching a kind on (find: on.) only looks at new or changed folders: a folder already scanned needs find. or recheck.merges. on its merges. view.",
+        );
     }
     for (k, id, title) in [
         (lightcraft_catalog::MergeType::Pano, "panorama", "panorama."),
@@ -1394,6 +1410,7 @@ fn merge_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         }
         let p = app.ui.settings.merge.kind_mut(k);
         let pre = format!("settingsMerge-{id}");
+        kind_find_rows(ui, t, &pre, p);
         row(ui, t, "shows in:", |ui| {
             choices(ui, &format!("{pre}-showIn"), &[(false, "both."), (true, "merges.only.")], &mut p.merges_only);
         });
@@ -1432,6 +1449,34 @@ fn merge_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
                 }
             });
         }
+    }
+    if heading(ui, t, "settings.merge.sequence", "sequence.") {
+        let pre = "settingsMerge-sequence";
+        let p = app.ui.settings.merge.kind_mut(lightcraft_catalog::MergeType::Sequence);
+        kind_find_rows(ui, t, pre, p);
+        row(ui, t, "stack:", |ui| {
+            choices(ui, &format!("{pre}-stack"), &[(true, "on."), (false, "off.")], &mut p.stack);
+        });
+        hint(
+            ui,
+            t,
+            "sequence.: shots fired back to back (more than two, the camera hardly moved) are grouped, never merged: play. them as a loop, sync. their settings, export. a GIF, MP4 or WebP. stack.: a kept sequence collapses to one stack in the grid.",
+        );
+        let play = &mut app.ui.settings.merge.play;
+        row(ui, t, "fps:", |ui| {
+            choices(ui, "settingsMerge-fps", &[(2, "2."), (4, "4."), (8, "8."), (12, "12."), (24, "24.")], &mut play.fps);
+        });
+        row(ui, t, "hold last:", |ui| {
+            choices(ui, "settingsMerge-hold", &[(0, "0s."), (500, ".5s."), (1000, "1s."), (2000, "2s."), (4000, "4s.")], &mut play.hold_ms);
+        });
+        row(ui, t, "ping.pong:", |ui| {
+            choices(ui, "settingsMerge-pingPong", &[(false, "off."), (true, "on.")], &mut play.ping_pong);
+        });
+        hint(
+            ui,
+            t,
+            "How the loop plays and exports unless the preview. says otherwise: frames per second, how long the last frame stays, forwards then back.",
+        );
     }
     hint(
         ui,

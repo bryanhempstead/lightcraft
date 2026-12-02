@@ -78,6 +78,7 @@ pub mod rename;
 pub mod sb_api;
 pub mod sb_pipeline;
 pub mod segment;
+pub mod sequence;
 pub mod sidecar;
 pub mod slideshow;
 pub mod slideshow_draw;
@@ -626,7 +627,7 @@ impl Session {
             merge_find_job: None,
             pano_hint: Default::default(),
             merge_scanned: Default::default(),
-            merge_prefs: Default::default(),
+            merge_prefs: merge_prefs::MergePrefs::headless(),
             places: Default::default(),
             fav_keep: Default::default(),
         }
@@ -1539,6 +1540,8 @@ mod tests_map;
 #[cfg(test)]
 mod tests_merge;
 #[cfg(test)]
+mod tests_merge_delete;
+#[cfg(test)]
 mod tests_merges;
 #[cfg(test)]
 mod tests_metadata_status;
@@ -1568,6 +1571,8 @@ mod tests_recheck;
 mod tests_sb_pipeline;
 #[cfg(test)]
 mod tests_segment;
+#[cfg(test)]
+mod tests_sequences;
 #[cfg(test)]
 mod tests_settings_files;
 #[cfg(test)]

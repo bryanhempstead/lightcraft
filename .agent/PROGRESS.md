@@ -1,5 +1,39 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-02 — sequence. groups + merge review queue (Claude engineer, worktree ~/crafts/lc-sequences, branch `claude/sequences`, NOT merged, NOT committed)
+WORK ORDER 11-24 item 4 + "NEXT (deferred)" 3. Details: docs/merge.md ▸ "sequence." and "merge review queue", parity rows
+LC-MERGE-SEQUENCE / LC-MERGE-QUEUE.
+- [x] Finder: new never-merged kind `sequence.` from the near-duplicate runs `decide` drops (`decide_with(.., true)`, runs of 3+
+  frames each verified one scene with the next, after every other kind so panoramas / HDRs / stacks are identical on or off:
+  unit test `sequences_are_found_from_what_the_other_kinds_leave_and_change_nothing_else` + Session test). Off in headless
+  sessions unless `merge.find {sequences:true}`; on in the app. `FINDER` NOT bumped: folders already looked at get sequences
+  via find. / recheck.merges.
+- [x] Per-kind `find:` + `show from:` (they did not exist) in Settings ▸ merge.; sequence. section (stack, fps, hold last, ping.pong).
+- [x] By hand: `sequence.mark` (Photo ▸ Photo Merge ▸ Mark as Sequence, grid right-click), send.back. = `merge.dismiss` (unstacks),
+  restore. restacks, one undo step each. Kept sequence = collapsed catalog stack + `sequence. N` badge (grid, filmstrip); found
+  one: badge per frame; merges page tile/panel with play. / sync. / gif. mp4. webp.; mergePicked / mergeNow leave sequences out.
+- [x] Loop preview `dialog.sequencePreview` (fps, hold last, ping.pong, pause, Esc), `sequence.preview` beats, `sequence.sync`
+  (develop.sync with the sequence as selection, one undo step), `sequence.export` gif / mp4 / webp via ffmpeg (slideshow runner
+  `run_ff_with`), worker thread in the app, never over a file (`name 2.gif`), clear message without ffmpeg or its encoder.
+  ffprobe-checked: 4 frames 4 fps hold 1 s → gif 8 frames 2.0 s; ping-pong mp4 10 frames 2.5 s; middle frames not blank.
+  This Mac's ffmpeg has NO libwebp: webp is refused with a message (test accepts either); the webp path itself is unproven.
+- [x] Merge queue: several picked groups open the Merge box one by one (`group k of n`, cancel. skip. merge.; `merge.skipGroup`);
+  after a merge the right panel shows merged.: result + sources, each develop. / remove. / del. (del. asks in its row, Trash via
+  `photo.deleteFromDisk`; `merge.after`). The actual Trash move of del. was not exercised by a test (only the ask + cancel).
+- Gap: Second Brain's merges. panel does not show sequences yet.
+- [x] Review round 12-02 (all 15 points + dangling-merge heal): removing / deleting a merged photo (any route, `delete_photos_permanently_ops`)
+  unhides its sources and reopens the group in the same undo step (sources leaving in the same call stay gone); soft delete (Recently
+  Deleted) keeps the sources hidden until the result is restored or emptied. `Session::heal_merge_marks` at load clears `merge.into` whose
+  target id is not in the catalog (saved; second open changes nothing); proven on a copy of the newest backup (2 photos visible, nothing else).
+  Export never deletes an existing file, quit stops exports (`SeqState::stop_all`, Drop), mark/keep/restore never take frames out of a user's
+  stack (`Stacking`), badge only when the stack is exactly the live frames, `merge_prefs.sequence.stack` wired, after-merge view keeps every result.
+- Real-photo measurement (copies in scratch, Leica M262 / Ricoh GR3 raws on BONUSBOY, finder `deep` on whole shoot, groups cleared first): Ashley & Zach 960 photos
+  -> 40 sequences / 142 frames (14.8 %), Erika & Connor 1552 -> 18 / 61 (3.9 %), Ciara & Logan 2735 -> 180 / 718 (26.3 %, a burst-heavy shoot).
+  Other kinds identical on and off in all three. Eye-check of contact sheets: no unrelated-frame junk seen (all 40 + all 18 + 48 of 180 looked at); a few
+  borderline (a walk-in, a pose change inside one location). Extra time of the sequence step ~0.5 s CPU (noise), decode dominates (~0.5 s / photo here).
+- Unproven: webp (this ffmpeg has no libwebp), del. Trash move, Second Brain panel. Flake under load: `tests_merge_page::layouts_and_card_shapes`
+  ("found both" 60 s finder wait) passes alone.
+
 ## 12-01 21:45 — main session: dust card + slideshow live, wasm green
 - Merged + live (21:42 start, main c51dede8d): spots card beside denoise (71acaa2d5), slideshow tab (0fe429ed7),
   LC-WASM fix (c51dede8d: vision `shared` module, enhance candle native-only, web Services hooks).

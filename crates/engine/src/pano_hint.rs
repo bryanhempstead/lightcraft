@@ -102,7 +102,7 @@ impl Session {
         let want = ids.to_vec();
         let spawned = std::thread::Builder::new().name("pano-hint".into()).spawn(move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let plan = Plan { sure: Vec::new(), looks: vec![look] };
+                let plan = Plan { sure: Vec::new(), looks: vec![look], sequences: false };
                 let load =
                     |id: PhotoId| work.get(&id).and_then(|src| crate::memory::in_background(|| src.load()).ok()).and_then(|img| Thumb::of(&img));
                 look_in_background(&plan, load, || c.load(Ordering::Relaxed))

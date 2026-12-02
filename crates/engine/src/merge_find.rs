@@ -39,7 +39,7 @@ use serde_json::{Value, json};
 use crate::{EngineError, Result, Session};
 
 /// Library records holding the groups: `merge.group.<id>`.
-pub const GROUP_PREFIX: &str = "merge.group.";
+pub const GROUP_PREFIX: &str = lightcraft_catalog::MERGE_GROUP_PREFIX;
 /// The library record of what the automatic finder has looked at: folder → fingerprint.
 pub const SCANNED: &str = "merge.scanned";
 
@@ -130,6 +130,14 @@ pub struct MergeGroup {
     /// older finder found and nobody touched is looked at again by the automatic finder.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub finder: u32,
+    /// A `sequence.` he marked by hand or kept (`sequence.keep`): its frames are stacked in the
+    /// grid and the finder never forgets it. (Merge kinds: always false.)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
+    /// A kept `sequence.` whose frames are stacked (by us): send.back. dissolves that stack, while it holds only
+    /// the group's frames. Off when the stack is the user's own, or Settings ▸ merge. ▸ sequence. has stack. off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stacked: bool,
 }
 
 fn is_zero(v: &u32) -> bool {
@@ -176,7 +184,7 @@ impl MergeGroup {
     /// Found by an older finder ([`FINDER`]), still open and untouched (no frame taken out or
     /// put back): today's finder should look at its frames again.
     pub fn stale(&self) -> bool {
-        self.state == GroupState::Open && self.finder < FINDER && (self.found_frames.is_empty() || self.found_frames == self.photos)
+        self.state == GroupState::Open && !self.kept && self.finder < FINDER && (self.found_frames.is_empty() || self.found_frames == self.photos)
     }
     /// Shown in merges.: open with two frames or more left (taken out ones count: they can be
     /// put back), or merged with its photo there.
@@ -201,6 +209,7 @@ impl MergeGroup {
             "found": self.found,
             "confidence": self.confidence().id(),
             "reasons": self.reasons,
+            "kept": self.kept,
         })
     }
     /// [`MergeGroup::to_json`] with its frames (`frames`: every frame found with it, `inGroup`
@@ -801,6 +810,10 @@ impl Look {
 pub struct Plan {
     pub sure: Vec<Candidate>,
     pub looks: Vec<Look>,
+    /// Also look for `sequence.` groups in the runs ([`MergePrefs::sequence`]'s `find`): shots fired
+    /// back to back that no other kind took. It adds groups; which panoramas, HDRs and stacks are
+    /// found never depends on it.
+    pub sequences: bool,
 }
 
 impl Plan {
@@ -825,11 +838,17 @@ const MAX_RUN: usize = 60;
 /// Step 1: read the photos `ids` (and the groups already found: their frames are never suggested
 /// again) into runs fired close together, as a [`Plan`].
 pub fn plan(cat: &Catalog, ids: &[PhotoId]) -> Plan {
-    plan_except(cat, ids, &[])
+    plan_except(cat, ids, &[], false)
 }
 
-/// [`plan`], the groups `replacing` (ids) left out of those whose frames are skipped.
-fn plan_except(cat: &Catalog, ids: &[PhotoId], replacing: &[String]) -> Plan {
+/// [`plan`] that also looks for `sequence.` groups.
+pub fn plan_with_sequences(cat: &Catalog, ids: &[PhotoId]) -> Plan {
+    plan_except(cat, ids, &[], true)
+}
+
+/// [`plan`], the groups `replacing` (ids) left out of those whose frames are skipped; `sequences`:
+/// also look for `sequence.` groups.
+fn plan_except(cat: &Catalog, ids: &[PhotoId], replacing: &[String], sequences: bool) -> Plan {
     let taken: HashSet<PhotoId> =
         groups(cat).iter().filter(|g| !replacing.contains(&g.id)).flat_map(|g| g.all_frames().iter().copied().chain(g.result)).collect();
     let mut shots: Vec<Shot> = ids.iter().filter(|id| !taken.contains(id)).filter_map(|id| cat.photo(*id)).filter_map(|p| shot(p)).collect();
@@ -842,7 +861,7 @@ fn plan_except(cat: &Catalog, ids: &[PhotoId], replacing: &[String]) -> Plan {
             .then(a.id.cmp(&b.id))
     });
     shots.dedup_by_key(|s| s.id);
-    let mut out = Plan::default();
+    let mut out = Plan { sequences, ..Plan::default() };
     let mut start = 0;
     for i in 1..=shots.len() {
         let breaks = match (shots.get(i - 1), shots.get(i)) {
@@ -1131,7 +1150,13 @@ const BRACKET_GAP: f64 = 3.0;
 /// framing (a shift < 6 %), shifted (overlapping, a camera turned), or different — which is also
 /// what anything the features can't confirm is.
 pub fn seen(a: &Thumb, b: &Thumb) -> Link {
-    let Some(p) = verify(a, b) else { return Link::NONE };
+    seen_pair(a, b).0
+}
+
+/// [`seen`], and whether the features confirm the two frames show one scene (a verified pairing,
+/// also when the camera followed a subject, which [`seen`] reads as different).
+fn seen_pair(a: &Thumb, b: &Thumb) -> (Link, bool) {
+    let Some(p) = verify(a, b) else { return (Link::NONE, false) };
     let rel = if !p.verified() || p.follows() {
         Relation::Different
     } else if p.shift() < SAME_SHIFT && (p.scale - 1.0).abs() <= 0.05 && p.turn.abs() <= 3.0 {
@@ -1139,7 +1164,8 @@ pub fn seen(a: &Thumb, b: &Thumb) -> Link {
     } else {
         Relation::Shifted
     };
-    Link { rel, dx: p.dx, dy: p.dy, score: p.ncc, overlap: p.overlap, inliers: p.inliers, clean: rel != Relation::Different && p.clean() }
+    let link = Link { rel, dx: p.dx, dy: p.dy, score: p.ncc, overlap: p.overlap, inliers: p.inliers, clean: rel != Relation::Different && p.clean() };
+    (link, p.verified())
 }
 
 /// Match `b` against `a` (both from [`Thumb::of`] at one size): features matched and a
@@ -1461,7 +1487,7 @@ pub fn look_all(plan: &Plan, mut load: impl FnMut(PhotoId) -> Option<Thumb>, can
             }
         }
         looked |= !thumbs.is_empty();
-        found.extend(decide(l, &thumbs));
+        found.extend(decide_with(l, &thumbs, plan.sequences));
     }
     Some((found, looked))
 }
@@ -1546,18 +1572,29 @@ fn spreads(chain: &[Link]) -> bool {
 /// judge). Every pairing is verified by feature matching ([`seen`]): frames it can't confirm
 /// are unrelated, never a merge.
 pub fn decide(look: &Look, thumbs: &HashMap<PhotoId, Thumb>) -> Vec<Candidate> {
+    decide_with(look, thumbs, false)
+}
+
+/// [`decide`], and with `sequences` the `sequence.` groups too ([`sequences`]): they are found
+/// after everything else, from the frames no other kind took, so the panoramas, HDRs and stacks
+/// are the same with it on or off.
+pub fn decide_with(look: &Look, thumbs: &HashMap<PhotoId, Thumb>, with_sequences: bool) -> Vec<Candidate> {
     let s = &look.shots;
     let n = s.len();
     if n < 2 {
         return Vec::new();
     }
-    let link_of = |a: usize, b: usize| -> Option<Link> {
+    // (the link, and whether the features confirm the two frames are one scene: a camera that
+    // followed a subject reads "different" as a link but is one scene all the same)
+    let seen_of = |a: usize, b: usize| -> Option<(Link, bool)> {
         match (s.get(a).and_then(|x| thumbs.get(&x.id)), s.get(b).and_then(|x| thumbs.get(&x.id))) {
-            (Some(x), Some(y)) => Some(seen(x, y)),
+            (Some(x), Some(y)) => Some(seen_pair(x, y)),
             _ => None,
         }
     };
-    let links: Vec<Option<Link>> = (0..n - 1).map(|k| link_of(k, k + 1)).collect();
+    let link_of = |a: usize, b: usize| -> Option<Link> { seen_of(a, b).map(|(l, _)| l) };
+    let pairs: Vec<Option<(Link, bool)>> = (0..n - 1).map(|k| seen_of(k, k + 1)).collect();
+    let links: Vec<Option<Link>> = pairs.iter().map(|p| p.map(|(l, _)| l)).collect();
     // positions: frames of one framing in a row
     let mut pos: Vec<Position> = vec![Position { frames: vec![0], checked: true }];
     for (k, l) in links.iter().enumerate() {
@@ -1651,6 +1688,60 @@ pub fn decide(look: &Look, thumbs: &HashMap<PhotoId, Thumb>) -> Vec<Candidate> {
             {
                 out.push(c);
             }
+        }
+        i = j + 1;
+    }
+    if with_sequences {
+        let taken: HashSet<PhotoId> = out.iter().flat_map(|c| c.photos.iter().copied()).collect();
+        let related: Vec<bool> = pairs.iter().map(|p| p.is_some_and(|(_, r)| r)).collect();
+        out.extend(sequences(look, &links, &related, &taken));
+    }
+    out
+}
+
+/// Fewest frames a `sequence.` has (Bryan 11-24: "more than 2 frames").
+const MIN_SEQUENCE: usize = 3;
+
+/// `sequence.` groups: stretches of three frames or more, fired back to back (one run), each
+/// confirmed as one scene with the next by feature matching (`related`: the camera barely moved,
+/// turned back and forth, or followed a subject), whose frames no other kind took (`taken`).
+/// Never merged: grouped, to be played, synced and exported.
+fn sequences(look: &Look, links: &[Option<Link>], related: &[bool], taken: &HashSet<PhotoId>) -> Vec<Candidate> {
+    let s = &look.shots;
+    let free = |k: usize| s.get(k).is_some_and(|x| !taken.contains(&x.id));
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        if !free(i) {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j + 1 < s.len() && free(j + 1) && related.get(j).copied().unwrap_or(false) {
+            j += 1;
+        }
+        if j + 1 - i >= MIN_SEQUENCE {
+            let shots: Vec<Shot> = s.get(i..=j).map(<[Shot]>::to_vec).unwrap_or_default();
+            let chain: Vec<Link> = links.get(i..j).unwrap_or(&[]).iter().filter_map(|l| *l).collect();
+            let strong = !chain.is_empty() && chain.iter().all(|l| l.inliers >= STRONG_INLIERS && l.score >= STRONG_NCC);
+            let confidence = match (strong, shots.len() >= 4) {
+                (true, true) => Confidence::Sure,
+                (true, false) | (false, true) => Confidence::Likely,
+                (false, false) => Confidence::Maybe,
+            };
+            let mut reasons = vec![span_text(&shots), "fired back to back, each shot the same scene as the last".to_string()];
+            let moves: Vec<f64> = chain.iter().map(Link::shift).collect();
+            if !moves.is_empty() {
+                let mean = moves.iter().sum::<f64>() / moves.len() as f64;
+                reasons.push(format!("the framing moves ~{} % of the frame between shots", ((mean * 100.0).round() as i64).clamp(0, 100)));
+            }
+            out.push(Candidate {
+                kind: MergeType::Sequence,
+                photos: shots.iter().map(|x| x.id).collect(),
+                folder: look.folder.clone(),
+                confidence,
+                reasons,
+            });
         }
         i = j + 1;
     }
@@ -1901,6 +1992,47 @@ impl Drop for FindJob {
 }
 
 impl Session {
+    /// Load-time repair: a frame whose merged photo is no longer in the library (a version that deleted merged
+    /// photos left its frames hidden for good) shows again, the rest of its mark kept; a merged group whose photo
+    /// is gone goes back to open when all its frames are in the library (otherwise its record is left alone: it
+    /// isn't shown as merged either way). A merged photo that exists, even in Recently Deleted, changes nothing.
+    /// Journaled like any change (saved), not an undo step; a second run finds nothing. Returns how many frames
+    /// it showed again.
+    pub fn heal_merge_marks(&mut self) -> usize {
+        let cat = &self.catalog;
+        let mut ops = Vec::new();
+        let mut shown = 0;
+        for p in cat.photos() {
+            let Some(m) = p.merge else { continue };
+            if m.into.is_some_and(|t| cat.photo(t).is_none()) {
+                let mark = MergeMark { into: None, ..m };
+                ops.push(Op::SetMerge { id: p.id, merge: (!mark.is_empty()).then_some(mark) });
+                shown += 1;
+            }
+        }
+        for g in groups(cat) {
+            let gone = g.result.is_none_or(|r| cat.photo(r).is_none());
+            if g.state == GroupState::Merged && gone && g.photos.iter().all(|f| cat.photo(*f).is_some()) {
+                let mut g = g;
+                g.state = GroupState::Open;
+                g.result = None;
+                ops.push(g.op());
+            }
+        }
+        if ops.is_empty() {
+            return 0;
+        }
+        let op = Op::Batch { ops };
+        match self.catalog.apply(op.clone()) {
+            Ok(_) => self.pending_log.push(op),
+            Err(e) => {
+                log::warn!("merge repair: {e}");
+                return 0;
+            }
+        }
+        shown
+    }
+
     /// Find merges among the photos of `scope` (`merge.find`): to the end, or with `background`
     /// on a worker thread (→ `{queued}`; the groups land with [`Session::merge_find_poll`]).
     pub fn merge_find(&mut self, scope: &Scope, background: bool) -> Result<Value> {
@@ -1911,14 +2043,15 @@ impl Session {
     /// What the finder finds among `ids`, to the end (no groups stored): [`plan`], then each
     /// run's frames looked at ([`look_all`]).
     pub fn merge_find_candidates(&mut self, ids: &[PhotoId]) -> Vec<Candidate> {
-        let plan = plan(&self.catalog, ids);
+        let mut plan = plan_except(&self.catalog, ids, &[], self.merge_prefs.sequence.find);
+        plan.sequences = self.merge_prefs.sequence.find;
         look_all(&plan, |id| self.source_now(id, crate::media::SourceLevel::Thumb).ok().and_then(|img| Thumb::of(&img)), || false)
             .map(|(f, _)| f)
             .unwrap_or_default()
     }
 
     fn merge_find_ids(&mut self, ids: &[PhotoId], background: bool, scanned: BTreeMap<String, u64>, replacing: Vec<String>) -> Result<Value> {
-        let plan = plan_except(&self.catalog, ids, &replacing);
+        let plan = plan_except(&self.catalog, ids, &replacing, self.merge_prefs.sequence.find);
         let load = plan.to_load();
         if !background || load.is_empty() {
             let (found, looked) =
@@ -2051,6 +2184,11 @@ impl Session {
         let now = (self.clock)();
         let mut out = Vec::new();
         for c in found {
+            // Settings ▸ merge. ▸ find: a kind switched off is not stored (a sequence. is only
+            // looked for when asked, so what was found is stored)
+            if c.kind != MergeType::Sequence && !self.merge_prefs.kind(c.kind).find {
+                continue;
+            }
             if c.photos.len() < 2 || c.photos.iter().any(|p| taken.contains(p) || self.catalog.photo(*p).is_none_or(|p| !p.in_library())) {
                 continue;
             }
@@ -2067,6 +2205,8 @@ impl Session {
                 confidence: Some(c.confidence),
                 reasons: c.reasons,
                 finder: FINDER,
+                kept: false,
+                stacked: false,
             };
             ops.push(g.op());
             out.push(g.to_json());
@@ -2147,6 +2287,10 @@ impl Session {
                 continue;
             }
             let k = kind.unwrap_or(g.kind);
+            if !k.is_merge() {
+                failed.push(json!({"group": id, "error": "a sequence. is never merged: preview. it, sync. it or export. it (sequence.export)"}));
+                continue;
+            }
             let mut params = self.merge_prefs.params(k);
             if let (Some(o), Some(p)) = (options.as_object(), params.as_object_mut()) {
                 p.extend(o.iter().filter(|(k, _)| k.as_str() != "command").map(|(k, v)| (k.clone(), v.clone())));
@@ -2178,24 +2322,39 @@ impl Session {
     /// Change what an open group will be merged as (bookkeeping on the record; one undo step).
     pub fn set_group_kind(&mut self, id: &str, kind: MergeType) -> Result<()> {
         let mut g = group(&self.catalog, id).ok_or_else(|| EngineError::Other(format!("no merge group {id}")))?;
+        if g.state != GroupState::Open {
+            return Err(EngineError::Other(format!("merge group {id} is {}, not open: its kind stays", g.state.id())));
+        }
         if g.kind == kind {
             return Ok(());
         }
+        // a kept sequence is stacked in the grid: as another kind it is not
+        let unstack = if g.kind == MergeType::Sequence { self.sequence_unstack_op(&g) } else { None };
         g.kind = kind;
-        self.commit("Merge Kind", g.op())
+        g.kept = false;
+        g.stacked = false;
+        match unstack {
+            Some(op) => self.commit("Merge Kind", Op::Batch { ops: vec![op, g.op()] }),
+            None => self.commit("Merge Kind", g.op()),
+        }
     }
 
     /// send.back.: the groups are not merges; their frames stay in their folder and are never
     /// suggested again (one undo step; `merge.restore` brings a group back).
     pub fn merge_dismiss(&mut self, ids: &[String]) -> Result<Value> {
         let mut ops = Vec::new();
+        let mut n = 0;
         for id in ids {
             if let Some(mut g) = group(&self.catalog, id).filter(|g| g.state == GroupState::Open) {
+                n += 1;
                 g.state = GroupState::Dismissed;
+                // a kept sequence is stacked in the grid: send.back. unstacks it (`kept` stays, so
+                // restore. stacks it again), while that stack holds only its frames
+                ops.extend(self.sequence_unstack_op(&g));
+                g.stacked = false;
                 ops.push(g.op());
             }
         }
-        let n = ops.len();
         if n > 0 {
             self.commit("Send Back", Op::Batch { ops })?;
         }
@@ -2208,7 +2367,9 @@ impl Session {
     pub fn merge_recheck(&mut self, scope: &Scope, background: bool) -> Result<Value> {
         let gone: Vec<MergeGroup> = groups(&self.catalog)
             .into_iter()
-            .filter(|g| g.state == GroupState::Open && scope.holds(&self.catalog, g) && (g.found_frames.is_empty() || g.found_frames == g.photos))
+            .filter(|g| {
+                g.state == GroupState::Open && !g.kept && scope.holds(&self.catalog, g) && (g.found_frames.is_empty() || g.found_frames == g.photos)
+            })
             .collect();
         if !gone.is_empty() {
             let ops = gone.iter().map(|g| Op::SetRecord { key: g.key(), value: None }).collect();
@@ -2221,17 +2382,33 @@ impl Session {
     /// restore.: sent-back groups are open again (one undo step).
     pub fn merge_restore(&mut self, ids: &[String]) -> Result<Value> {
         let mut ops = Vec::new();
+        let mut n = 0;
+        let mut notes: Vec<String> = Vec::new();
+        let mut claimed = HashSet::new();
+        let mut shown: Vec<PhotoId> = Vec::new();
         for id in ids {
             if let Some(mut g) = group(&self.catalog, id).filter(|g| g.state == GroupState::Dismissed) {
+                n += 1;
                 g.state = GroupState::Open;
+                let (op, stacking) = self.sequence_stack_plan(&mut g, &mut claimed, &HashSet::new());
+                if stacking == crate::sequence::Stacking::Made {
+                    shown.extend(g.live_frames(&self.catalog));
+                }
+                if g.kind == MergeType::Sequence
+                    && g.kept
+                    && let Some(note) = stacking.note()
+                {
+                    notes.push(format!("{}: {note}", g.id));
+                }
+                ops.extend(op);
                 ops.push(g.op());
             }
         }
-        let n = ops.len();
         if n > 0 {
             self.commit("Restore Merge", Op::Batch { ops })?;
+            self.show_stack_top(&shown);
         }
-        Ok(json!({"restored": n}))
+        Ok(json!({"restored": n, "notes": notes}))
     }
 
     /// Which of its found frames an open group merges (`photos`, any order; the others stay in
@@ -2624,6 +2801,82 @@ mod tests {
             thumbs.insert(PhotoId(id), same.clone());
         }
         assert!(decide(&run_of(&[(21, 0.0, "1/250", None), (22, 0.3, "1/250", None), (23, 0.6, "1/250", None)]), &thumbs).is_empty());
+    }
+
+    /// `sequence.` (Bryan 11-24: wedding shots fired back to back, more than two frames, slight
+    /// movement): found only on request, from the runs the other kinds leave; and what the
+    /// other kinds find is the same with it on or off.
+    #[test]
+    fn sequences_are_found_from_what_the_other_kinds_leave_and_change_nothing_else() {
+        let t = |img: &Rgb32f| Thumb::of(img).unwrap();
+        let mut thumbs = HashMap::new();
+        // a burst: the same frame three times (and two, and a run of five)
+        for id in 21..=30 {
+            thumbs.insert(PhotoId(id), t(&scene(480, 320, 0.0, false, false)));
+        }
+        let burst3 = run_of(&[(21, 0.0, "1/250", None), (22, 0.3, "1/250", None), (23, 0.6, "1/250", None)]);
+        assert!(decide(&burst3, &thumbs).is_empty(), "off: nothing");
+        let got = decide_with(&burst3, &thumbs, true);
+        assert_eq!(kinds(&got), vec![(MergeType::Sequence, vec![PhotoId(21), PhotoId(22), PhotoId(23)])], "{got:?}");
+        assert!(got[0].reasons.iter().any(|r| r.contains("back to back")), "{:?}", got[0].reasons);
+        // more than two frames: two are nothing
+        let burst2 = run_of(&[(21, 0.0, "1/250", None), (22, 0.3, "1/250", None)]);
+        assert!(decide_with(&burst2, &thumbs, true).is_empty());
+        // more frames, a firmer match: a surer group
+        let five = run_of(&(21..=25).map(|i| (i, (i - 21) as f64 * 0.3, "1/250", None)).collect::<Vec<_>>());
+        let got = decide_with(&five, &thumbs, true);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].confidence >= Confidence::Likely, "{:?}", got[0]);
+        // another scene in the middle cuts it in two (neither half has three frames)
+        thumbs.insert(PhotoId(70), t(&scene(320, 480, 0.0, false, false)));
+        let cut = run_of(&[
+            (21, 0.0, "1/250", None),
+            (22, 0.3, "1/250", None),
+            (70, 0.6, "1/250", None),
+            (24, 0.9, "1/250", None),
+            (25, 1.2, "1/250", None),
+        ]);
+        thumbs.insert(PhotoId(24), thumbs[&PhotoId(21)].clone());
+        thumbs.insert(PhotoId(25), thumbs[&PhotoId(21)].clone());
+        assert!(!decide_with(&cut, &thumbs, true).iter().any(|c| c.kind == MergeType::Sequence), "{:?}", decide_with(&cut, &thumbs, true));
+        // slight movement between frames (followed subject, small pans): still one sequence
+        for (k, id) in (41..=44).enumerate() {
+            thumbs.insert(PhotoId(id), t(&scene(480, 320, 12.0 * k as f32, false, false)));
+        }
+        let walk = run_of(&(41..=44).map(|i| (i, (i - 41) as f64 * 0.4, "1/250", None)).collect::<Vec<_>>());
+        let got = decide_with(&walk, &thumbs, true);
+        assert_eq!(kinds(&got), vec![(MergeType::Sequence, (41..=44).map(PhotoId).collect())], "{got:?}");
+        // a panorama, a bracket and a focus stack: found alike, no sequence on top of them
+        for (k, id) in [11, 12, 13].iter().enumerate() {
+            thumbs.insert(PhotoId(*id), t(&scene(480, 320, 150.0 * k as f32, false, false)));
+        }
+        let pano = run_of(&[(11, 0.0, "1/250", None), (12, 2.0, "1/250", None), (13, 4.0, "1/250", None)]);
+        assert_eq!(decide(&pano, &thumbs), decide_with(&pano, &thumbs, true));
+        for (k, ev) in [-1.0f32, 0.0, 1.0].iter().enumerate() {
+            thumbs.insert(PhotoId(51 + k as u64), t(&brighter(&scene(480, 320, 0.0, false, false), *ev)));
+        }
+        let bracket = run_of(&[(51, 0.0, "1/500", None), (52, 0.3, "1/125", None), (53, 0.6, "1/30", None)]);
+        let got = decide_with(&bracket, &thumbs, true);
+        assert_eq!(got, decide(&bracket, &thumbs));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].kind, MergeType::Hdr);
+        // a run holding a panorama and a burst: the panorama as before, the burst now a sequence
+        let mixed = run_of(&[
+            (11, 0.0, "1/250", None),
+            (12, 2.0, "1/250", None),
+            (13, 4.0, "1/250", None),
+            (26, 30.0, "1/250", None),
+            (27, 30.3, "1/250", None),
+            (28, 30.6, "1/250", None),
+        ]);
+        let off = decide(&mixed, &thumbs);
+        let on = decide_with(&mixed, &thumbs, true);
+        let others: Vec<_> = on.iter().filter(|c| c.kind != MergeType::Sequence).cloned().collect();
+        assert_eq!(others, off, "the panoramas, HDRs and stacks do not change");
+        assert!(on.iter().any(|c| c.kind == MergeType::Sequence), "{on:?}");
+        // frames nobody could look at are never a sequence
+        let blind = run_of(&[(61, 0.0, "1/250", None), (62, 0.3, "1/250", None), (63, 0.6, "1/250", None)]);
+        assert!(decide_with(&blind, &thumbs, true).is_empty());
     }
 
     /// Bryan's panoramas (2026-11-24): handheld, in aperture priority — the shutter drifts from

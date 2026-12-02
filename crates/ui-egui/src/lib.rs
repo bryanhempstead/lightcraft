@@ -50,6 +50,7 @@ pub mod publish_ui;
 pub mod recheck;
 pub mod render;
 pub mod sb_pipeline;
+pub mod sequences;
 pub mod shortcuts;
 pub mod softpaint;
 pub mod state;
@@ -177,6 +178,8 @@ mod tests_reorder;
 mod tests_sb_pipeline;
 #[cfg(test)]
 mod tests_scroll;
+#[cfg(test)]
+mod tests_sequences;
 #[cfg(test)]
 mod tests_shoots;
 #[cfg(test)]
@@ -426,6 +429,8 @@ pub struct LightcraftApp {
     pub loupe_shown: Option<(lightcraft_catalog::PhotoId, &'static str)>,
     /// Photo Merge dialog previews and background merges.
     pub merge: merge::MergeState,
+    /// sequence.: the preview loop and the exports running ([`sequences`]).
+    pub sequences: sequences::SeqState,
     /// The "merge as panorama?" card for neighbouring selected photos ([`pano_hint`]).
     pub pano_hint: pano_hint::PanoHint,
     /// Photo ▸ Enhance: its dialog's preview and the running Enhance.
@@ -573,6 +578,7 @@ impl LightcraftApp {
             gesture: None,
             loupe_shown: None,
             merge: merge::MergeState::default(),
+            sequences: Default::default(),
             pano_hint: Default::default(),
             enhance: enhance::EnhanceState::default(),
             import: None,
@@ -1175,6 +1181,7 @@ impl LightcraftApp {
         self.renderer.poll(ctx, &mut self.session);
         merge::poll(self, ctx);
         merges::tick(self, ctx);
+        sequences::tick(self, ctx);
         pano_hint::tick(self, ctx);
         enhance::poll(self, ctx);
         import::poll_scan(self, ctx);
@@ -1471,6 +1478,7 @@ impl LightcraftApp {
         panels::second::show(self, &ctx);
         panels::notices::show(self, &ctx);
         panels::dialogs::show(self, &ctx);
+        sequences::show(self, &ctx);
         panels::library_problem::show(self, &ctx);
         fixnotes::show(self, &ctx);
         import::progress(self, &ctx);

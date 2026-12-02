@@ -207,12 +207,17 @@ fn sv(v: &[&str]) -> Vec<String> {
 /// Run ffmpeg to its end (killed at once when the render is cancelled). Its complaint, when it
 /// fails, is the tail of its stderr.
 fn run_ff(h: &Handle, ff: &Path, work: &Path, tag: &str, args: &[String]) -> Result<(), String> {
-    if h.cancelled() {
+    run_ff_with(&|| h.cancelled(), ff, work, tag, args)
+}
+
+/// [`run_ff`] for anything that can be cancelled (`sequence.export` shares it).
+pub(crate) fn run_ff_with(cancelled: &dyn Fn() -> bool, ff: &Path, work: &Path, tag: &str, args: &[String]) -> Result<(), String> {
+    if cancelled() {
         return Err("cancelled".into());
     }
     let err_path = work.join(format!("ff-{tag}.log"));
     let err = std::fs::File::create(&err_path).map_err(|e| format!("{}: {e}", err_path.display()))?;
-    let mut child = Command::new(ff)
+    let child = Command::new(ff)
         .args(["-hide_banner", "-nostdin", "-v", "error"])
         .args(args)
         .stdin(Stdio::null())
@@ -220,8 +225,9 @@ fn run_ff(h: &Handle, ff: &Path, work: &Path, tag: &str, args: &[String]) -> Res
         .stderr(err)
         .spawn()
         .map_err(|e| format!("couldn't start ffmpeg: {e}"))?;
+    let mut child = KillOnDrop(child);
     loop {
-        match child.try_wait() {
+        match child.0.try_wait() {
             Ok(Some(st)) => {
                 if st.success() {
                     return Ok(());
@@ -233,12 +239,23 @@ fn run_ff(h: &Handle, ff: &Path, work: &Path, tag: &str, args: &[String]) -> Res
             Ok(None) => {}
             Err(e) => return Err(format!("ffmpeg: {e}")),
         }
-        if h.cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if cancelled() {
             return Err("cancelled".into());
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// ffmpeg that dies with its guard: killed and waited for on every way out of [`run_ff_with`] (a cancel, an
+/// error, a panic unwinding past it), so no encoder is left running behind a closed app.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
     }
 }
 

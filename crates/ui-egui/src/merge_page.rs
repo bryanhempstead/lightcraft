@@ -16,8 +16,8 @@
 //! `merge.openGroups {ids}`, `merge.mergeNow` (no box: the panel's options), `merge.sendBackPicked`,
 //! `merge.pickAll`, `merge.filter {kinds?, confidences?, from?, camera?, clear?}`.
 
-use egui::{Rect, Sense, Stroke, pos2, vec2};
-use lightcraft_catalog::MergeType;
+use egui::{Color32, Rect, Sense, Stroke, pos2, vec2};
+use lightcraft_catalog::{MergeType, PhotoId};
 use lightcraft_engine::merge_find::Confidence;
 use serde_json::{Value, json};
 
@@ -27,7 +27,7 @@ use crate::theme::Tokens;
 use crate::widgets::register;
 
 /// The kinds in the filter row's order (what Bryan shoots most first).
-pub const KIND_ORDER: [MergeType; 4] = [MergeType::Pano, MergeType::Hdr, MergeType::Stack, MergeType::HdrPano];
+pub const KIND_ORDER: [MergeType; 5] = [MergeType::Pano, MergeType::Hdr, MergeType::Stack, MergeType::HdrPano, MergeType::Sequence];
 /// The confidences, surest first.
 pub const CONFIDENCES: [Confidence; 3] = [Confidence::Sure, Confidence::Likely, Confidence::Maybe];
 
@@ -74,6 +74,8 @@ pub fn run_ui(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Val
             crate::merge::open_groups(app, &ids)
         }
         "merge.sendBackPicked" => send_back_picked(app),
+        "merge.skipGroup" => crate::merge::skip_group(app),
+        "merge.after" => after_action(app, p),
         "merge.pickAll" => {
             let ids: Vec<u64> = shown(app).iter().flat_map(|g| g.frames.iter().map(|p| p.0)).collect();
             let n = shown(app).len();
@@ -96,6 +98,9 @@ pub(crate) fn focus(app: &LightcraftApp, groups: &[GroupView]) -> Option<usize> 
         .and_then(|a| groups.iter().position(|g| g.frames.contains(&a)))
         .or_else(|| groups.iter().position(|g| g.frames.iter().any(|f| sel.contains(*f))))
 }
+
+/// What merging a sequence. says.
+const SEQUENCE_NOT_MERGED: &str = "a sequence. is never merged: play. it as a loop, sync. its settings or export. a GIF, MP4 or WebP";
 
 /// The picked groups among those shown.
 fn picked(app: &LightcraftApp, groups: &[GroupView]) -> Vec<GroupView> {
@@ -151,8 +156,13 @@ fn open_picked(app: &mut LightcraftApp) -> Result<Value, String> {
     if done.is_empty() {
         return Err("pick a group first: click its header, or press →".into());
     }
+    // a sequence. is never merged: it is played, synced and exported
+    let done: Vec<GroupView> = done.into_iter().filter(|g| g.g.kind.is_merge()).collect();
+    if done.is_empty() {
+        return Err(SEQUENCE_NOT_MERGED.into());
+    }
     // the one the panel shows first
-    let first = focus(app, &groups).and_then(|i| groups.get(i)).map(|g| g.g.id.clone());
+    let first = focus(app, &groups).and_then(|i| groups.get(i)).filter(|g| g.g.kind.is_merge()).map(|g| g.g.id.clone());
     let mut ids: Vec<String> = first.into_iter().collect();
     for g in &done {
         if !ids.contains(&g.g.id) {
@@ -179,8 +189,11 @@ fn merge_picked(app: &mut LightcraftApp) -> Result<Value, String> {
     if done.is_empty() {
         return Err("pick a group first: click its header, or press →".into());
     }
+    if !done.iter().any(|g| g.g.kind.is_merge()) {
+        return Err(SEQUENCE_NOT_MERGED.into());
+    }
     let mut queued = 0;
-    for k in MergeType::ALL {
+    for k in MergeType::MERGES {
         let ids: Vec<&str> = done.iter().filter(|g| g.g.kind == k).map(|g| g.g.id.as_str()).collect();
         if ids.is_empty() {
             continue;
@@ -220,7 +233,8 @@ fn set_filter(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
             let mut out = Vec::new();
             for v in a {
                 let s = v.as_str().unwrap_or_default();
-                let k = MergeType::parse(s).ok_or_else(|| format!("merge.filter: kind `{s}` is panorama, hdr, focus.stack or hdr.panorama"))?;
+                let k =
+                    MergeType::parse(s).ok_or_else(|| format!("merge.filter: kind `{s}` is panorama, hdr, focus.stack, hdr.panorama or sequence"))?;
                 if !out.contains(&k) {
                     out.push(k);
                 }
@@ -577,6 +591,11 @@ fn panel_body(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let data = crate::merges::view_data(app, &ctx);
     let groups = &data.open;
+    // the merge that just finished: its result and sources
+    after_clean(app);
+    if !app.merge.after.is_empty() && section(ui, "merged", "merged.") {
+        inset(ui, |ui| after_view(app, ui));
+    }
     let Some(i) = focus(app, groups) else {
         if section(ui, "group", "group.") {
             inset(ui, |ui| {
@@ -681,6 +700,9 @@ fn frames(app: &mut LightcraftApp, ui: &mut egui::Ui, gv: &GroupView) {
 /// The Merge dialog's options for the group's kind, inline; defaults. puts back those of
 /// Settings ▸ merge.
 fn options(app: &mut LightcraftApp, ui: &mut egui::Ui, gv: &GroupView) {
+    if gv.g.kind == MergeType::Sequence {
+        return sequence_options(app, ui, gv);
+    }
     let command = gv.g.kind.command();
     let mut opts = crate::merge::page_options(app, command);
     ui.spacing_mut().item_spacing.y = 6.0;
@@ -710,7 +732,245 @@ fn options(app: &mut LightcraftApp, ui: &mut egui::Ui, gv: &GroupView) {
     });
 }
 
-/// merge. and send.back. for the picked groups.
+// ------------------------------------------------------------------------------- after a merge
+
+/// Drop what is gone from the after-merge view (removed or deleted photos), merge by merge: a merge with nothing
+/// left goes. Merges that finished while a del. ask was open join the list once it is answered (a row under
+/// an open "to the trash?" never moves, and no row is dropped under it either).
+fn after_clean(app: &mut LightcraftApp) {
+    let cat = &app.session.catalog;
+    for a in app.merge.after.iter_mut() {
+        // (the sources are hidden by the merge on purpose: gone only when removed or deleted)
+        a.sources.retain(|p| cat.photo(*p).is_some_and(|p| !p.deleted));
+    }
+    app.merge.after.retain(|a| cat.photo(a.result).is_some_and(|p| !p.deleted) || !a.sources.is_empty());
+    if let Some(k) = app.merge.after_ask
+        && !app.merge.after.iter().any(|a| a.result == k || a.sources.contains(&k))
+    {
+        app.merge.after_ask = None;
+    }
+    if app.merge.after_ask.is_none() && !app.merge.after_pending.is_empty() {
+        let mut pending = std::mem::take(&mut app.merge.after_pending);
+        pending.append(&mut app.merge.after);
+        app.merge.after = pending;
+    }
+}
+
+/// `merge.after {action: close | develop | remove | del | delYes | delNo, id?, group?}`: the buttons of the
+/// after-merge view. close. closes one merge (`group`) or all of them; develop. opens the photo in Develop;
+/// remove. takes it out of LightCraft (the file stays); del. asks first (`delYes` is the answer) and then puts
+/// the file in the Trash.
+fn after_action(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    let action = p.get("action").and_then(Value::as_str).ok_or("merge.after: {action: close|develop|remove|del|delYes|delNo, id?, group?}")?;
+    if app.merge.after.is_empty() {
+        return Err("merge.after: no merge to show — merge a group first".into());
+    }
+    if action == "close" {
+        let group = p.get("group").and_then(Value::as_str);
+        let n = app.merge.after.len();
+        app.merge.after.retain(|a| group.is_some_and(|g| g != a.group));
+        // (an ask on a photo that just left the list is dropped with it)
+        let ask = app.merge.after_ask;
+        if ask.is_some_and(|k| !app.merge.after.iter().any(|a| a.result == k || a.sources.contains(&k))) {
+            app.merge.after_ask = None;
+        }
+        return Ok(json!({"closed": n - app.merge.after.len()}));
+    }
+    let id = p.get("id").and_then(Value::as_u64).map(lightcraft_catalog::PhotoId).ok_or("merge.after: `id`: the photo")?;
+    if !app.merge.after.iter().any(|a| a.result == id || a.sources.contains(&id)) {
+        return Err(format!("merge.after: photo {} is not part of a merge shown here", id.0));
+    }
+    match action {
+        "develop" => {
+            // Develop first (it leaves the merge. tab and its view), then the photo: a source the
+            // merge hid is not in the folder's view, but Develop opens it all the same
+            app.run("view.develop", json!({}))?;
+            app.run("library.select", json!({"ids": [id.0]}))?;
+            Ok(json!({"develop": id.0}))
+        }
+        "remove" => {
+            let r = app.run("photo.removeFromLibrary", json!({"ids": [id.0]}))?;
+            let gone = r["removed"].as_u64().unwrap_or(1);
+            let text = format!("{gone} photo{} removed from the library (files kept)", if gone == 1 { "" } else { "s" });
+            crate::menus::delete_toast(app, &r, text);
+            Ok(r)
+        }
+        // always asked first, whatever Settings ▸ Confirm first says: the files go
+        "del" => {
+            app.merge.after_ask = Some(id);
+            Ok(json!({"asking": id.0}))
+        }
+        "delNo" => {
+            app.merge.after_ask = None;
+            Ok(json!({"asking": null}))
+        }
+        "delYes" => {
+            if app.merge.after_ask != Some(id) {
+                return Err("merge.after: del. asks first — send `del` for this photo, then `delYes`".into());
+            }
+            app.merge.after_ask = None;
+            let r = app.run("photo.deleteFromDisk", json!({"ids": [id.0], "keptCopies": false}))?;
+            let text = crate::menus::trash_message(&r);
+            crate::menus::delete_toast(app, &r, text);
+            Ok(r)
+        }
+        other => Err(format!("merge.after: action `{other}` is close, develop, remove, del, delYes or delNo")),
+    }
+}
+
+/// The after-merge view: the merged photo and its sources, each a row — picture, name, develop. /
+/// remove. / del. (del. asks "to the trash?" in its row first).
+fn after_view(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let all = app.merge.after.clone();
+    if all.is_empty() {
+        return;
+    }
+    // every merge of the queue, newest first; the list scrolls inside its own panel
+    egui::ScrollArea::vertical().id_salt("mergeAfterScroll").max_height(AFTER_MAX_H).auto_shrink([false, true]).show(ui, |ui| {
+        for (i, after) in all.iter().enumerate() {
+            after_block(app, ui, after);
+            if i + 1 < all.len() {
+                ui.add_space(20.0);
+            }
+        }
+    });
+}
+
+/// The most the after-merge list is tall before it scrolls.
+const AFTER_MAX_H: f32 = 380.0;
+
+/// One finished merge in the after-merge view.
+fn after_block(app: &mut LightcraftApp, ui: &mut egui::Ui, after: &crate::merge::After) {
+    let t = Tokens::get(ui.ctx());
+    let ctx = ui.ctx().clone();
+    let ppp = ctx.pixels_per_point();
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let line = match after.sources.len() {
+        1 => "merged from 1 photo".to_string(),
+        n => format!("merged from {n} photos"),
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let g = ui.painter().layout_no_wrap(line, t.font(12.0), t.text_dim);
+        let (lr, _) = ui.allocate_exact_size(vec2(g.size().x, 24.0), Sense::hover());
+        register(ui.ctx(), format!("label:mergeAfterLine:{}", after.group), lr);
+        ui.painter().galley(pos2(lr.left(), lr.center().y - g.size().y / 2.0), g, t.text_dim);
+        if crate::widgets::text_button(ui, &format!("mergeAfterClose-{}", after.group), "close.", false)
+            .on_hover_text(crate::i18n::tr("Done with this merge: it leaves the list"))
+            .clicked()
+        {
+            let _ = app.run("merge.after", json!({"action": "close", "group": after.group}));
+        }
+    });
+    ui.add_space(12.0);
+    let rows: Vec<(PhotoId, bool)> = std::iter::once((after.result, true)).chain(after.sources.iter().map(|s| (*s, false))).collect();
+    for (k, (pid, is_result)) in rows.iter().enumerate() {
+        let name = app.session.catalog.photo(*pid).map(|p| p.file_name.clone()).unwrap_or_default();
+        let ask = app.merge.after_ask == Some(*pid);
+        crate::panels::grid::request_thumb(app, *pid, crate::panels::grid::thumb_px(96.0, ppp), 3);
+        // picture and name on one line, the buttons under them (the panel is narrow)
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (pic, _) = ui.allocate_exact_size(vec2(56.0, 40.0), Sense::hover());
+            register(ui.ctx(), format!("mergeAfterPhoto:{}", pid.0), pic);
+            ui.painter().rect_filled(pic, 3.0, t.canvas);
+            crate::merges::card_image(app, ui.painter(), *pid, pic, Color32::WHITE);
+            let tag = if *is_result { "result · " } else { "" };
+            let r = ui.add(egui::Label::new(egui::RichText::new(format!("{tag}{name}")).size(12.0).color(t.text)).truncate());
+            register(ui.ctx(), format!("label:mergeAfterName:{}", pid.0), r.rect);
+        });
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
+            if ask {
+                quiet_inline(ui, &t, &format!("mergeAfterAsk:{}", pid.0), "to the trash?");
+                if crate::widgets::text_button(ui, &format!("mergeAfterDelYes-{}", pid.0), "del.", false)
+                    .on_hover_text(crate::i18n::tr("The file goes to the Trash (undo. brings it back)"))
+                    .clicked()
+                {
+                    run_toast(app, &ctx, json!({"action": "delYes", "id": pid.0}));
+                }
+                if crate::widgets::text_button(ui, &format!("mergeAfterDelNo-{}", pid.0), "cancel.", false).clicked() {
+                    run_toast(app, &ctx, json!({"action": "delNo", "id": pid.0}));
+                }
+            } else {
+                for (act, label, tip) in [
+                    ("develop", "develop.", "Open it in Develop"),
+                    ("remove", "remove.", "Remove from LightCraft: the files stay on disk"),
+                    ("del", "del.", "Delete from the computer: the file goes to the Trash (asks first)"),
+                ] {
+                    if crate::widgets::text_button(ui, &format!("mergeAfter-{act}-{}", pid.0), label, false)
+                        .on_hover_text(crate::i18n::tr(tip))
+                        .clicked()
+                    {
+                        run_toast(app, &ctx, json!({"action": act, "id": pid.0}));
+                    }
+                }
+            }
+        });
+        if k + 1 < rows.len() {
+            ui.add_space(12.0);
+        }
+    }
+}
+
+fn run_toast(app: &mut LightcraftApp, ctx: &egui::Context, p: Value) {
+    if let Err(e) = app.run("merge.after", p) {
+        app.toast(ctx, e);
+    }
+}
+
+fn quiet_inline(ui: &mut egui::Ui, t: &Tokens, id: &str, text: &str) {
+    let g = ui.painter().layout_no_wrap(crate::i18n::tr(text).to_string(), t.font(12.0), t.text_dim);
+    let (r, _) = ui.allocate_exact_size(vec2(g.size().x, 24.0), Sense::hover());
+    register(ui.ctx(), format!("label:{id}"), r);
+    ui.painter().galley(pos2(r.left(), r.center().y - g.size().y / 2.0), g, t.text_dim);
+}
+
+/// A sequence.'s panel: no merge options; what can be done with it, one click each.
+fn sequence_options(app: &mut LightcraftApp, ui: &mut egui::Ui, gv: &GroupView) {
+    let ctx = ui.ctx().clone();
+    quiet(
+        ui,
+        "mergePageSequence",
+        "Shots fired back to back are never merged: play. them as a loop, sync. one frame's settings to the rest, export. a GIF, MP4 or WebP (the loop's speed is in Settings ▸ merge. ▸ sequence.).",
+    );
+    ui.add_space(12.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
+        let id = gv.g.id.clone();
+        let go = |app: &mut LightcraftApp, ui: &mut egui::Ui, wid: &str, label: &str, tip: &str, cmd: &str, p: Value| {
+            if crate::widgets::text_button(ui, wid, label, false).on_hover_text(crate::i18n::tr(tip)).clicked()
+                && let Err(e) = app.run(cmd, p)
+            {
+                app.toast(&ctx, e);
+            }
+        };
+        go(app, ui, "mergePageSeqPlay", "play.", "Play the loop: fps, hold the last frame, ping.pong.", "dialog.sequencePreview", json!({"id": id}));
+        go(
+            app,
+            ui,
+            "mergePageSeqSync",
+            "sync.across.",
+            "The active frame's settings go to the other frames: one undo step",
+            "sequence.sync",
+            json!({"id": id}),
+        );
+        for f in ["gif", "mp4", "webp"] {
+            go(
+                app,
+                ui,
+                &format!("mergePageSeqExport-{f}"),
+                &format!("export.{f}."),
+                "Export the loop with ffmpeg: never over an existing file",
+                "sequence.export",
+                json!({"id": id, "format": f}),
+            );
+        }
+    });
+}
+
+/// merge. and send.back. for the picked groups (a sequence.: play. and send.back.).
 fn footer(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
     let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
@@ -719,6 +979,26 @@ fn footer(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
     let half = (r.width() - SIDE * 2.0 - 8.0) / 2.0;
     let mut row = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(SIDE, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     row.spacing_mut().item_spacing.x = 8.0;
+    let ctx2 = ctx.clone();
+    let data = crate::merges::view_data(app, &ctx2);
+    let seq = focus(app, &data.open).and_then(|i| data.open.get(i)).filter(|g| g.g.kind == MergeType::Sequence).map(|g| g.g.id.clone());
+    if let Some(id) = seq {
+        if crate::panels::right::wide_button(&mut row, "mergePagePlay", "play.", half)
+            .on_hover_text(crate::i18n::tr("Play the sequence as a loop (Esc closes it)"))
+            .clicked()
+            && let Err(e) = app.run("dialog.sequencePreview", json!({"id": id}))
+        {
+            app.toast(&ctx, e);
+        }
+        if crate::panels::right::wide_button(&mut row, "mergePageSendBack", "send.back.", half)
+            .on_hover_text(crate::i18n::tr("Not a sequence: the picked groups stay in their folder and are never suggested again (S)"))
+            .clicked()
+            && let Err(e) = app.run("merge.sendBackPicked", json!({}))
+        {
+            app.toast(&ctx, e);
+        }
+        return;
+    }
     let busy = app.merge.final_task.as_ref().is_some_and(|t| t.group.is_some());
     let label = if busy { format!("merging… {}", app.merge.group_queue.len() + 1) } else { "merge.".to_string() };
     if crate::panels::right::wide_button(&mut row, "mergePageMerge", &label, half)

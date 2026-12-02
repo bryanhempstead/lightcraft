@@ -44,6 +44,7 @@ mod prefs;
 mod preset_files;
 pub mod previews;
 mod publish;
+pub(crate) mod sequence;
 mod video;
 pub use video::{frame_timecode as video_frame_timecode, seconds as video_seconds, timecode as video_timecode};
 mod query;
@@ -158,6 +159,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(convert::specs());
         v.extend(convert::edit_specs());
         v.extend(merge::specs());
+        v.extend(sequence::specs());
         v.extend(enhance::specs());
         v.extend(query::specs());
         v.extend(xmp::specs());

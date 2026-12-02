@@ -33,6 +33,11 @@ pub struct KindPrefs {
     /// Hide the frames after merging (they stay in the library, files untouched); off: they stay
     /// visible next to the merged photo.
     pub hide_originals: bool,
+    /// The automatic finder (and find. / recheck.merges.) looks for this kind (Settings ▸ merge. ▸
+    /// find: on / off). Off: nothing of this kind is found or stored.
+    pub find: bool,
+    /// Groups of this kind less sure than this are not shown (on top of [`MergePrefs::show_from`]).
+    pub show_from: Confidence,
 }
 
 impl Default for KindPrefs {
@@ -45,6 +50,8 @@ impl Default for KindPrefs {
             projection: "auto".into(),
             deghost: "none".into(),
             hide_originals: true,
+            find: true,
+            show_from: Confidence::Maybe,
         }
     }
 }
@@ -57,6 +64,10 @@ pub struct MergePrefs {
     pub hdr: KindPrefs,
     pub hdr_panorama: KindPrefs,
     pub focus_stack: KindPrefs,
+    /// `sequence.` (never merged): only `find`, `show_from` and `stack` mean something.
+    pub sequence: KindPrefs,
+    /// How a sequence plays and exports by default.
+    pub play: PlayPrefs,
     /// Groups below this confidence are not shown (`maybe.`: every group, the default).
     pub show_from: Confidence,
 }
@@ -68,8 +79,28 @@ impl Default for MergePrefs {
             hdr: KindPrefs::default(),
             hdr_panorama: KindPrefs::default(),
             focus_stack: KindPrefs::default(),
+            sequence: KindPrefs::default(),
+            play: PlayPrefs::default(),
             show_from: Confidence::Maybe,
         }
+    }
+}
+
+/// How a `sequence.` plays (the preview loop) and exports (GIF / MP4 / WebP) unless told otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PlayPrefs {
+    /// Frames per second (1–60).
+    pub fps: u32,
+    /// Extra time the last frame is held before the loop starts again, in milliseconds.
+    pub hold_ms: u32,
+    /// Play forwards, then back again (ping-pong) instead of jumping from the last frame to the first.
+    pub ping_pong: bool,
+}
+
+impl Default for PlayPrefs {
+    fn default() -> Self {
+        PlayPrefs { fps: 8, hold_ms: 500, ping_pong: false }
     }
 }
 
@@ -79,13 +110,26 @@ pub const PROJECTIONS: [&str; 4] = ["auto", "spherical", "cylindrical", "perspec
 pub const DEGHOSTS: [&str; 4] = ["none", "low", "medium", "high"];
 
 impl MergePrefs {
+    /// What a session has before the app hands it Settings ▸ merge.: the defaults, but a CLI, MCP
+    /// or test session looks for `sequence.` groups only when asked (`merge.find {sequences: true}`).
+    pub fn headless() -> MergePrefs {
+        let mut p = MergePrefs::default();
+        p.sequence.find = false;
+        p
+    }
     pub fn kind(&self, k: MergeType) -> &KindPrefs {
         match k {
             MergeType::Pano => &self.panorama,
             MergeType::Hdr => &self.hdr,
             MergeType::HdrPano => &self.hdr_panorama,
             MergeType::Stack => &self.focus_stack,
+            MergeType::Sequence => &self.sequence,
         }
+    }
+    /// Whether a group of `kind` found with `confidence` is shown: at least [`MergePrefs::show_from`]
+    /// and the kind's own `show_from`.
+    pub fn shows(&self, kind: MergeType, confidence: Confidence) -> bool {
+        confidence >= self.show_from.max(self.kind(kind).show_from)
     }
     pub fn kind_mut(&mut self, k: MergeType) -> &mut KindPrefs {
         match k {
@@ -93,6 +137,7 @@ impl MergePrefs {
             MergeType::Hdr => &mut self.hdr,
             MergeType::HdrPano => &mut self.hdr_panorama,
             MergeType::Stack => &mut self.focus_stack,
+            MergeType::Sequence => &mut self.sequence,
         }
     }
     /// A kind's defaults as `merge.*` parameters (`autoSettings`, `stack`, `autoCrop`,
@@ -161,6 +206,17 @@ mod tests {
         assert!(p.hdr.stack, "the other kinds keep theirs");
         assert!(d.patched(&json!({"panorama": {"stak": false}})).is_err());
         assert!(d.patched(&json!({"panorama": {"stack": "yes"}})).is_err());
+        // sequence. (never merged): find, the surest-from floor, and how the loop plays
+        assert!(d.sequence.find && d.hdr.find && d.sequence.show_from == Confidence::Maybe);
+        assert_eq!((d.play.fps, d.play.hold_ms, d.play.ping_pong), (8, 500, false));
+        let q = d
+            .patched(&json!({"sequence": {"find": false, "showFrom": "likely"}, "hdr": {"find": false}, "play": {"fps": 24, "holdMs": 0, "pingPong": true}}))
+            .unwrap();
+        assert!(!q.sequence.find && !q.hdr.find && q.panorama.find);
+        assert_eq!((q.play.fps, q.play.hold_ms, q.play.ping_pong), (24, 0, true));
+        assert!(!q.shows(MergeType::Sequence, Confidence::Maybe) && q.shows(MergeType::Hdr, Confidence::Maybe));
+        assert!(d.patched(&json!({"play": {"fpss": 3}})).is_err());
+        assert!(!MergePrefs::headless().sequence.find);
         let params = p.params(MergeType::Pano);
         assert_eq!((params["projection"].as_str(), params["stack"].as_bool()), (Some("cylindrical"), Some(false)));
         let mut odd = d.clone();

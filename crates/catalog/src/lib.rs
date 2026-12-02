@@ -47,6 +47,9 @@ use serde::{Deserialize, Serialize};
 pub use shoots::Shoot;
 pub use store::{FsStore, MemStore, Store};
 
+/// The key prefix of the merge groups the engine stores as catalog records (`merge.group.<id>`).
+pub const MERGE_GROUP_PREFIX: &str = "merge.group.";
+
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum CatalogError {
     #[error("no such photo {0:?}")]
@@ -824,15 +827,7 @@ impl Catalog {
     /// Ops that remove a photo permanently including album and stack memberships (one undoable
     /// batch).
     pub fn delete_permanently_ops(&self, id: PhotoId) -> Op {
-        let mut ops: Vec<Op> = self
-            .albums
-            .values()
-            .filter(|a| a.photos.contains(&id))
-            .map(|a| Op::SetAlbumPhotos { id: a.id, photos: a.photos.iter().copied().filter(|p| *p != id).collect() })
-            .collect();
-        ops.extend(self.remove_from_stacks_ops(&[id]));
-        ops.push(Op::RemovePhoto { id });
-        Op::Batch { ops }
+        self.delete_photos_permanently_ops(&[id])
     }
 
     /// [`Self::delete_permanently_ops`] for several photos at once. One op list built against the
@@ -847,8 +842,40 @@ impl Catalog {
             .map(|a| Op::SetAlbumPhotos { id: a.id, photos: a.photos.iter().copied().filter(|p| !gone.contains(p)).collect() })
             .collect();
         ops.extend(self.remove_from_stacks_ops(ids));
+        ops.extend(self.merge_sources_back_ops(&gone));
         ops.extend(gone.iter().map(|id| Op::RemovePhoto { id: *id }));
         Op::Batch { ops }
+    }
+
+    /// A merged photo leaving the library takes its hiding with it: the frames it replaced (those not leaving
+    /// too) show again (`merge.into` cleared, the rest of their mark kept) and their group goes back to open, as
+    /// `merge.unmerge` does. In the same batch as the removal, so one undo step brings everything back, the
+    /// frames hidden again.
+    fn merge_sources_back_ops(&self, gone: &std::collections::HashSet<PhotoId>) -> Vec<Op> {
+        let mut ops = Vec::new();
+        let mut back: std::collections::HashSet<PhotoId> = std::collections::HashSet::new();
+        for p in self.photos.values() {
+            let Some(m) = p.merge else { continue };
+            if m.into.is_some_and(|r| gone.contains(&r)) && !gone.contains(&p.id) {
+                ops.push(Op::SetMerge { id: p.id, merge: Some(MergeMark { into: None, ..m }) });
+                back.insert(p.id);
+            }
+        }
+        if back.is_empty() {
+            return ops;
+        }
+        for (key, v) in self.records_with_prefix(MERGE_GROUP_PREFIX) {
+            let result = v.get("result").and_then(|r| r.as_u64());
+            if v.get("state").and_then(|s| s.as_str()) == Some("merged")
+                && result.is_some_and(|r| gone.contains(&PhotoId(r)))
+                && let Some(mut g) = v.as_object().cloned()
+            {
+                g.insert("state".into(), "open".into());
+                g.remove("result");
+                ops.push(Op::SetRecord { key: key.clone(), value: Some(serde_json::Value::Object(g)) });
+            }
+        }
+        ops
     }
 
     // ---- persistence

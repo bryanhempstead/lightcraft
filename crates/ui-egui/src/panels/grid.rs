@@ -263,6 +263,8 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
     };
     let stacks = app.caches.grid.stacks(stats, &app.session.catalog, generation);
+    // sequence.: the photos of a sequence carry its badge
+    let seqs = app.sequences.index(&app.session.catalog);
     let total_h = lay.height + 12.0;
     let active = app.session.selection.active;
     // bring the active photo into view when it changes (keyboard, click, command) or the grid
@@ -293,9 +295,12 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 visible_ids.insert(id);
                 let r = rect.translate(origin.to_vec2());
                 let onscreen = rect.intersects(viewport);
-                cell(app, ui, id, r, square, onscreen, ppp, i);
+                let badged = stacks.contains_key(&id) || seqs.contains_key(&id);
+                cell(app, ui, id, r, square, onscreen, ppp, i, badged);
                 if let Some((sid, pos)) = stacks.get(&id) {
                     stack_badge(app, ui, id, *sid, *pos, r, square);
+                } else if let Some(sq) = seqs.get(&id) {
+                    sequence_badge(app, ui, id, &sq.group, sq.frames, r, square);
                 }
             }
         }
@@ -324,6 +329,10 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
     });
     app.caches.grid_stats.cells_visited += visited;
+    // (the sequence preview's frames stay decoded while it plays: dropping them would reload them every frame)
+    if let Some(pv) = &app.sequences.preview {
+        visible_ids.extend(pv.frames.iter().copied());
+    }
     app.renderer.evict_thumbs(&visible_ids, 600);
     let _ = (Color32::BLACK, StrokeKind::Inside, Stroke::NONE);
 }
@@ -607,7 +616,7 @@ pub(crate) fn cell_tooltip(photo: &lightcraft_catalog::Photo) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square: bool, onscreen: bool, ppp: f32, index: usize) {
+fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square: bool, onscreen: bool, ppp: f32, index: usize, badged: bool) {
     let t = Tokens::get(ui.ctx());
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     let resp = ui.interact(r, egui::Id::new(("cell", id.0)), Sense::click_and_drag());
@@ -807,7 +816,8 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
         && matches!(photo.source, lightcraft_catalog::Source::File { .. })
     {
         let g = p.layout_no_wrap(photo.format.trim().to_uppercase(), t.semibold(9.5), Color32::WHITE);
-        let at = img_rect.left_top() + vec2(6.0, 6.0);
+        // (a stack or sequence. badge sits at the same corner: the file type goes under it, not behind it)
+        let at = img_rect.left_top() + vec2(6.0, if badged && !square { 30.0 } else { 6.0 });
         let tag = Rect::from_min_size(at, g.size() + vec2(12.0, 6.0));
         p.rect_filled(tag, 4.0, Color32::from_black_alpha(165));
         p.galley(tag.center() - g.size() / 2.0, g, Color32::WHITE);
@@ -1142,15 +1152,23 @@ pub fn stack_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, sid:
     let Some(st) = app.session.catalog.stack(sid) else { return };
     let n = st.photos.len();
     let collapsed = st.collapsed;
-    let text = if collapsed { n.to_string() } else { format!("{}/{n}", pos + 1) };
+    // a kept sequence is a stack named for what it is
+    let seq = app.sequences.index(&app.session.catalog).get(&id).filter(|r| r.stacked).map(|r| r.frames);
+    let text = match (seq, collapsed) {
+        (Some(k), true) => format!("sequence. {k}"),
+        (Some(k), false) => format!("sequence. {}/{k}", pos + 1),
+        (None, true) => n.to_string(),
+        (None, false) => format!("{}/{n}", pos + 1),
+    };
     let p = ui.painter();
     let g = p.layout_no_wrap(text, t.semibold(11.0), Color32::WHITE);
     let origin = if square { r.min + vec2(10.0, 26.0) } else { r.min + vec2(5.0, 5.0) };
-    let br = Rect::from_min_size(origin, vec2(g.size().x + 30.0, 20.0));
+    let br = Rect::from_min_size(origin, vec2(g.size().x + 32.0, 20.0));
+    let what = if seq.is_some() { "Sequence" } else { "Stack" };
     let resp = ui.interact(br, egui::Id::new(("stack-badge", id.0)), Sense::click()).on_hover_text(if collapsed {
-        "Stack — click to expand (S)"
+        format!("{what} — click to expand (S)")
     } else {
-        "Stack — click to collapse (S)"
+        format!("{what} — click to collapse (S)")
     });
     register(ui.ctx(), format!("stack:{}", id.0), br);
     let fill = if resp.hovered() { Color32::from_black_alpha(220) } else { Color32::from_black_alpha(165) };
@@ -1159,9 +1177,24 @@ pub fn stack_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, sid:
         p.rect_stroke(br, 10.0, Stroke::new(1.0, t.accent), StrokeKind::Inside);
     }
     paint(p, Rect::from_min_size(br.min + vec2(6.0, 3.0), vec2(14.0, 14.0)), Icon::Stack, Color32::WHITE);
-    p.galley(pos2(br.min.x + 24.0, br.center().y - g.size().y / 2.0), g, Color32::WHITE);
+    p.galley(pos2(br.min.x + 26.0, br.center().y - g.size().y / 2.0), g, Color32::WHITE);
     if resp.clicked() {
         let _ = app.run("stack.toggle", json!({"ids": [id.0]}));
+    }
+}
+
+/// The `sequence.` badge on a photo of a found sequence that is not stacked (yet): at the cell's top-left like
+/// the stack badge; a click plays the sequence (the preview loop).
+pub fn sequence_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, group: &str, n: usize, r: Rect, square: bool) {
+    let t = Tokens::get(ui.ctx());
+    let origin = if square { r.min + vec2(10.0, 26.0) } else { r.min + vec2(5.0, 5.0) };
+    let br = crate::sequences::badge(ui.painter(), &t, origin, n, false);
+    let resp = ui
+        .interact(br, egui::Id::new(("sequence-badge", id.0)), Sense::click())
+        .on_hover_text("Sequence — click to play it (merges. keeps or sends it back)");
+    register(ui.ctx(), format!("sequence:{}", id.0), br);
+    if resp.clicked() {
+        let _ = app.run("dialog.sequencePreview", json!({"id": group}));
     }
 }
 
@@ -1310,6 +1343,35 @@ pub fn context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         for (id, label) in [("dialog.mergeHdr", "HDR…"), ("dialog.mergePanorama", "Panorama…"), ("dialog.mergeHdrPanorama", "HDR Panorama…")] {
             if ui.add_enabled(n >= 2, egui::Button::new(label)).clicked() {
                 let _ = app.run(id, json!({}));
+            }
+        }
+        // sequence.: shots fired back to back, grouped and never merged
+        ui.separator();
+        if ui.button(crate::i18n::tr("Mark as Sequence")).clicked() {
+            match app.run("sequence.mark", json!({})) {
+                Ok(r) => {
+                    crate::sequences::say_note(app, ui.ctx(), &r);
+                    ui.close()
+                }
+                Err(e) => app.toast(ui.ctx(), e),
+            }
+        }
+        if let Some(group) = app.sequences.index(&app.session.catalog).get(&id).map(|r| r.group.clone()) {
+            if ui.button(crate::i18n::tr("Play Sequence…")).clicked() {
+                let _ = app.run("dialog.sequencePreview", json!({"id": group}));
+                ui.close();
+            }
+            if ui.button(crate::i18n::tr("Sync Sequence Settings")).clicked() {
+                if let Err(e) = app.run("sequence.sync", json!({"id": group})) {
+                    app.toast(ui.ctx(), e);
+                }
+                ui.close();
+            }
+            if ui.button(crate::i18n::tr("Send Sequence Back")).clicked() {
+                if let Err(e) = app.run("merge.dismiss", json!({"ids": [group]})) {
+                    app.toast(ui.ctx(), e);
+                }
+                ui.close();
             }
         }
     });

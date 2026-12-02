@@ -196,6 +196,32 @@ pub struct GroupMerge {
     pub opts: Option<MergeDialog>,
 }
 
+/// The picked merges. groups waiting for their Merge box (`merge.openGroups {ids}` with several):
+/// the box shows `at` of `total`, with merge. and skip.
+#[derive(Clone, Debug, Default)]
+pub struct Review {
+    /// The groups after the one on screen, in order.
+    pub left: std::collections::VecDeque<String>,
+    pub total: usize,
+    /// The place of the group on screen (1-based).
+    pub at: usize,
+}
+
+impl Review {
+    /// More than one group is being reviewed.
+    pub fn on(&self) -> bool {
+        self.total > 1
+    }
+}
+
+/// A group that was just merged: what the merge. page shows after it (`after_merge`).
+#[derive(Clone, Debug)]
+pub struct After {
+    pub group: String,
+    pub result: PhotoId,
+    pub sources: Vec<PhotoId>,
+}
+
 /// Merge state of the app.
 #[derive(Default)]
 pub struct MergeState {
@@ -232,9 +258,19 @@ pub struct MergeState {
     pub crop_aspect: Option<String>,
     /// A crop drag in progress: the handle grabbed and the frame it started from.
     pub crop_drag: Option<(lightcraft_geom::CropHandle, [f64; 4])>,
-    /// The Merge box opened for merges. groups: their ids (the first is the one it shows; the
-    /// rest are merged the same way when it is confirmed).
+    /// The Merge box opened for merges. groups: the group it shows (one at a time: the rest of the
+    /// picked ones wait in [`MergeState::review`]).
     pub dialog_groups: Vec<String>,
+    /// Several picked groups are reviewed one after another in the Merge box: merge. or skip. each.
+    pub review: Review,
+    /// The merges that finished on the merge. page, newest first: each one's result and sources, each photo
+    /// with develop. / remove. / del. until it is closed.
+    pub after: Vec<After>,
+    /// Merges that finished while a del. ask was open: they join `after` once it is answered (a row under an
+    /// open "to the trash?" never moves).
+    pub after_pending: Vec<After>,
+    /// del. asked in the after-merge view: the photo it would put in the Trash (asked first, always).
+    pub after_ask: Option<PhotoId>,
     /// The keep. thumbnails: the one last clicked (⇧-click extends a run from it).
     pub keep_anchor: Option<usize>,
 }
@@ -345,28 +381,91 @@ pub fn kind_of_command(command: &str) -> Option<lightcraft_catalog::MergeType> {
 /// Open the merge dialog for the selection.
 pub fn open(app: &mut LightcraftApp, command: &str) -> Result<Value, String> {
     let ids = app.session.targets(&json!({}));
+    app.merge.review = Review::default();
     open_ids(app, command, ids)
 }
 
 /// `merge.openGroups {ids}`: the Merge box for merges. groups — on the first one's frames and
-/// kind, its options from Settings ▸ merge. (as the merge. page shows them); confirmed, it merges
-/// that group and the other ones of its kind the same way.
+/// kind, its options from Settings ▸ merge. (as the merge. page shows them). With several groups
+/// they are reviewed one after another ([`Review`]): the box says "group 2 of 5", merge. starts
+/// that merge and opens the next group, skip. leaves the group open and goes on, cancel. ends it.
+/// A sequence. is never merged: it is left out.
 pub fn open_groups(app: &mut LightcraftApp, ids: &[String]) -> Result<Value, String> {
     use lightcraft_engine::merge_find::{self, GroupState};
-    let groups: Vec<_> = ids.iter().filter_map(|id| merge_find::group(&app.session.catalog, id)).filter(|g| g.state == GroupState::Open).collect();
+    let groups: Vec<_> = ids
+        .iter()
+        .filter_map(|id| merge_find::group(&app.session.catalog, id))
+        .filter(|g| g.state == GroupState::Open && g.kind.is_merge())
+        .collect();
     let first = groups.first().ok_or("no open merge group to merge")?;
-    let frames = app.session.merge_group_frames(first, &[]);
-    if frames.len() < 2 {
+    let mut ready: Vec<String> = Vec::new();
+    for g in &groups {
+        if !ready.contains(&g.id) && app.session.merge_group_frames(g, &[]).len() >= 2 {
+            ready.push(g.id.clone());
+        }
+    }
+    if ready.is_empty() {
         return Err(format!("{}: put two frames or more in the group to merge it", first.kind.tag()));
     }
-    let command = first.kind.command();
+    let total = ready.len();
+    let one = ready.remove(0);
+    let r = open_one(app, &one)?;
+    app.merge.review = Review { left: ready.into(), total, at: 1 };
+    Ok(json!({"photos": r["photos"], "groups": total}))
+}
+
+/// The Merge box for one merges. group.
+fn open_one(app: &mut LightcraftApp, id: &str) -> Result<Value, String> {
+    use lightcraft_engine::merge_find;
+    let g = merge_find::group(&app.session.catalog, id).ok_or_else(|| format!("no merge group {id}"))?;
+    let frames = app.session.merge_group_frames(&g, &[]);
+    if frames.len() < 2 {
+        return Err(format!("{}: put two frames or more in the group to merge it", g.kind.tag()));
+    }
+    let command = g.kind.command();
     let r = open_ids(app, command, frames)?;
     let start = page_options(app, command);
     if let Some(crate::state::Dialog::Merge { opts }) = app.ui.dialog.as_mut() {
         *opts = start;
     }
-    app.merge.dialog_groups = groups.iter().filter(|g| g.kind == first.kind).map(|g| g.id.clone()).collect();
-    Ok(json!({"photos": r["photos"], "groups": app.merge.dialog_groups.len()}))
+    app.merge.dialog_groups = vec![g.id.clone()];
+    Ok(json!({"photos": r["photos"], "groups": 1}))
+}
+
+/// The next group of the review in the Merge box (the one on screen was merged or skipped); the
+/// box closes after the last. The merge. page picks the group (its frames) it shows.
+pub fn review_next(app: &mut LightcraftApp) -> Result<Value, String> {
+    use lightcraft_engine::merge_find::{self, GroupState};
+    while let Some(id) = app.merge.review.left.pop_front() {
+        let open = merge_find::group(&app.session.catalog, &id).is_some_and(|g| g.state == GroupState::Open);
+        if open && let Ok(v) = open_one(app, &id) {
+            app.merge.review.at += 1;
+            let frames: Vec<u64> = merge_find::group(&app.session.catalog, &id).map(|g| g.photos.iter().map(|p| p.0).collect()).unwrap_or_default();
+            let _ = app.run("library.select", json!({"ids": frames}));
+            app.merge.reveal = Some(id);
+            return Ok(v);
+        }
+        // (merged or sent back meanwhile, or too few frames left: not shown)
+        app.merge.review.total = app.merge.review.total.saturating_sub(1);
+    }
+    app.merge.review = Review::default();
+    app.merge.dialog_groups.clear();
+    app.ui.dialog = None;
+    Ok(json!({"left": 0}))
+}
+
+/// `merge.skipGroup`: the group in the Merge box stays as it is (open, to merge later); the next
+/// one of the review comes up.
+pub fn skip_group(app: &mut LightcraftApp) -> Result<Value, String> {
+    if !matches!(app.ui.dialog, Some(crate::state::Dialog::Merge { .. })) || app.merge.dialog_groups.is_empty() {
+        return Err("merge.skipGroup: the Merge box isn't open on a merges. group".into());
+    }
+    let skipped = app.merge.dialog_groups.first().cloned();
+    if let Some(t) = app.merge.preview_task.take() {
+        t.cancel.store(true, Ordering::Relaxed);
+    }
+    let r = review_next(app)?;
+    Ok(json!({"skipped": skipped, "next": r}))
 }
 
 fn open_ids(app: &mut LightcraftApp, command: &str, ids: Vec<PhotoId>) -> Result<Value, String> {
@@ -417,12 +516,14 @@ fn kind_command(k: lightcraft_catalog::MergeType) -> &'static str {
         K::Pano => "merge.panorama",
         K::Stack => "merge.focus",
         K::HdrPano => "merge.hdrPanorama",
+        // (never merged: group_kind leaves sequences out)
+        K::Sequence => "merge.panorama",
     }
 }
 
 /// The kind of a merges. group holding every picked photo.
 fn group_kind(s: &lightcraft_engine::Session, ids: &[lightcraft_catalog::PhotoId]) -> Option<String> {
-    let g = lightcraft_engine::merge_find::groups(&s.catalog).into_iter().find(|g| ids.iter().all(|i| g.photos.contains(i)))?;
+    let g = lightcraft_engine::merge_find::groups(&s.catalog).into_iter().find(|g| g.kind.is_merge() && ids.iter().all(|i| g.photos.contains(i)))?;
     Some(kind_command(g.kind).into())
 }
 
@@ -470,22 +571,38 @@ pub(crate) fn remember_last(app: &mut LightcraftApp, opts: &MergeDialog) {
 
 /// Start the full-resolution merge (the dialog's Merge button / `ui.dialog.confirm`).
 pub fn start_final(app: &mut LightcraftApp, opts: &MergeDialog) -> Result<Value, String> {
+    // opened for a merges. group: it goes to the merge worker (the queue, one merge at a time) with
+    // these options and this kind, so the next group of a review can be answered meanwhile
+    let groups = std::mem::take(&mut app.merge.dialog_groups);
+    if let (false, Some(kind)) = (groups.is_empty(), kind_of_command(&opts.command)) {
+        if let Some(t) = app.merge.preview_task.take() {
+            t.cancel.store(true, Ordering::Relaxed);
+        }
+        let options = serde_json::to_value(MergeDialog { crop: opts.crop, keep: None, ..opts.clone() }).map_err(|e| e.to_string())?;
+        let r = match app.run("merge.mergeGroups", json!({"ids": groups.clone(), "kind": kind.id(), "options": options})) {
+            Ok(r) => r,
+            Err(e) => {
+                // the box stays on this group and the queue of the review stays as it was
+                app.merge.dialog_groups = groups;
+                app.ui.status = e.clone();
+                return Err(e);
+            }
+        };
+        remember_last(app, opts);
+        if app.merge.review.left.is_empty() {
+            app.merge.review = Review::default();
+            crate::merge_page::after_merge(app, &groups);
+        } else {
+            // the next picked group's box replaces this one
+            let _ = review_next(app);
+        }
+        return Ok(json!({"started": true, "groups": r["queued"]}));
+    }
     if app.merge.final_task.is_some() {
         return Err("a merge is already running".into());
     }
     if let Some(t) = app.merge.preview_task.take() {
         t.cancel.store(true, Ordering::Relaxed);
-    }
-    // opened for merges. groups: they go to the merge worker with these options and this kind
-    let groups = std::mem::take(&mut app.merge.dialog_groups);
-    if let (false, Some(kind)) = (groups.is_empty(), kind_of_command(&opts.command)) {
-        // (one crop frame doesn't fit several groups)
-        let options = serde_json::to_value(MergeDialog { crop: opts.crop.filter(|_| groups.len() == 1), keep: None, ..opts.clone() })
-            .map_err(|e| e.to_string())?;
-        let r = app.run("merge.mergeGroups", json!({"ids": groups, "kind": kind.id(), "options": options}))?;
-        remember_last(app, opts);
-        crate::merge_page::after_merge(app, &groups);
-        return Ok(json!({"started": true, "groups": r["queued"]}));
     }
     let ids = app.merge.ids.clone();
     let task = spawn(app, opts, &ids, false)?;
@@ -572,12 +689,15 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                 let what = t.options.what();
                 match r.map_err(lightcraft_engine::EngineError::Other).and_then(|out| app.session.finish_merge(&t.job, out)) {
                     Ok(v) => {
-                        // merges.: the frames are hidden, the merged photo goes where they were
+                        // merges.: the frames are hidden, the merged photo goes where they were; the after-merge view
+                        // gets this merge only when that worked
                         if let Some((g, frames)) = &t.group
                             && let Some(id) = v.get("id").and_then(Value::as_u64)
-                            && let Err(e) = app.session.merge_group_done(g, PhotoId(id), frames)
                         {
-                            app.ui.status = e.to_string();
+                            match app.session.merge_group_done(g, PhotoId(id), frames) {
+                                Ok(_) => app.merge.after_pending.insert(0, After { group: g.clone(), result: PhotoId(id), sources: frames.clone() }),
+                                Err(e) => app.ui.status = e.to_string(),
+                            }
                         }
                         app.merge.last_result = Some(v);
                         app.toast(ctx, crate::i18n::tr_format!("{what} merge added", what = what));
@@ -919,14 +1039,10 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
             }
             ui.add_space(12.0);
             ui.label(egui::RichText::new(crate::i18n::tr_format!("{} photos", app.merge.ids.len())).color(t.text_dim));
-            // opened for several merges. groups of one kind: the rest merge the same way
-            let more = app.merge.dialog_groups.len().saturating_sub(1);
-            if more > 0 && kind_of_command(&opts.command).is_some() {
-                let r = ui.label(
-                    egui::RichText::new(format!("and {more} more group{} of this kind, the same way", if more == 1 { "" } else { "s" }))
-                        .color(t.text_dim),
-                );
-                crate::widgets::register(ui.ctx(), "label:mergeMoreGroups", r.rect);
+            // opened for several picked merges. groups: this is `at` of `total`
+            if app.merge.review.on() && kind_of_command(&opts.command).is_some() {
+                let r = ui.label(egui::RichText::new(format!("group {} of {}", app.merge.review.at, app.merge.review.total)).color(t.text_dim));
+                crate::widgets::register(ui.ctx(), "label:mergeReview", r.rect);
             }
         });
     });

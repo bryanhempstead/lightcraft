@@ -412,7 +412,7 @@ pub fn run_ui(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Val
             Some(app.session.execute(id, &p).map_err(|e| e.to_string()))
         }
         "merge.mergeGroups" if p.get("sync").and_then(Value::as_bool) != Some(true) => Some(queue(app, p)),
-        _ => crate::merge_page::run_ui(app, id, p),
+        _ => crate::sequences::run_ui(app, id, p).or_else(|| crate::merge_page::run_ui(app, id, p)),
     }
 }
 
@@ -742,7 +742,15 @@ pub(crate) fn view_data(app: &LightcraftApp, ctx: &egui::Context) -> Arc<ViewDat
     let key = egui::Id::new("merges-view-data");
     let rev = (
         app.session.catalog.revision,
-        format!("{scope:?} {:?} {:?} {:?} {from:?} {} {}", filter.camera, vp.kinds, vp.confidences, vp.kinds_none, vp.confidences_none),
+        format!(
+            "{scope:?} {:?} {:?} {:?} {from:?} {} {} {:?}",
+            filter.camera,
+            vp.kinds,
+            vp.confidences,
+            vp.kinds_none,
+            vp.confidences_none,
+            MergeType::ALL.map(|k| app.ui.settings.merge.kind(k).show_from)
+        ),
     );
     if let Some((r, d)) = ctx.data(|d| d.get_temp::<((u64, String), Arc<ViewData>)>(key))
         && r == rev
@@ -782,7 +790,9 @@ pub(crate) fn compute_view_data(app: &LightcraftApp) -> ViewData {
                 }
                 let camera = filter.camera.as_ref().is_none_or(|c| gv.cameras.contains(c));
                 let kind = !vp.kinds_none && (vp.kinds.is_empty() || vp.kinds.contains(&gv.g.kind));
-                let conf = !vp.confidences_none && crate::merge_page::confidence_shown(&vp.confidences, gv.g.confidence(), from);
+                // (Settings ▸ merge.: the confidence shown from, overall and for this kind)
+                let floor = from.max(app.ui.settings.merge.kind(gv.g.kind).show_from);
+                let conf = !vp.confidences_none && crate::merge_page::confidence_shown(&vp.confidences, gv.g.confidence(), floor);
                 // each chip counts what it would show with the other filters as they are
                 if camera && conf {
                     *d.kind_counts.entry(gv.g.kind).or_default() += 1;
@@ -795,7 +805,7 @@ pub(crate) fn compute_view_data(app: &LightcraftApp) -> ViewData {
                 }
                 if camera && kind {
                     *d.conf_counts.entry(gv.g.confidence()).or_default() += 1;
-                    if gv.g.confidence() >= from {
+                    if gv.g.confidence() >= floor {
                         d.conf_all += 1;
                     }
                 }
@@ -1285,9 +1295,30 @@ fn group_block(
                 MergeType::Pano => "panorama. — overlapping photos → one wide photo",
                 MergeType::Stack => "focus.stack. — focused near to far → one photo sharp throughout",
                 MergeType::HdrPano => "hdr.panorama. — a bracket at each position → merged, then stitched",
+                MergeType::Sequence => "sequence. — shots fired back to back: grouped, never merged",
             };
             if ui.selectable_label(k == g.kind, crate::i18n::tr(what)).clicked() {
                 let _ = app.run("merge.setKind", json!({"id": g.id, "kind": k.id()}));
+            }
+        }
+        // a sequence: play it, sync its settings, export it
+        if g.kind == MergeType::Sequence {
+            ui.separator();
+            for (id, label, cmd, p) in [
+                ("play", "play.", "dialog.sequencePreview", json!({"id": g.id})),
+                ("sync", "sync. settings across", "sequence.sync", json!({"id": g.id})),
+                ("gif", "export. gif.", "sequence.export", json!({"id": g.id, "format": "gif"})),
+                ("mp4", "export. mp4.", "sequence.export", json!({"id": g.id, "format": "mp4"})),
+                ("webp", "export. webp.", "sequence.export", json!({"id": g.id, "format": "webp"})),
+            ] {
+                let r = ui.selectable_label(false, crate::i18n::tr(label));
+                register(ui.ctx(), format!("menu:mergesSeq-{id}-{}", g.id), r.rect);
+                if r.clicked() {
+                    match app.run(cmd, p) {
+                        Ok(_) => ui.close(),
+                        Err(e) => app.toast(&ctx, e),
+                    }
+                }
             }
         }
     });
@@ -1299,7 +1330,10 @@ fn group_block(
     // merge. / send.back.
     let queued = app.merge.group_queue.iter().any(|q| q.group == g.id);
     let running = app.merge.final_task.as_ref().and_then(|t| t.group.as_ref()).is_some_and(|(q, _)| *q == g.id);
-    let merge_label = if running {
+    let is_seq = g.kind == MergeType::Sequence;
+    let merge_label = if is_seq {
+        "play."
+    } else if running {
         "merging…"
     } else if queued {
         "waiting…"
@@ -1322,7 +1356,29 @@ fn group_block(
             chip(row, &format!("{id}-{k}"), label, None).on_hover_text(crate::i18n::tr(tip));
         }
     };
+    let keep_btn = |app: &mut LightcraftApp, ui: &mut egui::Ui| {
+        if crate::widgets::text_button(ui, &format!("mergesGroupKeep-{}", g.id), "keep.", false)
+            .on_hover_text(crate::i18n::tr("Keep it: its photos are stacked in the grid under a sequence. badge (send.back. undoes it)"))
+            .clicked()
+        {
+            match app.run("sequence.keep", json!({"ids": [g.id]})) {
+                Ok(r) => crate::sequences::say_note(app, &ctx, &r),
+                Err(e) => app.toast(&ctx, e),
+            }
+        }
+    };
+    let keep_w = if is_seq && !g.kept { tb(&row, "keep.") + 8.0 } else { 0.0 };
     let merge_btn = |app: &mut LightcraftApp, ui: &mut egui::Ui| {
+        if is_seq {
+            if crate::widgets::text_button(ui, &format!("mergesGroupPlay-{}", g.id), "play.", false)
+                .on_hover_text(crate::i18n::tr("Play it as a loop: fps, hold the last frame, ping-pong"))
+                .clicked()
+                && let Err(e) = app.run("dialog.sequencePreview", json!({"id": g.id}))
+            {
+                app.toast(&ctx, e);
+            }
+            return;
+        }
         if crate::widgets::text_button(ui, &format!("mergesGroupMerge-{}", g.id), merge_label, running || queued)
             .on_hover_text(crate::i18n::tr("Merge this group: the Merge box opens on its kind, with the frames that are in it"))
             .clicked()
@@ -1363,6 +1419,13 @@ fn group_block(
         row2.spacing_mut().item_spacing.x = 8.0;
         row2.set_clip_rect(line2.intersect(ui.clip_rect()));
         merge_btn(app, &mut row2);
+        if keep_w > 0.0 && row2.cursor().left() + keep_w - 8.0 + back_w <= line2.right() + 0.5 {
+            keep_btn(app, &mut row2);
+        }
+        if is_seq && g.kept && row2.cursor().left() + chip_width(&row2, "kept.", false) + 8.0 + back_w <= line2.right() + 0.5 {
+            chip(&mut row2, &format!("mergesKept-{}", g.id), "kept.", None)
+                .on_hover_text(crate::i18n::tr("Kept: its photos are stacked in the grid (send.back. unstacks them)"));
+        }
         if row2.cursor().left() + back_w <= line2.right() + 0.5 {
             back_btn(app, &mut row2);
         }
@@ -1387,7 +1450,7 @@ fn group_block(
     } else {
         chip(&mut row, &format!("mergesConfidence-{}", g.id), conf.tag(), Some(confidence_color(conf))).on_hover_text(conf_tip);
         // merge. / send.back. at the right; the chips give way to them
-        let right_w = merge_w + back_w + 8.0 + 8.0;
+        let right_w = merge_w + back_w + keep_w + 8.0 + 8.0;
         draw_chips(&mut row, head.right() - right_w - count_w - 8.0);
         if row.cursor().left() + count_w <= head.right() - right_w {
             let (cr, _) = row.allocate_exact_size(vec2(count_w, 24.0), Sense::hover());
@@ -1396,6 +1459,9 @@ fn group_block(
         let mut right = row.new_child(egui::UiBuilder::new().max_rect(line1).layout(egui::Layout::right_to_left(egui::Align::Center)));
         right.spacing_mut().item_spacing.x = 8.0;
         back_btn(app, &mut right);
+        if keep_w > 0.0 {
+            keep_btn(app, &mut right);
+        }
         merge_btn(app, &mut right);
     }
     if !open {
@@ -1936,9 +2002,11 @@ fn sent_block(
     if crate::widgets::text_button(&mut right, &format!("mergesRestore-{}", g.id), "restore.", false)
         .on_hover_text(crate::i18n::tr("It is a merge after all: back with the groups to review"))
         .clicked()
-        && let Err(e) = app.run("merge.restore", json!({"ids": [g.id]}))
     {
-        app.toast(&ctx, e);
+        match app.run("merge.restore", json!({"ids": [g.id]})) {
+            Ok(r) => crate::sequences::say_note(app, &ctx, &r),
+            Err(e) => app.toast(&ctx, e),
+        }
     }
     let wr = Rect::from_min_size(pos2(r.left() + PAD, head.bottom() + 8.0), vec2(r.width() - 2.0 * PAD, wave.stack_h));
     for (pid, cr) in gv.frames.iter().zip(&wave.stack) {
