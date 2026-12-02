@@ -719,7 +719,15 @@ impl Haze {
         }
         let r = ((HAZE_RADIUS * w.max(h) as f32).round() as usize).max(1);
         let dark = min_filter(&scene.iter().map(|p| p[0].min(p[1]).min(p[2])).collect::<Vec<_>>(), w, h, r);
-        let air = airlight(scene, &dark, AIR_PERCENTILE);
+        // TMPEXP: measurement hook LIGHTCRAFT_AIR=q,k
+        let (aq, ak) = {
+            static S: OnceLock<(f32, f32)> = OnceLock::new();
+            *S.get_or_init(|| {
+                let v: Vec<f32> = std::env::var("LIGHTCRAFT_AIR").ok().map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+                (v.first().copied().unwrap_or(AIR_PERCENTILE), v.get(1).copied().unwrap_or(1.0))
+            })
+        };
+        let air = airlight(scene, &dark, aq).map(|v| v * ak);
         let air_neg = airlight(scene, &dark, AIR_COLOUR_PERCENTILE);
         let relative: Vec<f32> = scene.iter().map(|p| (p[0] / air[0]).min(p[1] / air[1]).min(p[2] / air[2])).collect();
         let raw = min_filter(&relative, w, h, r);
