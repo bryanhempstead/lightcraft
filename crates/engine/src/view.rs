@@ -205,6 +205,7 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
             "hdr" => "HDR",
             "panorama" => "Panoramas",
             "hdrPanorama" => "HDR panoramas",
+            "multiExposure" => "Multiple exposures",
             _ => "Merged",
         };
         add(format!("Type: {n}"), json!({"merged": Null}));

@@ -11,6 +11,10 @@
 //!   message naming them, before anything is read or written ([`Session::remerge_frames`]).
 //! * The new photo takes the old one's place: its merges. kind, where it shows, the albums it was
 //!   in (right after it). The whole thing is one undo step.
+//! * A **multiple exposure** (`merge.multiExposure`) keeps its layers (and the photos they use, in layer order) as its
+//!   recipe; merging it again with other layers makes a new `-Multi-2.dng`. When the new canvas is the same size as the
+//!   old (the bottom layer's photo has the same shape), the old photo's crop, masks, spots, straighten and transform
+//!   carry over too: they were drawn on that frame.
 //! * `stack` is never repeated: the frames of a merged photo are already tucked away (the Merge box's stack. is ignored).
 //! * The new photo takes what was said about the old one (rating, flag, label, title, caption, copyright, keywords,
 //!   normal albums) and its develop settings except crop, transform, masks and spots (the frame's shape changes).
@@ -29,7 +33,7 @@ pub const RECIPE_PREFIX: &str = "merge.recipe.";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MergeRecipe {
-    /// `merge.hdr`, `merge.panorama`, `merge.hdrPanorama`, `merge.focus` or `merge.take`.
+    /// `merge.hdr`, `merge.panorama`, `merge.hdrPanorama`, `merge.focus`, `merge.take` or `merge.multiExposure`.
     pub command: String,
     /// The options, as the `merge.*` commands and the Merge box take them (camelCase); `None`
     /// for a merge made before recipes were kept: its kind's defaults apply.
@@ -73,7 +77,8 @@ pub fn params_of(kind: &MergeKind, finish: &MergeFinish) -> Value {
             put(&mut v, "base", json!(take.base));
             put(&mut v, "swaps", serde_json::to_value(&take.swaps).unwrap_or(json!([])));
         }
-        MergeKind::MultiExposure { multi } => put(&mut v, "layers", serde_json::to_value(&multi.layers).unwrap_or(json!([]))),
+        // (made safe first: NaN, out-of-range numbers and extra layers never reach the library)
+        MergeKind::MultiExposure { multi } => put(&mut v, "layers", serde_json::to_value(multi.sanitized().layers).unwrap_or(json!([]))),
     }
     v
 }
@@ -116,7 +121,7 @@ impl Session {
     pub fn merge_recipe(&self, id: PhotoId) -> Option<MergeRecipe> {
         self.catalog.photo(id)?;
         if let Some(r) = self.catalog.record(&format!("{RECIPE_PREFIX}{}", id.0)).and_then(|v| serde_json::from_value::<MergeRecipe>(v.clone()).ok())
-            && r.frames.len() >= 2
+            && (r.frames.len() >= 2 || r.command == "merge.multiExposure" && !r.frames.is_empty())
         {
             return Some(r);
         }
@@ -231,9 +236,33 @@ impl Session {
                 log::warn!("Merge Again: the new photo did not take the old one's marks: {e}");
             }
             s.inherit_develop(old, new)?;
+            // a multiple exposure on the same canvas: what was drawn on that frame still fits it
+            if matches!(job.kind, MergeKind::MultiExposure { .. }) {
+                let same = match (s.catalog.photo(old), s.catalog.photo(new)) {
+                    (Some(a), Some(b)) => (a.width, a.height) == (b.width, b.height) && a.width > 0,
+                    _ => false,
+                };
+                if same {
+                    s.inherit_geometry(old, new)?;
+                }
+            }
             info["from"] = json!(old.0);
             Ok(info)
         })
+    }
+
+    /// The crop, straighten, aspect, transform, masks, spots and red eye of `from` on `to` (the same frame again).
+    pub(crate) fn inherit_geometry(&mut self, from: PhotoId, to: PhotoId) -> Result<()> {
+        use lightcraft_develop::SettingsGroup as G;
+        let (Some(src), Some(dst)) = (self.develop_of(from), self.develop_of(to)) else { return Ok(()) };
+        let keep =
+            [G::CropRect, G::Straighten, G::AspectRatio, G::UprightMode, G::UprightTransforms, G::ManualTransform, G::Masks, G::Spots, G::RedEye];
+        let part = lightcraft_develop::extract_groups(&src, &keep);
+        let d = lightcraft_develop::apply_partial(&dst, &part, 1.0);
+        if d != *dst {
+            self.set_develop(to, d, "Crop, Masks and Spots from the Merged Photo")?;
+        }
+        Ok(())
     }
 
     /// The develop settings of `from` on `to`, except what belongs to the frame the settings were made on: crop,

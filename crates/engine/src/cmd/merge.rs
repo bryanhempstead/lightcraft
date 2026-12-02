@@ -73,7 +73,16 @@ fn with_sequences(s: &mut Session, p: &Value, f: impl FnOnce(&mut Session) -> Re
 fn kind_param(c: &str, p: &Value, key: &str) -> Result<Option<lightcraft_catalog::MergeType>> {
     match str_param(p, key) {
         None | Some("auto") | Some("auto.") => Ok(None),
-        Some(k) => lightcraft_catalog::MergeType::parse(k).map(Some).ok_or_else(|| bad(c, format!("{key}: hdr, pano, stack or hdrPano"))),
+        Some(k) => match lightcraft_catalog::MergeType::parse(k) {
+            Some(t) if !t.is_found() => Err(bad(
+                c,
+                format!(
+                    "{key}: a multi.exposure. is made by hand from the photos picked (merge.multiExposure), it is not a kind a found group can have; use hdr, pano, stack, hdrPano or sequence"
+                ),
+            )),
+            Some(t) => Ok(Some(t)),
+            None => Err(bad(c, format!("{key}: hdr, pano, stack or hdrPano"))),
+        },
     }
 }
 

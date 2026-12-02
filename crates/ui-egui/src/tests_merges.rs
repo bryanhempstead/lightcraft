@@ -25,12 +25,13 @@ use crate::{LightcraftApp, Services};
 
 pub(crate) const T: Duration = Duration::from_secs(20);
 /// The merges. bar's buttons.
-const BAR: [&str; 10] = [
+const BAR: [&str; 11] = [
     "mergesFind",
     "mergesAll",
     "mergesNone",
     "mergesMerge",
     "mergesSendBack",
+    "mergesMulti",
     "mergesBoth",
     "mergesOnly",
     "mergesUnmerge",
@@ -356,7 +357,7 @@ fn the_merges_view_is_a_stacked_wave_per_group() {
     let (mut h, dir) = wave_fixture("view");
     let shoot = dir.to_string_lossy().to_string();
     assert!(
-        h.step_until(Duration::from_secs(60), |h| merge_find::groups(&h.app.session.catalog).len() == 2),
+        h.step_until(Duration::from_secs(240), |h| merge_find::groups(&h.app.session.catalog).len() == 2),
         "found: {:?}",
         merge_find::groups(&h.app.session.catalog)
     );

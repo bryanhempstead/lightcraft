@@ -70,8 +70,8 @@ impl Tool {
             Tool::Move => "move.",
             Tool::Linear => "linear.",
             Tool::Radial => "radial.",
-            Tool::Hide => "hide.",
-            Tool::Show => "show.",
+            Tool::Hide => "br.hide.",
+            Tool::Show => "br.show.",
         }
     }
     fn tip(self) -> &'static str {
@@ -85,6 +85,7 @@ impl Tool {
     }
     pub fn parse(s: &str) -> Option<Tool> {
         let k = s.trim().trim_end_matches('.').to_ascii_lowercase();
+        let k = k.strip_prefix("br.").unwrap_or(&k);
         Tool::ALL.into_iter().find(|t| t.id() == k)
     }
 }
@@ -125,6 +126,11 @@ impl Default for MultiUi {
 /// The Merge box opened on photos as layers: every photo a layer, mixed equally, the top one picked.
 pub fn start(app: &mut LightcraftApp, opts: &mut MergeDialog) {
     opts.command = COMMAND.into();
+    // (never stacked, nothing kept apart: the photos stay where they are, and the Merge box's stack. / keep. of another
+    // kind do not carry over)
+    opts.stack = false;
+    opts.keep = None;
+    app.merge.preview_due = None;
     opts.layers = MultiOptions::equal(app.merge.ids.len()).layers;
     app.merge.multi = MultiUi { sel: vec![opts.layers.len().saturating_sub(1)], anchor: opts.layers.len().checked_sub(1), ..Default::default() };
 }
@@ -195,11 +201,17 @@ pub fn row_at(y: f32, top: f32, n: usize) -> usize {
     (((y - top) / (ROW_H + ROW_GAP)).floor().max(0.0) as usize).min(n.saturating_sub(1))
 }
 
-/// The layer's picture, as a size with its shape (the photo's, upright).
-fn picture(app: &LightcraftApp, id: Option<PhotoId>) -> (usize, usize) {
-    let a = id.map(|i| crate::panels::grid::aspects(&app.session.catalog, &[i])).and_then(|v| v.first().copied()).unwrap_or(1.5);
-    let a = if a.is_finite() && a > 0.05 { a } else { 1.5 };
-    ((a * 1000.0).round() as usize, 1000)
+/// The layer's picture, as a size with its shape: the whole photo as the engine decodes it (uncropped: a develop crop
+/// is not part of a layer), upright by its orientation.
+pub(crate) fn picture(app: &LightcraftApp, id: Option<PhotoId>) -> (usize, usize) {
+    let (w, h) = id
+        .and_then(|i| app.session.catalog.photo(i))
+        .map(|p| {
+            let (w, h) = (p.width.max(1) as usize, p.height.max(1) as usize);
+            if p.develop.orientation.swaps_axes() { (h, w) } else { (w, h) }
+        })
+        .unwrap_or((1500, 1000));
+    (w, h)
 }
 
 fn photo_of(app: &LightcraftApp, layer: &Layer) -> Option<PhotoId> {
@@ -313,16 +325,40 @@ pub fn dialog_width(ctx: &egui::Context) -> f32 {
     LAYERS_W + GAP + preview_box(ctx).x + GAP + CONTROLS_W
 }
 
-/// The preview pane: as wide as the screen lets it be (360 to 560), a little taller than 2 : 3.
+/// A layer's position as the sliders show it: 0 at the middle of the canvas, a percentage of the canvas from there.
+pub fn pos_shown(v: f64) -> f64 {
+    (v - 0.5) * 100.0
+}
+
+/// The recipe's position (the centre as a fraction of the canvas) of a slider's value.
+pub fn pos_stored(shown: f64) -> f64 {
+    shown / 100.0 + 0.5
+}
+
+/// What the box needs besides its three columns' own height: the title, the footer buttons and the window's frame.
+const CHROME: f32 = 104.0;
+/// What the layers' column keeps besides its list: the kind chips, the headings, the buttons, the gaps.
+const LIST_CHROME: f32 = 300.0;
+/// What goes under the preview pane: the tool row (two rows of chips at the narrowest), the hint, the gaps.
+const UNDER_PREVIEW: f32 = 92.0;
+
+/// How tall the three columns may be: what the screen leaves after the gaps at its edges and the box's own chrome.
+fn body_height(ctx: &egui::Context) -> f32 {
+    let h = ctx.content_rect().height() - 2.0 * SCREEN_GAP - CHROME;
+    if h.is_finite() { h.max(430.0) } else { 700.0 }
+}
+
+/// The preview pane: as wide as the screen lets it be (360 to 1000) and as tall as the columns, so the picture is
+/// as big as the box allows, centred in it whatever its shape.
 pub fn preview_box(ctx: &egui::Context) -> egui::Vec2 {
     let room = ctx.content_rect().width() - 2.0 * SCREEN_GAP - FRAME_X - LAYERS_W - CONTROLS_W - 2.0 * GAP;
-    let w = if room.is_finite() { room.clamp(360.0, 560.0).floor() } else { 520.0 };
-    vec2(w, (w * 0.72).round())
+    let w = if room.is_finite() { room.clamp(360.0, 1000.0).floor() } else { 520.0 };
+    vec2(w, (body_height(ctx) - UNDER_PREVIEW).floor().max(260.0))
 }
 
 const OPACITY: lightcraft_develop::ControlSpec = spec("merge.multi.opacity", "opacity.", 0.0, 100.0, 100.0, 1.0, 0);
-const POS_X: lightcraft_develop::ControlSpec = spec("merge.multi.x", "x.", -100.0, 200.0, 50.0, 1.0, 0);
-const POS_Y: lightcraft_develop::ControlSpec = spec("merge.multi.y", "y.", -100.0, 200.0, 50.0, 1.0, 0);
+const POS_X: lightcraft_develop::ControlSpec = spec("merge.multi.x", "x.", -150.0, 150.0, 0.0, 1.0, 0);
+const POS_Y: lightcraft_develop::ControlSpec = spec("merge.multi.y", "y.", -150.0, 150.0, 0.0, 1.0, 0);
 const SCALE: lightcraft_develop::ControlSpec = spec("merge.multi.scale", "scale.", 5.0, 400.0, 100.0, 1.0, 0);
 const ROTATE: lightcraft_develop::ControlSpec = spec("merge.multi.rotation", "rotate.", -180.0, 180.0, 0.0, 0.5, 1);
 const BRUSH: lightcraft_develop::ControlSpec = spec("merge.multi.brush", "brush.", 1.0, 50.0, 6.0, 1.0, 0);
@@ -366,7 +402,12 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.vertical(|ui| {
             ui.set_width(LAYERS_W);
-            layer_list(app, ui, opts);
+            // the kind: switch between the merges without closing the box
+            crate::merge::kind_switcher(app, ui, opts);
+            if opts.command == COMMAND {
+                ui.add_space(12.0);
+                layer_list(app, ui, opts);
+            }
         });
         ui.add_space(GAP);
         ui.vertical(|ui| {
@@ -386,85 +427,87 @@ fn layer_list(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog
     ui.label(egui::RichText::new(crate::i18n::tr("layers.")).color(t.text_label));
     ui.add_space(4.0);
     let n = opts.layers.len();
-    let ppp = ui.ctx().pixels_per_point();
-    let _ = ppp;
-    // the rows, the top layer first
-    let top = ui.cursor().min.y;
+    // the rows, the top layer first (a list longer than the box is tall scrolls inside it)
     let mut clicked: Option<(usize, bool, bool)> = None;
     let mut toggled: Option<usize> = None;
     let mut dropped: Option<usize> = None;
     let mut dragging_row: Option<usize> = None;
-    for row in 0..n {
-        let li = n - 1 - row;
-        let (rect, _) = ui.allocate_exact_size(vec2(LAYERS_W, ROW_H), Sense::hover());
-        ui.add_space(0.0);
-        // (rows are ROW_GAP apart: the allocation above plus the spacing)
-        let selected = app.merge.multi.sel.contains(&li);
-        let hidden = !opts.layers.get(li).is_some_and(|l| l.visible);
-        let resp = ui.interact(rect, egui::Id::new(("multi-row", li)), Sense::click_and_drag());
-        let fill = if selected {
-            t.tools_accent.unwrap_or(t.pressed)
-        } else if resp.hovered() {
-            t.hover
-        } else {
-            t.button
-        };
-        ui.painter().rect(rect, 4.0, fill, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
-        let text_c = if selected && t.tools_accent.is_some() { crate::theme::text_on(fill) } else { t.text };
-        // on. / off.
-        let eye = Rect::from_min_size(rect.min + vec2(6.0, 3.0), vec2(34.0, ROW_H - 6.0));
-        let eye_resp = ui.interact(eye, egui::Id::new(("multi-eye", li)), Sense::click());
-        ui.painter().rect(eye, 3.0, if eye_resp.hovered() { t.hover } else { t.button }, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
-        ui.painter().text(
-            eye.center(),
-            egui::Align2::CENTER_CENTER,
-            crate::i18n::tr(if hidden { "off." } else { "on." }),
-            t.semibold(11.0),
-            if hidden { t.text_dim } else { t.text },
-        );
-        register(ui.ctx(), format!("button:multiEye-{li}"), eye);
-        if eye_resp.clicked() {
-            toggled = Some(li);
-        }
-        let name = opts.layers.get(li).map(|l| name_of(app, l)).unwrap_or_default();
-        let mut job = egui::text::LayoutJob::simple(name, t.font(12.0), if hidden { t.text_dim } else { text_c }, LAYERS_W - 6.0 - 34.0 - 8.0 - 8.0);
-        job.wrap.max_rows = 1;
-        job.wrap.overflow_character = Some('…');
-        let g = ui.painter().layout_job(job);
-        ui.painter().galley(pos2(eye.right() + 8.0, rect.center().y - g.size().y / 2.0), g, text_c);
-        register(ui.ctx(), format!("button:multiLayer-{li}"), rect);
-        if resp.clicked() && !eye_resp.hovered() {
-            let m = ui.input(|i| i.modifiers);
-            clicked = Some((li, m.command || m.ctrl, m.shift));
-        }
-        if resp.drag_started() && !eye_resp.hovered() {
-            // a row dragged that was not picked is picked first; the picked layers go with it
-            if !app.merge.multi.sel.contains(&li) {
-                let ui_state = &mut app.merge.multi;
-                pick(&mut ui_state.sel, &mut ui_state.anchor, li, false, false);
+    let list_h = (body_height(ui.ctx()) - LIST_CHROME).max(3.0 * (ROW_H + ROW_GAP));
+    egui::ScrollArea::vertical().id_salt("multi-layers").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+        let top = ui.cursor().min.y;
+        for row in 0..n {
+            let li = n - 1 - row;
+            let (rect, _) = ui.allocate_exact_size(vec2(LAYERS_W, ROW_H), Sense::hover());
+            ui.add_space(0.0);
+            // (rows are ROW_GAP apart: the allocation above plus the spacing)
+            let selected = app.merge.multi.sel.contains(&li);
+            let hidden = !opts.layers.get(li).is_some_and(|l| l.visible);
+            let resp = ui.interact(rect, egui::Id::new(("multi-row", li)), Sense::click_and_drag());
+            let fill = if selected {
+                t.tools_accent.unwrap_or(t.pressed)
+            } else if resp.hovered() {
+                t.hover
+            } else {
+                t.button
+            };
+            ui.painter().rect(rect, 4.0, fill, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
+            let text_c = if selected && t.tools_accent.is_some() { crate::theme::text_on(fill) } else { t.text };
+            // on. / off.
+            let eye = Rect::from_min_size(rect.min + vec2(6.0, 3.0), vec2(34.0, ROW_H - 6.0));
+            let eye_resp = ui.interact(eye, egui::Id::new(("multi-eye", li)), Sense::click());
+            ui.painter().rect(eye, 3.0, if eye_resp.hovered() { t.hover } else { t.button }, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
+            ui.painter().text(
+                eye.center(),
+                egui::Align2::CENTER_CENTER,
+                crate::i18n::tr(if hidden { "off." } else { "on." }),
+                t.semibold(11.0),
+                if hidden { t.text_dim } else { t.text },
+            );
+            register(ui.ctx(), format!("button:multiEye-{li}"), eye);
+            if eye_resp.clicked() {
+                toggled = Some(li);
             }
-            app.merge.multi.reorder = Some(Reorder { to: row });
+            let name = opts.layers.get(li).map(|l| name_of(app, l)).unwrap_or_default();
+            let mut job =
+                egui::text::LayoutJob::simple(name, t.font(12.0), if hidden { t.text_dim } else { text_c }, LAYERS_W - 6.0 - 34.0 - 8.0 - 8.0);
+            job.wrap.max_rows = 1;
+            job.wrap.overflow_character = Some('…');
+            let g = ui.painter().layout_job(job);
+            ui.painter().galley(pos2(eye.right() + 8.0, rect.center().y - g.size().y / 2.0), g, text_c);
+            register(ui.ctx(), format!("button:multiLayer-{li}"), rect);
+            if resp.clicked() && !eye_resp.hovered() {
+                let m = ui.input(|i| i.modifiers);
+                clicked = Some((li, m.command || m.ctrl, m.shift));
+            }
+            if resp.drag_started() && !eye_resp.hovered() {
+                // a row dragged that was not picked is picked first; the picked layers go with it
+                if !app.merge.multi.sel.contains(&li) {
+                    let ui_state = &mut app.merge.multi;
+                    pick(&mut ui_state.sel, &mut ui_state.anchor, li, false, false);
+                }
+                app.merge.multi.reorder = Some(Reorder { to: row });
+            }
+            if resp.dragged()
+                && app.merge.multi.reorder.is_some()
+                && let Some(p) = ui.input(|i| i.pointer.interact_pos())
+            {
+                let to = row_at(p.y, top, n);
+                app.merge.multi.reorder = Some(Reorder { to });
+                dragging_row = Some(row);
+            }
+            if resp.drag_stopped()
+                && let Some(r) = app.merge.multi.reorder.take()
+            {
+                dropped = Some(r.to);
+            }
+            ui.add_space(ROW_GAP - ui.spacing().item_spacing.y);
         }
-        if resp.dragged()
-            && app.merge.multi.reorder.is_some()
-            && let Some(p) = ui.input(|i| i.pointer.interact_pos())
-        {
-            let to = row_at(p.y, top + 4.0 + 18.0, n);
-            app.merge.multi.reorder = Some(Reorder { to });
-            dragging_row = Some(row);
+        // the line where the dragged layers will land
+        if let (Some(r), Some(_)) = (app.merge.multi.reorder, dragging_row) {
+            let y = top + r.to as f32 * (ROW_H + ROW_GAP) - ROW_GAP / 2.0;
+            ui.painter().line_segment([pos2(ui.min_rect().left(), y), pos2(ui.min_rect().left() + LAYERS_W, y)], Stroke::new(2.0, t.accent));
         }
-        if resp.drag_stopped()
-            && let Some(r) = app.merge.multi.reorder.take()
-        {
-            dropped = Some(r.to);
-        }
-        ui.add_space(ROW_GAP - ui.spacing().item_spacing.y);
-    }
-    // the line where the dragged layers will land
-    if let (Some(r), Some(_)) = (app.merge.multi.reorder, dragging_row) {
-        let y = top + 4.0 + 18.0 + r.to as f32 * (ROW_H + ROW_GAP) - ROW_GAP / 2.0;
-        ui.painter().line_segment([pos2(ui.min_rect().left(), y), pos2(ui.min_rect().left() + LAYERS_W, y)], Stroke::new(2.0, t.accent));
-    }
+    });
     if let Some((li, command, shift)) = clicked {
         let s = &mut app.merge.multi;
         pick(&mut s.sel, &mut s.anchor, li, command, shift);
@@ -491,7 +534,7 @@ fn layer_list(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog
         if text_button(ui, "multiNone", "none.", false).clicked() {
             app.merge.multi.sel.clear();
         }
-        if text_button(ui, "multiAdd", "add.", false).on_hover_text(crate::i18n::tr("Lay the picked photo on again as another layer")).clicked()
+        if text_button(ui, "multiAdd", "add.photo.", false).on_hover_text(crate::i18n::tr("Lay the picked photo on again as another layer")).clicked()
             && n < MAX_LAYERS
         {
             let at = app.merge.multi.sel.last().copied().unwrap_or(n - 1).min(n - 1);
@@ -554,6 +597,8 @@ fn preview(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog, p
         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, e, t.font(13.0), t.text);
     }
     ui.add_space(12.0);
+    toolbar(app, ui, opts);
+    ui.add_space(12.0);
     let hint = match app.merge.multi.tool {
         Tool::Move => "drag moves the picked layers, the wheel zooms",
         Tool::Linear => "drag from where it is hidden to where it shows",
@@ -561,7 +606,6 @@ fn preview(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog, p
         Tool::Hide => "paint the picked layers away",
         Tool::Show => "paint the picked layers back in",
     };
-    ui.spacing_mut().item_spacing.y = 10.0;
     ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr(hint)).color(t.text_dim)).wrap());
 }
 
@@ -688,12 +732,9 @@ fn gesture(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, op
 /// The picked layer's controls.
 fn controls(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) {
     let t = Tokens::get(ui.ctx());
-    // the kind: switch between the merges without closing the box
-    crate::merge::kind_switcher(app, ui, opts);
     if opts.command != COMMAND {
         return;
     }
-    ui.add_space(12.0);
     let sel = app.merge.multi.sel.clone();
     let Some(active) = sel.last().copied().filter(|i| *i < opts.layers.len()) else {
         ui.label(egui::RichText::new(crate::i18n::tr("pick a layer")).color(t.text_dim));
@@ -716,13 +757,13 @@ fn controls(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
     if crate::merge::num(ui, &OPACITY, &mut v) {
         l.opacity = (v / 100.0).clamp(0.0, 1.0);
     }
-    let mut v = l.x * 100.0;
+    let mut v = pos_shown(l.x);
     if crate::merge::num(ui, &POS_X, &mut v) {
-        l.x = v / 100.0;
+        l.x = pos_stored(v);
     }
-    let mut v = l.y * 100.0;
+    let mut v = pos_shown(l.y);
     if crate::merge::num(ui, &POS_Y, &mut v) {
-        l.y = v / 100.0;
+        l.y = pos_stored(v);
     }
     let mut v = l.scale * 100.0;
     if crate::merge::num(ui, &SCALE, &mut v) {
@@ -737,7 +778,8 @@ fn controls(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
         if text_button(ui, "multiFlip", "flip.", l.flip).on_hover_text(crate::i18n::tr("Mirror the layer left to right")).clicked() {
             l.flip = !l.flip;
         }
-        if text_button(ui, "multiReset", "clr.", false).on_hover_text(crate::i18n::tr("Put the layer back in the middle at its own size")).clicked() {
+        if text_button(ui, "multiReset", "reset.", false).on_hover_text(crate::i18n::tr("Put the layer back in the middle at its own size")).clicked()
+        {
             l.x = 0.5;
             l.y = 0.5;
             l.scale = 1.0;
@@ -774,9 +816,20 @@ fn controls(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
         }
     }
     ui.add_space(12.0);
-    ui.label(egui::RichText::new(crate::i18n::tr("tool.")).color(t.text_label));
+    let mut b = app.merge.multi.brush * 100.0;
+    if crate::merge::num(ui, &BRUSH, &mut b) {
+        app.merge.multi.brush = (b / 100.0).clamp(0.01, 0.5);
+    }
+}
+
+/// Under the preview: what a drag on it does (tool.) and the picked layers' mask (clr. inv. undo.).
+fn toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) {
+    let t = Tokens::get(ui.ctx());
+    let sel = app.merge.multi.sel.clone();
+    let active = sel.last().copied().filter(|i| *i < opts.layers.len());
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
+        ui.label(egui::RichText::new(crate::i18n::tr("tool.")).color(t.text_label));
         for tool in Tool::ALL {
             if text_button(ui, &format!("multiTool-{}", tool.id()), tool.label(), app.merge.multi.tool == tool)
                 .on_hover_text(crate::i18n::tr(tool.tip()))
@@ -785,33 +838,29 @@ fn controls(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
                 app.merge.multi.tool = tool;
             }
         }
-    });
-    ui.add_space(4.0);
-    let mut b = app.merge.multi.brush * 100.0;
-    if crate::merge::num(ui, &BRUSH, &mut b) {
-        app.merge.multi.brush = (b / 100.0).clamp(0.01, 0.5);
-    }
-    // the mask of the picked layers
-    let shapes = opts.layers.get(active).map_or(0, |l| l.mask.shapes.len());
-    ui.add_space(4.0);
-    ui.label(
-        egui::RichText::new(if shapes == 0 { crate::i18n::tr("mask. none").to_string() } else { format!("{} {shapes}", crate::i18n::tr("mask.")) })
+        // the mask of the picked layers
+        let shapes = active.and_then(|a| opts.layers.get(a)).map_or(0, |l| l.mask.shapes.len());
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(if shapes == 0 {
+                crate::i18n::tr("mask. none").to_string()
+            } else {
+                format!("{} {shapes}", crate::i18n::tr("mask."))
+            })
             .color(t.text_label),
-    );
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        if text_button(ui, "multiMaskClear", "clr.", false).on_hover_text(crate::i18n::tr("Take the mask off the picked layers")).clicked() {
+        );
+        if text_button(ui, "multiMaskClear", "mask.clr.", false).on_hover_text(crate::i18n::tr("Take the mask off the picked layers")).clicked() {
             for i in &sel {
                 if let Some(o) = opts.layers.get_mut(*i) {
                     o.mask = Default::default();
                 }
             }
         }
-        if text_button(ui, "multiMaskInvert", "inv.", opts.layers.get(active).is_some_and(|l| l.mask.invert))
+        if text_button(ui, "multiMaskInvert", "inv.", active.and_then(|a| opts.layers.get(a)).is_some_and(|l| l.mask.invert))
             .on_hover_text(crate::i18n::tr("Turn the mask round"))
             .clicked()
         {
-            let on = !opts.layers.get(active).is_some_and(|l| l.mask.invert);
+            let on = !active.and_then(|a| opts.layers.get(a)).is_some_and(|l| l.mask.invert);
             for i in &sel {
                 if let Some(o) = opts.layers.get_mut(*i) {
                     o.mask.invert = on;

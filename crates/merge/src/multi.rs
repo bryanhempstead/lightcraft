@@ -9,9 +9,11 @@
 //!   (unbounded). The other modes (`screen`, `multiply`, `overlay`, `soft.light`, `lighten`, `darken`,
 //!   `difference`) are the W3C Compositing / PDF formulas (Soft Light is Photoshop's variant) applied to
 //!   sRGB-encoded values clipped to 0–1, so they behave as they do in an image editor; only `normal` and `add`
-//!   carry values above white. The blend formulas follow PhotoCraft's `crates/color/src/blend.rs` (same licence,
-//!   same author family; see NOTICE). Layers are composited with the W3C alpha-compositing equations, the result
+//!   carry values above white. Layers are composited with the W3C alpha-compositing equations, the result
 //!   over black.
+//! * **Attribution.** The separable blend formulas and Photoshop's Soft Light variant are ported from PhotoCraft's
+//!   `crates/color/src/blend.rs` (© the PhotoCraft contributors, MIT OR Apache-2.0, the same licence as this crate;
+//!   listed in NOTICE).
 //! * **Resolution independence.** The canvas is the first layer's picture; a layer's position is a fraction of
 //!   the canvas, its scale is relative to the canvas (1 = it just covers the canvas), its rotation is in degrees,
 //!   and a mask lives in the layer's own 0–1 coordinates, so a preview at 1024 px and the full result are the
@@ -402,8 +404,37 @@ impl Mask {
     /// The mask as a plane over a picture of `aspect` (width / height); `None` when nothing is masked. Works on a
     /// [`Layer::sanitized`] layer's mask.
     pub fn raster(&self, aspect: f64) -> Option<MaskPlane> {
+        self.raster_with(aspect, &|| true).ok().flatten()
+    }
+
+    /// As [`Mask::raster`], giving up with [`MergeError::Cancelled`] as soon as `alive()` says false (checked between
+    /// shapes and between bands of rows), and keeping the planes of the last few masks by content: the same mask on
+    /// the next preview is not drawn again.
+    pub fn raster_cached(&self, aspect: f64, alive: &(dyn Fn() -> bool + Sync)) -> Result<Option<std::sync::Arc<MaskPlane>>> {
         if self.is_empty() {
-            return None;
+            return Ok(None);
+        }
+        let key = aspect.to_bits();
+        {
+            let g = MASK_PLANES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((_, _, plane)) = g.iter().find(|(m, a, _)| *a == key && m == self) {
+                return Ok(Some(plane.clone()));
+            }
+        }
+        let Some(plane) = self.raster_with(aspect, alive)? else { return Ok(None) };
+        let plane = std::sync::Arc::new(plane);
+        let mut g = MASK_PLANES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.retain(|(m, a, _)| !(*a == key && m == self));
+        g.push((self.clone(), key, plane.clone()));
+        let extra = g.len().saturating_sub(MASKS_KEPT);
+        g.drain(..extra);
+        Ok(Some(plane))
+    }
+
+    /// [`Mask::raster`] that can be cancelled.
+    pub fn raster_with(&self, aspect: f64, alive: &(dyn Fn() -> bool + Sync)) -> Result<Option<MaskPlane>> {
+        if self.is_empty() {
+            return Ok(None);
         }
         let aspect = if aspect.is_finite() && aspect > 1e-3 { aspect } else { 1.0 };
         let (w, h) = if aspect >= 1.0 {
@@ -416,6 +447,9 @@ impl Mask {
         // positions in units of the picture's width, so a circle stays round on a wide or tall picture
         let ph = 1.0 / aspect as f32;
         for shape in &self.shapes {
+            if !alive() {
+                return Err(MergeError::Cancelled);
+            }
             match shape {
                 MaskShape::Linear { from, to } => {
                     let (ax, ay) = (from[0] as f32, from[1] as f32 * ph);
@@ -441,12 +475,15 @@ impl Mask {
                     });
                 }
                 MaskShape::Stroke { points, radius, hardness, reveal } => {
-                    let cover = stroke_coverage(points, *radius as f32, *hardness as f32, w, h, ph);
+                    let cover = stroke_coverage(points, *radius as f32, *hardness as f32, w, h, alive);
                     for (m, c) in data.iter_mut().zip(&cover) {
                         *m = if *reveal { *m + (1.0 - *m) * c } else { *m * (1.0 - c) };
                     }
                 }
             }
+        }
+        if !alive() {
+            return Err(MergeError::Cancelled);
         }
         if self.invert {
             for m in data.iter_mut() {
@@ -456,9 +493,13 @@ impl Mask {
         for m in data.iter_mut() {
             *m = if m.is_finite() { m.clamp(0.0, 1.0) } else { 1.0 };
         }
-        Some(MaskPlane { width: w, height: h, data })
+        Ok(Some(MaskPlane { width: w, height: h, data }))
     }
 }
+
+/// The planes of the masks drawn last (a preview is made again at every change in the editor).
+static MASK_PLANES: std::sync::Mutex<Vec<(Mask, u64, std::sync::Arc<MaskPlane>)>> = std::sync::Mutex::new(Vec::new());
+const MASKS_KEPT: usize = 8;
 
 /// Fold a shape's coverage `g(x, y)` (0–1, 1 = kept) into the mask: it multiplies one that starts shown, and
 /// adds to one that starts hidden.
@@ -471,73 +512,132 @@ fn apply(data: &mut [f32], w: usize, hidden: bool, g: impl Fn(usize, usize) -> f
     });
 }
 
-/// How much a brush stroke covers each mask pixel.
-fn stroke_coverage(points: &[[f64; 2]], radius: f32, hardness: f32, w: usize, h: usize, ph: f32) -> Vec<f32> {
+/// The most pixel visits one stroke may cost, and the most stamps it is drawn with (a hostile stroke — thousands of
+/// points across a huge brush — is drawn coarser, never slower).
+const STROKE_BUDGET: f64 = 48e6;
+const STROKE_STAMPS: usize = 400_000;
+
+/// The part of the segment a-b inside the rectangle `[lo, hi]` (Liang–Barsky), `None` when it misses it.
+fn clip_segment(a: (f32, f32), b: (f32, f32), lo: (f32, f32), hi: (f32, f32)) -> Option<((f32, f32), (f32, f32))> {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let (mut t0, mut t1) = (0.0f32, 1.0f32);
+    for (p, q) in [(-dx, a.0 - lo.0), (dx, hi.0 - a.0), (-dy, a.1 - lo.1), (dy, hi.1 - a.1)] {
+        if p.abs() < 1e-12 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                t0 = t0.max(t);
+            } else {
+                t1 = t1.min(t);
+            }
+        }
+    }
+    (t0 <= t1).then_some(((a.0 + dx * t0, a.1 + dy * t0), (a.0 + dx * t1, a.1 + dy * t1)))
+}
+
+/// How much a brush stroke covers each mask pixel: round stamps along the path (the part of it that is on the
+/// picture), spaced closer than a fraction of the radius, the strongest one at each pixel. The cost is bounded
+/// ([`STROKE_BUDGET`], [`STROKE_STAMPS`]), bands of rows are drawn in parallel, and `alive()` false stops it.
+fn stroke_coverage(points: &[[f64; 2]], radius: f32, hardness: f32, w: usize, h: usize, alive: &(dyn Fn() -> bool + Sync)) -> Vec<f32> {
     let mut cover = vec![0.0f32; w * h];
-    if points.is_empty() || radius <= 0.0 {
+    if points.is_empty() || radius <= 0.0 || w == 0 || h == 0 {
         return cover;
     }
-    let pts: Vec<(f32, f32)> = points.iter().map(|p| (p[0] as f32, p[1] as f32 * ph)).collect();
-    let inner = radius * hardness;
-    let mut dab = |a: (f32, f32), b: (f32, f32)| {
-        // the pixels within `radius` of the segment a-b
-        let (x0, x1) = (a.0.min(b.0) - radius, a.0.max(b.0) + radius);
-        let (y0, y1) = (a.1.min(b.1) - radius, a.1.max(b.1) + radius);
-        let px0 = ((x0 * w as f32).floor().max(0.0) as usize).min(w);
-        let px1 = ((x1 * w as f32).ceil().max(0.0) as usize).min(w);
-        let py0 = ((y0 / ph * h as f32).floor().max(0.0) as usize).min(h);
-        let py1 = ((y1 / ph * h as f32).ceil().max(0.0) as usize).min(h);
-        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-        let len2 = dx * dx + dy * dy;
-        for y in py0..py1 {
-            for x in px0..px1 {
-                let (qx, qy) = ((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32 * ph);
-                let t = if len2 < 1e-12 { 0.0 } else { (((qx - a.0) * dx + (qy - a.1) * dy) / len2).clamp(0.0, 1.0) };
-                let d = ((qx - (a.0 + dx * t)).powi(2) + (qy - (a.1 + dy * t)).powi(2)).sqrt();
-                let c = 1.0 - smoothstep(inner, radius, d);
-                if let Some(v) = cover.get_mut(y * w + x)
-                    && c > *v
-                {
-                    *v = c;
-                }
-            }
-        }
+    // pixels: x in 0..w, y in 0..h (a unit of width is `w` pixels either way, so circles stay round)
+    let r = (radius * w as f32).max(0.5);
+    let inner = r * hardness;
+    let pts: Vec<(f32, f32)> = points.iter().map(|p| (p[0] as f32 * w as f32, p[1] as f32 * h as f32)).collect();
+    let (lo, hi) = ((-r, -r), (w as f32 + r, h as f32 + r));
+    let segs: Vec<((f32, f32), (f32, f32))> = match pts.as_slice() {
+        [only] => vec![(*only, *only)].into_iter().filter(|(a, _)| a.0 >= lo.0 && a.0 <= hi.0 && a.1 >= lo.1 && a.1 <= hi.1).collect(),
+        _ => pts.windows(2).filter_map(|pair| if let [a, b] = pair { clip_segment(*a, *b, lo, hi) } else { None }).collect(),
     };
-    match pts.as_slice() {
-        [only] => dab(*only, *only),
-        _ => {
-            for pair in pts.windows(2) {
-                if let [a, b] = pair {
-                    dab(*a, *b);
-                }
-            }
+    let length: f32 = segs.iter().map(|(a, b)| ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt()).sum();
+    let side = (2.0 * r + 2.0).min(w.max(h) as f32);
+    let area = f64::from(side) * f64::from(side.min(h.min(w) as f32).max(1.0));
+    let cap = ((STROKE_BUDGET / area.max(1.0)) as usize).clamp(1, STROKE_STAMPS);
+    let spacing = (r * 0.25).max(0.75).max(length / cap as f32);
+    let mut stamps: Vec<(f32, f32)> = Vec::new();
+    for (a, b) in &segs {
+        let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+        let n = (len / spacing).ceil().max(1.0) as usize;
+        for i in 0..=n {
+            let t = i as f32 / n as f32;
+            stamps.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+        }
+        if stamps.len() > cap + segs.len() * 2 + 2 {
+            break;
         }
     }
+    const BAND: usize = 16;
+    cover.par_chunks_mut(w * BAND).enumerate().for_each(|(band, rows)| {
+        if !alive() {
+            return;
+        }
+        let y0 = band * BAND;
+        let y1 = y0 + rows.len() / w;
+        for &(cx, cy) in &stamps {
+            if cy + r < y0 as f32 || cy - r >= y1 as f32 {
+                continue;
+            }
+            let ya = ((cy - r).floor().max(y0 as f32) as usize).min(y1);
+            let yb = ((cy + r).ceil().max(0.0) as usize + 1).min(y1);
+            let xa = ((cx - r).floor().max(0.0) as usize).min(w);
+            let xb = ((cx + r).ceil().max(0.0) as usize + 1).min(w);
+            for y in ya..yb {
+                let Some(row) = rows.get_mut((y - y0) * w..(y - y0 + 1) * w) else { continue };
+                for x in xa..xb {
+                    let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+                    let c = 1.0 - smoothstep(inner, r, d);
+                    if let Some(v) = row.get_mut(x)
+                        && c > *v
+                    {
+                        *v = c;
+                    }
+                }
+            }
+        }
+    });
     cover
 }
 
 // ----------------------------------------------------------------------------------------- colour
 
 /// A frame's pixels in the working space: linear Rec.2020 (D65), white balanced, at the exposure its own render
-/// starts from (its baseline exposure applied). Negative values are cut off, and so is anything not a number.
-pub fn to_working(frame: &Frame) -> Rgb32f {
-    let gain = 2f64.powf(frame.baseline_exposure.clamp(-8.0, 8.0)) as f32;
-    let m: (Mat3, [f32; 3]) = match &frame.color {
+/// starts from (its baseline exposure applied). Negative values are cut off, and so is anything not a number. The
+/// frame is converted where it is (no second copy of its pixels).
+///
+/// A raw's **blown highlights** are made white: a pixel with a channel at the sensor's clip level ([`Frame::clip`])
+/// has lost the true value of that channel, and white balance would multiply the others up to a colour cast (the
+/// classic pink sun). Such a pixel is limited to the level the weakest channel clips at, which is neutral.
+pub fn to_working(frame: Frame) -> Rgb32f {
+    let Frame { mut image, clip, color, baseline_exposure, .. } = frame;
+    let gain = 2f64.powf(baseline_exposure.clamp(-8.0, 8.0)) as f32;
+    let (mat, wb, camera): (Mat3, [f32; 3], bool) = match &color {
         FrameColor::Camera(c) => {
             let white = c.as_shot_white_xy.or_else(|| c.as_shot_neutral.map(|n| lightcraft_raw::color::neutral_to_xy(c, n))).unwrap_or(D65);
             let t = lightcraft_raw::color::camera_transform_of(c, white);
-            (t.matrix, t.wb)
+            (t.matrix, t.wb, true)
         }
-        FrameColor::Linear { to_xyz_d50 } => (REC2020.from_xyz().mul(&bradford(D50, D65)).mul(to_xyz_d50), [1.0; 3]),
+        FrameColor::Linear { to_xyz_d50 } => (REC2020.from_xyz().mul(&bradford(D50, D65)).mul(to_xyz_d50), [1.0; 3], false),
     };
-    let (mat, wb) = m;
-    let mut out = frame.image.clone();
-    out.data.par_iter_mut().for_each(|p| {
-        let v = [p[0] * wb[0], p[1] * wb[1], p[2] * wb[2]];
+    // (the white level a clipped pixel is limited to, and the raw level that counts as clipped)
+    let clipped_at =
+        (camera && clip.is_finite() && clip > 0.0).then(|| (clip * 0.98, wb.map(|g| g * clip).into_iter().fold(f32::INFINITY, f32::min)));
+    image.data.par_iter_mut().for_each(|p| {
+        let mut v = [p[0] * wb[0], p[1] * wb[1], p[2] * wb[2]];
+        if let Some((level, white)) = clipped_at
+            && p[0].max(p[1]).max(p[2]) >= level
+        {
+            v = v.map(|c| c.min(white));
+        }
         let r = mat.apply_f32(v);
         *p = r.map(|c| if c.is_finite() { (c * gain).max(0.0) } else { 0.0 });
     });
-    out
+    image
 }
 
 /// The colour tags of a result in the working space.
@@ -572,8 +672,7 @@ pub fn compose(opts: &MultiOptions, load: &LoadFrame, max_megapixels: f64, progr
     let first = opts.layers.first().map(|l| l.frame).unwrap_or(0);
     let first_frame = load(first)?;
     let metadata = first_frame.metadata.clone();
-    let base = to_working(&first_frame);
-    drop(first_frame);
+    let base = to_working(first_frame);
     let (mut w, mut h) = (base.width, base.height);
     if w == 0 || h == 0 {
         return Err(MergeError::Decode("the first photo is empty".into()));
@@ -587,25 +686,43 @@ pub fn compose(opts: &MultiOptions, load: &LoadFrame, max_megapixels: f64, progr
         base
     };
     (w, h) = (base.width, base.height);
-    let mut cache = Some((first, base));
+    // a photo that more than one layer shows is decoded once: it is kept (at most two at a time) until its last layer
+    let mut left: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for l in opts.layers.iter().filter(|l| l.visible && l.opacity > 0.0) {
+        *left.entry(l.frame).or_insert(0) += 1;
+    }
+    let mut held: Vec<(usize, Rgb32f)> = vec![(first, base)];
     let mut color = vec![[0.0f32; 3]; w * h];
     let mut alpha = vec![0.0f32; w * h];
     let total = opts.layers.len();
     let mut laid = 0;
     for (n, layer) in opts.layers.iter().enumerate() {
-        check(progress, 0.1 + 0.85 * n as f32 / total as f32, "Blending layers")?;
+        let at = 0.1 + 0.85 * n as f32 / total as f32;
+        check(progress, at, "Blending layers")?;
         if !layer.visible || layer.opacity <= 0.0 {
             continue;
         }
-        let img = match cache.take() {
-            Some((i, img)) if i == layer.frame => img,
-            _ => to_working(&load(layer.frame)?),
+        let at_held = held.iter().position(|(i, _)| *i == layer.frame);
+        let img = match at_held {
+            Some(k) => held.remove(k).1,
+            None => to_working(load(layer.frame)?),
         };
         if img.width == 0 || img.height == 0 {
             return Err(MergeError::Decode(format!("photo {} is empty", layer.frame)));
         }
-        lay(&mut color, &mut alpha, w, h, layer, img);
+        let mask = layer.mask.raster_cached(img.width as f64 / img.height as f64, &|| progress(at, "Drawing mask"))?;
+        lay(&mut color, &mut alpha, w, h, layer, &img, mask.as_deref());
         laid += 1;
+        let more = left.get_mut(&layer.frame).map(|c| {
+            *c = c.saturating_sub(1);
+            *c
+        });
+        if more.unwrap_or(0) > 0 {
+            held.push((layer.frame, img));
+            if held.len() > 2 {
+                held.remove(0);
+            }
+        }
     }
     check(progress, 0.97, "Blending layers")?;
     let data: Vec<[f32; 3]> = color
@@ -667,20 +784,21 @@ impl Place {
     }
 }
 
-/// Lay `img` (working space) onto the canvas through `layer`.
-fn lay(color: &mut [[f32; 3]], alpha: &mut [f32], w: usize, h: usize, layer: &Layer, img: Rgb32f) {
-    let mut img = img;
+/// Lay `img` (working space) onto the canvas through `layer`; `mask` is its mask's plane.
+fn lay(color: &mut [[f32; 3]], alpha: &mut [f32], w: usize, h: usize, layer: &Layer, img: &Rgb32f, mask: Option<&MaskPlane>) {
     let place = Place::new(layer, (w, h), (img.width, img.height));
+    let shrunk;
+    let mut img = img;
     if place.k < 0.75 {
         // (a layer shown smaller than it is is averaged down first, so it does not alias)
         let (tw, th) = (((img.width as f32 * place.k).ceil() as usize).max(1), ((img.height as f32 * place.k).ceil() as usize).max(1));
         if tw < img.width && th < img.height {
-            img = resize(&img, tw, th, Filter::Box);
+            shrunk = resize(img, tw, th, Filter::Box);
+            img = &shrunk;
         }
     }
     let place = Place::new(layer, (w, h), (img.width, img.height));
     let (lw, lh) = (img.width as f32, img.height as f32);
-    let mask = layer.mask.raster(img.width as f64 / img.height as f64);
     let opacity = layer.opacity as f32;
     let blend = layer.blend;
     color.par_chunks_mut(w).zip(alpha.par_chunks_mut(w)).enumerate().for_each(|(y, (crow, arow))| {
@@ -690,7 +808,7 @@ fn lay(color: &mut [[f32; 3]], alpha: &mut [f32], w: usize, h: usize, layer: &La
             if cov <= 0.0 {
                 continue;
             }
-            let m = mask.as_ref().map_or(1.0, |m| m.at(u / lw, v / lh));
+            let m = mask.map_or(1.0, |m| m.at(u / lw, v / lh));
             let a_s = opacity * m * cov;
             if a_s <= 0.0 {
                 continue;
@@ -700,22 +818,6 @@ fn lay(color: &mut [[f32; 3]], alpha: &mut [f32], w: usize, h: usize, layer: &La
             *a = na;
         }
     });
-}
-
-/// An 8-bit sRGB picture of a result, for a preview: linear Rec.2020 to sRGB, values clipped at white.
-pub fn to_srgb8(img: &Rgb32f) -> lightcraft_raster::Rgba8 {
-    let m = lightcraft_color::REC2020.to_space(&lightcraft_color::SRGB).to_f32();
-    let mut out = lightcraft_raster::Rgba8::new(img.width, img.height);
-    out.data.par_iter_mut().zip(&img.data).for_each(|(o, p)| {
-        let q = [0, 1, 2].map(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2]);
-        *o = [
-            lightcraft_color::transfer::encode_srgb8(q[0]),
-            lightcraft_color::transfer::encode_srgb8(q[1]),
-            lightcraft_color::transfer::encode_srgb8(q[2]),
-            255,
-        ];
-    });
-    out
 }
 
 #[cfg(test)]
@@ -1110,12 +1212,113 @@ mod tests {
         f.image = Rgb32f::filled(4, 4, [0.25, 0.5, 0.3125]);
         f.raw = true;
         f.color = FrameColor::Camera(Box::new(color));
-        let w = to_working(&f);
+        let w = to_working(f.clone());
         let p = w.get(1, 1);
         assert!((p[0] - p[1]).abs() < 0.03 && (p[2] - p[1]).abs() < 0.03 && p[1] > 0.1, "{p:?}");
         // a baseline exposure of +1 EV doubles it
         f.baseline_exposure = 1.0;
-        let w2 = to_working(&f).get(1, 1);
+        let w2 = to_working(f.clone()).get(1, 1);
         assert!((w2[1] / p[1] - 2.0).abs() < 1e-3);
+    }
+
+    /// A raw frame of a camera whose white balance multiplies red up (as shot neutral 0.5, 1, 0.625), `clip` its level.
+    fn raw_frame(img: Rgb32f, clip: f32) -> Frame {
+        use lightcraft_raw::ColorData;
+        let cm = Mat3([[0.9, -0.3, -0.1], [-0.4, 1.2, 0.1], [-0.05, 0.15, 0.7]]);
+        let fm = bradford(D65, D50).mul(&lightcraft_color::SRGB.to_xyz());
+        let color = ColorData {
+            illuminant: [21, 0],
+            color_matrix: [Some(cm), None],
+            forward_matrix: [Some(fm), None],
+            as_shot_neutral: Some([0.5, 1.0, 0.625]),
+            ..Default::default()
+        };
+        let mut f = grey(1, 1, 0.0);
+        f.image = img;
+        f.clip = clip;
+        f.raw = true;
+        f.color = FrameColor::Camera(Box::new(color));
+        f
+    }
+
+    #[test]
+    fn a_blown_raw_highlight_is_white_not_pink() {
+        // the sun: green at the sensor's clip level, red and blue below theirs (they clip later, after white balance
+        // multiplies them up). Without the fix the white balance leaves it a pink / magenta cast.
+        let mut img = Rgb32f::filled(4, 1, [0.25, 0.5, 0.3125]);
+        img.data[0] = [0.55, 1.0, 0.8]; // a blown pixel: its G is at the clip level
+        img.data[1] = [0.5, 1.0, 0.625]; // exactly the neutral at the clip level
+        let spread = |p: [f32; 3]| p.iter().cloned().fold(f32::MIN, f32::max) - p.iter().cloned().fold(f32::MAX, f32::min);
+        let blown = to_working(raw_frame(img.clone(), 1.0));
+        for x in 0..2 {
+            let p = blown.get(x, 0);
+            assert!(spread(p) < 0.02 * p[1].max(0.1), "pixel {x} keeps a cast: {p:?}");
+        }
+        // a pixel that is not blown is left as it is (no cast to remove, and it keeps its own value)
+        let mid = blown.get(2, 0);
+        assert!(spread(mid) < 0.03 && mid[1] > 0.1 && mid[1] < blown.get(0, 0)[1], "{mid:?}");
+        // a frame whose clip level is higher than anything in it (nothing blown) is not touched
+        let untouched = to_working(raw_frame(img, f32::INFINITY));
+        assert!(spread(untouched.get(0, 0)) > 0.1, "{:?}", untouched.get(0, 0));
+    }
+
+    #[test]
+    fn a_hostile_brush_stroke_costs_a_bounded_time_and_can_be_cancelled() {
+        // 4096 points zig-zagging far outside the picture with the biggest brush: drawn coarser, never slow
+        let points: Vec<[f64; 2]> =
+            (0..MAX_POINTS).map(|i| if i % 2 == 0 { [-3.5, -3.0 + i as f64 * 0.001] } else { [4.5, 4.0 - i as f64 * 0.001] }).collect();
+        let mask = Mask { shapes: vec![MaskShape::Stroke { points, radius: 2.0, hardness: 0.5, reveal: false }], ..Mask::default() };
+        let t = std::time::Instant::now();
+        let plane = mask.raster_with(1.5, &|| true).unwrap().unwrap();
+        assert!(t.elapsed().as_secs_f64() < 8.0, "took {:?}", t.elapsed());
+        assert!(plane.data.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        // a tiny brush on a long path is bounded too
+        let points: Vec<[f64; 2]> = (0..MAX_POINTS).map(|i| if i % 2 == 0 { [0.0, 0.0] } else { [1.0, 1.0] }).collect();
+        let mask =
+            Mask { shapes: vec![MaskShape::Stroke { points, radius: 0.0005, hardness: 1.0, reveal: true }], start_hidden: true, ..Mask::default() };
+        let t = std::time::Instant::now();
+        mask.raster_with(1.0, &|| true).unwrap();
+        assert!(t.elapsed().as_secs_f64() < 8.0, "took {:?}", t.elapsed());
+        // cancelling stops it, between shapes and inside a stroke
+        assert_eq!(mask.raster_with(1.0, &|| false).err(), Some(MergeError::Cancelled));
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let after_two = || polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2;
+        let big = Mask {
+            shapes: vec![MaskShape::Stroke { points: vec![[0.1, 0.1], [0.9, 0.9]], radius: 0.2, hardness: 0.5, reveal: true }; 3],
+            start_hidden: true,
+            ..Mask::default()
+        };
+        assert_eq!(big.raster_with(1.0, &after_two).err(), Some(MergeError::Cancelled));
+    }
+
+    #[test]
+    fn a_mask_is_drawn_once_for_the_same_content() {
+        let mask = Mask { shapes: vec![MaskShape::Radial { center: [0.5, 0.5], radius: 0.3, feather: 0.2, invert: false }], ..Mask::default() };
+        let a = mask.raster_cached(1.0, &|| true).unwrap().unwrap();
+        let b = mask.clone().raster_cached(1.0, &|| true).unwrap().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a, &b), "the same content gives the same plane");
+        let other = Mask { invert: true, ..mask.clone() };
+        let c = other.raster_cached(1.0, &|| true).unwrap().unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&a, &c));
+        // another picture shape is another plane
+        let d = mask.raster_cached(2.0, &|| true).unwrap().unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&a, &d));
+        // cancelling is seen while drawing a mask that is not kept yet
+        let fresh = Mask { shapes: vec![MaskShape::Radial { center: [0.1, 0.1], radius: 0.123, feather: 0.0, invert: false }], ..Mask::default() };
+        assert_eq!(fresh.raster_cached(1.0, &|| false).err(), Some(MergeError::Cancelled));
+    }
+
+    #[test]
+    fn a_photo_shown_by_two_layers_is_decoded_once() {
+        let frames = [grey(8, 8, 0.2), grey(8, 8, 0.6)];
+        let loads = std::sync::atomic::AtomicUsize::new(0);
+        let load = |i: usize| {
+            loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            frames.get(i).cloned().ok_or_else(|| MergeError::Decode(format!("no photo {i}")))
+        };
+        let layer = |frame: usize, opacity: f64| Layer { frame, opacity, ..Layer::default() };
+        let opts = MultiOptions { layers: vec![layer(0, 1.0), layer(1, 0.5), layer(0, 0.5), layer(1, 0.25)] };
+        compose(&opts, &load, 100.0, &no_progress).unwrap();
+        assert_eq!(loads.load(std::sync::atomic::Ordering::Relaxed), 2, "four layers, two photos: two decodes");
     }
 }

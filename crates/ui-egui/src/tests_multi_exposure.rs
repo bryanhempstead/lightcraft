@@ -366,7 +366,7 @@ fn dragging_a_row_reorders_the_layers_and_the_picked_ones_go_with_it() {
 
 #[test]
 fn the_box_is_laid_out_with_nothing_clipped_or_touching() {
-    for size in [[1500.0, 900.0], [1920.0, 1080.0]] {
+    for size in [[1500.0, 900.0], [1920.0, 1080.0], [1280.0, 800.0]] {
         let (mut h, dir, ids) = app_with_photos("layout", size);
         open(&mut h, &ids);
         run(&mut h, "merge.multiShape", json!({"shape": {"kind": "radial", "center": [0.5, 0.5], "radius": 0.3, "feather": 0.5}}));
@@ -381,7 +381,21 @@ fn the_box_is_laid_out_with_nothing_clipped_or_touching() {
         let blend = widget(&h, "button:multiBlend-normal");
         assert!(pre.left() - row.right() >= 8.0, "{row:?} {pre:?}");
         assert!(blend.left() - pre.right() >= 8.0, "{pre:?} {blend:?}");
-        assert!(win.contains_rect(pre) && win.right() - blend.right() >= 8.0 || has(&h, "button:multiBlend-add"), "{win:?}");
+        assert!(win.contains_rect(pre) && win.right() - blend.right() >= 8.0, "{win:?}");
+        // the preview fills the box's height: a tall pane under which come the tools, the picture as big as the pane
+        // lets it be and centred in it
+        assert!(win.height() >= screen.height() * 0.85, "{size:?}: the box uses the screen's height: {win:?}");
+        assert!(win.top() >= 8.0 && screen.bottom() - win.bottom() >= 8.0, "{size:?}: clear of the screen's edges: {win:?}");
+        assert!(pre.height() >= win.height() * 0.6, "{size:?}: a tall preview: {pre:?} in {win:?}");
+        let psize = h.app.merge.preview.as_ref().map(|p| p.1).unwrap();
+        let img = h.app.merge.view.clamped(pre, psize).image_rect(pre, psize);
+        assert!((img.center() - pre.center()).length() <= 2.0, "{size:?}: the picture is centred: {img:?} in {pre:?}");
+        assert!((img.width() - pre.width()).abs() <= 2.0 || (img.height() - pre.height()).abs() <= 2.0, "{size:?}: as big as the pane allows");
+        let mv = widget(&h, "button:multiTool-move");
+        assert!(mv.top() - pre.bottom() >= 12.0 - 0.5, "{size:?}: the tools are a block apart from the pane: {pre:?} {mv:?}");
+        // the controls column: nothing in it runs under the footer, and the list and the controls start together
+        let flip = widget(&h, "button:multiFlip");
+        assert!(widget(&h, "button:dialogCancel").top() - flip.bottom() >= 12.0 - 0.5, "{size:?}: {flip:?}");
         // every button of the controls column is inside the window and the neighbours are 8 px apart
         let mut chips: Vec<egui::Rect> = h
             .app
@@ -412,6 +426,14 @@ fn the_box_is_laid_out_with_nothing_clipped_or_touching() {
         assert!(ok.left() - cancel.right() >= 8.0 - 0.5);
         assert!(ok.bottom() <= win.bottom() - 8.0);
         shot(&mut h, &format!("multi-exposure-{}x{}.png", size[0], size[1]));
+        // many layers: the list scrolls inside its column, the box does not grow
+        let many: Vec<Value> = (0..16).map(|i| json!({"frame": i % 3, "opacity": 0.3})).collect();
+        run(&mut h, "merge.multiSet", json!({"layers": many}));
+        let win2 = widget(&h, "dialog:window");
+        assert!(win2.height() <= win.height() + 1.0, "{size:?}: sixteen layers do not make the box taller: {win:?} {win2:?}");
+        let faults = layout_faults(&h, win2);
+        assert!(faults.is_empty(), "{size:?} with 16 layers: {}", faults.join("\n"));
+        shot(&mut h, &format!("multi-exposure-16-layers-{}x{}.png", size[0], size[1]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -419,7 +441,14 @@ fn the_box_is_laid_out_with_nothing_clipped_or_touching() {
 #[test]
 fn merging_makes_a_photo_listed_on_the_merge_page_with_the_originals_still_visible() {
     let (mut h, dir, ids) = app_with_photos("make", [1500.0, 900.0]);
+    // (Merge… opens on the kind merged last: a multiple exposure must not change that)
+    h.app.merge.last_kind = Some("merge.hdr".into());
     open(&mut h, &ids);
+    // (the Merge box's stack. of another kind must not carry over: the photos stay where they are)
+    if let Some(crate::state::Dialog::Merge { opts }) = h.app.ui.dialog.as_mut() {
+        opts.stack = true;
+        opts.keep = Some(vec![ids[0].0]);
+    }
     run(
         &mut h,
         "merge.multiSet",
@@ -438,7 +467,10 @@ fn merging_makes_a_photo_listed_on_the_merge_page_with_the_originals_still_visib
     assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
     for id in &ids {
         assert!(h.app.session.catalog.photo(*id).is_some_and(|p| p.in_library() && p.merge.is_none()), "the originals stay visible");
+        assert!(h.app.session.catalog.stack_of(*id).is_none(), "and are not stacked");
     }
+    assert_eq!(h.app.merge.last_kind.as_deref(), Some("merge.hdr"), "Merge… still opens on the kind merged before");
+    assert!(!h.app.merge.last.contains_key("merge.multiExposure"));
     // the merge page lists it under merged.
     h.app.session.execute("library.source", &json!({"source": "merges"})).ok();
     h.settle(SETTLE);
@@ -473,5 +505,110 @@ fn bad_editor_commands_say_what_is_wrong() {
     assert!(h.app.run("merge.multiPick", json!({"layers": [9]})).unwrap_err().contains("layer 9"));
     assert!(h.app.run("merge.multiTool", json!({"tool": "lasso"})).is_err());
     assert!(h.app.run("merge.multiShape", json!({"shape": {"kind": "star"}})).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------- review fixes
+
+#[test]
+fn a_layer_is_the_whole_photo_whatever_its_develop_crop_and_orientation() {
+    let (mut h, dir, ids) = app_with_photos("picture", [1500.0, 900.0]);
+    assert_eq!(crate::multi_exposure::picture(&h.app, Some(ids[0])), (480, 320));
+    let mut d = (*h.app.session.develop_of(ids[0]).unwrap()).clone();
+    d.crop.geometry.rect = lightcraft_geom::Rect::new(0.1, 0.1, 0.4, 0.9);
+    h.app.session.set_develop(ids[0], d, "Crop").unwrap();
+    assert_eq!(
+        crate::multi_exposure::picture(&h.app, Some(ids[0])),
+        (480, 320),
+        "a crop is not part of the layer: the engine decodes the whole frame"
+    );
+    let mut d = (*h.app.session.develop_of(ids[0]).unwrap()).clone();
+    d.orientation = lightcraft_geom::Orientation::Rotate90;
+    h.app.session.set_develop(ids[0], d, "Rotate").unwrap();
+    assert_eq!(crate::multi_exposure::picture(&h.app, Some(ids[0])), (320, 480), "upright by its orientation");
+    assert_eq!(crate::multi_exposure::picture(&h.app, None), (1500, 1000));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn positions_read_zero_at_the_middle() {
+    use crate::multi_exposure::{pos_shown, pos_stored};
+    let centred = Layer::default();
+    assert_eq!((pos_shown(centred.x), pos_shown(centred.y)), (0.0, 0.0));
+    assert!((pos_stored(0.0) - 0.5).abs() < 1e-12);
+    for v in [-100.0, -12.5, 0.0, 33.0, 120.0] {
+        assert!((pos_shown(pos_stored(v)) - v).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn the_editor_starts_without_a_stack_and_found_groups_refuse_the_kind() {
+    let (mut h, dir, ids) = app_with_photos("start", [1500.0, 900.0]);
+    h.app.merge.ids = ids.clone();
+    let mut o = MergeDialog::for_command("merge.hdr");
+    o.stack = true;
+    o.keep = Some(vec![ids[1].0]);
+    crate::multi_exposure::start(&mut h.app, &mut o);
+    assert!(!o.stack && o.keep.is_none() && o.command == "merge.multiExposure");
+    let e = h.app.run("merge.mergeGroups", json!({"ids": ["g1"], "kind": "multi"})).unwrap_err();
+    assert!(e.contains("multi.exposure."), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_preview_waits_for_the_changes_to_pause() {
+    let (mut h, dir, ids) = app_with_photos("debounce", [1500.0, 900.0]);
+    open(&mut h, &ids);
+    let ctx = h.view.ctx.clone();
+    // changes in a row: no job per change, the one preview starts when they pause
+    for k in 1..=4 {
+        let layers = json!([{"frame": 0}, {"frame": 1, "opacity": 0.1 * f64::from(k)}, {"frame": 2, "opacity": 0.3}]);
+        h.app.run("merge.multiSet", json!({"layers": layers})).unwrap();
+        crate::merge::poll(&mut h.app, &ctx);
+        assert!(h.app.merge.preview_task.is_none(), "change {k}: the preview waits");
+        assert!(h.app.merge.preview_due.is_some());
+    }
+    std::thread::sleep(crate::merge::MULTI_DEBOUNCE + Duration::from_millis(60));
+    crate::merge::poll(&mut h.app, &ctx);
+    let task = h.app.merge.preview_task.as_ref().expect("started once they paused");
+    assert!((task.options.layers[1].opacity - 0.4).abs() < 1e-9, "for the last change: {:?}", task.options.layers[1].opacity);
+    assert!(h.step_until(SETTLE, |h| h.app.merge.preview.as_ref().is_some_and(|p| (p.2.layers[1].opacity - 0.4).abs() < 1e-9)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_merge_page_has_a_multi_button_that_opens_the_editor_on_the_picked_photos() {
+    let (mut h, dir, ids) = app_with_photos("page", [1500.0, 900.0]);
+    h.app.run("library.source", json!({"kind": "merges"})).unwrap();
+    h.settle(SETTLE);
+    assert!(has(&h, "button:mergesMulti"), "the merges. bar has multi.");
+    // nothing picked: a message, no box
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    h.settle(SETTLE);
+    click(&mut h, "button:mergesMulti");
+    assert!(h.app.ui.dialog.is_none(), "two photos are needed");
+    // picked: the editor, one layer per photo
+    h.app.run("library.select", json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+    h.settle(SETTLE);
+    click(&mut h, "button:mergesMulti");
+    assert!(h.step_until(SETTLE, |h| h.app.merge.preview.is_some()), "{:?}", h.app.merge.error);
+    let o = opts(&h);
+    assert_eq!((o.command.as_str(), o.layers.len()), ("merge.multiExposure", 3));
+    shot(&mut h, "multi-exposure-from-merge-page.png");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_buttons_are_named_apart() {
+    // brush tools, the layer's own reset and the mask's clear, the layer button and the blend chip never share a name
+    assert_eq!((Tool::Hide.label(), Tool::Show.label()), ("br.hide.", "br.show."));
+    assert_eq!((Tool::parse("br.hide."), Tool::parse("hide"), Tool::parse("br.show")), (Some(Tool::Hide), Some(Tool::Hide), Some(Tool::Show)));
+    let (mut h, dir, ids) = app_with_photos("names", [1500.0, 900.0]);
+    open(&mut h, &ids);
+    for id in
+        ["button:multiAdd", "button:multiReset", "button:multiMaskClear", "button:multiBlend-add", "button:multiTool-hide", "button:multiTool-show"]
+    {
+        assert!(has(&h, id), "{id}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

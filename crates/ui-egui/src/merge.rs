@@ -243,6 +243,9 @@ pub struct MergeState {
     pub error: Option<String>,
     /// Options whose preview failed (not retried until they change).
     pub failed_options: Option<MergeDialog>,
+    /// A multiple exposure's changes come as a drag of a slider or of the picture: its new preview waits for this
+    /// long without another change (the options it waits for, and when it starts).
+    pub preview_due: Option<(MergeDialog, web_time::Instant)>,
     /// The last finished merge (`{id, path, …}`).
     pub last_result: Option<Value>,
     /// Photos the dialog merges (the selection when it opened).
@@ -610,6 +613,11 @@ pub fn set_view(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
 /// Keep a started merge's options for Merge with Last Settings: all but the crop frame, which
 /// belongs to the photos it was dragged on.
 pub(crate) fn remember_last(app: &mut LightcraftApp, opts: &MergeDialog) {
+    // (a multiple exposure's layers belong to the photos it was made of, and Merge… must not start opening on it: the
+    // kind used last is the last of the found kinds)
+    if opts.command == crate::multi_exposure::COMMAND {
+        return;
+    }
     app.merge.last.insert(opts.command.clone(), MergeDialog { crop: None, keep: None, ..opts.clone() });
     app.merge.last_kind = Some(opts.command.clone());
 }
@@ -676,6 +684,9 @@ pub fn start_last(app: &mut LightcraftApp, command: &str) -> Result<Value, Strin
     start_final(app, &opts)
 }
 
+/// How long a multiple exposure's options must stay as they are before its preview is made again.
+pub const MULTI_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(140);
+
 /// Per frame: keep the preview in sync with the dialog's options, collect finished jobs.
 pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     let p3 = app.renderer.display_p3;
@@ -692,15 +703,32 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                 if let Some(t) = app.merge.preview_task.take() {
                     t.cancel.store(true, Ordering::Relaxed);
                 }
-                let ids = app.merge.ids.clone();
-                match spawn(app, opts, &ids, true) {
-                    Ok(t) => {
-                        app.merge.error = None;
-                        app.merge.preview_task = Some(t);
-                    }
-                    Err(e) => {
-                        app.merge.error = Some(e);
-                        app.merge.failed_options = Some(opts.clone());
+                // (a multiple exposure is changed by dragging: the preview starts when the changes pause)
+                let now = web_time::Instant::now();
+                let wait = if opts.command == crate::multi_exposure::COMMAND && app.merge.preview.is_some() {
+                    let due = match &app.merge.preview_due {
+                        Some((o, at)) if same_render(o, opts) => *at,
+                        _ => now + MULTI_DEBOUNCE,
+                    };
+                    app.merge.preview_due = Some((opts.clone(), due));
+                    due.checked_duration_since(now).filter(|d| !d.is_zero())
+                } else {
+                    None
+                };
+                if let Some(d) = wait {
+                    ctx.request_repaint_after(d);
+                } else {
+                    app.merge.preview_due = None;
+                    let ids = app.merge.ids.clone();
+                    match spawn(app, opts, &ids, true) {
+                        Ok(t) => {
+                            app.merge.error = None;
+                            app.merge.preview_task = Some(t);
+                        }
+                        Err(e) => {
+                            app.merge.error = Some(e);
+                            app.merge.failed_options = Some(opts.clone());
+                        }
                     }
                 }
             }

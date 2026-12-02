@@ -144,6 +144,10 @@ impl MergePrefs {
     /// A kind's defaults as `merge.*` parameters (`autoSettings`, `stack`, `autoCrop`,
     /// `projection`, `deghost`); a value the engine doesn't know falls back to its default.
     pub fn params(&self, k: MergeType) -> Value {
+        // (a multi.exposure. has no defaults to take from a kind: no Auto Settings, no stack)
+        if k == MergeType::MultiExposure {
+            return json!({"autoSettings": false, "stack": false});
+        }
         let p = self.kind(k);
         let projection = if PROJECTIONS.contains(&p.projection.as_str()) { p.projection.as_str() } else { "auto" };
         let deghost = if DEGHOSTS.contains(&p.deghost.as_str()) { p.deghost.as_str() } else { "none" };

@@ -451,9 +451,10 @@ impl MergeType {
     pub const ALL: [MergeType; 5] = [MergeType::Hdr, MergeType::Pano, MergeType::Stack, MergeType::HdrPano, MergeType::Sequence];
     /// The kinds a Photo Merge makes a photo of from a merges. group (not a sequence., not a multi.exposure.).
     pub const MERGES: [MergeType; 4] = [MergeType::Hdr, MergeType::Pano, MergeType::Stack, MergeType::HdrPano];
-    /// A sequence is grouped, never merged.
+    /// A merges. group of this kind can be merged: not a sequence. (grouped, never merged) and not a multi.exposure.
+    /// (made by hand from photos picked, never a found group).
     pub fn is_merge(self) -> bool {
-        self != MergeType::Sequence
+        !matches!(self, MergeType::Sequence | MergeType::MultiExposure)
     }
     /// Found by the finder and listed as a group to review (all but [`MergeType::MultiExposure`]).
     pub fn is_found(self) -> bool {
@@ -504,6 +505,11 @@ impl MergeType {
             "multiexposure" | "multi" | "double" | "doubleexposure" => Some(MergeType::MultiExposure),
             _ => None,
         }
+    }
+    /// As [`MergeType::parse`], but only the kinds a merges. group can have ([`MergeType::is_found`]): what the
+    /// commands that change or merge found groups take.
+    pub fn parse_found(s: &str) -> Option<MergeType> {
+        MergeType::parse(s).filter(|k| k.is_found())
     }
 }
 
