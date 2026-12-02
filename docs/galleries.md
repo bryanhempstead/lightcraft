@@ -88,7 +88,7 @@ removed in one shows up in the other. Code: `crates/engine/src/gallery_sync.rs`;
 ## What isn't built yet
 
 - Videos, PDF / 3D / audio viewers in the page, print orders and the print shop (`allowPrints` is forced off in the page), proofs,
-  slideshows (`gallery.slideshow` says so), sending mail (a draft only).
+  slideshows beyond what the slideshow. tab does ([slideshow.md](slideshow.md)), sending mail (a draft only).
 
 ## UX
 
@@ -101,7 +101,7 @@ removed in one shows up in the other. Code: `crates/engine/src/gallery_sync.rs`;
 - **Right panel**: settings (title, client, email, password, expiry `YYYY-MM-DD`, downloads, print store) with
   `save.` / `undo.`; the link (`copy.`, `open.`, `publish.` / `unpublish.`); **client picks** (`flag.` = Pick flag, `star.` =
   4 stars, `show.` = the "client picks" collection in the Library); `re.export.` / `all.` for galleries made here;
-  (no slideshow here yet).
+  (the slideshow. tab, [slideshow.md](slideshow.md), makes a film of a gallery).
 - **Page look** (right panel, **Page**): `layout.` as three chips, `editorial.` (the ★ photos full width, the rest
   grouped), `classic.` (clean rows, a wide photo between blocks) and `single.` (one big photo per row); `cover.`
   makes the one picked photo the cover; `feat.` puts ★ on the picked photos (or takes it off when they all have
@@ -179,7 +179,7 @@ Engine (`crates/engine/src/cmd/galleries.rs`; MCP / control channel / CLI): `gal
 `gallery.get`, `gallery.create`, `gallery.reexport`, `gallery.update`, `gallery.delete`, `gallery.setFolder`,
 `gallery.fromFolder`, `gallery.publish`, `gallery.unpublish`, `gallery.link {id, preview?}` (→ `url` public when published, else this Mac's network address,
 `lanUrl`, `local` with 127.0.0.1, `port`), `gallery.hide`, `gallery.picks`, `gallery.applyPicks`, `gallery.sourcePhoto`, `gallery.stats`,
-`gallery.orders`, `gallery.orderStatus`, `gallery.slideshow` / `gallery.slideshowStatus` (error: not built), `gallery.proofs`,
+`gallery.orders`, `gallery.orderStatus`, `gallery.slideshow` / `gallery.slideshowStatus` (aliases of `slideshow.render` / `slideshow.status`, [slideshow.md](slideshow.md)), `gallery.proofs`,
 `gallery.clientBook`, `gallery.saveClient`, `gallery.saveShoot`, `gallery.mailDraft`, `gallery.importSecondBrain`,
 `gallery.status` (`{dir, serving, port, galleries, lan}`). `command.list` has each one's parameters.
 

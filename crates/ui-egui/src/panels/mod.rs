@@ -32,6 +32,7 @@ pub mod right;
 pub mod rules_editor;
 pub mod second;
 pub mod settings;
+pub mod slideshow;
 pub mod topbar;
 
 use egui::{Align2, Rect, pos2, vec2};

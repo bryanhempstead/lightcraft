@@ -283,6 +283,14 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // LC-GALLERIES: the galleries. tab (LightCraft's own client galleries; engine: gallery.*)
     ("view.galleries", "Galleries", Some("Cmd+Alt+4"), "Window"),
     ("galleries.refresh", "Refresh Galleries", None, ""),
+    // LC-SLIDESHOW: the slideshow. tab (engine: slideshow.*)
+    ("view.slideshowEditor", "Slideshow", Some("Cmd+Alt+6"), "Window"),
+    ("slideshow.open", "Open Slideshow", None, ""),
+    ("slideshow.play", "Play Slideshow", None, ""),
+    ("slideshow.seek", "Slideshow Seek", None, ""),
+    ("slideshow.select", "Slideshow Select Frame", None, ""),
+    ("slideshow.set", "Slideshow Set Options", None, ""),
+    ("slideshow.openFilm", "Show Slideshow Film in Finder", None, ""),
     ("galleries.open", "Open Gallery", None, ""),
     ("galleries.newFrom", "New Gallery from Photos", None, "Library"),
     ("galleries.newFromFolder", "New Gallery from Folder", None, ""),
@@ -377,8 +385,8 @@ pub fn enter_library(app: &mut LightcraftApp, view: Option<ViewMode>) {
     app.ui.module = Module::Library;
     // (Library from the map goes back to the grid: the map is a module of its own)
     app.ui.view =
-        if v == ViewMode::Reference || (view.is_none() && matches!(v, ViewMode::Map | ViewMode::Galleries)) { ViewMode::PhotoGrid } else { v };
-    if !matches!(app.ui.view, ViewMode::Map | ViewMode::Galleries) {
+        if v == ViewMode::Reference || (view.is_none() && matches!(v, ViewMode::Map | ViewMode::Galleries | ViewMode::Slideshow)) { ViewMode::PhotoGrid } else { v };
+    if !matches!(app.ui.view, ViewMode::Map | ViewMode::Galleries | ViewMode::Slideshow) {
         app.ui.library_view = app.ui.view;
     }
     // Develop's on-canvas tools end with it
@@ -590,7 +598,7 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     }
     // another module tab: the merge. tab is left, and Library shows the folder / collection the
     // merges were of (not the merges. view)
-    if matches!(id, "view.library" | "view.develop" | "view.map" | "view.galleries") {
+    if matches!(id, "view.library" | "view.develop" | "view.map" | "view.galleries" | "view.slideshowEditor") {
         let was = std::mem::take(&mut app.merge_tab);
         if was && app.session.source == lightcraft_engine::LibrarySource::Merges {
             use lightcraft_engine::merge_find::Scope;
@@ -618,6 +626,9 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         return Some(r);
     }
     if let Some(r) = crate::panels::galleries::run_command(app, id, p) {
+        return Some(r);
+    }
+    if let Some(r) = crate::panels::slideshow::run_command(app, id, p) {
         return Some(r);
     }
     if let Some(r) = crate::panels::order::run_command(app, id, p) {
@@ -901,7 +912,7 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
             Ok(json!({"zoom": app.ui.map.zoom}))
         }
         "view.places" => {
-            if app.ui.module != Module::Library || matches!(app.ui.view, ViewMode::Map | ViewMode::Galleries) {
+            if app.ui.module != Module::Library || matches!(app.ui.view, ViewMode::Map | ViewMode::Galleries | ViewMode::Slideshow) {
                 let _ = app.run("view.library", json!({}));
             }
             crate::panels::places::open(app, p)

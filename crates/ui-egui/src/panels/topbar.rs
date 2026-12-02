@@ -289,7 +289,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 /// How wide the module picker is (its labels at their widest, the dividers, its margin).
 fn picker_width(ui: &egui::Ui) -> f32 {
     let t = Tokens::get(ui.ctx());
-    let labels = ["Galleries", "Map", "Merge", "Develop", "Library"];
+    let labels = ["Slideshow", "Galleries", "Map", "Merge", "Develop", "Library"];
     let text: f32 = labels
         .iter()
         .map(|l| {
@@ -304,10 +304,12 @@ pub fn module_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect) -> 
     let mut x = full.right() - 12.0;
     let map = app.ui.view == crate::state::ViewMode::Map;
     let galleries = app.ui.view == crate::state::ViewMode::Galleries;
-    let library = app.ui.module == crate::state::Module::Library && !map && !galleries;
+    let slideshow = app.ui.view == crate::state::ViewMode::Slideshow;
+    let library = app.ui.module == crate::state::Module::Library && !map && !galleries && !slideshow;
     let merges = library && app.merge_tab;
-    // right to left: galleries. | map. | merge. | develop. | library.
+    // right to left: slideshow. | galleries. | map. | merge. | develop. | library.
     let items = [
+        ("slideshow", "Slideshow", slideshow, "view.slideshowEditor", "Make a gallery into a film (⌘⌥6)"),
         ("galleries", "Galleries", galleries, "view.galleries", "Client galleries, kept by Second Brain (⌘⌥4)"),
         ("map", "Map", map, "view.map", "Map (⌘⌥3)"),
         (

@@ -78,6 +78,9 @@ pub mod sb_api;
 pub mod sb_pipeline;
 pub mod segment;
 pub mod sidecar;
+pub mod slideshow;
+pub mod slideshow_draw;
+pub mod slideshow_render;
 pub mod smart;
 pub mod time_files;
 pub mod trash;
@@ -1510,6 +1513,8 @@ mod tests_folders;
 mod tests_forget_local;
 #[cfg(test)]
 mod tests_galleries;
+#[cfg(test)]
+mod tests_slideshow;
 #[cfg(test)]
 mod tests_genremove;
 #[cfg(test)]

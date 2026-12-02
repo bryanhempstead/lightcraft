@@ -23,6 +23,8 @@ pub enum ViewMode {
     Map,
     /// The galleries. tab (LC-GALLERIES): Second Brain's client galleries.
     Galleries,
+    /// The slideshow. tab (LC-SLIDESHOW): a gallery made into a film.
+    Slideshow,
 }
 
 /// Lightroom Classic's modules: Library (grid, loupe, compare, survey; organising) and Develop
@@ -46,7 +48,8 @@ impl Module {
             | ViewMode::Survey
             | ViewMode::People
             | ViewMode::Map
-            | ViewMode::Galleries => Some(Module::Library),
+            | ViewMode::Galleries
+            | ViewMode::Slideshow => Some(Module::Library),
             ViewMode::Detail | ViewMode::Reference => None,
         }
     }
@@ -1813,7 +1816,7 @@ impl UiState {
             self.view = ViewMode::Detail;
         }
         // (the map is a module of its own: Library goes back to the grid or loupe from it)
-        if self.module == Module::Library && !matches!(self.view, ViewMode::Map | ViewMode::Galleries) {
+        if self.module == Module::Library && !matches!(self.view, ViewMode::Map | ViewMode::Galleries | ViewMode::Slideshow) {
             self.library_view = self.view;
         }
     }

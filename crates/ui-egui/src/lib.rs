@@ -101,6 +101,8 @@ mod tests_folds;
 #[cfg(test)]
 mod tests_galleries;
 #[cfg(test)]
+mod tests_slideshow;
+#[cfg(test)]
 mod tests_grid;
 #[cfg(test)]
 mod tests_grid_cells;
@@ -315,6 +317,8 @@ pub struct LightcraftApp {
     pub places: panels::places::PlacesRuntime,
     /// The galleries. tab: Second Brain's client galleries as last read (LC-GALLERIES).
     pub galleries: panels::galleries::GalleriesRuntime,
+    /// The slideshow. tab's working state (LC-SLIDESHOW).
+    pub slideshow: panels::slideshow::SlideshowRuntime,
     /// The Loupe's video playback (LR-VID-PLAY).
     pub video: video_ui::VideoView,
     /// Per-catalog-revision caches of library-wide results the panels show every frame
@@ -533,6 +537,7 @@ impl LightcraftApp {
             map: Default::default(),
             places: Default::default(),
             galleries: Default::default(),
+            slideshow: Default::default(),
             video: Default::default(),
             canvas_rect: None,
             image_rect: None,
@@ -1389,6 +1394,8 @@ impl LightcraftApp {
                 panels::right::show(self, ui);
             } else if self.ui.view == state::ViewMode::Galleries {
                 panels::galleries::right(self, ui);
+            } else if self.ui.view == state::ViewMode::Slideshow {
+                panels::slideshow::right(self, ui);
             } else if merge_page::on(self) {
                 merge_page::right(self, ui);
             } else {
@@ -1402,12 +1409,14 @@ impl LightcraftApp {
                 panels::map::left(self, ui);
             } else if self.ui.view == state::ViewMode::Galleries {
                 panels::galleries::left(self, ui);
+            } else if self.ui.view == state::ViewMode::Slideshow {
+                panels::slideshow::left(self, ui);
             } else {
                 panels::left::show(self, ui);
             }
         }
         // (the galleries. tab has no grid toolbar: its actions are in its own header)
-        if self.ui.toolbar && self.ui.view != state::ViewMode::Galleries {
+        if self.ui.toolbar && !matches!(self.ui.view, state::ViewMode::Galleries | state::ViewMode::Slideshow) {
             panels::bottombar::show(self, ui);
         }
         let t = theme::Tokens::get(&ctx);
@@ -1426,6 +1435,7 @@ impl LightcraftApp {
             state::ViewMode::People => panels::people::show(self, ui),
             state::ViewMode::Map => panels::map::show(self, ui),
             state::ViewMode::Galleries => panels::galleries::show(self, ui),
+            state::ViewMode::Slideshow => panels::slideshow::show(self, ui),
         });
         // the identity plate: over the panels and the photo area, under dialogs and menus
         identity::paint(self, ui, canvas.response.rect);

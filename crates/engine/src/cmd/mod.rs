@@ -22,6 +22,7 @@ mod export;
 pub mod filters;
 pub mod folders;
 mod galleries;
+mod slideshow;
 pub mod keywords;
 pub mod library;
 pub mod lightroom;
@@ -180,6 +181,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(tether::specs());
         v.extend(map::specs());
         v.extend(galleries::specs());
+        v.extend(slideshow::specs());
         v.extend(sb_pipeline::specs());
         v.extend(publish::specs());
         v.extend(video::specs());

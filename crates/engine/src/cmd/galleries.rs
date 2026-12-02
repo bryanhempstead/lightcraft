@@ -199,10 +199,6 @@ fn from_folder(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(v)
 }
 
-fn no_slideshow(c: &str) -> crate::EngineError {
-    bad(c, "slideshows aren't made in LightCraft yet (Second Brain's slideshow editor has music and titles)")
-}
-
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "gallery.status", "Galleries Status", [], None, "{} → {dir, serving, port, galleries, lan}: where the galleries are kept and whether the client-page server runs", always, |s, _| Ok(status(s))),
@@ -394,10 +390,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 false => Err(bad(C, format!("no order {o}"))),
             }
         }),
-        cmd!("gallery.slideshow", "Make Slideshow", [], None, "{id} — not available in LightCraft yet (answers an error)", always, |_, _| Err(
-            no_slideshow("gallery.slideshow")
-        )),
-        cmd!(query "gallery.slideshowStatus", "Slideshow Status", [], None, "{renderId} — not available in LightCraft yet", always, |_, _| Err(no_slideshow("gallery.slideshowStatus"))),
+        cmd!("gallery.slideshow", "Make Slideshow", [], None, "{id, …} — the same as slideshow.render (the slideshow. tab)", always, |s, p| s.execute("slideshow.render", p)),
+        cmd!(query "gallery.slideshowStatus", "Slideshow Status", [], None, "{renderId?, id?} — the same as slideshow.status", always, |s, p| s.execute("slideshow.status", p)),
         cmd!(query "gallery.proofs", "Print Proofs", [], None, "{} → {proofs} (none: proofs are made in Second Brain)", always, |_, _| Ok(json!({"proofs": []}))),
         cmd!(query "gallery.clientBook", "Client Book", [], None, "{} → {clients: [{id, name, phone, email, shoots, …}], shoots, pending}: LightCraft's own book, else a read-only look at Second Brain's, else empty", always, |s, _| {
             let sb = crate::sb_api::sb_dir(s.second_brain_dir.as_deref()).filter(|_| !(cfg!(test) && s.second_brain_dir.is_none()));
