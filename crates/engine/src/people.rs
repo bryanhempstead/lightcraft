@@ -157,7 +157,7 @@ impl Session {
                     let mut v: Vec<(EntryId, Vec<f32>)> = idx
                         .iter()
                         .flat_map(|(k, r)| r.faces.iter().enumerate().map(move |(i, f)| ((k.clone(), i as u16), f.embedding.clone())))
-                        .filter(|(_, e)| e.len() == lightcraft_vision::sface::DIM)
+                        .filter(|(_, e)| e.len() == lightcraft_vision::shared::DIM)
                         .collect();
                     // a stable order: the same index always clusters the same way
                     v.sort_by(|a, b| a.0.cmp(&b.0));
@@ -248,20 +248,20 @@ impl Session {
         let centroids: Vec<Vec<f32>> = people
             .iter()
             .map(|(_, (_, es))| {
-                let mut c = vec![0f32; lightcraft_vision::sface::DIM];
+                let mut c = vec![0f32; lightcraft_vision::shared::DIM];
                 for e in es {
                     for (a, b) in c.iter_mut().zip(e) {
                         *a += b;
                     }
                 }
-                lightcraft_vision::sface::normalize(c)
+                lightcraft_vision::shared::normalize(c)
             })
             .collect();
         for s in in_view.iter_mut().filter(|s| s.face.name.is_none()) {
             let Some((_, e)) = &s.entry else { continue };
             let mut best: Option<(usize, f32)> = None;
             for (pi, c) in centroids.iter().enumerate() {
-                if lightcraft_vision::sface::cosine(c, e) < cluster::SUGGEST - 0.12 || s.rejected.contains(people[pi].0) {
+                if lightcraft_vision::shared::cosine(c, e) < cluster::SUGGEST - 0.12 || s.rejected.contains(people[pi].0) {
                     continue;
                 }
                 let known: Vec<&[f32]> = people[pi].1.1.iter().map(Vec::as_slice).collect();

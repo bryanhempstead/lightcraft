@@ -21,6 +21,7 @@ pub mod cluster;
 pub mod image;
 pub mod index;
 pub mod models;
+pub mod shared;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod clip;

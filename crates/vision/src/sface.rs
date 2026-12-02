@@ -12,8 +12,7 @@ use crate::graph::{Model, T};
 use crate::image::Rgb8;
 use crate::{Error, Face, Result};
 
-/// Embedding length.
-pub const DIM: usize = 128;
+pub use crate::shared::{DIM, cosine, normalize};
 /// The aligned face's size.
 pub const SIZE: usize = 112;
 
@@ -89,22 +88,6 @@ impl SFace {
         let a = align(img, face).ok_or_else(|| Error::Model("the face's landmarks can't be aligned".into()))?;
         self.embed_aligned(&a)
     }
-}
-
-/// `v` scaled to unit length (zeros stay zeros).
-pub fn normalize(mut v: Vec<f32>) -> Vec<f32> {
-    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if n > 0.0 && n.is_finite() {
-        for x in &mut v {
-            *x /= n;
-        }
-    }
-    v
-}
-
-/// Cosine similarity of two unit-length embeddings.
-pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 #[cfg(test)]

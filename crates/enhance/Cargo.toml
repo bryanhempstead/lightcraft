@@ -19,6 +19,8 @@ thiserror = { workspace = true }
 log = { workspace = true }
 rayon = { workspace = true }
 
+# the models run natively only (candle needs a getrandom backend wasm32 doesn't have)
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 candle-core = { workspace = true, optional = true }
 candle-nn = { workspace = true, optional = true }
 lightcraft-fetch = { workspace = true, optional = true }

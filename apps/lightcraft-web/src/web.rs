@@ -210,6 +210,11 @@ fn services(originals: Originals, backend: Option<Backend>, files: Files, frozen
         save_preset_file: None,
         pick_curve_preset_files: None,
         save_curve_preset_file: None,
+        // text / image pickers, keyword export and the mail composer are desktop-only for now
+        pick_text_file: None,
+        pick_image: None,
+        save_text_file: None,
+        compose_email: None,
         write: Some(Box::new(download)),
         // downloads happen on the main thread: exports run in the foreground on the web
         write_shared: None,

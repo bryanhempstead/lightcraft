@@ -869,7 +869,7 @@ impl Session {
             self.catalog
                 .photos()
                 .filter(|p| p.in_library())
-                .filter_map(|p| idx.get(&crate::media::content_key(p)).map(|e| (p.id, lightcraft_vision::sface::cosine(&e.0, &text))))
+                .filter_map(|p| idx.get(&crate::media::content_key(p)).map(|e| (p.id, lightcraft_vision::shared::cosine(&e.0, &text))))
                 .filter(|(_, v)| v.is_finite())
                 .collect()
         };

@@ -30,35 +30,35 @@ pub mod synthetic;
 #[doc(hidden)]
 pub mod synthetic_proto;
 
-#[cfg(feature = "models")]
+#[cfg(all(feature = "models", not(target_arch = "wasm32")))]
 #[allow(clippy::all, dead_code)]
 mod depth_anything_v2;
-#[cfg(feature = "models")]
+#[cfg(all(feature = "models", not(target_arch = "wasm32")))]
 #[allow(clippy::all, dead_code)]
 mod dinov2;
 
-#[cfg(feature = "models")]
+#[cfg(all(feature = "models", not(target_arch = "wasm32")))]
 pub mod depth;
-#[cfg(feature = "models")]
+#[cfg(all(feature = "models", not(target_arch = "wasm32")))]
 pub mod dsrnet;
-#[cfg(feature = "models")]
+#[cfg(all(feature = "models", not(target_arch = "wasm32")))]
 pub mod esrgan;
-#[cfg(feature = "models")]
+#[cfg(all(feature = "models", not(target_arch = "wasm32")))]
 pub mod genfill;
-#[cfg(feature = "models")]
+#[cfg(all(feature = "models", not(target_arch = "wasm32")))]
 pub mod job;
-#[cfg(feature = "models")]
+#[cfg(all(feature = "models", not(target_arch = "wasm32")))]
 pub mod lama;
-#[cfg(feature = "models")]
+#[cfg(all(feature = "models", not(target_arch = "wasm32")))]
 pub mod netrun;
-#[cfg(feature = "models")]
+#[cfg(all(feature = "models", not(target_arch = "wasm32")))]
 #[allow(clippy::all, dead_code)]
 pub mod sd;
 
 pub use lightcraft_denoise_core as denoise;
 pub use options::Options;
 
-#[cfg(feature = "models")]
+#[cfg(all(feature = "models", not(target_arch = "wasm32")))]
 pub use lightcraft_fetch as fetch;
 
 #[derive(Debug, thiserror::Error)]
@@ -69,14 +69,14 @@ pub enum Error {
     Model(String),
     #[error("cancelled")]
     Cancelled,
-    #[cfg(feature = "models")]
+    #[cfg(all(feature = "models", not(target_arch = "wasm32")))]
     #[error(transparent)]
     Candle(#[from] candle_core::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[cfg(feature = "models")]
+#[cfg(all(feature = "models", not(target_arch = "wasm32")))]
 /// The best device here: Metal on macOS (when a GPU is available), else the CPU. `LIGHTCRAFT_ENHANCE_CPU=1` forces
 /// the CPU. One device for the process: candle compiles its Metal kernels per device on first use (~30 s on an
 /// M3 Pro), so every model shares them.
@@ -95,7 +95,7 @@ pub fn best_device() -> candle_core::Device {
         .clone()
 }
 
-#[cfg(feature = "models")]
+#[cfg(all(feature = "models", not(target_arch = "wasm32")))]
 /// Hold this while using the GPU device: candle 0.9.2's Metal device gives wrong results when several threads queue
 /// work on it at once (measured: the runner tests fail when they share it unguarded), so every model's GPU work runs
 /// one at a time. `None` on the CPU (no lock needed).
@@ -104,7 +104,7 @@ pub fn gpu_lock(device: &candle_core::Device) -> Option<std::sync::MutexGuard<'s
     (!device.is_cpu()).then(|| GPU.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
 }
 
-#[cfg(feature = "models")]
+#[cfg(all(feature = "models", not(target_arch = "wasm32")))]
 /// Compile the device's kernels now (a background thread at start-up), so the first Enhance doesn't wait for them.
 pub fn warm_up() {
     let d = best_device();

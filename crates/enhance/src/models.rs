@@ -230,7 +230,7 @@ pub fn missing_message(root: &Path, id: ModelId) -> String {
     )
 }
 
-#[cfg(feature = "models")]
+#[cfg(all(feature = "models", not(target_arch = "wasm32")))]
 /// Download `id` into `root` (blocking; run on a background thread), then extract the archive entry.
 pub fn download(
     root: &Path,

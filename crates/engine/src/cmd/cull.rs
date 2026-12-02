@@ -337,10 +337,9 @@ pub(crate) fn scores_of(record: &lightcraft_vision::index::FaceRecord) -> FaceSc
     let eyes_closed = main.iter().filter(|f| f.eyes.is_some_and(blinking)).count();
     let focus = found.iter().max_by(|a, b| area(a).total_cmp(&area(b))).map(|f| f.sharpness).filter(|v| v.is_finite());
     let read: Vec<[f32; 7]> = main.iter().filter_map(|f| f.expression).collect();
-    let smiles = read.iter().filter(|e| e[lightcraft_vision::expression::HAPPY] >= SMILE).count();
+    let smiles = read.iter().filter(|e| e[lightcraft_vision::shared::HAPPY] >= SMILE).count();
     let expression = (record.expressions && !read.is_empty()).then(|| {
-        let pleasant: f32 =
-            read.iter().map(|e| e[lightcraft_vision::expression::HAPPY] + 0.5 * e[lightcraft_vision::expression::NEUTRAL]).sum::<f32>();
+        let pleasant: f32 = read.iter().map(|e| e[lightcraft_vision::shared::HAPPY] + 0.5 * e[lightcraft_vision::shared::NEUTRAL]).sum::<f32>();
         (100.0 * pleasant / read.len() as f32).clamp(0.0, 100.0)
     });
     FaceScores {

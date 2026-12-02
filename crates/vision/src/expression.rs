@@ -12,15 +12,7 @@ use crate::image::Rgb8;
 use crate::sface::SIZE;
 use crate::{Error, Face, Result};
 
-/// The model's classes, in its output order.
-pub const LABELS: [&str; 7] = ["angry", "disgust", "fearful", "happy", "neutral", "sad", "surprised"];
-pub const ANGRY: usize = 0;
-pub const DISGUST: usize = 1;
-pub const FEARFUL: usize = 2;
-pub const HAPPY: usize = 3;
-pub const NEUTRAL: usize = 4;
-pub const SAD: usize = 5;
-pub const SURPRISED: usize = 6;
+pub use crate::shared::{ANGRY, DISGUST, FEARFUL, HAPPY, LABELS, NEUTRAL, SAD, SURPRISED};
 
 /// Faces whose eyes are closer together than this (pixels of the analysed picture) are too small to read.
 pub const MIN_EYE_DISTANCE: f32 = 12.0;
