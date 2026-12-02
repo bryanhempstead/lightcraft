@@ -1178,6 +1178,10 @@ pub struct Enhance {
     pub denoise: f64,
     pub raw_details: bool,
     pub super_resolution: bool,
+    /// The photo's luminance / colour noise reduction before an in-place Denoise zeroed it (the model's job
+    /// now); `enhance.remove` puts them back (0 = nothing to restore).
+    pub nr_luminance_before: f64,
+    pub nr_color_before: f64,
 }
 
 /// HDR editing (Lightroom's HDR button in the Basic panel, `crs:HDREditMode`). When enabled, an
