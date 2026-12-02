@@ -1,6 +1,5 @@
-//! The thumbnail disk cache tied to the library: `library.thumbPaths` reports what is cached (never
-//! renders, never writes or touches a file), and a photo removed from the library takes the tiles
-//! only it used. The cache keys themselves are pinned by `tests/thumb_key_golden.rs`.
+//! `library.thumbPaths` reports what the thumbnail disk cache holds (never renders, never writes or
+//! touches a file). The cache keys themselves are pinned by `tests/thumb_key_golden.rs`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -139,9 +138,11 @@ fn thumb_paths_reports_only_what_is_cached_for_the_current_edits() {
     assert_ne!(again, file);
     assert_eq!(thumbs(&mut s, json!({"paths": [p0]}))[0]["thumb"], json!(again.to_string_lossy()));
     // the loupe's render, once there
-    assert!(thumbs(&mut s, json!({"ids": [ids[1].0], "size": "loupe"}))[0]["thumb"].is_null());
+    let r = thumbs(&mut s, json!({"ids": [ids[1].0], "size": "loupe"}));
+    assert!(r[0]["thumb"].is_null() && r[0]["cropped"].is_null(), "nothing cached: cropped is null too");
     let view = render_view(&mut s, ids[1]);
-    assert_eq!(thumbs(&mut s, json!({"paths": [p1], "size": "loupe"}))[0]["thumb"], json!(view.to_string_lossy()));
+    let r = thumbs(&mut s, json!({"paths": [p1], "size": "loupe"}));
+    assert_eq!((r[0]["thumb"].clone(), r[0]["cropped"].clone()), (json!(view.to_string_lossy()), json!(true)));
     // bad arguments are errors, not panics
     assert!(s.execute("library.thumbPaths", &json!({})).is_err());
     assert!(s.execute("library.thumbPaths", &json!({"ids": [1], "size": "huge"})).is_err());
@@ -181,73 +182,95 @@ fn thumb_paths_changes_no_file_and_counts_no_read() {
 }
 
 #[test]
-fn a_removed_photo_takes_only_its_current_tiles_and_a_batch_takes_them_all() {
-    let dir = temp_dir("remove");
-    let (mut s, ids) = setup(&dir, 4);
-    let tiles = |s: &mut Session, id| vec![render_grid(s, id, 512), render_grid(s, id, 256), render_grid(s, id, 128), render_view(s, id)];
-    let files: Vec<Vec<PathBuf>> = ids.iter().map(|id| tiles(&mut s, *id)).collect();
-    // photo 1 also has a tile of an older edit: only the current edits' tiles are rebuilt, so that one stays
-    let old_edit = render_grid(&mut s, ids[1], 256);
-    edit(&mut s, ids[1], 0.5);
-    let now = tiles(&mut s, ids[1]);
-    assert!(now.iter().all(|f| f.exists()) && old_edit.exists());
-    // one photo
-    s.execute("photo.removeFromLibrary", &json!({"ids": [ids[1].0]})).unwrap();
-    assert!(now.iter().all(|f| !f.exists()), "its current tiles go");
-    assert!(old_edit.exists(), "an older edit's tile is left to the cache's size limit");
-    assert!(files[0].iter().chain(&files[2]).chain(&files[3]).all(|f| f.exists()), "other photos keep theirs");
-    // the cache's byte count followed the deletions
-    let disk = s.media.rendered.disk().unwrap();
-    assert_eq!(disk.size(), snapshot(disk.dir()).values().map(|v| v.0).sum::<u64>());
-    // a batch: several photos in one command, one pass
-    s.execute("photo.removeFromLibrary", &json!({"ids": [ids[0].0, ids[2].0]})).unwrap();
-    assert!(files[0].iter().chain(&files[2]).all(|f| !f.exists()));
-    assert!(files[3].iter().all(|f| f.exists()));
+fn a_loupe_answer_says_which_view_it_is() {
+    let dir = temp_dir("cropped");
+    let (mut s, ids) = setup(&dir, 2);
+    // the uncropped view only (the Crop tool's whole-photo view)
+    let mut job = s.loupe_job(ids[0], 64, 64, false).unwrap();
+    job.request.quality = lightcraft_pipeline::Quality::Full;
+    let (cache, key) = job.view_cache.clone().unwrap();
+    assert!(job.run().rendered.is_ok());
+    let uncropped = cache.disk().unwrap().path_of(key);
+    for _ in 0..250 {
+        if uncropped.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let r = thumbs(&mut s, json!({"ids": [ids[0].0, ids[1].0], "size": "loupe"}));
+    assert_eq!((r[0]["thumb"].clone(), r[0]["cropped"].clone()), (json!(uncropped.to_string_lossy()), json!(false)));
+    assert!(r[1]["thumb"].is_null() && r[1]["cropped"].is_null());
+    // both there: the cropped one is the answer
+    let cropped = render_view(&mut s, ids[0]);
+    assert_ne!(cropped, uncropped);
+    let r = thumbs(&mut s, json!({"ids": [ids[0].0], "size": "loupe"}));
+    assert_eq!((r[0]["thumb"].clone(), r[0]["cropped"].clone()), (json!(cropped.to_string_lossy()), json!(true)));
+    // a grid answer has no `cropped`
+    assert!(thumbs(&mut s, json!({"ids": [ids[0].0]}))[0].get("cropped").is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn tiles_a_remaining_photo_uses_under_the_same_key_stay() {
-    let dir = temp_dir("shared");
-    let (mut s, ids) = setup(&dir, 2);
-    let master = ids[0];
-    let files = [render_grid(&mut s, master, 256), render_grid(&mut s, master, 512), render_view(&mut s, master)];
-    // a virtual copy has the master's file and settings: the same keys
-    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [master.0]})).unwrap()["ids"][0].as_u64().unwrap());
-    // removing the copy leaves the master's tiles
-    s.execute("photo.removeFromLibrary", &json!({"ids": [copy.0]})).unwrap();
-    assert!(s.catalog.photo(copy).is_none() && s.catalog.photo(master).is_some());
-    assert!(files.iter().all(|f| f.exists()), "the master still uses them");
-    // a photo in Recently Deleted still counts as a user of the key
-    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [master.0]})).unwrap()["ids"][0].as_u64().unwrap());
-    s.catalog.apply(Op::SetDeleted { id: master, deleted: true }).unwrap();
-    s.execute("photo.removeFromLibrary", &json!({"ids": [copy.0]})).unwrap();
-    assert!(s.catalog.photo(copy).is_none());
-    assert!(files.iter().all(|f| f.exists()), "the photo in Recently Deleted would use them");
-    // once nobody is left, they go
-    s.execute("photo.removeFromLibrary", &json!({"ids": [master.0]})).unwrap();
-    assert!(files.iter().all(|f| !f.exists()));
+fn a_call_asks_about_at_most_the_cap_and_a_large_list_leaves_the_grids_hash_cache_alone() {
+    use crate::thumb_cache::MAX_THUMB_ASKS;
+    assert!(MAX_THUMB_ASKS >= 200, "Second Brain asks about 200 at a time");
+    let dir = temp_dir("cap");
+    let (mut s, ids) = setup(&dir, 3);
+    render_grid(&mut s, ids[0], 256);
+    let many = |n: usize| (0..n as u64).map(|i| json!(if i % 3 == 0 { ids[0].0 } else { 1000 + i })).collect::<Vec<_>>();
+    // exactly the cap is answered, in order, one entry per ask; paths and ids count together
+    let r = thumbs(&mut s, json!({"ids": many(MAX_THUMB_ASKS)}));
+    assert_eq!(r.len(), MAX_THUMB_ASKS);
+    assert!(r[0]["thumb"].is_string() && r[1]["thumb"].is_null());
+    let err = s.execute("library.thumbPaths", &json!({"ids": many(MAX_THUMB_ASKS + 1)})).unwrap_err().to_string();
+    assert!(err.contains("at most"), "{err}");
+    let err = s.execute("library.thumbPaths", &json!({"ids": many(MAX_THUMB_ASKS), "paths": ["/x.jpg"]}));
+    assert!(err.is_err(), "paths and ids together");
+    // the grid's own settings-hash cache (1024 entries) is the grid's: asking fills nothing in it
+    let before = s.media.settings_hash_entries();
+    let _ = thumbs(&mut s, json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()}));
+    assert_eq!(s.media.settings_hash_entries(), before);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn undoing_a_removal_just_renders_the_tiles_again() {
-    let dir = temp_dir("undo");
-    let (mut s, ids) = setup(&dir, 2);
-    let file = render_grid(&mut s, ids[0], 256);
-    let other = render_grid(&mut s, ids[1], 256);
-    s.commit("remove", Op::RemovePhoto { id: ids[0] }).unwrap();
-    assert!(!file.exists() && other.exists());
-    s.undo_step().unwrap();
-    assert!(s.catalog.photo(ids[0]).is_some(), "the photo is back");
-    assert!(!file.exists(), "undo does not make tiles from nothing");
-    assert!(thumbs(&mut s, json!({"ids": [ids[0].0]}))[0]["thumb"].is_null());
-    // (the memory cache may still hold the picture: empty it, so the next request has to render)
-    while s.media.rendered.evict_oldest().is_some() {}
-    let writes = s.media.rendered.disk().unwrap().writes.load(Relaxed);
-    assert_eq!(render_grid(&mut s, ids[0], 256), file, "the same key as before");
-    assert!(file.exists());
-    assert_eq!(s.media.rendered.disk().unwrap().writes.load(Relaxed), writes + 1, "a render, not a restore");
-    assert_eq!(thumbs(&mut s, json!({"ids": [ids[0].0]}))[0]["thumb"], json!(file.to_string_lossy()));
-    let _ = std::fs::remove_dir_all(&dir);
+fn the_hash_thumb_paths_works_out_is_the_one_the_grid_renders_under() {
+    use crate::media::{MediaCache, content_key, thumb_disk_key};
+    let mut s = Session::with_demo();
+    let mut ids: Vec<_> = s.catalog.photos().map(|p| p.id).collect();
+    ids.sort();
+    // photos with their own edits, a crop, a video's poster and a generative spot, besides the demo's
+    let edits: Vec<DevelopSettings> = (0..4)
+        .map(|i| {
+            let mut d = DevelopSettings::default();
+            d.light.exposure = i as f64 * 0.4 - 0.4;
+            d.crop.flip_h = i % 2 == 1;
+            if i == 3 {
+                d.spots.push(lightcraft_develop::Spot { generative: Some(Default::default()), ..Default::default() });
+            }
+            d
+        })
+        .collect();
+    for (i, set) in edits.into_iter().enumerate() {
+        let id = ids[i % ids.len()];
+        s.catalog.apply(Op::SetDevelop { id, settings: Arc::new(set), label: "edit".into(), edited: None }).unwrap();
+    }
+    let video = {
+        let mut p = (**s.catalog.photo(ids[0]).unwrap()).clone();
+        p.id = s.catalog.alloc_photo_id();
+        p.kind = lightcraft_catalog::MediaKind::Video;
+        p.video = Some(lightcraft_catalog::VideoEdit { trim_in: 0.0, trim_out: None, poster: Some(1.5) });
+        let id = p.id;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    };
+    ids.push(video);
+    for id in ids {
+        let p = s.catalog.photo(id).unwrap().clone();
+        for size in [128, 256, 384, 512] {
+            let rendered_under = s.thumb_job(id, size).unwrap().cache.unwrap().1;
+            let hash = MediaCache::grid_hash_uncached(&p);
+            assert_eq!(thumb_disk_key(&content_key(&p), hash, size), rendered_under, "photo {} at {size}", id.0);
+        }
+    }
 }

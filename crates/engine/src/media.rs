@@ -339,10 +339,18 @@ impl MediaCache {
         }
     }
 
-    /// The settings hash a grid thumbnail of `p` is keyed by ([`Session::thumb_job`]'s).
-    pub(crate) fn grid_hash(&mut self, p: &Photo) -> u64 {
+    /// The settings hash a grid thumbnail of `p` is keyed by: [`Session::thumb_job`]'s, worked out
+    /// again without the grid's settings-hash cache (a list of photos asked about must not push the
+    /// ones the grid shows out of its 1024 entries).
+    pub(crate) fn grid_hash_uncached(p: &Photo) -> u64 {
         let settings = if p.kind == MediaKind::Video { Arc::new(crate::video::video_settings(&p.develop)) } else { p.develop.clone() };
-        self.settings_hashes.get(p.id, &settings) ^ crate::genremove::render_key(&settings)
+        settings.hash64() ^ crate::genremove::render_key(&settings)
+    }
+
+    /// How many photos' settings hashes the grid's cache holds (tests).
+    #[cfg(test)]
+    pub(crate) fn settings_hash_entries(&self) -> usize {
+        self.settings_hashes.entries.len()
     }
 
     /// Forget every decoded source (photo ids changed meaning, e.g. another library was opened).

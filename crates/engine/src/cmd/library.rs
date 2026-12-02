@@ -1658,7 +1658,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Cached Thumbnail Paths",
             [],
             None,
-            "{paths?: [absolute file path], ids?: [photo id], size?: grid|loupe (default grid)} → [{path?, id, thumb, edge}] — one entry per asked photo, in order (paths first, then ids; a path no library photo has, or an id that is not a photo id, gives id null / thumb null in its place), the absolute path of its JPEG already in the thumbnail cache for its current edits, or thumb null. Never renders. grid: the largest cached of 512/384/256/128 px (edge = that long edge); loupe: the loupe's last render (edge null). Read-only: it writes and touches nothing. Read the file right away: a later edit, delete or the cache's size limit removes it",
+            "{paths?: [absolute file path], ids?: [photo id], size?: grid|loupe (default grid)} → [{path?, id, thumb, edge}] — one entry per asked photo, in order (paths first, then ids; a path no library photo has, or an id that is not a photo id, gives id null / thumb null in its place), the absolute path of its JPEG already in the thumbnail cache for its current edits, or thumb null. At most 1000 photos (paths + ids together) per call, more is an error. Never renders. grid: the largest cached of 512/384/256/128 px (edge = that long edge); loupe: the loupe's last render (edge null, and `cropped`: true when it has the crop applied, false for the uncropped view, null when nothing is cached). Read-only: it writes and touches nothing. Read the file right away: a later edit, delete or the cache's size limit removes it",
             always,
             |s, p| {
                 let strs = |k: &str| -> Result<Vec<String>> {
@@ -1676,6 +1676,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 if paths.is_empty() && ids.is_empty() {
                     return Err(bad("library.thumbPaths", "give `paths` or `ids`"));
+                }
+                let max = crate::thumb_cache::MAX_THUMB_ASKS;
+                if paths.len() + ids.len() > max {
+                    return Err(bad("library.thumbPaths", format!("{} photos asked about at once, at most {max} (`paths` and `ids` together)", paths.len() + ids.len())));
                 }
                 let size = match str_param(p, "size").unwrap_or("grid") {
                     "grid" => crate::thumb_cache::ThumbSize::Grid,
