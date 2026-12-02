@@ -1072,6 +1072,16 @@ pub fn source_info(p: &Photo) -> SourceInfo {
     }
 }
 
+/// The Temp / Tint a photo's white balance rows show ([`crate::Session::shown_wb`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShownWb {
+    pub temp: f64,
+    pub tint: f64,
+    /// The sliders are in Kelvin (the source's as-shot white is absolute); else on the relative
+    /// scale, where 6500 / 0 is the as-shot white.
+    pub absolute: bool,
+}
+
 /// What a crop dial's turn keeps the same across its drafts ([`crate::Session::reframe_draft_job`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReframePin {
@@ -1510,6 +1520,21 @@ impl crate::Session {
         self.media.source_facts(id, header)
     }
 
+    /// The white balance rows of photo `id` as the picture is rendered, for settings `d`: what the
+    /// Temp / Tint sliders show and a drag starts from. On As Shot that is the as-shot white of
+    /// [`crate::Session::source_info`] (the decoder's once the source is decoded, the catalog's
+    /// header facts until then), not the numbers stored at import: render and `develop.set` /
+    /// `adjust` resolve As Shot the same way, and a slider's value is absolute. Decodes nothing.
+    pub fn shown_wb(&self, id: PhotoId, d: &DevelopSettings) -> ShownWb {
+        let info = self.source_info(id);
+        let (temp, tint) =
+            if d.wb.mode == lightcraft_develop::WbMode::AsShot { (info.as_shot_temp, info.as_shot_tint) } else { (d.wb.temp, d.wb.tint) };
+        // Kelvin sliders for a raw developed from its sensor data whose as-shot white is absolute;
+        // the relative scale (6500 / 0 = as shot) for everything else
+        let absolute = info.raw && !info.relative_wb && self.catalog.photo(id).is_some_and(|p| p.develops_raw());
+        ShownWb { temp, tint, absolute }
+    }
+
     /// The source proxy for pixel-statistics commands (auto tone/WB), loading synchronously.
     pub fn source_now(&mut self, id: PhotoId, level: SourceLevel) -> Result<Arc<Rgb32f>, String> {
         let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
@@ -1863,5 +1888,92 @@ mod tests {
         let pv = s.preview_job(id, 800, 600, true, &a).unwrap();
         assert_ne!(pv.key, s.render_job(id, 800, 600, false, true).unwrap().key);
         assert_eq!(*pv.settings, a);
+    }
+
+    /// A session with one raw `format` file whose import stored `stored` as its as-shot white.
+    fn raw_session(format: &str, stored: (f64, f64)) -> (crate::Session, PhotoId) {
+        let mut s = crate::Session::new();
+        let id = PhotoId(1);
+        let name = format!("shot.{}", format.to_lowercase());
+        let mut p = Photo::new(id, Source::File { path: name.clone() }, &name, format, 6000, 4000, "2026-01-01");
+        p.kind = MediaKind::Raw;
+        p.as_shot_wb = Some(stored);
+        p.develop = Arc::new(p.camera_defaults());
+        s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        s.execute("library.select", &serde_json::json!({"ids": [1], "active": 1})).unwrap();
+        (s, id)
+    }
+
+    /// The decoder's facts for the photo, as a render caches them.
+    fn decoded(s: &mut crate::Session, id: PhotoId, info: SourceInfo) {
+        s.media.insert_source(id, SourceLevel::Preview, DecodedSource::new(Arc::new(Rgb32f::new(8, 8)), Some(info)));
+    }
+
+    /// Ricoh GR III style: the numbers stored at import (4106 / -7) are not the white the decoder
+    /// reads (4170 / +1) and the render uses. The panel shows the render's, so a drag by one step
+    /// from As Shot moves the white by that step only.
+    #[test]
+    fn as_shot_white_balance_rows_show_the_decoders_white_and_a_step_moves_only_a_step() {
+        use lightcraft_develop::WbMode;
+        let (mut s, id) = raw_session("DNG", (4106.0, -7.0));
+        let d = s.develop_of(id).unwrap();
+        assert_eq!(d.wb.mode, WbMode::AsShot);
+        // not decoded yet: today's numbers (the catalog's), on the Kelvin scale
+        assert_eq!(s.shown_wb(id, &d), ShownWb { temp: 4106.0, tint: -7.0, absolute: true });
+        let info = SourceInfo { raw: true, as_shot_temp: 4170.0, as_shot_tint: 1.0, relative_wb: false, ..Default::default() };
+        decoded(&mut s, id, info);
+        let shown = s.shown_wb(id, &d);
+        assert_eq!(shown, ShownWb { temp: 4170.0, tint: 1.0, absolute: true });
+        // = the white the render takes on As Shot
+        assert_eq!(lightcraft_pipeline::local::effective_wb(&info, &d), (shown.temp, shown.tint));
+        // a drag by one step from the shown number
+        s.execute("develop.set", &serde_json::json!({"control": "wb.temp", "value": shown.temp + 50.0})).unwrap();
+        let after = s.develop_of(id).unwrap();
+        assert_eq!(
+            (after.wb.mode, after.wb.temp, after.wb.tint),
+            (WbMode::Custom, 4220.0, 1.0),
+            "the temp moved 50 K, the tint stayed the as-shot one"
+        );
+        assert_eq!(lightcraft_pipeline::local::effective_wb(&info, &after), (4220.0, 1.0));
+        // the same on the tint row
+        s.execute("develop.wb", &serde_json::json!({"mode": "asShot"})).unwrap();
+        let d = s.develop_of(id).unwrap();
+        let shown = s.shown_wb(id, &d);
+        s.execute("develop.set", &serde_json::json!({"control": "wb.tint", "value": shown.tint + 1.0})).unwrap();
+        let after = s.develop_of(id).unwrap();
+        assert_eq!((after.wb.temp, after.wb.tint), (4170.0, 2.0));
+        // Custom: the numbers stored with it
+        assert_eq!(s.shown_wb(id, &after), ShownWb { temp: 4170.0, tint: 2.0, absolute: true });
+        // the Develop Controls list says the same
+        s.execute("develop.wb", &serde_json::json!({"mode": "asShot"})).unwrap();
+        let list = s.execute("develop.controls", &serde_json::json!({})).unwrap();
+        let value = |c: &str| list.as_array().unwrap().iter().find(|v| v["id"] == c).map(|v| v["value"].as_f64().unwrap()).unwrap();
+        assert_eq!((value("wb.temp"), value("wb.tint")), (4170.0, 1.0));
+    }
+
+    /// A RAF / CR3 / ARW the DNG SDK decodes with an Adobe profile has an absolute as-shot white
+    /// (5590 K / +6 for an X-T2), not the relative 6500 / 0 its header suggests; one without a profile
+    /// is relative (6500 / 0 until a drag), and Custom whites are shown as stored.
+    #[test]
+    fn a_raw_read_with_an_absolute_white_shows_kelvin_and_a_relative_one_6500() {
+        use lightcraft_develop::WbMode;
+        let (mut s, id) = raw_session("RAF", (5500.0, 0.0));
+        let d = s.develop_of(id).unwrap();
+        assert_eq!(s.shown_wb(id, &d), ShownWb { temp: 6500.0, tint: 0.0, absolute: false }, "before the decode: relative");
+        // decoded without an Adobe profile: still relative
+        let relative = SourceInfo { raw: true, as_shot_temp: 6500.0, as_shot_tint: 0.0, relative_wb: true, ..Default::default() };
+        decoded(&mut s, id, relative);
+        assert_eq!(s.shown_wb(id, &d), ShownWb { temp: 6500.0, tint: 0.0, absolute: false });
+        // decoded through the Adobe path: absolute
+        let absolute = SourceInfo { raw: true, as_shot_temp: 5590.0, as_shot_tint: 6.0, relative_wb: false, ..Default::default() };
+        decoded(&mut s, id, absolute);
+        let shown = s.shown_wb(id, &d);
+        assert_eq!(shown, ShownWb { temp: 5590.0, tint: 6.0, absolute: true });
+        assert_eq!(lightcraft_pipeline::local::effective_wb(&absolute, &d), (5590.0, 6.0));
+        s.execute("develop.set", &serde_json::json!({"control": "wb.temp", "value": shown.temp + 50.0})).unwrap();
+        let after = s.develop_of(id).unwrap();
+        assert_eq!((after.wb.mode, after.wb.temp, after.wb.tint), (WbMode::Custom, 5640.0, 6.0));
+        // a Custom white shows as stored
+        assert_eq!(s.shown_wb(id, &after), ShownWb { temp: 5640.0, tint: 6.0, absolute: true });
     }
 }
