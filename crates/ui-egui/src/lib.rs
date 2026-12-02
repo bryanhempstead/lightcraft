@@ -48,6 +48,7 @@ pub mod panels;
 pub mod pano_hint;
 pub mod publish_ui;
 pub mod recheck;
+pub mod remerge;
 pub mod render;
 pub mod sb_pipeline;
 pub mod shortcuts;
@@ -169,6 +170,8 @@ mod tests_publish;
 mod tests_quit_unsaved;
 #[cfg(test)]
 mod tests_recheck;
+#[cfg(test)]
+mod tests_remerge;
 #[cfg(test)]
 mod tests_remove_brush;
 #[cfg(test)]
@@ -428,6 +431,8 @@ pub struct LightcraftApp {
     pub merge: merge::MergeState,
     /// The "merge as panorama?" card for neighbouring selected photos ([`pano_hint`]).
     pub pano_hint: pano_hint::PanoHint,
+    /// Develop's `merge.` drop-down for merged photos ([`remerge`]).
+    pub remerge: remerge::Remerge,
     /// Photo ▸ Enhance: its dialog's preview and the running Enhance.
     pub enhance: enhance::EnhanceState,
     /// An import in progress (the import review dialog's batches).
@@ -574,6 +579,7 @@ impl LightcraftApp {
             loupe_shown: None,
             merge: merge::MergeState::default(),
             pano_hint: Default::default(),
+            remerge: Default::default(),
             enhance: enhance::EnhanceState::default(),
             import: None,
             scan: None,
@@ -1467,6 +1473,7 @@ impl LightcraftApp {
         // the identity plate: over the panels and the photo area, under dialogs and menus
         identity::paint(self, ui, canvas.response.rect);
         pano_hint::show(self, &ctx, canvas.response.rect);
+        remerge::show(self, &ctx, canvas.response.rect);
         panels::edge_toggles(self, &ctx);
         panels::second::show(self, &ctx);
         panels::notices::show(self, &ctx);
