@@ -482,3 +482,61 @@ fn the_denoise_card_follows_the_noise_measured_in_the_photo_not_only_the_iso() {
     h.settle(T);
     assert!(!has(&h, "notice:denoiseHint"));
 }
+
+/// Beside the denoise. card the spots card is always there (Bryan, 2026-12-01: "with the noise area also have the spot
+/// removal thing be there as well"): `… spots` before the search counts, a full-strength card with a quiet `0 spots`
+/// when it finds none, and review. opens Remove. Without the denoise. card a photo with no spots shows none. Detail ▸
+/// Noise Reduction has `spots.` and the count under denoise.
+#[test]
+fn the_spots_card_sits_beside_the_denoise_card_even_at_zero() {
+    if !lightcraft_engine::enhance::AVAILABLE {
+        return;
+    }
+    let mut h = demo_with_raw(6400);
+    let id = lightcraft_catalog::PhotoId(90_001);
+    h.app.dust_delay = f64::INFINITY; // the background search never starts: the count stays unknown
+    h.app.ui.open_sections = vec!["detail".into()];
+    h.settle(T);
+    assert!(has(&h, "notice:denoiseHint") && has(&h, "notice:dustHint"), "both cards before any count");
+    assert!(crate::suggest::wants(&h.app, id).dust_wait, "… spots while uncounted");
+    assert!(has(&h, "button:detailSpots") && has(&h, "label:detailSpotsCount"), "spots. and … in Detail");
+    crate::tests_library2::shot(&mut h, "spots-wait.png");
+    h.app.session.dust_count_set(id, 0);
+    h.settle(T);
+    let w = crate::suggest::wants(&h.app, id);
+    assert_eq!((w.dust, w.dust_wait), (Some(0), false));
+    let (a, b) = (widget(&h, "notice:denoiseHint"), widget(&h, "notice:dustHint"));
+    assert!(a.top() - b.bottom() >= 12.0 || b.top() - a.bottom() >= 12.0, "12 pt apart: {a:?} {b:?}");
+    for bt in ["button:dustHint", "button:dustHintHide"] {
+        assert!(b.shrink2(egui::vec2(8.0, 4.0)).contains_rect(widget(&h, bt)), "{bt} inside its card, off its edges");
+    }
+    let (rv, hd) = (widget(&h, "button:dustHint"), widget(&h, "button:dustHintHide"));
+    assert!((rv.left() - hd.right()).max(hd.left() - rv.right()) >= 8.0, "review. and hide. 8 pt apart: {rv:?} {hd:?}");
+    // Detail ▸ Noise Reduction: spots. on its own row under denoise., its count 8 pt to the right on the same line
+    let (dn, sp, ct) = (widget(&h, "button:detailDenoise"), widget(&h, "button:detailSpots"), widget(&h, "label:detailSpotsCount"));
+    assert!(sp.top() - dn.bottom() >= 10.0, "spots. 10 pt under denoise.: {dn:?} {sp:?}");
+    assert!(ct.left() - sp.right() >= 8.0 && (ct.center().y - sp.center().y).abs() <= 2.0, "the count beside spots.: {sp:?} {ct:?}");
+    assert!((sp.left() - dn.left()).abs() <= 1.0 && (sp.height() - dn.height()).abs() <= 1.0, "lined up with denoise.: {dn:?} {sp:?}");
+    crate::tests_library2::shot(&mut h, "spots-zero.png");
+    h.app.session.dust_count_set(id, 3);
+    h.settle(T);
+    crate::tests_library2::shot(&mut h, "spots-three.png");
+    h.app.session.dust_count_set(id, 0);
+    h.settle(T);
+    // review. opens Remove even at zero (find.dust. can look again at another sensitivity)
+    let r = h.request("ui.clickWidget", json!({"id": "button:dustHint"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(T);
+    assert_eq!(h.app.ui.right, RightPanel::Remove);
+    // spots. in Detail does the same
+    h.app.ui.right = RightPanel::Edit;
+    h.settle(T);
+    let r = h.request("ui.clickWidget", json!({"id": "button:detailSpots"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(T);
+    assert_eq!(h.app.ui.right, RightPanel::Remove);
+    // no denoise. card: zero spots shows nothing
+    h.app.denoise_hidden.insert(id);
+    h.settle(T);
+    assert!(!has(&h, "notice:dustHint"), "on its own the spots card needs spots");
+}
