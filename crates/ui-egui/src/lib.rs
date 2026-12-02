@@ -1442,7 +1442,7 @@ impl LightcraftApp {
             }
         }
         // (the galleries. tab has no grid toolbar: its actions are in its own header)
-        if self.ui.toolbar && !matches!(self.ui.view, state::ViewMode::Galleries | state::ViewMode::Export | ViewMode::Slideshow) {
+        if self.ui.toolbar && !matches!(self.ui.view, state::ViewMode::Galleries | state::ViewMode::Export | state::ViewMode::Slideshow) {
             panels::bottombar::show(self, ui);
         }
         let t = theme::Tokens::get(&ctx);
