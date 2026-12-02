@@ -150,6 +150,9 @@ Several Claude sessions work on LightCraft at the same time. So that none undoes
 - Export goes through `lightcraft_engine::export` (one encoder for app, CLI, MCP and web); UI-only commands live in
   `crates/ui-egui/src/menus.rs`.
 - Shell gotcha: `mv`/`cp` are aliased interactive here — use `/bin/mv -f` / `/bin/cp -f`.
+- Test gotcha (2026-12-02): a test must never reach Bryan's real catalog, photos or Trash. A command with no
+  parameters may fall back to a real place (`library.migrateLightroom` did). Guard such fallbacks with
+  `trash::test_run()`; probe a suspect test under `sandbox-exec` with writes to /Volumes and /Users denied.
 - Format gotcha (2026-11-30): format only the files you changed (`rustfmt --edition 2024 <files>`), never `cargo fmt`
   / `cargo fmt -p <crate>` on main — dozens of files there are unformatted and a crate-wide fmt rewrites them all.
 - Library backup over the control channel is a command: `engine.execute {"command": "library.backup"}` (there is no

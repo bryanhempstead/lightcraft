@@ -796,8 +796,11 @@ pub fn with_catalog_copy<T>(lrcat: &Path, scratch: &Path, f: impl FnOnce(&Path) 
 }
 
 /// The main catalog of a default Lightroom Classic setup, if there is one: the most recently
-/// changed `.lrcat` in `~/Pictures/Lightroom`.
+/// changed `.lrcat` in `~/Pictures/Lightroom`. None in a test run (see [`crate::trash::test_run`]).
 pub fn default_catalog() -> Option<PathBuf> {
+    if crate::trash::test_run() {
+        return None;
+    }
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     let dir = Path::new(&home).join("Pictures").join("Lightroom");
     std::fs::read_dir(&dir)

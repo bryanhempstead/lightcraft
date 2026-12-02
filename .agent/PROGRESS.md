@@ -1,5 +1,23 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-02 03:10 — main session: merge fixes, sequences, small items, WB rows; tests kept off Bryan's real photos
+- [x] **command_sweep reached real photos (fixed).** `library.migrateLightroom` with no parameters took his real
+  Lightroom catalog into the test's demo library; every later command then ran on real paths. Each run rewrote
+  `L1006785.xmp` (Ciara+Logan M262) and moved `BHM_6645.CR3` (Iceland) to the Trash, which the next command
+  (`photo.putBackLastDelete`, since 11-22) put back. Both files are there now. Open: 11-21 19:07 → 11-22 18:27
+  `photo.deleteFromDisk` existed without the put-back. Missing catalog files today (50 Iceland, 7 Erika & Connor)
+  do not fit the pattern (same one photo each run), cause not proven.
+  Fix: `trash::test_run()` (cfg(test) or an exe in `…/deps`): `lr_migrate::default_catalog` → None, the real Trash
+  refuses, command_sweep fails on any real file. Proven: full engine run leaves both files untouched.
+- [x] Merged: folder.sync dry run + `library.thumbPaths`; WB rows show the decoder's as-shot white (`shown_wb`);
+  merged / enhanced DNGs of vendor raws render like their frames; Merge Again; Edit In copies keep marks;
+  `sequence.` groups, merge queue, after-merge view; deleting a merged photo gives its originals back in the same
+  undo step, `heal_merge_marks` at load repairs old ones; kept. line; HSL target hover / arrows / B&W; crop edges on a
+  warped photo; docs/shortcuts.md.
+- Gaps: Recently Deleted of a merged photo keeps its originals hidden until restored / emptied; cameras with no Adobe
+  profile (merge colour); old Fuji merges need re-merging; Quick Develop in the grid on an undecoded photo can still
+  jump; WebP sequence export, Second Brain's sequences panel and the Trash move behind del. not proven.
+
 ## 12-02 — sequence. groups + merge review queue (Claude engineer, worktree ~/crafts/lc-sequences, branch `claude/sequences`, NOT merged, NOT committed)
 WORK ORDER 11-24 item 4 + "NEXT (deferred)" 3. Details: docs/merge.md ▸ "sequence." and "merge review queue", parity rows
 LC-MERGE-SEQUENCE / LC-MERGE-QUEUE.

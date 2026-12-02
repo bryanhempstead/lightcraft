@@ -18,7 +18,17 @@ pub fn trash(paths: &[PathBuf], instead: Option<&Path>) -> Vec<Result<PathBuf, S
     if let Some(dir) = instead.map(Path::to_path_buf).or(env) {
         return paths.iter().map(|p| into_folder(p, &dir)).collect();
     }
+    if test_run() {
+        return paths.iter().map(|p| Err(format!("{}: a test run never moves files to the real Trash", p.display()))).collect();
+    }
     platform(paths)
+}
+
+/// Whether this process is a cargo test (any crate's: they run from `target/…/deps`). A test never
+/// touches the user's own Lightroom catalog or Trash: until 2026-12-02 `command_sweep` migrated the
+/// real catalog and then ran every later command (Delete from Disk, sidecar writes) on real photos.
+pub fn test_run() -> bool {
+    cfg!(test) || std::env::current_exe().is_ok_and(|p| p.parent().is_some_and(|d| d.ends_with("deps")))
 }
 
 /// A free name for `name` in `dir` ("a.jpg", "a 2.jpg", …).
