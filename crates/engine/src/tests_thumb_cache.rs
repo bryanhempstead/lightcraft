@@ -275,3 +275,52 @@ fn the_hash_thumb_paths_works_out_is_the_one_the_grid_renders_under() {
         }
     }
 }
+
+/// A raw's grid tile is developed from a larger source than the 512 px one (small saturated details
+/// came out 10-20 % paler than in the loupe) and is keyed apart from the tile cached from the small
+/// source; every other photo's grid tile, source and key stay as they were.
+#[test]
+fn a_raws_grid_tile_is_developed_from_a_larger_source_and_keyed_apart() {
+    use crate::media::{SourceRef, THUMB_RAW_EDGE, content_key, thumb_content_key, thumb_disk_key, thumb_raw_source};
+    let dir = temp_dir("rawedge");
+    write_png(&dir.join("src/a.png"), 3);
+    std::fs::write(dir.join("src/b.dng"), crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("lib"), false).unwrap();
+    s.execute("library.import", &json!({"paths": [dir.join("src").to_string_lossy()]})).unwrap();
+    let ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).collect();
+    assert_eq!(ids.len(), 2);
+    let edge = |s: &mut Session, id: PhotoId| match s.thumb_job(id, 512).unwrap().source {
+        SourceRef::File { max_edge, .. } => max_edge,
+        _ => panic!("a file's source is read from the file"),
+    };
+    let (mut raws, mut others) = (0, 0);
+    for id in ids {
+        let p = (**s.catalog.photo(id).unwrap()).clone();
+        let key = s.thumb_job(id, 512).unwrap().cache.unwrap().1;
+        let hash = crate::media::MediaCache::grid_hash_uncached(&p);
+        if p.develops_raw() {
+            raws += 1;
+            assert!(thumb_raw_source(&p));
+            assert_eq!(edge(&mut s, id), THUMB_RAW_EDGE, "a raw tile comes from the larger source");
+            assert_ne!(key, thumb_disk_key(&content_key(&p), hash, 512), "…and is not the tile cached from the small one");
+            assert_eq!(key, thumb_disk_key(&thumb_content_key(&p), hash, 512));
+            // a raw the decoder can't bin (lens opcodes), or one shown from its embedded preview, keeps its source and key
+            let mut lens = p.clone();
+            lens.embedded_lens = Some(Default::default());
+            let mut preview = p.clone();
+            preview.set_preview_only(Some("unsupported".into()));
+            for q in [&lens, &preview] {
+                assert!(!thumb_raw_source(q));
+                assert_eq!(thumb_content_key(q), content_key(q));
+            }
+        } else {
+            others += 1;
+            assert!(!thumb_raw_source(&p));
+            assert_eq!(edge(&mut s, id), 512, "a rendered file's tile is as it was");
+            assert_eq!(key, thumb_disk_key(&content_key(&p), hash, 512), "…under the same key");
+        }
+    }
+    assert_eq!((raws, others), (1, 1));
+    let _ = std::fs::remove_dir_all(&dir);
+}

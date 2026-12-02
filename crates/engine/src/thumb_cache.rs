@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use lightcraft_catalog::{PhotoId, Source};
 use serde_json::{Value, json};
 
-use crate::media::{MediaCache, THUMB_SIZES, content_key, thumb_disk_key};
+use crate::media::{MediaCache, THUMB_SIZES, thumb_content_key, thumb_disk_key};
 use crate::{Result, Session};
 
 /// The most photos one `library.thumbPaths` call may ask about (`paths` and `ids` together).
@@ -82,7 +82,7 @@ impl Session {
             ThumbSize::Grid => {
                 // (the settings hash is worked out here, not through the grid's cache: asking about
                 // many photos must not push out the entries of the ones the grid shows)
-                let (ck, hash) = (content_key(p), MediaCache::grid_hash_uncached(p));
+                let (ck, hash) = (thumb_content_key(p), MediaCache::grid_hash_uncached(p));
                 for b in THUMB_SIZES.iter().rev().copied() {
                     if let Some(path) = disk.file_of(thumb_disk_key(&ck, hash, b)) {
                         return Found { thumb: Some(text(path)), edge: Some(b), cropped: None };
