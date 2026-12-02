@@ -203,7 +203,15 @@ fn synchronize_folder_can_remove_missing_photos() {
     assert_eq!((r["missing"].clone(), r["removedMissing"].clone()), (json!(2), json!(0)), "no tick, nothing removed: {r}");
     assert_eq!(library_count(&s), 4);
 
-    let r = s.execute("folder.sync", &json!({"path": trip, "removeMissing": true})).unwrap();
+    // a dry run only looks, whatever else is asked
+    dir.png("Trip/new.png", 60);
+    let r = s.execute("folder.sync", &json!({"path": trip, "dryRun": true, "removeMissing": true})).unwrap();
+    assert_eq!((r["missing"].clone(), r["removedMissing"].clone()), (json!(2), json!(0)), "a dry run removes nothing: {r}");
+    assert_eq!(library_count(&s), 4);
+
+    // the Synchronize box: remove, but only list the new files (it imports them in the background)
+    let r = s.execute("folder.sync", &json!({"path": trip, "import": false, "removeMissing": true})).unwrap();
+    assert_eq!((r["imported"].clone(), r["newFiles"].as_array().map(Vec::len)), (json!(0), Some(1)), "{r}");
     assert_eq!((r["missing"].clone(), r["removedMissing"].clone()), (json!(2), json!(2)), "{r}");
     assert_eq!(library_count(&s), 2, "Trip's two are gone from the library; Other's missing photo is another folder's");
     s.execute("edit.undo", &json!({})).unwrap();
