@@ -1,5 +1,11 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-01 20:50 — main session: evening batch live
+- Merged + live (20:48 start, main a74785fe3): export page (e19ccbd30), left off per folder (563be002d), ⇧+wheel run pick
+  (a74785fe3), denoise-remove restores NR (5af576758), storage session's dev debug-info trim (04e2de3b2).
+- Checked: left-off/filmstrip/grid/shoot + wheel/detail tests green, clippy ui-egui clean, fmt, parity. Live screenshot:
+  export. tab present, filmstrip on the left-off photo. Bryan had quit the app; opened fresh with the new build.
+- Still queued: dust/spots card (claude/spots-card, ~/crafts/lc-hsl), agent-previews (needs no-sweep proof).
 ## 12-01 — ⇧+wheel picks a run of photos (Claude, side session, branch `claude/shift-wheel`, NOT merged)
 Bryan 12-01 (wheel stepping works for him): "if i hit shift and scroll i want to be able to mass select them like that
 too". ⇧ + wheel over the photo (Steps Photos mode, same gates: Fit, no tool / brush / Crop / panel) steps one photo
