@@ -258,7 +258,7 @@ fn undo_and_put_back_bring_the_original_first_and_the_tile_renders_again() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(src.exists() && s.catalog.photo(ids[0]).is_some(), "the original and the photo are back");
     assert!(gone(&files), "undo does not make tiles from nothing");
-    forget_memory(&mut s);
+    // (no forget_memory: the delete dropped the copy in memory too)
     let writes = s.media.rendered.disk().unwrap().writes.load(Ordering::Relaxed);
     assert_eq!(tiles(&mut s, ids[0]), files, "rendered again, under the same keys");
     assert!(s.media.rendered.disk().unwrap().writes.load(Ordering::Relaxed) > writes, "a render, not a restore");

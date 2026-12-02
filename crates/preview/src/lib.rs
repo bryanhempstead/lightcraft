@@ -88,6 +88,14 @@ impl PreviewCache {
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, img, c);
     }
 
+    /// Forget `key`: its memory entry and its file on disk (none of either is fine).
+    pub fn remove(&self, key: Hash128) {
+        self.mem.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        if let Some(d) = &self.disk {
+            d.remove(key);
+        }
+    }
+
     /// Like [`Self::put`], but the disk write (a JPEG encode) happens on a background thread, so
     /// the caller (a render about to hand its result to the screen) isn't held up.
     pub fn put_deferred(self: &Arc<Self>, key: Hash128, img: Arc<Rgba8>) {

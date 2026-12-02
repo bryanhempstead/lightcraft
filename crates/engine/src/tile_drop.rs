@@ -34,12 +34,13 @@ impl Session {
             return;
         }
         let contents: HashSet<String> = gone.iter().map(|p| content_key(p)).collect();
-        let mut kept: HashSet<Hash128> = HashSet::new();
+        // (a set: a whole-folder delete queues tens of thousands of keys)
+        let mut kept: HashSet<Hash128> = self.tile_drops.iter().copied().collect();
         for p in self.catalog.photos().filter(|p| contents.contains(&content_key(p))) {
             kept.extend(tile_keys(p));
         }
         for key in gone.iter().flat_map(|p| tile_keys(p)) {
-            if !kept.contains(&key) && !self.tile_drops.contains(&key) {
+            if kept.insert(key) {
                 self.tile_drops.push(key);
             }
         }
@@ -52,10 +53,8 @@ impl Session {
         if !saved {
             return;
         }
-        if let Some(disk) = self.media.rendered.disk() {
-            for key in keys {
-                disk.remove(key);
-            }
+        for key in keys {
+            self.media.rendered.remove(key);
         }
     }
 }
