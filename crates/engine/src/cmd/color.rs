@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use super::{CommandSpec, bad, cmd, f64_req, has_active};
 use crate::media::SourceLevel;
 use crate::{Result, Session};
+use lightcraft_catalog::PhotoId;
 
 /// Long edge of the proxy rendered for sampling.
 const PROBE_EDGE: usize = 384;
@@ -138,62 +139,117 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         "hue" | "sat" | "lum" => {
-            // the colour the mixer sees there: linear ProPhoto at the mixer's input (the mixer, the
-            // B&W mix and everything after them neutralized), averaged over a small area, never
-            // clipped to sRGB (a clipped saturated colour reads as the wrong hue)
-            // one sample per drag: the press point doesn't move, and a sample is a whole render
-            let cached = match &s.interaction {
-                Some(i) if i.photo == id => i.targeted_sample.filter(|(sx, sy, _)| *sx == x && *sy == y).map(|(_, _, v)| v),
-                _ => None,
-            };
-            let [l, ch, h] = match cached {
-                Some(v) => v,
-                None => {
-                    let rgb = {
-                        let mut n = d.clone();
-                        n.mixer = Default::default();
-                        n.bw_mix = Default::default();
-                        after_mixer_neutral(&mut n);
-                        let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad(c, e))?;
-                        let info = s.source_info(id);
-                        lightcraft_pipeline::point_color_cr::sample(&src, &info, &n, x, y).ok_or_else(|| bad(c, "nothing to sample there"))?
-                    };
-                    let v = pp_to_oklch(rgb);
-                    if let Some(i) = s.interaction.as_mut().filter(|i| i.photo == id) {
-                        i.targeted_sample = Some((x, y, v));
-                    }
-                    v
-                }
-            };
-            let bw = d.treatment == Treatment::Bw || d.profile.id == "lc.mono";
+            let (bw, bands, sample) = targeted_bands_at(s, c, id, &d, x, y)?;
             label = if bw { "B&W Mix" } else { "Color Mixer" };
             // Lightroom moves the two neighbouring bands the colour sits between, more of the
             // nearer one. `fromStart`: `delta` is the whole drag so far, applied to the values at
-            // the start of the interaction (whole slider steps, nothing lost to rounding)
+            // the start of the interaction (whole slider steps, nothing lost to rounding);
+            // `round`: whole steps from the current values (an arrow key's step)
             let from_start = p.get("fromStart").and_then(Value::as_bool).unwrap_or(false);
+            let round = from_start || p.get("round").and_then(Value::as_bool).unwrap_or(false);
             let base = match &s.interaction {
                 Some(i) if from_start && i.photo == id => (*i.original).clone(),
                 _ => d.clone(),
             };
-            for (i, k) in lightcraft_pipeline::colorops::targeted_bands(l, ch, h) {
-                let Some(band) = MIXER_BANDS.get(i) else { continue };
-                if k < 0.05 {
-                    continue;
-                }
+            for (band, k) in bands {
                 let ctl = if bw { format!("bw.{band}") } else { format!("mixer.{band}.{target}") };
                 let mut v = controls::get(&base, &ctl).unwrap_or(0.0) + delta * k as f64;
-                if from_start {
+                if round {
                     v = v.round();
                 }
                 controls::set(&mut d, &ctl, v);
                 changed.insert(ctl.clone(), json!(controls::get(&d, &ctl)));
             }
-            changed.insert("sample".into(), json!({"hue": (h as f64).to_degrees().rem_euclid(360.0), "chroma": ch, "lum": l}));
+            changed.insert("sample".into(), json!({"hue": (sample[2] as f64).to_degrees().rem_euclid(360.0), "chroma": sample[1], "lum": sample[0]}));
         }
         _ => return Err(bad(c, "target must be curve, hue, sat or lum")),
     }
-    s.set_develop(id, d, label)?;
+    // arrow-key steps (`merge`): a run of them is one undo step
+    if p.get("merge").and_then(Value::as_bool).unwrap_or(false) {
+        s.set_develop_keyed(id, d, label, Some("targeted.keys"))?;
+    } else {
+        s.set_develop(id, d, label)?;
+    }
     Ok(Value::Object(changed))
+}
+
+/// The colour (OkLCh) the colour mixer sees at normalized `(x, y)` of photo `id`: linear ProPhoto at
+/// the mixer's input (the mixer, the B&W mix and everything after them neutralized), averaged over a
+/// small area, never clipped to sRGB (a clipped saturated colour reads as the wrong hue). One
+/// sample per drag (the press point doesn't move and a sample is a whole render), and per spot
+/// while the settings it sees are the same: hovering, arrow-key steps and the drag share it.
+fn targeted_color(s: &mut Session, c: &str, id: PhotoId, d: &DevelopSettings, x: f64, y: f64) -> Result<[f32; 3]> {
+    if let Some(i) = &s.interaction
+        && i.photo == id
+        && let Some((_, _, v)) = i.targeted_sample.filter(|(sx, sy, _)| *sx == x && *sy == y)
+    {
+        return Ok(v);
+    }
+    let mut n = d.clone();
+    n.mixer = Default::default();
+    n.bw_mix = Default::default();
+    after_mixer_neutral(&mut n);
+    if let Some((pid, px, py, pn, v)) = &s.targeted_probe
+        && *pid == id
+        && *px == x
+        && *py == y
+        && *pn == n
+    {
+        let v = *v;
+        if let Some(i) = s.interaction.as_mut().filter(|i| i.photo == id) {
+            i.targeted_sample = Some((x, y, v));
+        }
+        return Ok(v);
+    }
+    let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad(c, e))?;
+    let info = s.source_info(id);
+    let rgb = lightcraft_pipeline::point_color_cr::sample(&src, &info, &n, x, y).ok_or_else(|| bad(c, "nothing to sample there"))?;
+    let v = pp_to_oklch(rgb);
+    if let Some(i) = s.interaction.as_mut().filter(|i| i.photo == id) {
+        i.targeted_sample = Some((x, y, v));
+    }
+    s.targeted_probe = Some((id, x, y, n, v));
+    Ok(v)
+}
+
+/// The bands the targeted colour tool moves at `(x, y)`: (the B&W mix is shown, [(band, share)], the OkLCh sample).
+fn targeted_bands_at(
+    s: &mut Session,
+    c: &str,
+    id: PhotoId,
+    d: &DevelopSettings,
+    x: f64,
+    y: f64,
+) -> Result<(bool, Vec<(&'static str, f32)>, [f32; 3])> {
+    let sample = targeted_color(s, c, id, d, x, y)?;
+    let bw = d.treatment == Treatment::Bw || d.profile.id == "lc.mono";
+    let bands = lightcraft_pipeline::colorops::targeted_bands(sample[0], sample[1], sample[2])
+        .into_iter()
+        .filter(|(_, k)| *k >= 0.05)
+        .filter_map(|(i, k)| MIXER_BANDS.get(i).map(|b| (*b, k)))
+        .collect();
+    Ok((bw, bands, sample))
+}
+
+/// `develop.targetedPreview`: the sliders `develop.targeted` would move at `(x, y)`, nothing changed.
+fn targeted_preview(s: &mut Session, p: &Value) -> Result<Value> {
+    let c = "develop.targetedPreview";
+    let (x, y) = (f64_req(p, "x", c)?, f64_req(p, "y", c)?);
+    let target = p.get("target").and_then(Value::as_str).unwrap_or("hue");
+    if !matches!(target, "hue" | "sat" | "lum") {
+        return Err(bad(c, "target must be hue, sat or lum"));
+    }
+    let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+    let d = (*s.develop_of(id).unwrap_or_default()).clone();
+    let (bw, bands, sample) = targeted_bands_at(s, c, id, &d, x, y)?;
+    let controls: Vec<Value> = bands
+        .iter()
+        .map(|(band, k)| {
+            let ctl = if bw { format!("bw.{band}") } else { format!("mixer.{band}.{target}") };
+            json!({"control": ctl, "share": k})
+        })
+        .collect();
+    Ok(json!({"controls": controls, "sample": {"hue": (sample[2] as f64).to_degrees().rem_euclid(360.0), "chroma": sample[1], "lum": sample[0]}}))
 }
 
 fn index(p: &Value, c: &str) -> Result<usize> {
@@ -241,9 +297,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Targeted Adjustment",
             [],
             None,
-            "{target: curve|hue|sat|lum, x, y (normalized image coords), delta (slider units; point curves: output levels 0..255), channel?: parametric|master|red|green|blue (curve), fromStart?: bool (hue/sat/lum: delta is the whole drag, applied to the values when develop.beginInteraction started, rounded to whole steps)} — adjusts the curve region / the two neighbouring color-mixer bands the colour under the point sits between (as Lightroom Classic); returns the changed controls and the sampled colour (`sample`: OkLCh hue in degrees, chroma, lightness)",
+            "{target: curve|hue|sat|lum, x, y (normalized image coords), delta (slider units; point curves: output levels 0..255), channel?: parametric|master|red|green|blue (curve), fromStart?: bool (hue/sat/lum: delta is the whole drag, applied to the values when develop.beginInteraction started, rounded to whole steps), round?: bool (hue/sat/lum: whole steps from the current values — an arrow key), merge?: bool (a run of calls is one undo step — arrow keys)} — adjusts the curve region / the two neighbouring color-mixer bands the colour under the point sits between (as Lightroom Classic); returns the changed controls and the sampled colour (`sample`: OkLCh hue in degrees, chroma, lightness)",
             has_active,
             targeted
+        ),
+        cmd!(
+            query "develop.targetedPreview",
+            "Targeted Adjustment Preview",
+            [],
+            None,
+            "{target: hue|sat|lum, x, y (normalized image coords)} → {controls: [{control, share}], sample} — the color-mixer (or B&W mix) sliders `develop.targeted` would move at that point, more of the one with the bigger share; changes nothing (the UI highlights them on hover)",
+            has_active,
+            targeted_preview
         ),
         cmd!("pointColor.delete", "Delete Point Color Sample", [], None, "{index}", has_active, |s, p| {
             let c = "pointColor.delete";

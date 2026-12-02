@@ -309,3 +309,33 @@ fn off_by_default_nothing_is_written() {
     assert!(s.execute("fav.keep", &json!({})).is_err(), "no keep folder: an error, nothing copied");
     assert!(!s.fav_keep_status().on);
 }
+
+#[test]
+fn a_photo_says_where_its_copy_is_or_that_it_waits_or_failed() {
+    use crate::fav_keep::PhotoKeep;
+    let dir = temp_dir("photostate");
+    let root = dir.join("LOT48/LightCraft Favorites");
+    let (mut s, ids) = setup(&dir, 3, &root);
+    // not hearted: nothing to say
+    assert_eq!(s.fav_keep_photo(ids[0]), None);
+    // hearted while the disk is away: waiting (offline once the pass has looked)
+    heart(&mut s, ids[0]);
+    assert_eq!(s.fav_keep_photo(ids[0]), Some(PhotoKeep::Waiting { offline: false }));
+    pass(&mut s);
+    assert_eq!(s.fav_keep_photo(ids[0]), Some(PhotoKeep::Waiting { offline: true }));
+    // the original vanishes before it was ever copied: failed, with the reason
+    std::fs::create_dir_all(dir.join("LOT48")).unwrap();
+    heart(&mut s, ids[1]);
+    std::fs::remove_file(path(&s, ids[1])).unwrap();
+    pass(&mut s);
+    assert!(matches!(s.fav_keep_photo(ids[1]), Some(PhotoKeep::Failed(why)) if !why.is_empty()), "{:?}", s.fav_keep_photo(ids[1]));
+    // the first one landed once the disk was there: its copy's path
+    let k = kept(&s.catalog, ids[0]).unwrap();
+    assert_eq!(s.fav_keep_photo(ids[0]), Some(PhotoKeep::Kept { path: k.path.clone(), using_kept: false }));
+    // unhearted keeps saying where the copy is; forgotten says nothing
+    s.execute("photo.favorite", &json!({"favorite": false, "ids": [ids[0].0]})).unwrap();
+    assert_eq!(s.fav_keep_photo(ids[0]), Some(PhotoKeep::Kept { path: k.path, using_kept: false }));
+    s.execute("fav.forget", &json!({"ids": [ids[0].0]})).unwrap();
+    assert_eq!(s.fav_keep_photo(ids[0]), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}

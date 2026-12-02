@@ -94,16 +94,7 @@ impl Frame {
         let Some(wp) = self.warp.as_ref().filter(|w| w.moves_pixels()) else { return };
         let a = self.crop.output_to_source(self.ow, self.oh, 1.0, 1.0);
         let (w, h) = (self.ow, self.oh);
-        let fits = |t: f64| {
-            (0..=48).all(|i| {
-                let u = i as f64 / 48.0;
-                [(u, 0.0), (u, 1.0), (0.0, u), (1.0, u)].iter().all(|&(x, y)| {
-                    let p = Point::new(0.5 + t * (x - 0.5), 0.5 + t * (y - 0.5));
-                    let s = wp.to_source(a.apply(p), 1);
-                    s.x >= -1e-6 * w && s.y >= -1e-6 * h && s.x <= w * (1.0 + 1e-6) && s.y <= h * (1.0 + 1e-6)
-                })
-            })
-        };
+        let fits = |t: f64| crop_edges_fit(wp, &a, w, h, t, 48);
         if fits(1.0) {
             return;
         }
@@ -115,6 +106,16 @@ impl Frame {
         let t = lo.max(0.02);
         let r = self.crop.rect;
         self.crop.rect = Rect::from_center(r.center(), r.width() * t, r.height() * t);
+    }
+
+    /// Whether the crop `g` (a rectangle of the straightened frame, turned by `g.angle`) takes in
+    /// nothing outside the warped source (perspective, Upright, lens distortion): what Constrain
+    /// Crop keeps true. Always true when nothing is warped. The Crop tool asks it while a handle is
+    /// dragged, so the dragged edge stops where the picture ends instead of the whole crop being
+    /// shrunk about its centre afterwards.
+    pub fn crop_inside_source(&self, g: CropGeometry) -> bool {
+        let Some(wp) = self.warp.as_ref().filter(|w| w.moves_pixels()) else { return true };
+        crop_edges_fit(wp, &g.output_to_source(self.ow, self.oh, 1.0, 1.0), self.ow, self.oh, 1.0, 32)
     }
 
     /// Add automatically estimated lateral CA (`[α_R, α_B]`, see [`crate::optics::estimate_lateral_ca`]).
@@ -374,6 +375,19 @@ fn sample_warped(base: &Rgb32f, sx: f64, sy: f64, wp: &Warp, o2t: Affine, w: usi
 
 /// Whole-image rectangle in normalized coordinates.
 pub const FULL: Rect = Rect::UNIT;
+
+/// Whether the edges of the output rectangle scaled by `t` about its centre (`a`: output unit square →
+/// source pixels, `n` samples per side) all land inside the `w × h` source once warped.
+fn crop_edges_fit(wp: &Warp, a: &Affine, w: f64, h: f64, t: f64, n: usize) -> bool {
+    (0..=n).all(|i| {
+        let u = i as f64 / n as f64;
+        [(u, 0.0), (u, 1.0), (0.0, u), (1.0, u)].iter().all(|&(x, y)| {
+            let p = Point::new(0.5 + t * (x - 0.5), 0.5 + t * (y - 0.5));
+            let s = wp.to_source(a.apply(p), 1);
+            s.x >= -1e-6 * w && s.y >= -1e-6 * h && s.x <= w * (1.0 + 1e-6) && s.y <= h * (1.0 + 1e-6)
+        })
+    })
+}
 
 #[cfg(test)]
 mod tests {

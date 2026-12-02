@@ -242,3 +242,78 @@ shoots is panoramas (handheld, aperture priority), so finding them readily comes
   frames back.
 - **Second Brain** reads and acts through the same commands (`merge.candidates`, `merge.thumbs`,
   …; see `docs/control-protocol.md` → merges.), so both apps always show the same groups.
+
+## sequence. — shots fired back to back (Bryan 2026-11-24, built 12-02)
+
+Wedding shots fired back to back — more than two frames, the camera hardly moving — are not
+panoramas, brackets or focus stacks and are never merged. They form a `sequence.` group
+(`crates/engine/src/sequence.rs`, `cmd/sequence.rs`; UI `crates/ui-egui/src/sequences.rs`):
+
+- **Found** after everything else, from the runs the other kinds leave (`merge_find::decide_with`,
+  the near-duplicate runs `decide` drops): three frames or more, each confirmed as one scene with
+  the next by feature matching (the camera hardly moved, turned back and forth, or followed a
+  subject). The panoramas, HDRs and focus stacks found are the same with it on or off. Same shoots
+  and pools as the other kinds. Off in a CLI / MCP session unless asked (`merge.find {sequences:
+  true}`); on in the app (Settings ▸ merge. ▸ sequence. ▸ find). Folders already looked at get
+  their sequences with find. / recheck.merges. (switching any kind on in Settings only looks at new or
+  changed folders; a folder already scanned needs find. or recheck.merges. — Settings says so).
+- **Per kind in Settings ▸ merge.** every kind has `find:` (on / off: nothing of that kind is
+  found or stored) and `show from:` (maybe. / likely. / sure.: groups of that kind less sure are
+  not shown, on top of the overall floor); `sequence.` adds `stack:` (off: a kept sequence is grouped,
+  not stacked), `fps:`, `hold last:` and `ping.pong:` (how the loop plays and exports).
+- **By hand**: picked photos → Photo ▸ Photo Merge ▸ Mark as Sequence (`sequence.mark`): two stills
+  or more, in capture order, refused when a frame is in a hdr. / panorama. / stack. group (send it
+  back first). **send.back.** (`merge.dismiss`) undoes it; restore. brings it back. A hand mark replaces
+  the sent-back records that lie wholly inside the pick (not those with a frame outside it).
+- **Never takes a frame out of a stack he made**: when any frame of a sequence is in another stack, the
+  frames are grouped as a sequence. but not stacked, and mark / keep / restore. say so ("already in a
+  stack", a toast, `note` / `notes` in the result). A keep of several groups that share frames stacks the
+  first and groups the rest, in one valid undo step. send.back. dissolves the stack only when it holds
+  nothing but the group's frames (some may be gone since); a stack with anything else in it is his.
+  The grid's and filmstrip's `sequence. N` badge names a stack only for a kept group whose stack is
+  exactly its live frames; any other stack keeps its own count badge.
+- **Stack-like**: a kept sequence (marked by hand, or keep. on a found one) is a catalog stack,
+  collapsed, so the grid and filmstrip show one cell with a `sequence. N` badge (expand / collapse
+  like any stack); a found one that isn't kept carries a `sequence. N` badge on each frame (a click
+  plays it). The merges page shows it with a `sequence.` kind chip and play. in place of merge.;
+  its panel offers play. / sync.across. / export.gif. / export.mp4. / export.webp. and the footer plays /
+  sends back. After a mark or keep the active photo is the stack's top (the Info panel follows the grid).
+- **Loop preview** (`dialog.sequencePreview`): the frames at fps. (2 / 4 / 8 / 12 / 24), the last
+  held for hold. (0 – 4 s), ping.pong. (back through the middle, the ends not shown twice),
+  pause. / play., Esc closes (pausing by `sequence.playSet {paused}` keeps the position). `sequence.preview`
+  returns the beats for scripts. The window decodes at most 48 frames, 512 px on the long edge: a longer
+  sequence plays every 2nd / 3rd frame (it says so); the export always has every frame.
+- **sync.** (`sequence.sync`): one frame's settings (the active one, or `from`) go to every other
+  frame — `develop.sync` with the sequence as the selection, one undo step, the selection put back.
+- **Export** (`sequence.export {format: gif|mp4|webp}`): each frame rendered by the export pipeline
+  (its settings, JPEG at the edge), put together with ffmpeg (the slideshow's runner) with the
+  loop's timing — GIF (palette, looping), MP4 (H.264, yuv420p), animated WebP (looping). In the app
+  on a worker with a toast; never over an existing file (`name 2.gif`); without ffmpeg — or an
+  ffmpeg built without the encoder (libwebp) — it says what to install and writes nothing. ffmpeg writes
+  to a hidden `.name.partial-…` file beside the target and the finished file is linked into place, so a
+  cancel or a failure removes only what that run made and never a file that was there. Quitting the app
+  cancels running exports: the encoder is killed and waited for, the work folder removed (a short wait).
+
+## A merged photo that is removed or deleted
+
+Removing a merged photo (remove., Delete Photo ▸ Remove / Trash, Delete Permanently, Empty Recently Deleted
+— every route through `delete_photos_permanently_ops`) shows its frames again (`merge.into` cleared, the rest
+of their mark kept) and its group goes back to open, as merge.unmerge does, in the same undo step: undo
+brings the merged photo back and hides the frames again. Frames removed in the same call stay removed. A merged
+photo in Recently Deleted (soft delete) leaves its frames hidden until it is restored or the list is emptied.
+A library that an older version left with frames hidden for a merged photo that no longer exists is repaired
+when it opens (`Session::heal_merge_marks`, saved like any change; a target that exists, even in Recently
+Deleted, is left alone).
+
+## The merge review queue and the after-merge view (Bryan 2026-11-24)
+
+Several picked groups (merge. on the merge page, or `merge.openGroups {ids}`) open the Merge box for
+one group after another: the box says `group 2 of 5`, **merge.** starts that merge (on the worker's
+queue) and brings up the next group, **skip.** leaves the group open and goes on, **cancel.** ends
+the review (`merge.skipGroup`). A sequence. is left out. When a group's merge finishes the merge page's
+right panel shows **merged.**: every merge of the queue, newest first (the list scrolls inside its panel),
+each with its result and sources, each row with develop. (opens it in Develop), remove. (out of LightCraft,
+the file stays) and del. (asks "to the trash?" in its row; the file goes to the Trash) —
+`merge.after {action, id, group?}`; a merge's close. dismisses that merge. A merge whose bookkeeping failed
+is not listed; one that finishes while a "to the trash?" ask is open waits so no row moves under it. When a
+group can't be queued the Merge box stays on it, with the rest of the review, and says why.

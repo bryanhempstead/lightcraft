@@ -120,6 +120,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     });
     let mut close = false;
     let mut confirm = false;
+    let mut skip = false;
     // the OK button this frame (empty: none) and whether it only closes: Return presses it
     let mut ok_button: (bool, bool) = (false, false);
     // "Export One File" / "Export 12 Files", as Lightroom titles it
@@ -844,6 +845,15 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                         if crate::widgets::accent_button(ui, "dialogOk", "merge.").clicked() {
                             confirm = true;
                         }
+                        // several picked groups, one after another: skip. leaves this one open and goes on
+                        if app.merge.review.on()
+                            && !app.merge.dialog_groups.is_empty()
+                            && crate::widgets::text_button(ui, "dialogSkip", "skip.", false)
+                                .on_hover_text(crate::i18n::tr("Leave this group for later: the next one comes up"))
+                                .clicked()
+                        {
+                            skip = true;
+                        }
                         if crate::widgets::text_button(ui, "dialogCancel", "cancel.", false).clicked() {
                             close = true;
                         }
@@ -1003,6 +1013,16 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     // a dialog the action opens (Export's Existing File question) replaces this one
     let mut follow = None;
+    // skip.: the next group's Merge box replaces this one (the box on screen is a copy)
+    if skip && !confirm && !close {
+        match app.run("merge.skipGroup", json!({})) {
+            Ok(_) => {
+                follow = app.ui.dialog.take();
+                close = follow.is_none();
+            }
+            Err(e) => app.toast(ctx, e),
+        }
+    }
     if confirm {
         let before = app.ui.dialog.take();
         let r = confirm_dialog(app, &dlg);
@@ -1012,7 +1032,10 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             // the import review stays open on an error (e.g. an unusable folder template), and so
             // does Export (e.g. no folder chosen) so the choices aren't lost, and Enhance (nothing
             // chosen yet)
-            Err(e) if matches!(dlg, Dialog::Import { .. } | Dialog::Export { .. } | Dialog::Enhance { .. }) => app.toast(ctx, e),
+            // (a Merge box whose group could not be queued stays on it, with the rest of its review)
+            Err(e) if matches!(dlg, Dialog::Import { .. } | Dialog::Export { .. } | Dialog::Enhance { .. } | Dialog::Merge { .. }) => {
+                app.toast(ctx, e)
+            }
             // sync.time. stays open with the reason (the time didn't parse, the photos moved…)
             Err(e) if matches!(&dlg, Dialog::CaptureTime { mode, .. } if mode == crate::capture_time_dialog::SYNC) => app.toast_error(ctx, e),
             // the SAM 3 dialog stays open to show the download (or why it can't start)
@@ -1045,7 +1068,13 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     app.ui.dialog = match follow.or_else(|| app.ui.dialog_next.take()) {
         Some(next) => Some(next),
-        None if close => None,
+        // (cancel. ends a review of several groups)
+        None if close => {
+            if matches!(dlg, Dialog::Merge { .. }) {
+                app.merge.review = Default::default();
+            }
+            None
+        }
         None => Some(dlg),
     };
 }

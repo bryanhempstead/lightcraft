@@ -2,10 +2,12 @@
 //! Favorites goes to the engine, the `kept.` mark on a heart, the favorites. row's counts and a
 //! toast when the keep folder's disk (LOT48) is offline with copies waiting.
 
-use egui::{Color32, Painter, Rect, Stroke, pos2, vec2};
+use egui::{Color32, Painter, Rect, RichText, Sense, Stroke, pos2, vec2};
+use lightcraft_engine::fav_keep::PhotoKeep;
 
 use crate::LightcraftApp;
 use crate::theme::Tokens;
+use crate::widgets::register;
 
 /// The keep folder the settings ask for, when this app may write there ([`LightcraftApp::fav_keep_live`]).
 pub fn wanted_root(app: &LightcraftApp) -> Option<std::path::PathBuf> {
@@ -83,4 +85,54 @@ pub fn kept_mark(p: &Painter, t: &Tokens, heart: Rect) {
     let pts = [pos2(c.x - s * 0.75, c.y), pos2(c.x - s * 0.15, c.y + s * 0.6), pos2(c.x + s * 0.8, c.y - s * 0.6)];
     p.line_segment([pts[0], pts[1]], Stroke::new(1.3, Color32::WHITE));
     p.line_segment([pts[1], pts[2]], Stroke::new(1.3, Color32::WHITE));
+}
+
+/// What the Info panel's `kept.` line says for a photo's keeper state: the text and whether it is
+/// the kept copy's path (clicking it reveals the copy).
+pub fn info_text(k: &PhotoKeep, disk: &str) -> (String, bool) {
+    match k {
+        PhotoKeep::Kept { path, .. } => (path.clone(), true),
+        PhotoKeep::Waiting { offline: true } => (format!("waiting · {disk} is offline"), false),
+        PhotoKeep::Waiting { offline: false } => ("waiting".into(), false),
+        PhotoKeep::Failed(why) => (format!("failed · {why}"), false),
+    }
+}
+
+/// Info ▸ File: one quiet line, `kept.` + where the favorite's kept copy is (click: reveal it through
+/// `app.showInFinder`), or waiting / failed. Nothing for a photo the keeper has nothing to say about.
+pub fn info_line(app: &mut LightcraftApp, ui: &mut egui::Ui, id: lightcraft_catalog::PhotoId) {
+    let Some(k) = app.session.fav_keep_photo(id) else { return };
+    let t = Tokens::get(ui.ctx());
+    let disk = app.session.fav_keep_status().disk;
+    let (text, is_path) = info_text(&k, &disk);
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.set_max_width((ui.available_width() - 8.0).max(20.0)); // in line with the fields above
+        ui.label(RichText::new("kept.").size(11.5).color(t.text_dim));
+        let color = if is_path { t.text_label } else { t.text_dim };
+        let mut label = egui::Label::new(RichText::new(&text).size(12.0).color(color)).truncate();
+        if is_path {
+            label = label.sense(Sense::click());
+        }
+        let r = ui.add(label);
+        register(ui.ctx(), "info:kept", r.rect);
+        let tip = match &k {
+            PhotoKeep::Kept { path, using_kept: true } => {
+                format!("{path}\nthe original is gone: this photo shows its kept copy\nclick to show it in the file manager")
+            }
+            PhotoKeep::Kept { path, .. } => format!("{path}\nclick to show the kept copy in the file manager"),
+            PhotoKeep::Waiting { .. } => "this favorite's original is copied to the keep folder soon".into(),
+            PhotoKeep::Failed(why) => format!("couldn't be kept: {why}\ntried again later"),
+        };
+        let r = r.on_hover_text(crate::i18n::tr(&tip));
+        if is_path {
+            let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if r.clicked()
+                && let Err(e) = app.run("app.showInFinder", serde_json::json!({"kept": true}))
+            {
+                app.toast(ui.ctx(), e);
+            }
+        }
+    });
 }

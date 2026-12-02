@@ -1518,3 +1518,85 @@ fn a_hand_drag_leaves_the_photo_where_it_was_dropped() {
         }
     }
 }
+
+/// Bryan, 2026-12-02: "dragging the bottom edge of the crop box moved the whole crop" on a warped
+/// panorama: with Constrain Crop on, the bottom edge pulled past where the warped picture ends was kept,
+/// and the render then shrank the whole frame about its centre (top, left and right moved too). Now the
+/// dragged edge stops where the picture ends and nothing else moves — every edge and corner, down and out.
+#[test]
+fn with_constrain_crop_on_a_warped_photo_every_handle_moves_only_its_own_edges() {
+    // (handle, outward direction on screen)
+    let handles = [
+        (0usize, (-1.0, -1.0), &["x1", "y1"][..]),
+        (1, (1.0, -1.0), &["x0", "y1"]),
+        (2, (1.0, 1.0), &["x0", "y0"]),
+        (3, (-1.0, 1.0), &["x1", "y0"]),
+        (4, (0.0, -1.0), &["x0", "x1", "y1"]),
+        (5, (1.0, 0.0), &["x0", "y0", "y1"]),
+        (6, (0.0, 1.0), &["x0", "x1", "y0"]),
+        (7, (-1.0, 0.0), &["x1", "y0", "y1"]),
+    ];
+    let edge = |r: lightcraft_geom::Rect, e: &str| match e {
+        "x0" => r.x0,
+        "y0" => r.y0,
+        "x1" => r.x1,
+        _ => r.y1,
+    };
+    for (rot, lock) in [(0.0, false), (4.0, false), (0.0, true)] {
+        for (handle, (dx, dy), stays) in handles {
+            let mut h = demo();
+            h.request("ui.set", json!({"module": "develop", "view": "detail"}), T);
+            exec(
+                &mut h,
+                "develop.merge",
+                json!({"settings": {"geometry": {"vertical": 40, "horizontal": -20, "constrain_crop": true}}, "label": "warp"}),
+            );
+            exec(&mut h, "panel.crop", json!({}));
+            exec(&mut h, "crop.set", json!({"rect": [0.3, 0.3, 0.7, 0.7], "angle": rot}));
+            if lock {
+                exec(&mut h, "crop.aspect", json!({"aspect": "current"}));
+            }
+            exec(&mut h, "develop.endRun", json!({}));
+            h.step();
+            let before = crop(&h);
+            let a = widget(&h, &format!("cropHandle:{handle}")).center();
+            // a long way out, past the picture
+            drag(&mut h, a, a + egui::vec2(dx * 600.0, dy * 600.0) * 0.5, 14);
+            let after = crop(&h);
+            let slides = |e: &str| lock && ((matches!(handle, 4 | 6) && e.starts_with('x')) || (matches!(handle, 5 | 7) && e.starts_with('y')));
+            for e in stays.iter().filter(|e| !slides(e)) {
+                assert!(
+                    (edge(after, e) - edge(before, e)).abs() < 1e-6,
+                    "handle {handle}, rotate {rot}, lock {lock}: {e} moved: {before:?} -> {after:?}"
+                );
+            }
+            assert!(after != before, "handle {handle}, rotate {rot}, lock {lock}: it moved");
+            // what is stored is what the render shows: nothing is shrunk about the centre afterwards
+            let id = h.app.session.active().unwrap();
+            let d = h.app.session.develop_of(id).unwrap();
+            let p = h.app.session.catalog.photo(id).unwrap();
+            let shown =
+                lightcraft_pipeline::geometry::Frame::with_lens(p.width as usize, p.height as usize, &d, true, p.embedded_lens.as_ref()).crop.rect;
+            assert!(
+                (shown.x0 - after.x0).abs() < 2e-3
+                    && (shown.y0 - after.y0).abs() < 2e-3
+                    && (shown.x1 - after.x1).abs() < 2e-3
+                    && (shown.y1 - after.y1).abs() < 2e-3,
+                "handle {handle}, rotate {rot}, lock {lock}: the render moved the whole crop: stored {after:?}, shown {shown:?}"
+            );
+            if handle == 6
+                && rot == 0.0
+                && !lock
+                && let Some(dir) = std::env::var_os("LIGHTCRAFT_TEST_SHOTS")
+            {
+                let p = std::path::Path::new(&dir).join("crop-bottom-constrained-warp.png");
+                let r = h.request("ui.screenshot", json!({"path": p.to_string_lossy(), "headless": true}), T);
+                assert_eq!(r["ok"], true, "{r}");
+                exec(&mut h, "tool.done", json!({}));
+                let p = std::path::Path::new(&dir).join("crop-bottom-constrained-warp-done.png");
+                let r = h.request("ui.screenshot", json!({"path": p.to_string_lossy(), "headless": true}), T);
+                assert_eq!(r["ok"], true, "{r}");
+            }
+        }
+    }
+}

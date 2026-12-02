@@ -150,12 +150,16 @@ Several Claude sessions work on LightCraft at the same time. So that none undoes
 - Export goes through `lightcraft_engine::export` (one encoder for app, CLI, MCP and web); UI-only commands live in
   `crates/ui-egui/src/menus.rs`.
 - Shell gotcha: `mv`/`cp` are aliased interactive here — use `/bin/mv -f` / `/bin/cp -f`.
+- Test gotcha (2026-12-02): a test must never reach Bryan's real catalog, photos or Trash. A command with no
+  parameters may fall back to a real place (`library.migrateLightroom` did). Guard such fallbacks with
+  `trash::test_run()`; probe a suspect test under `sandbox-exec` with writes to /Volumes and /Users denied.
 - Format gotcha (2026-11-30): format only the files you changed (`rustfmt --edition 2024 <files>`), never `cargo fmt`
   / `cargo fmt -p <crate>` on main — dozens of files there are unformatted and a crate-wide fmt rewrites them all.
 - Library backup over the control channel is a command: `engine.execute {"command": "library.backup"}` (there is no
   `library.backup` method). Run it before every restart.
 - Parallel agents: separate git worktrees and `CARGO_TARGET_DIR=target/agent-<name>`; each agent uses its **own control port** (pick one in 18000–19999, never the default 7980) and its own scratch subfolder (`<scratch>/<agent-name>/`) — never `rm -rf` shared paths; delete your target dir when done (disk is shared); keep every `Cargo.toml` valid at all times (the `crates/*` glob means one broken manifest breaks everyone).
 - Disk: `tools/clean-target.sh` runs daily at 5:00 (Bryan's crontab) and deletes target/ files no build has read in 3 days. Dev builds use `debug = "line-tables-only"` (deps: none) — target/debug had reached 100+ GB and filled the disk (2026-11-30). Don't turn full debug info back on in the shared profile; use `--config profile.dev.debug=true` in your own target dir if you need a debugger.
+- **Shortcuts page:** `docs/shortcuts.md` lists every menu and key, generated from `menus.rs`, the engine commands and the keymap defaults. Whenever you add, move or rebind a menu item or shortcut, run `cargo xtask shortcuts` and commit the page with it; the test `shortcuts_page_is_current` (part of `ci`) fails when it is stale.
 - Test corpora: `cargo xtask corpus --download` into `corpus/` (gitignored, CC0 only). Never commit media.
 - Shared real-file test corpora (Photoshop-authored PSDs, etc.) live in [`storytold/photocraft-corpus`](https://github.com/storytold/photocraft-corpus), explained in [craftrules `standards/test-corpora.md`](https://github.com/storytold/craftrules/blob/main/standards/test-corpora.md). Never commit large binary fixtures to this repo; fetch them pinned by commit and sha256-verified, as PhotoCraft does with `cargo xtask corpus`.
 

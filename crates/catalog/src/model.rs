@@ -429,7 +429,8 @@ impl MergeMark {
     }
 }
 
-/// The kinds of photo merge (merges.): HDR from brackets, panorama, focus stack, HDR panorama.
+/// The kinds of photo merge (merges.): HDR from brackets, panorama, focus stack, HDR panorama — and
+/// `sequence.`, shots grouped but never merged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MergeType {
@@ -437,10 +438,19 @@ pub enum MergeType {
     Pano,
     Stack,
     HdrPano,
+    /// Not a merge: shots fired back to back with slight movement (a wedding's candids), grouped
+    /// and never merged (`sequence.`).
+    Sequence,
 }
 
 impl MergeType {
-    pub const ALL: [MergeType; 4] = [MergeType::Hdr, MergeType::Pano, MergeType::Stack, MergeType::HdrPano];
+    pub const ALL: [MergeType; 5] = [MergeType::Hdr, MergeType::Pano, MergeType::Stack, MergeType::HdrPano, MergeType::Sequence];
+    /// The kinds a Photo Merge makes a photo of (all but [`MergeType::Sequence`]).
+    pub const MERGES: [MergeType; 4] = [MergeType::Hdr, MergeType::Pano, MergeType::Stack, MergeType::HdrPano];
+    /// A sequence is grouped, never merged.
+    pub fn is_merge(self) -> bool {
+        self != MergeType::Sequence
+    }
     /// `hdr`, `pano`, `stack`, `hdrPano` (commands, records).
     pub fn id(self) -> &'static str {
         match self {
@@ -448,6 +458,7 @@ impl MergeType {
             MergeType::Pano => "pano",
             MergeType::Stack => "stack",
             MergeType::HdrPano => "hdrPano",
+            MergeType::Sequence => "sequence",
         }
     }
     /// The label on thumbnails and buttons: `hdr.`, `panorama.`, `focus.stack.`, `hdr.panorama.`.
@@ -457,6 +468,7 @@ impl MergeType {
             MergeType::Pano => "panorama.",
             MergeType::Stack => "focus.stack.",
             MergeType::HdrPano => "hdr.panorama.",
+            MergeType::Sequence => "sequence.",
         }
     }
     /// The Photo Merge command that makes it.
@@ -466,15 +478,18 @@ impl MergeType {
             MergeType::Pano => "merge.panorama",
             MergeType::Stack => "merge.focus",
             MergeType::HdrPano => "merge.hdrPanorama",
+            // never merged: the command that "makes" it only stacks and groups
+            MergeType::Sequence => "sequence.mark",
         }
     }
-    /// From an id, a tag or a Photo Merge kind (`hdr`, `pano.`, `panorama`, `focus`, `hdrPanorama`, `hdr.pano.`).
+    /// From an id, a tag or a Photo Merge kind (`hdr`, `pano.`, `panorama`, `focus`, `hdrPanorama`, `hdr.pano.`, `sequence.`).
     pub fn parse(s: &str) -> Option<MergeType> {
         match s.trim().trim_end_matches('.').to_ascii_lowercase().replace(['.', '-', '_', ' '], "").as_str() {
             "hdr" => Some(MergeType::Hdr),
             "pano" | "panorama" => Some(MergeType::Pano),
             "stack" | "focus" | "focusstack" => Some(MergeType::Stack),
             "hdrpano" | "hdrpanorama" => Some(MergeType::HdrPano),
+            "sequence" | "seq" => Some(MergeType::Sequence),
             _ => None,
         }
     }

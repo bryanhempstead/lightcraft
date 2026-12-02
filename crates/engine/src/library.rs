@@ -518,6 +518,12 @@ impl Session {
         self.requeue_pending_sidecars();
         // favorites kept safe: every favorite looked at again (copies a crash or an offline disk left)
         self.fav_keep_opened();
+        // merged photos an older version deleted left their frames hidden: show them again (saved below)
+        if self.heal_merge_marks() > 0
+            && let Err(e) = self.persist()
+        {
+            log::error!("library: {e}");
+        }
         // forget untouched Local records of folders not browsed for a while (journaled at once)
         if self.forget_local_days > 0 {
             let plan = self.forget_local(false, None);

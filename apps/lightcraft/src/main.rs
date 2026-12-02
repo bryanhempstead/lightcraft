@@ -72,6 +72,8 @@ impl eframe::App for App {
         lightcraft_ui_egui::theme::Tokens::default().chrome.to_normalized_gamma_f32()
     }
     fn on_exit(&mut self) {
+        // sequence. exports still running: cancelled, their encoder killed and temp folder removed
+        self.0.sequences.stop_all();
         if let Err(e) = self.1.save(&self.0) {
             log::error!("{e}");
         }

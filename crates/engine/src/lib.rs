@@ -79,6 +79,7 @@ pub mod rename;
 pub mod sb_api;
 pub mod sb_pipeline;
 pub mod segment;
+pub mod sequence;
 pub mod sidecar;
 pub mod slideshow;
 pub mod slideshow_draw;
@@ -489,6 +490,9 @@ pub struct Session {
     pub places: places::Places,
     /// Favorites kept safe: hearted photos' originals copied to the keep folder ([`fav_keep`]).
     pub fav_keep: fav_keep::FavKeep,
+    /// The targeted colour tool's last sample: (photo, x, y, the neutralized settings it was taken with, OkLCh) —
+    /// hovering, arrow-key steps and the drag that follows share one render.
+    pub(crate) targeted_probe: Option<(PhotoId, f64, f64, DevelopSettings, [f32; 3])>,
 }
 
 impl Default for Session {
@@ -637,9 +641,10 @@ impl Session {
             merge_find_job: None,
             pano_hint: Default::default(),
             merge_scanned: Default::default(),
-            merge_prefs: Default::default(),
+            merge_prefs: merge_prefs::MergePrefs::headless(),
             places: Default::default(),
             fav_keep: Default::default(),
+            targeted_probe: None,
         }
     }
 
@@ -1544,6 +1549,8 @@ mod tests_export_package;
 #[cfg(test)]
 mod tests_faces_auto;
 #[cfg(test)]
+mod tests_crop_warp;
+#[cfg(test)]
 mod tests_fav_keep;
 #[cfg(test)]
 mod tests_folders;
@@ -1569,6 +1576,8 @@ mod tests_library;
 mod tests_map;
 #[cfg(test)]
 mod tests_merge;
+#[cfg(test)]
+mod tests_merge_delete;
 #[cfg(test)]
 mod tests_merge_real;
 #[cfg(test)]
@@ -1605,6 +1614,8 @@ mod tests_recheck;
 mod tests_sb_pipeline;
 #[cfg(test)]
 mod tests_segment;
+#[cfg(test)]
+mod tests_sequences;
 #[cfg(test)]
 mod tests_settings_files;
 #[cfg(test)]

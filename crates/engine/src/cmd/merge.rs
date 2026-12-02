@@ -55,6 +55,18 @@ fn merged_ids(c: &str, p: &Value) -> Result<Vec<Value>> {
     p.get("ids").and_then(Value::as_array).cloned().ok_or_else(|| bad(c, "`ids`: merge group ids or merged photo ids"))
 }
 
+/// Run `f` with `sequences` (a parameter of find / recheck: look for `sequence.` groups too, or not)
+/// over the session's own setting.
+fn with_sequences(s: &mut Session, p: &Value, f: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
+    let prev = s.merge_prefs.sequence.find;
+    if let Some(on) = p.get("sequences").and_then(Value::as_bool) {
+        s.merge_prefs.sequence.find = on;
+    }
+    let r = f(s);
+    s.merge_prefs.sequence.find = prev;
+    r
+}
+
 fn kind_param(c: &str, p: &Value, key: &str) -> Result<Option<lightcraft_catalog::MergeType>> {
     match str_param(p, key) {
         None | Some("auto") | Some("auto.") => Ok(None),
@@ -71,12 +83,12 @@ fn merges_specs() -> Vec<CommandSpec> {
             "Find Merges",
             [],
             None,
-            "{scope?: {kind: all|folder|album, path?, deep?, id?} | path?, deep?: bool (a shoot folder with its camera subfolders: one pool), album?, background?: bool} — merges.: look for photo merges in three steps (frames fired close together by one body and lens; their thumbnails compared; classified and scored): frames overlapping after a shift → panorama. (exposure drift allowed), one framing at stepped exposures → hdr., one framing with the focus moving → focus.stack., brackets at shifted framings → hdr.panorama.; bursts are left out. Kept as open groups to review (frames already in a group, sent-back ones too, are never suggested again); background: true looks on a worker thread in the app (→ {queued}) → {found, groups: [{id, kind, tag, photos, state, result, folder, found, confidence, reasons}]}",
+            "{scope?: {kind: all|folder|album, path?, deep?, id?} | path?, deep?: bool (a shoot folder with its camera subfolders: one pool), album?, background?: bool, sequences?: bool (also look for sequence. groups: shots fired back to back that are no merge; Settings ▸ merge. ▸ sequence. ▸ find, off without the app)} — merges.: look for photo merges in three steps (frames fired close together by one body and lens; their thumbnails compared; classified and scored): frames overlapping after a shift → panorama. (exposure drift allowed), one framing at stepped exposures → hdr., one framing with the focus moving → focus.stack., brackets at shifted framings → hdr.panorama.; bursts and reframed shots are left out (or, with sequences, found as sequence. groups, never merged). Kept as open groups to review (frames already in a group, sent-back ones too, are never suggested again); background: true looks on a worker thread in the app (→ {queued}) → {found, groups: [{id, kind, tag, photos, state, result, folder, found, confidence, reasons}]}",
             always,
             |s, p| {
                 let scope = here_or(s, p, "merge.find")?;
                 let background = bool_or(p, "background", false) && s.vision.background;
-                s.merge_find(&scope, background)
+                with_sequences(s, p, |s| s.merge_find(&scope, background))
             }
         ),
         cmd!(
@@ -89,7 +101,7 @@ fn merges_specs() -> Vec<CommandSpec> {
             |s, p| {
                 let scope = here_or(s, p, "merge.recheck")?;
                 let background = bool_or(p, "background", false) && s.vision.background;
-                s.merge_recheck(&scope, background)
+                with_sequences(s, p, |s| s.merge_recheck(&scope, background))
             }
         ),
         cmd!(

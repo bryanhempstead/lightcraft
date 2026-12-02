@@ -51,7 +51,9 @@ pub mod recheck;
 pub mod remerge;
 pub mod render;
 pub mod sb_pipeline;
+pub mod sequences;
 pub mod shortcuts;
+pub mod shortcuts_page;
 pub mod softpaint;
 pub mod state;
 pub mod suggest;
@@ -100,6 +102,8 @@ mod tests_export_page;
 mod tests_eyedropper;
 #[cfg(test)]
 mod tests_fav_keep;
+#[cfg(test)]
+mod tests_shortcuts_page;
 #[cfg(test)]
 mod tests_filmstrip;
 #[cfg(test)]
@@ -182,6 +186,8 @@ mod tests_reorder;
 mod tests_sb_pipeline;
 #[cfg(test)]
 mod tests_scroll;
+#[cfg(test)]
+mod tests_sequences;
 #[cfg(test)]
 mod tests_shoots;
 #[cfg(test)]
@@ -431,6 +437,8 @@ pub struct LightcraftApp {
     pub loupe_shown: Option<(lightcraft_catalog::PhotoId, &'static str)>,
     /// Photo Merge dialog previews and background merges.
     pub merge: merge::MergeState,
+    /// sequence.: the preview loop and the exports running ([`sequences`]).
+    pub sequences: sequences::SeqState,
     /// The "merge as panorama?" card for neighbouring selected photos ([`pano_hint`]).
     pub pano_hint: pano_hint::PanoHint,
     /// Develop's `merge.` drop-down for merged photos ([`remerge`]).
@@ -580,6 +588,7 @@ impl LightcraftApp {
             gesture: None,
             loupe_shown: None,
             merge: merge::MergeState::default(),
+            sequences: Default::default(),
             pano_hint: Default::default(),
             remerge: Default::default(),
             enhance: enhance::EnhanceState::default(),
@@ -1183,6 +1192,7 @@ impl LightcraftApp {
         self.renderer.poll(ctx, &mut self.session);
         merge::poll(self, ctx);
         merges::tick(self, ctx);
+        sequences::tick(self, ctx);
         pano_hint::tick(self, ctx);
         enhance::poll(self, ctx);
         import::poll_scan(self, ctx);
@@ -1480,6 +1490,7 @@ impl LightcraftApp {
         panels::second::show(self, &ctx);
         panels::notices::show(self, &ctx);
         panels::dialogs::show(self, &ctx);
+        sequences::show(self, &ctx);
         panels::library_problem::show(self, &ctx);
         fixnotes::show(self, &ctx);
         import::progress(self, &ctx);

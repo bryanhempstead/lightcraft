@@ -1800,13 +1800,9 @@ fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap
             let step = whole - *sent;
             *sent = whole;
             let at = *at;
-            let mut p = if target == "curve" {
-                json!({"target": target, "x": at.x, "y": at.y, "delta": step})
-            } else {
-                json!({"target": target, "x": at.x, "y": at.y, "delta": whole, "fromStart": true})
-            };
-            if target == "curve" && app.ui.curve_channel != "parametric" {
-                p["channel"] = json!(app.ui.curve_channel);
+            let mut p = targeted_args(app, target, at, if target == "curve" { step as f64 } else { whole as f64 });
+            if target != "curve" {
+                p["fromStart"] = json!(true);
             }
             let _ = app.run("develop.targeted", p);
         }
@@ -1815,6 +1811,103 @@ fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap
         app.gesture = None;
         let _ = app.run("develop.endInteraction", json!({}));
     }
+}
+
+/// How long the pointer rests on the photo before the targeted colour tool looks up which sliders a drag
+/// there would move (the lookup renders a small sample).
+const TARGETED_HOVER_REST: f64 = 0.18;
+
+/// What the targeted tool remembers about the pointer resting on the photo (egui temp data).
+#[derive(Clone)]
+struct TargetedHover {
+    at: Pos2,
+    since: f64,
+    asked: bool,
+    controls: Vec<String>,
+}
+
+/// The `develop.targeted` arguments for the point `at` (a drag step, an arrow key's step).
+fn targeted_args(app: &LightcraftApp, target: &str, at: Point, delta: f64) -> serde_json::Value {
+    let mut p = json!({"target": target, "x": at.x, "y": at.y, "delta": delta});
+    if target == "curve" && app.ui.curve_channel != "parametric" {
+        p["channel"] = json!(app.ui.curve_channel);
+    }
+    p
+}
+
+/// The targeted tool with the pointer on the photo, not dragging: the sliders a drag here would move
+/// are tinted (after the pointer rests, the colour mixer's only: the curve has no such slider), and
+/// ↑ / ↓ move them one step (⇧: ten) — what Lightroom's target does while hovering.
+fn targeted_hover(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response, map: &CanvasMap, target: &str) {
+    let ctx = ui.ctx();
+    let key = egui::Id::new("tat-hover-state");
+    let held = resp.dragged() || app.gesture.is_some();
+    // (hovering: on the photo itself, not the margin around it)
+    let on_photo = |q: &Pos2| {
+        let n = map.norm(*q);
+        (0.0..=1.0).contains(&n.x) && (0.0..=1.0).contains(&n.y)
+    };
+    let pos = if held { resp.interact_pointer_pos() } else { resp.hover_pos().filter(|q| resp.hovered() && on_photo(q)) };
+    let Some(q) = pos else {
+        ctx.data_mut(|d| d.remove::<TargetedHover>(key));
+        return;
+    };
+    let now = ui.input(|i| i.time);
+    let mut st: TargetedHover = ctx.data(|d| d.get_temp(key)).unwrap_or(TargetedHover { at: q, since: now, asked: false, controls: Vec::new() });
+    if !held && st.at.distance(q) > 3.0 {
+        st = TargetedHover { at: q, since: now, asked: false, controls: st.controls };
+    }
+    let colour = target != "curve";
+    if colour && !held && !st.asked {
+        if now - st.since >= TARGETED_HOVER_REST {
+            let n = map.norm(st.at);
+            st.controls = app
+                .run("develop.targetedPreview", json!({"target": target, "x": n.x, "y": n.y}))
+                .ok()
+                .and_then(|r| r["controls"].as_array().map(|a| a.iter().filter_map(|c| c["control"].as_str().map(str::to_string)).collect()))
+                .unwrap_or_default();
+            st.asked = true;
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(TARGETED_HOVER_REST - (now - st.since)));
+        }
+    }
+    if colour && !st.controls.is_empty() {
+        crate::widgets::set_targeted_hover(ctx, &st.controls);
+    }
+    // ↑ / ↓ while hovering: one step (⇧: ten) at the pointer's colour; a run of presses is one undo step
+    if !held
+        && resp.hovered()
+        && !ctx.egui_wants_keyboard_input()
+        && !crate::widgets::slider_typing(ctx)
+        && crate::widgets::picked_slider(ctx).is_none()
+    {
+        let steps: f64 = ui.input_mut(|i| {
+            let mut sum = 0.0;
+            i.events.retain(|e| match e {
+                egui::Event::Key { key: k @ (egui::Key::ArrowUp | egui::Key::ArrowDown), pressed: true, modifiers, .. }
+                    if !modifiers.command && !modifiers.alt && !modifiers.ctrl =>
+                {
+                    let step = if modifiers.shift { 10.0 } else { 1.0 };
+                    sum += if *k == egui::Key::ArrowUp { step } else { -step };
+                    false
+                }
+                _ => true,
+            });
+            sum
+        });
+        if steps != 0.0 {
+            let n = map.norm(st.at);
+            let mut p = targeted_args(app, target, n, steps);
+            p["merge"] = json!(true);
+            p["round"] = json!(true);
+            if let Err(e) = app.run("develop.targeted", p) {
+                app.toast(ctx, e);
+            }
+            ctx.request_repaint();
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(key, st));
 }
 
 /// Targeted adjustment drag sensitivity: slider units per screen point of travel.
@@ -1961,6 +2054,7 @@ fn general_interaction(
         return;
     }
     if let Some(target) = app.ui.tool.strip_prefix("tat:").map(str::to_string) {
+        targeted_hover(app, ui, resp, map, &target);
         targeted_drag(app, resp, map, &target);
         return;
     }

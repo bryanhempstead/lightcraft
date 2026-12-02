@@ -208,6 +208,17 @@ fn op_log_replay_reproduces_catalog() {
     assert_eq!(c.to_snapshot(), s.catalog.to_snapshot());
 }
 
+/// A test run reaches neither the user's Lightroom catalog nor the real Trash.
+#[test]
+fn a_test_run_never_reaches_the_real_catalog_or_trash() {
+    assert_eq!(crate::lr_migrate::default_catalog(), None);
+    let f = std::env::temp_dir().join(format!("lc-no-trash-{}.txt", std::process::id()));
+    std::fs::write(&f, b"x").unwrap();
+    assert!(crate::trash::trash(std::slice::from_ref(&f), None)[0].is_err());
+    assert!(f.exists(), "the file stays where it was");
+    std::fs::remove_file(&f).unwrap();
+}
+
 /// Every command runs (or fails cleanly with an error) with empty params and has metadata.
 #[test]
 fn command_sweep() {
@@ -217,6 +228,9 @@ fn command_sweep() {
         assert!(ids.insert(c.id), "duplicate {}", c.id);
         assert!(!c.label.is_empty() && !c.params.is_empty(), "{}", c.id);
         let _ = s.execute(c.id, &Value::Null);
+        // never on the user's own photos (`library.migrateLightroom` once brought them in here)
+        let real = s.catalog.photos().find(|p| matches!(&p.source, lightcraft_catalog::Source::File { .. }));
+        assert!(real.is_none(), "{} brought a real file into the demo library: {:?}", c.id, real.map(|p| &p.source));
     }
     assert!(s.commands().len() >= 70, "{}", s.commands().len());
 }

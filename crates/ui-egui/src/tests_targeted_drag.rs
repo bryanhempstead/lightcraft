@@ -141,3 +141,86 @@ fn a_quick_hold_h_drag_adjusts_hue_and_never_toggles_the_favourite() {
     assert_eq!(fav(&h), before, "the H held for the drag isn't a fav. tap");
     assert_eq!(h.app.ui.mixer_mode, "hue", "the hold shows the Hue panel");
 }
+
+/// Press-free hover at `(x, y)` (normalized image coords), long enough for the rest delay.
+fn hover(h: &mut Headless, x: f64, y: f64) {
+    req(h, "ui.pointer", json!({"events": [{"kind": "move", "x": x, "y": y}]}));
+    for _ in 0..30 {
+        h.step();
+    }
+    settle(h);
+}
+
+#[test]
+fn hovering_tints_the_sliders_a_drag_would_move_and_up_down_step_them() {
+    let mut h = headless(chart_session("hover"));
+    req(&mut h, "ui.set", json!({"view": "detail", "right": "edit", "leftPanel": false}));
+    settle(&mut h);
+    req(&mut h, "engine.execute", json!({"command": "tool.targetedAdjustment", "params": {"target": "saturation"}}));
+    settle(&mut h);
+    let ctx = h.view.ctx.clone();
+    // on the blue patch the blue sliders are the ones named, saturation only; the others stay plain
+    hover(&mut h, 0.375, 0.75);
+    assert!(crate::widgets::targeted_hover_has(&ctx, "mixer.blue.sat"), "blue sat tinted");
+    assert!(!crate::widgets::targeted_hover_has(&ctx, "mixer.red.sat"), "red untouched");
+    assert!(!crate::widgets::targeted_hover_has(&ctx, "mixer.blue.hue"), "only the attribute the tool adjusts");
+    assert!(mixer(&h).is_neutral(), "hovering changes nothing");
+    shot(&mut h, "tat-hover-blue.png");
+    // moving to the red patch moves the tint
+    hover(&mut h, 0.125, 0.25);
+    assert!(crate::widgets::targeted_hover_has(&ctx, "mixer.red.sat") && !crate::widgets::targeted_hover_has(&ctx, "mixer.blue.sat"));
+    // ↑ steps the red slider up by one, ⇧↑ by about ten (split over the two bands the colour sits between, in
+    // whole steps), ↓ back down: a run is one undo step
+    req(&mut h, "ui.key", json!({"key": "up"}));
+    settle(&mut h);
+    assert_eq!(mixer(&h).red.sat, 1.0, "{:?}", mixer(&h).bands());
+    req(&mut h, "ui.key", json!({"key": "up", "shift": true}));
+    settle(&mut h);
+    let big = mixer(&h).red.sat;
+    assert!((9.0..=11.0).contains(&big), "⇧↑ moves the colour's band by about ten: {:?}", mixer(&h).bands());
+    req(&mut h, "ui.key", json!({"key": "down"}));
+    settle(&mut h);
+    assert_eq!(mixer(&h).red.sat, big - 1.0, "{:?}", mixer(&h).bands());
+    assert!(mixer(&h).bands().iter().all(|b| b.sat.fract() == 0.0 && b.hue == 0.0 && b.lum == 0.0), "whole steps, saturation only");
+    shot(&mut h, "tat-arrows-red.png");
+    req(&mut h, "engine.execute", json!({"command": "edit.undo", "params": {}}));
+    settle(&mut h);
+    assert!(mixer(&h).is_neutral(), "three presses were one undo step");
+    // the pointer off the photo: no tint, and the arrows are not the tool's
+    req(&mut h, "ui.pointer", json!({"events": [{"kind": "move", "x": -0.5, "y": 0.5}]}));
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(!crate::widgets::targeted_hover_has(&ctx, "mixer.red.sat"), "the tint goes with the pointer");
+    req(&mut h, "ui.key", json!({"key": "up"}));
+    settle(&mut h);
+    assert!(mixer(&h).is_neutral(), "↑ off the photo moves nothing");
+}
+
+#[test]
+fn cmd_alt_shift_g_arms_the_bw_mix_target_on_a_black_and_white_photo_only() {
+    let mut h = headless(chart_session("bwkey"));
+    req(&mut h, "ui.set", json!({"view": "detail", "right": "edit", "leftPanel": false}));
+    settle(&mut h);
+    let key = |h: &mut Headless| {
+        req(h, "ui.key", json!({"key": "g", "cmd": true, "alt": true, "shift": true}));
+        settle(h);
+    };
+    // colour: nothing to arm
+    key(&mut h);
+    assert_eq!(h.app.ui.tool, "", "a colour photo has no B&W mix");
+    req(&mut h, "engine.execute", json!({"command": "develop.treatment", "params": {"bw": true}}));
+    settle(&mut h);
+    key(&mut h);
+    assert_eq!(h.app.ui.tool, "tat:lum");
+    assert!(h.app.ui.section_open("hsl"), "the mix is on screen");
+    // hovering the blue patch tints blue's B&W slider
+    hover(&mut h, 0.375, 0.75);
+    assert!(crate::widgets::targeted_hover_has(&h.view.ctx.clone(), "bw.blue"));
+    shot(&mut h, "tat-bw-hover.png");
+    // and a drag moves the B&W mix, ↑ steps it
+    req(&mut h, "ui.key", json!({"key": "up"}));
+    settle(&mut h);
+    let d = h.app.session.develop_of(h.app.session.active().unwrap()).unwrap();
+    assert!(d.bw_mix.bands().iter().any(|v| *v > 0.0), "{:?}", d.bw_mix.bands());
+}

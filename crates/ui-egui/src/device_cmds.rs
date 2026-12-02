@@ -328,11 +328,12 @@ fn view_section(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"section": section, "open": app.ui.section_open(section), "control": control, "picked": picked, "note": note}))
 }
 
-/// `tool.targetedAdjustment {target: curve|hue|saturation|luminance, on?}`.
+/// `tool.targetedAdjustment {target: curve|hue|saturation|luminance|bw, on?}` (`bw`: the B&W mix's, ⌘⌥⇧G;
+/// a colour photo has none).
 fn tool_targeted_adjustment(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     let target = text(p, "target")
         .map_err(|e| format!("tool.targetedAdjustment: {e}"))?
-        .ok_or("tool.targetedAdjustment: missing `target` (curve, hue, saturation, luminance)")?;
+        .ok_or("tool.targetedAdjustment: missing `target` (curve, hue, saturation, luminance, bw)")?;
     let on = match p.get("on") {
         None | Some(Value::Null) => true,
         Some(v) => v.as_bool().ok_or("tool.targetedAdjustment: `on` must be true or false")?,
@@ -342,7 +343,8 @@ fn tool_targeted_adjustment(app: &mut LightcraftApp, p: &Value) -> Result<Value,
         "hue" => ("tat:hue", Some("hue")),
         "saturation" | "sat" => ("tat:sat", Some("saturation")),
         "luminance" | "lum" => ("tat:lum", Some("luminance")),
-        other => return Err(format!("tool.targetedAdjustment: unknown target `{other}` (curve, hue, saturation, luminance)")),
+        "bw" | "b&w" => ("tat:lum", Some("luminance")),
+        other => return Err(format!("tool.targetedAdjustment: unknown target `{other}` (curve, hue, saturation, luminance, bw)")),
     };
     if !on {
         // only a targeted adjustment tool: a brush or crop the user armed stays
@@ -355,6 +357,12 @@ fn tool_targeted_adjustment(app: &mut LightcraftApp, p: &Value) -> Result<Value,
     if matches!(mode, Some("hue" | "saturation")) && app.session.active().and_then(|id| app.session.develop_of(id)).is_some_and(|d| crate::is_bw(&d))
     {
         return Err("tool.targetedAdjustment: only luminance is available on a black & white photo".into());
+    }
+    // the B&W mix's target needs a black & white photo (a colour photo's luminance is `luminance`)
+    if matches!(target.to_ascii_lowercase().as_str(), "bw" | "b&w")
+        && !app.session.active().and_then(|id| app.session.develop_of(id)).is_some_and(|d| crate::is_bw(&d))
+    {
+        return Err("tool.targetedAdjustment: the B&W mix's target needs a black & white photo".into());
     }
     crate::menus::enter_develop(app);
     app.ui.right = RightPanel::Edit;

@@ -115,6 +115,17 @@ pub fn is_kept(cat: &Catalog, p: &Photo) -> bool {
     keeper(cat, p).is_some_and(|k| cat.record(&kept_key(k)).is_some())
 }
 
+/// Where one photo stands with the keeper (the Info panel's `kept.` line).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PhotoKeep {
+    /// The kept copy is there: its path (`using_kept`: the photo shows it because its original is gone).
+    Kept { path: String, using_kept: bool },
+    /// Hearted, not copied yet (`offline`: the keep folder's disk wasn't there at the last look).
+    Waiting { offline: bool },
+    /// Hearted, the last copy failed: why (tried again later).
+    Failed(String),
+}
+
 /// The photo points at its kept copy now (its original is gone).
 pub fn uses_kept(cat: &Catalog, id: PhotoId) -> bool {
     match (cat.photo(id).map(|p| &p.source), kept(cat, id)) {
@@ -814,6 +825,25 @@ impl Session {
             }
         }
         json!({"kept": kept_n, "failed": failed, "offline": !online})
+    }
+
+    /// Photo `id`'s keeper state: its kept copy, or (keeping is on and it is a hearted favorite)
+    /// waiting / failed. `None`: nothing to say (not a favorite, keeping off, no kept copy).
+    pub fn fav_keep_photo(&self, id: PhotoId) -> Option<PhotoKeep> {
+        let p = self.catalog.photo(id)?;
+        let k = keeper(&self.catalog, p)?;
+        if let Some(rec) = kept(&self.catalog, k) {
+            let using_kept = uses_kept(&self.catalog, k);
+            return Some(PhotoKeep::Kept { path: rec.path, using_kept });
+        }
+        self.fav_keep.root.as_ref()?;
+        if !hearted(p) || self.catalog.record(&forgot_key(k)).is_some() {
+            return None;
+        }
+        Some(match self.fav_keep.failed.get(&k) {
+            Some((_, why)) => PhotoKeep::Failed(why.clone()),
+            None => PhotoKeep::Waiting { offline: self.fav_keep.online == Some(false) },
+        })
     }
 
     /// The favorites. counts (see [`Status`]).

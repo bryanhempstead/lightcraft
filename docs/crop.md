@@ -87,6 +87,9 @@ part outside the box dimmed. Nothing in the tool is ever tilted but the photo.
 ## 7. Constrain to Image / Reset
 7.1 Constrain to Image keeps the box off the blank areas left by lens corrections and Upright; rotation always stays inside. [inferred]
     LC: `geometry.constrain_crop` checkbox.
+7.1a (12-02) With Constrain on and a warped photo (keystone, rotate, scale, lens distortion) a dragged handle stops where the picture
+    ends and only its own edges move (`drag_crop_within`, `Frame::crop_inside_source`); the render no longer shrinks the whole crop about
+    its centre for a crop made this way. [Bryan: bottom edge moved the whole crop] Tests: `tests_crop_warp.rs`, `tests_crop_drag.rs`.
 7.2 Reset and ⌘⌥R reset crop, angle and lock (`crop.reset` also clears flips; `crop.resetToAsShot` keeps them). **Check against Classic.**
 
 ## 8. Leaving the tool

@@ -11,7 +11,7 @@ mod homography;
 mod real;
 
 pub use crop::{CropGeometry, Framing, crop_fit_angle, largest_crop_near, max_inscribed_scale, parse_aspect};
-pub use crop_drag::{CropHandle, MAX_RATIO, MIN_CROP_FRACTION, drag_crop, drag_crop_centred};
+pub use crop_drag::{CropHandle, MAX_RATIO, MIN_CROP_FRACTION, drag_crop, drag_crop_centred, drag_crop_centred_within, drag_crop_within};
 pub use homography::Homography;
 pub use real::{Interval, Real};
 
