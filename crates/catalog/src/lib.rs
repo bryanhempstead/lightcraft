@@ -275,6 +275,12 @@ pub enum Op {
         id: PhotoId,
         merge: Option<MergeMark>,
     },
+    /// A raw's as-shot white balance (Kelvin, tint), as re-read from its file (`library.repairAsShot`).
+    /// Touches nothing else of the photo. Format version 14.
+    SetAsShot {
+        id: PhotoId,
+        as_shot_wb: Option<(f64, f64)>,
+    },
     /// Several ops as one step (undo applies the inverses in reverse).
     Batch {
         ops: Vec<Op>,
@@ -755,6 +761,10 @@ impl Catalog {
             Op::SetVideo { id, video } => {
                 let p = self.photo_mut(id)?;
                 Op::SetVideo { id, video: std::mem::replace(&mut p.video, video.filter(|v| !v.is_default())) }
+            }
+            Op::SetAsShot { id, as_shot_wb } => {
+                let p = self.photo_mut(id)?;
+                Op::SetAsShot { id, as_shot_wb: std::mem::replace(&mut p.as_shot_wb, as_shot_wb) }
             }
             Op::SetMerge { id, merge } => {
                 let p = self.photo_mut(id)?;

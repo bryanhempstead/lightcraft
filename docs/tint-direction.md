@@ -25,3 +25,20 @@ The CPU and GPU consume the same `wb_matrix_for` result. RAW white-point inferen
 ## Existing edits
 
 Before this change the sign was the other way round, so a saved non-zero custom Tint (a catalog edit, a preset, history) now renders with the opposite green/magenta shift; As Shot, Auto and the presets that compute their values are unaffected, and re-running Auto or the picker gives values in the new convention. Tint values imported from Lightroom XMP (`crs:Tint`) were rendered the wrong way round before and now render as in Lightroom. No saved values are rewritten.
+
+## The stored as-shot white (`library.repairAsShot`)
+
+An import stores each raw's as-shot white (`Photo.as_shot_wb`, Kelvin and tint). Libraries imported before this
+correction hold the old tint sign (4385 K / -7 where the file now reads +7). What reads the stored value:
+
+- **Pixels: nothing while the original reads.** A render takes the decoder's own as-shot white
+  (`DecodedSource::info_or`); the stored one is only the fallback of a source without decoder facts, i.e. a smart
+  preview standing in for an offline original. As Shot is the identity there either way; a Custom white balance is
+  relative to it, so correcting a stored value *would* move an offline Custom photo, which is why the command never
+  touches photos whose original can't be read.
+- The panel's Temp / Tint sliders read `develop.wb`, which a photo in As Shot mode got from the as-shot white at import.
+- Reset-to-import defaults, the unedited test and the lens-cast statistics (`lens_casts.rs`) read the stored value.
+
+`library.repairAsShot {dryRun?, ids?}` (dry run by default) re-reads the white from each readable original as an import
+does, corrects the stored value where it differs, and, for photos in As Shot mode, the develop Temp / Tint with it.
+Custom values are never changed. One undo step. Catalog format 14 (`Op::SetAsShot`).

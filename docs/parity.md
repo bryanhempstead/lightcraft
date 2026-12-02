@@ -21,7 +21,7 @@ and prints the summary; `cargo xtask parity --write` refreshes the summary table
 <!-- parity:summary -->
 | Section | ✅ | 🟡 | ⬜ | 🚫 | P0 done | P1 done |
 |---|---:|---:|---:|---:|---:|---:|
-| A. Import (IMP) | 13 | 3 | 0 | 0 | 3/5 (60%) | 5/5 (100%) |
+| A. Import (IMP) | 13 | 4 | 0 | 0 | 3/5 (60%) | 5/6 (83%) |
 | B. Library management (LIB) | 25 | 0 | 1 | 2 | 9/9 (100%) | 10/10 (100%) |
 | C. Views & navigation (VIEW) | 17 | 1 | 0 | 0 | 10/10 (100%) | 4/4 (100%) |
 | D. Search & filter (FILT) | 13 | 0 | 0 | 0 | 4/4 (100%) | 4/4 (100%) |
@@ -48,9 +48,9 @@ and prints the summary; `cargo xtask parity --write` refreshes the summary table
 | Y. Menus | 83 | 1 | 1 | 8 | 47/47 (100%) | 23/23 (100%) |
 | Z. Keyboard shortcuts (desktop) | 82 | 0 | 0 | 0 | 52/52 (100%) | 24/24 (100%) |
 | Lightroom Classic extras | 84 | 20 | 30 | 8 | — | 40/42 (95%) |
-| **Total** | 501 | 41 | 32 | 37 | 194/201 (97%) | 171/178 (96%) |
+| **Total** | 501 | 42 | 32 | 37 | 194/201 (97%) | 171/179 (96%) |
 
-Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **90.9%** of 574 in-scope rows — P0 98.3% of 201 · P1 98.0% of 178 · P2 76.9% of 193.
+Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **90.8%** of 575 in-scope rows — P0 98.3% of 201 · P1 97.8% of 179 · P2 76.9% of 193.
 <!-- /parity:summary -->
 
 ## Top gaps
@@ -154,6 +154,7 @@ mouse back/forward = previous/next; `CLASSIC` in `crates/ui-egui/src/keymap.rs`)
 | LR-IMP-CULL-AT-IMPORT | Culling analysis at import | P2 | ✅ | `cmd:library.import` (`cull`), `cmd:photo.analyze` (`background`, `bookkeeping`), `crates/engine/src/cmd/cull.rs` (`CullJob`, `Session::cull_poll`), `crates/ui-egui/src/import_window.rs` (`after_window_import`) | the Import window's Assisted Culling option (I03) scores what came in automatically: focus, clipping, look-alike groups and, with the face models, faces / blinks / face focus / smiles (faces found first, in the background); measured on two worker threads from thumbnail-level sources (the top bar shows `Culling 40 of 300`), applied as LightCraft's bookkeeping (no undo step, nothing flagged); `library.import {cull: true}` does the same from scripts, MCP and the CLI |
 | LR-IMP-MOVE | Move on import [Classic] | P1 | ✅ | `cmd:library.import` (`mode` move), `crates/engine/src/import_move.rs`, `crates/engine/src/tests_import_move.rs`, `crates/ui-egui/src/import.rs` | Transfer ▸ Move with Copy's destination, folders (day / month / one folder / custom template), rename template and example destination; XMP sidecars (both namings) move along; each source is removed only after its destination is written (hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate, unchecked files keep their sources, taken names get -1, -2…, never overwritten; files already in the destination/library are added in place; sources that can't be removed (read-only card) are kept and reported (`kept`). Undo removes the photos from the library but leaves the moved files at the destination. No Copy as DNG while moving |
 | LR-IMP-DNG-CONVERT | Convert to DNG on import [Classic] | P2 | ✅ | `cmd:library.import` (`dng`), `crates/ui-egui/src/import.rs` | copy imports: Raw files ▸ Copy as DNG (lossless; the card is untouched); the raw copy is removed only once its DNG is verified and on disk (issue #106) |
+| LR-IMP-ASSHOT-REPAIR | Re-read as-shot white balance of imported raws | P1 | 🟡 | `cmd:library.repairAsShot`, `crates/engine/src/cmd/repair_as_shot.rs`, `crates/engine/src/tests_repair_as_shot.rs`, `docs/tint-direction.md` | libraries imported before the 2026-10-08 Tint correction store the old tint sign (4385 K / -7 where the file reads +7); a render takes the decoder's own white so no pixel moves while the original reads, but the panel's Temp / Tint (As Shot mode), Reset defaults and lens-cast statistics read the stored one. Dry run by default, one undo step, never touches photos whose original can't be read or Custom white balance. New catalog op `SetAsShot` = format v14. Not yet run on the live library |
 
 ## B. Library management (LIB)
 

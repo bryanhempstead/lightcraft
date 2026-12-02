@@ -186,9 +186,10 @@ fn op_variants_are_versioned() {
             Op::SetRegions { .. } => 9,
             Op::SetFavorite { .. } => 11,
             Op::SetMerge { .. } => 12,
+            Op::SetAsShot { .. } => 14,
         }
     }
-    let newest = since(&Op::SetMerge { id: PhotoId(1), merge: None });
+    let newest = since(&Op::SetAsShot { id: PhotoId(1), as_shot_wb: None });
     // a format can also add a field (v5: `Meta.iptc_ext`), so the newest op may be older
     assert!(newest <= VERSION, "an op newer than the current format version");
 }
@@ -319,6 +320,31 @@ fn v13_camera_serial_and_original_capture_time() {
         serde_json::from_str(&serde_json::to_string(&Photo::new(id2, Source::File { path: "/p/b.jpg".into() }, "b.jpg", "JPEG", 4, 3, "x")).unwrap())
             .unwrap();
     assert_eq!((p.captured_original, p.meta.serial.as_str()), (None, ""));
+}
+
+/// v14: `Op::SetAsShot` changes only the as-shot white, round-trips through a snapshot, is logged
+/// under its own name, and its inverse restores the old value exactly.
+#[test]
+fn v14_set_as_shot_changes_only_the_white_and_undoes() {
+    let mut c = Catalog::new();
+    let id = c.alloc_photo_id();
+    let mut p = Photo::new(id, Source::File { path: "/p/a.dng".into() }, "a.dng", "DNG", 400, 300, "2026-12-01");
+    p.as_shot_wb = Some((4385.0, -7.0));
+    p.rating = 3;
+    c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let before: Photo = (**c.photo(id).unwrap()).clone();
+    let op = Op::SetAsShot { id, as_shot_wb: Some((4385.0, 7.0)) };
+    let undo = c.apply(op.clone()).unwrap();
+    let mut expect = before.clone();
+    expect.as_shot_wb = Some((4385.0, 7.0));
+    assert_eq!(**c.photo(id).unwrap(), expect, "nothing else changed");
+    let back: Catalog = serde_json::from_str(&c.to_snapshot()).unwrap();
+    assert_eq!(back.photo(id).unwrap().as_shot_wb, Some((4385.0, 7.0)));
+    c.apply(undo).unwrap();
+    assert_eq!(**c.photo(id).unwrap(), before);
+    assert!(c.apply(Op::SetAsShot { id: PhotoId(999), as_shot_wb: None }).is_err());
+    let line = encode_record(1, &op);
+    assert!(line.contains("setAsShot"), "{line}");
 }
 
 /// A photo that had no capture time keeps no "original": setting its first time and undoing leaves

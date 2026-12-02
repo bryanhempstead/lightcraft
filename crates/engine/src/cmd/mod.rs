@@ -48,6 +48,7 @@ mod video;
 pub use video::{frame_timecode as video_frame_timecode, seconds as video_seconds, timecode as video_timecode};
 mod query;
 pub mod recheck;
+pub mod repair_as_shot;
 mod sb_pipeline;
 pub mod shoot;
 pub mod shoots;
@@ -169,6 +170,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(folders::specs());
         v.extend(missing::specs());
         v.extend(recheck::specs());
+        v.extend(repair_as_shot::specs());
         v.extend(metadata::specs());
         v.extend(filters::specs());
         v.extend(lightroom::specs());

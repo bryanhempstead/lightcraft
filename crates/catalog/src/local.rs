@@ -272,6 +272,7 @@ impl Op {
             | Op::SetRating { id, .. }
             | Op::SetFlag { id, .. }
             | Op::SetFavorite { id, .. }
+            | Op::SetAsShot { id, .. }
             | Op::SetLabel { id, .. }
             | Op::SetDevelop { id, .. }
             | Op::SetMeta { id, .. }
