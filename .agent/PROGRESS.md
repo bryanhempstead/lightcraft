@@ -13,6 +13,19 @@ Bryan OK'd deleting our renders/targets; 130 GB free after, catalog untouched (l
   the bank; only lead = airlight q .98 (small, mixed). Remove the LIGHTCRAFT_AIR hook. Notes + scripts: LightCraft/compare/2026-12-02-colour.
 - Second Brain `agent-mergepage` (~/second-brain-mergepage 5a29d35): finished, reviewed, main merged in, tests green; not in SB main.
   Needs a real merge tried + SB restart (Bryan's OK).
+- [ ] **NEW ask from Bryan 12-02 08:36 — color noise in shadows** (photo 8583, `/Volumes/BONUSBOY/*lifeedit/raw/R0004243.DNG`,
+  GR III, ISO 5000, exposure about +2.1, Adobe Color, Color NR 25 / detail 50 / smoothness 50, Luminance NR 0; red/blue/purple
+  speckle in the black sky, trees and dark shirt). His words: "a check box in the noise reduction to optionally have the choice to
+  grayscale the noise like monochromatic or fix the noise … figure out how to target and fix this".
+  1. Detail > Noise Reduction: a checkbox `mono.` (gray noise): keep the grain, remove its color. Off by default, so no existing
+     photo changes; per photo, copies/pastes/presets like the other noise sliders; a develop control + command, CPU and GPU agree.
+     Must leave real color alone (string lights, red planter, green leaves, skin, the teal bottle).
+  2. Fix the default color noise in dark areas, stronger where the signal is low (by noise level, not a flat slider). Known gap:
+     parity LR-EDIT-DETAIL-CNR "dark high-ISO files keep more fine chroma than Camera Raw", lr-match Round 19 (one NR_COLOR_MIX
+     curve can't fit all cameras; NoiseProfile absent in test raws). Note Color NR runs on demosaiced data, and exposure +2 comes
+     after it, so check the order and the blotch size. Reuse first (permissive, then RawTherapee/darktable chroma denoise).
+  Done when: this photo (a copy) has clearly less color speckle at 1:1 and fit, real colors unchanged, shown side by side; bank
+  bar 0.2 dE; ISO 100 to 1600 photos unchanged; one look at LR's own Color NR behavior; layout rules on the panel.
 - Not started: dust "same spot across the shoot", devices macro ids. cargo xtask wasm on main e64e8af30: rc 0.
 
 ## 12-02 06:00 — main session: multiple exposure LIVE (main f06dad355, catalog format 14)
