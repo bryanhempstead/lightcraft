@@ -133,3 +133,9 @@ behind the sharp render) to compare.
 - Measured on an M3 Pro, 2048 × 1122 pt window, 20 MB CR3 with texture / clarity / dehaze / NR edits:
   GPU draft 13–33 ms, ~60 fps during a 60 lines/s spin, the picture 1–2 lines behind the dial, the sharp
   render 400 ms after the last line (350 ms settle + render), nothing queued after the spin stops.
+- 2026-12-01: Temperature / Tint were the slow dials (Exposure was measured above). A white balance step
+  changed the scene-linear key, so each draft rebuilt every spatial plane and, on a cropped photo, measured the
+  whole photo again. Drafts now bridge both across a WB-only change (`Plan::bridge_key`, `StageCache::analysis`);
+  the sharp render rebuilds them. `console_dial_lag` (`LC_BENCH_LINE="Temperature = ^1,2000,50000"
+  LC_BENCH_GAP_MS=18`, R6 CR3, edited): median tick → screen 283 ms → 73 ms (Exposure 57 ms, same run, heavy load);
+  cropped (`LC_BENCH_CROP=1`) 2–8 s → 46 ms.

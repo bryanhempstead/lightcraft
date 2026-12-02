@@ -199,6 +199,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // frame the Enhance / Merge previews (what dragging and the wheel do over them)
     ("enhance.view", "Frame Enhance Preview", None, ""),
     ("merge.view", "Frame Merge Preview", None, ""),
+    ("merge.hintPano", "Merge Suggested Panorama", None, ""),
+    ("merge.hintNo", "Don't Suggest This Panorama", None, ""),
     ("dialog.mergeHdr", "HDR…", Some("Ctrl+H"), "Photo>Photo Merge"),
     ("dialog.mergePanorama", "Panorama…", Some("Ctrl+M"), "Photo>Photo Merge"),
     ("dialog.mergeHdrPanorama", "HDR Panorama…", None, "Photo>Photo Merge"),
@@ -280,11 +282,12 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.library", "Library", Some("Cmd+Alt+1"), "Window"),
     ("view.develop", "Develop", Some("Cmd+Alt+2"), "Window"),
     ("view.map", "Map", Some("Cmd+Alt+3"), "Window"),
-    // LC-GALLERIES: the galleries. tab (Second Brain's client galleries; engine: gallery.*)
+    // LC-GALLERIES: the galleries. tab (LightCraft's own client galleries; engine: gallery.*)
     ("view.galleries", "Galleries", Some("Cmd+Alt+4"), "Window"),
     ("galleries.refresh", "Refresh Galleries", None, ""),
     ("galleries.open", "Open Gallery", None, ""),
     ("galleries.newFrom", "New Gallery from Photos", None, "Library"),
+    ("galleries.newFromFolder", "New Gallery from Folder", None, ""),
     ("galleries.reexport", "Update Gallery Photos", None, ""),
     ("galleries.publish", "Publish Gallery", None, ""),
     ("galleries.pick", "Pick Gallery Photos", None, ""),
@@ -295,8 +298,6 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("galleries.copyLink", "Copy Gallery Link", None, ""),
     ("galleries.openLink", "Open Gallery Link", None, ""),
     ("galleries.hide", "Hide Gallery Photos", None, ""),
-    ("galleries.slideshow", "Make Gallery Slideshow", None, ""),
-    ("galleries.start", "Start Second Brain", None, ""),
     ("galleries.preview", "Preview Gallery Page", None, ""),
     ("galleries.layout", "Set Gallery Layout", None, ""),
     ("galleries.cover", "Set Gallery Cover", None, ""),
@@ -616,6 +617,9 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         return Some(r);
     }
     if let Some(r) = crate::fixnotes::run_command(app, id, p) {
+        return Some(r);
+    }
+    if let Some(r) = crate::pano_hint::run_command(app, id, p) {
         return Some(r);
     }
     if let Some(r) = crate::panels::galleries::run_command(app, id, p) {

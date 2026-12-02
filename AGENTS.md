@@ -129,6 +129,9 @@ Several Claude sessions work on LightCraft at the same time. So that none undoes
 - **Look before you start.** Read `.agent/PROGRESS.md`, `git worktree list` and `git log main -20` for work on the same
   feature or files; if another session owns it, message that session instead of starting a second copy.
 - **Never revert, stash or reformat someone else's uncommitted changes** on main; commit only your own files.
+- **The installed app always serves 7980:** `~/Applications/LightCraft.app/Contents/Info.plist` has `LSEnvironment
+  LIGHTCRAFT_CONTROL_PORT=7980` (added 12-01: Bryan reopens it from the Dock, and without the port the Monogram
+  console and agents' checks can't reach it). Replacing only the binary keeps it; re-sign after editing the plist.
 - **Builds:** one cargo build at a time per session; with several sessions the Mac hit load 200 and every check took
   an hour. Delete your target dir when your branch is merged (disk is shared).
 

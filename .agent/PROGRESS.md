@@ -9,6 +9,64 @@ back shrinks the run; any other pick ends it (`detail::shift_wheel_step`, `UiSta
 mode only adds, so the run is kept in the UI and set with `replace`, the anchor first (the next ⇧-click runs from it).
 Tests `tests_wheel_photos.rs` (⇧×3 from photo 1 → 1–4, back ×1 → 1–3, vertical + sideways, a ⇧ burst, zoomed / Crop).
 
+## 12-01 18:20 — main session: two restarts, everything handed over is live
+- Live (17:15 + 18:16 starts, main b33089f6a): missing photos (! badge, sweep, remove.missing., sync remove-missing; drive-off
+  never removed — live check: 164 BONUSBOY M262 files really deleted outside LightCraft, 100 on unmounted
+  hempstead.studio), merge finder 2 (LR panos 3/25 → 12/25), highlight reconstruction (no pink ring), A key, HSL fix +
+  denoise card, step-grab (wheel/next photo/grab; Bryan confirmed the wheel), pano pop-up, Monogram dial lag,
+  galleries-solo (12 galleries imported on start), rating pill margins + flag hover names.
+- Installed app: Info.plist LSEnvironment LIGHTCRAFT_CONTROL_PORT=7980 (Dock launches serve the control port).
+- Red: tests_enhance::in_place_denoise… with --features enhance (worker on claude/enhance-test-1201). Known pre-existing:
+  xtask wasm (cull.rs vision expression).
+- Queue (side sessions resume 8 pm): ⇧-scroll pick run (step-grab session), spots card (HSL session, claude/spots-card),
+  left off per folder (Monogram session), export page + slideshow (galleries session).
+
+## 12-01 — galleries run on their own + two-way sync with Second Brain (Claude, galleries side session, branch claude/galleries-solo)
+- [x] Own store `~/Library/Application Support/LightCraft/galleries/galleries.json` (Second Brain's shape, imported once), own
+  client-page server (port 8798+, Second Brain's page template), `folder.` → gallery, no offline/read-only state.
+- [x] LOT48 publish/unpublish + client picks pulled back directly (`gallery_nas.rs`); offline LOT48 = quiet note.
+- [x] Two-way sync with Second Brain's galleries.json (`gallery_sync.rs`, 3-way per field, picks as sets, `sync.` chip).
+- Proof: headless with Second Brain quit (create from folder, edit, client page over HTTP, 2 hearts back) and LIVE with
+  Second Brain running against his real file (LC→SB 2.8 s, SB API rename/hide→LC 3.3 s, catch-up after restart, delete
+  propagates, his file byte-identical afterwards). Proof dirs in the galleries session scratchpad (proof-galleries, proof-sync).
+- Known: Second Brain's Client tab only re-reads on open/refresh (no timer) → a LightCraft change shows there on next open.
+  Second Brain's own PATCH also writes the NAS _state record (a test record was removed by hand). Slideshows: not yet (next).
+## 12-01 — Monogram Temperature / Tint delay (Claude, side session of the render-fixes session, branch claude/pensive-elbakyan-691c1a)
+- [x] **Monogram dial delay** (Bryan: "if i use my monogram device there is a delay … it loads when i slow down or
+  stop"; "the increments are good it just feels like there is a delay"). His turns.log right before: Temperature at
+  ~55 lines/s. Cause: a white balance step changes the scene-linear key, so every draft rebuilt every spatial plane
+  (log_l, clarity/texture/dehaze bases, CPU texture detail, scene map, haze: 50–330 ms) and, on a CROPPED photo, also
+  re-measured the whole uncropped photo on the CPU (`analyse` → `globals`, ~0.5 s) before each draft. Exposure reuses
+  both. Fix: `Plan::bridge_key` (= lin_key without WB) — a `Quality::Draft` render whose image changed only in WB takes
+  the cached planes (GPU + CPU) and the cached whole-photo statistics (`StageCache::analysis(.., bridge)`); the sharp
+  render after the 350 ms settle rebuilds both. Spots / NR / optics / geometry are never bridged.
+- Measured (`console_dial_lag`, his R6 CR3 with NR/clarity/texture/dehaze edits, 2048×1122, ~55 ticks/s; new
+  `LC_BENCH_GAP_MS`): Temperature before 10 drafts in 2 s, tick→screen median 283 ms (Tint 450 ms); cropped
+  Temperature 0–1 drafts, median 2.1–8.3 s. After (machine load 300–450 from other sessions): Temperature 42 drafts,
+  median 73 ms vs Exposure 57 ms in the same run; cropped Temperature 63 drafts median 46 ms, Tint 54, Exposure 49.
+  Last draft vs fresh draft: mean |Δ| 0.1/255 on the GPU demo drag, up to ~7 on a 4000 K jump on a synthetic sun scene
+  (the sharp render replaces it).
+- Tests: `tests_wb_bridge` (planes kept / rebuilt, cropped statistics kept — fails without the fix), gpu
+  `tests/wb_drag.rs`. Not done: Bryan trying it on the console (needs.you test.); mouse drags of Temp/Tint get the
+  same speed-up.
+## 12-01 — "merge as panorama?" card + aspect in the panorama window (Claude side session, branch claude/pano-suggest-1201)
+- [x] **LC-MERGE-SUGGEST** (Bryan: "if I select two or more photos that are right beside each other, give me an optional
+  pop-up for merging for panoramic"). Library grid / loupe: 2–60 picked photos in one unbroken run of the shown order →
+  `Session::pano_hint_check` (engine `pano_hint.rs`, background, cached per set): yes when an open panorama group holds
+  them all, or the finder's own `plan` + `decide` on their thumbnails sees exactly them as one panorama (no new rules;
+  merge_find.rs untouched). Card bottom-right of the canvas (moves left if it would cover a picked photo):
+  `merge as panorama?` `pano.` (`merge.hintPano` → Panorama Merge Preview) `no.` (`merge.hintNo`, remembered per set in
+  ui.json `panoHintNo`, ≤ 500). Headless `busy()` waits for the check.
+- [x] **LR-MERGE-PANO aspect** ("in the panoramic area, give me aspect ratio … the same ones that we do in the crop
+  area"): the hidden 7-item `aspect.` menu is gone; crop. aspect. chips = `free.` + `settings.crop_aspects` (the Crop
+  strip's own ticked list, ids `original` / `WxH`), `merge.cropAspect {aspect}`; drags keep the shape.
+- Proof (headless release `lightcraft-cli snapshot`, fresh scratch library of his real C&J raws L1003335–45, no window):
+  ⇧-click L1003339–41 → card after ~4 s (finder said pano from pixels); pano. → preview; chips showed his list
+  free. orig. 1.1. 4.5. 3.2. 16.9.; 16.9 / 1.1 / 3.2 frames right; merge. → L1003341-Pano.dng rendered 1600×1066 (3:2).
+  ⌘-click 3341 + 3339 (not neighbours): no card. 3336 + 3335 (neighbours, same ceremony, not a pano): no card. no. →
+  re-picking the set: no card. Tests: tests_pano_hint.rs (5), tests_merge_dialog.rs (aspect: 3 new), tests_merges.rs (3).
+- Not done: card isn't offered in Develop (kept out of the way while editing); not seen in his live app (main session
+  merges + restarts).
 ## 12-01 — next-photo delay, grab on click, wheel steps photos (Claude, side session, branch `claude/step-grab`, merged 7fc64b268; Bryan: wheel works)
 Bryan 12-01: "still dealing with the next photo delay and grab photo bug … nothing i asked for yesterday was actually
 done". Both reproduced in a release build (port 18741) on an APFS clone of his library, his real M262 DNGs

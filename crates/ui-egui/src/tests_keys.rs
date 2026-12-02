@@ -1220,7 +1220,7 @@ fn console_dial_lag() {
     }
     let line = std::env::var("LC_BENCH_LINE").unwrap_or_else(|_| "Exposure = ^0.02,-5,5".into());
     let ticks_n = std::env::var("LC_BENCH_TICKS").ok().and_then(|v| v.parse().ok()).unwrap_or(90);
-    let gap = Duration::from_millis(33);
+    let gap = Duration::from_millis(std::env::var("LC_BENCH_GAP_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(33));
     let start = Instant::now();
     let mut ticks = 0usize;
     // (job key the loupe asked for, the tick it shows, when)

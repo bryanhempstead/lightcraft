@@ -257,6 +257,8 @@ pub fn log_lum(c: [f32; 3]) -> f32 {
 #[derive(Clone, Default)]
 pub(crate) struct Planes {
     pub key: u64,
+    /// The `bridge_key` of the render `key` belongs to ([`crate::Plan::takes_planes`]).
+    pub bridge: u64,
     pub log_l: Option<Arc<Plane>>,
     /// The tone statistics of `log_l` ([`crate::tone::lr::image_stats`]).
     pub tone_stats: Option<crate::tone::lr::ToneStats>,
@@ -276,6 +278,32 @@ pub(crate) struct Planes {
     /// Camera Raw's scene tone map and haze ([`crate::scene_cr`]; `None` inside: the image is empty).
     pub scene_map: Option<Option<Arc<crate::scene_cr::MapBase>>>,
     pub haze: Option<Option<Arc<crate::scene_cr::Haze>>>,
+}
+
+impl Planes {
+    /// Which planes are held, and which buffers: changes whenever `prepare` makes one.
+    pub fn fingerprint(&self) -> Vec<usize> {
+        fn a<T>(x: &Option<Arc<T>>) -> usize {
+            x.as_ref().map_or(0, |p| Arc::as_ptr(p) as usize)
+        }
+        fn t<T>(x: &Option<(u32, Arc<T>)>) -> usize {
+            x.as_ref().map_or(0, |(k, p)| Arc::as_ptr(p) as usize ^ *k as usize)
+        }
+        vec![
+            a(&self.log_l),
+            self.tone_stats.is_some() as usize,
+            t(&self.base),
+            t(&self.clarity),
+            t(&self.texture),
+            t(&self.texture_detail),
+            self.dark.as_ref().map_or(0, |(k, p, _)| Arc::as_ptr(p) as usize ^ *k as usize),
+            self.p99.is_some() as usize,
+            t(&self.dz_blur),
+            t(&self.chroma),
+            self.scene_map.as_ref().map_or(0, |m| 1 + m.as_ref().map_or(0, |p| Arc::as_ptr(p) as usize)),
+            self.haze.as_ref().map_or(0, |m| 1 + m.as_ref().map_or(0, |p| Arc::as_ptr(p) as usize)),
+        ]
+    }
 }
 
 /// Reuse `slot` if it was computed at `sigma`, else compute and store it.

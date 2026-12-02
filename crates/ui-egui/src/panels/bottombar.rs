@@ -131,7 +131,7 @@ fn develop_views(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 }
 
 /// Width of the centre group: the rating/flag pill.
-const PILL_W: f32 = 228.0; // stars, flags and the fav. heart
+const PILL_W: f32 = 243.0; // stars, flags and the fav. heart (219) + 12 px at each end (228 let the heart touch the edge)
 
 /// The rating/flag pill and copy/paste settings, between `from` and `to` (the side groups): the
 /// copy buttons go first when there is no room (they are in the Edit menu too), then the pill.
@@ -147,8 +147,9 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
     let active = app.session.active().and_then(|id| app.session.catalog.photo(id).cloned());
     let pill = Rect::from_min_size(pos2(left, full.center().y - 15.0), vec2(PILL_W, 30.0));
     ui.painter().rect_filled(pill, 15.0, t.canvas);
+    register(ui.ctx(), "pill:rating", pill);
     let mut pill_ui =
-        ui.new_child(egui::UiBuilder::new().max_rect(pill.shrink2(vec2(10.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        ui.new_child(egui::UiBuilder::new().max_rect(pill.shrink2(vec2(12.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     pill_ui.spacing_mut().item_spacing.x = 3.0;
     let rating = active.as_ref().map(|p| p.rating).unwrap_or(0);
     if let Some(r) = stars(&mut pill_ui, "bottom", rating, 19.0) {
@@ -170,7 +171,12 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
             t.icon
         };
         paint(pill_ui.painter(), r.shrink(3.0), icon, c);
-        if resp.clicked() {
+        let tip = match f {
+            Flag::Pick => "pick. (P)",
+            Flag::Reject => "reject. (X)",
+            Flag::None => "unflag. (U)",
+        };
+        if resp.on_hover_text(crate::i18n::tr(tip)).clicked() {
             let mut params = json!({"flag": match f { Flag::Pick => "pick", Flag::Reject => "reject", Flag::None => "none" }});
             crate::panels::compare::target_active(app, &mut params);
             let _ = app.run("photo.flag", params);

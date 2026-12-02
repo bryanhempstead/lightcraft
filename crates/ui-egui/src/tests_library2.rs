@@ -26,7 +26,15 @@ pub(crate) fn temp(tag: &str) -> TempDir {
     TempDir(d)
 }
 
-pub(crate) fn headless(session: lightcraft_engine::Session) -> Headless {
+pub(crate) fn headless(mut session: lightcraft_engine::Session) -> Headless {
+    // a test never reads or writes the real galleries (or Second Brain's): a folder of its own, a server on this Mac only
+    if session.galleries_dir.is_none() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        session.galleries_dir = Some(std::env::temp_dir().join(format!("lc-ui2-galleries-{}-{n}", std::process::id())));
+        session.gallery_port = Some(0);
+        session.gallery_loopback = true;
+    }
     let png = |img: &lightcraft_raster::Rgba8| {
         lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(img), &lightcraft_codecs::EncodeMeta::default()).unwrap_or_default()
     };

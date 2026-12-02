@@ -1,53 +1,55 @@
-//! LC-GALLERIES: client galleries (Pic-Time-style, self-hosted) owned by Second Brain, reached
-//! from LightCraft. See `docs/galleries.md`.
+//! LC-GALLERIES: client galleries (Pic-Time-style, self-hosted), owned by LightCraft. See
+//! `docs/galleries.md`.
 //!
-//! **One source of truth.** Second Brain keeps the galleries (`<userData>/client/galleries.json`),
-//! the gallery server and LOT48 publishing. It serves them to LightCraft over a small local JSON
-//! API (`127.0.0.1`, a bearer token): [`Api`] finds it through `<userData>/gallery-api.json`
-//! (port + token, mode 0600) and talks plain HTTP/1.1 to it. LightCraft **never writes**
-//! `galleries.json`: when Second Brain isn't running, [`offline_galleries`] reads it so the
-//! galleries tab still shows them, read-only.
+//! **LightCraft owns the data and its own server.** Galleries live in
+//! `<LightCraft settings dir>/galleries/galleries.json` in Second Brain's exact shape
+//! ([`crate::gallery_store`]: unknown keys survive, writes are atomic with a `.bak`), and a page
+//! server of our own ([`crate::gallery_server`], port 8798 or the next free one) serves the
+//! client's link, takes their hearts and zips their downloads. The galleries tab views, makes,
+//! edits and takes client picks with Second Brain closed or not installed; Second Brain's
+//! galleries are copied in once on the first run (links, passwords and picks keep working) and,
+//! if it is installed, it may show the same galleries too.
 //!
 //! **What LightCraft adds.** A gallery made from a collection, shoot or selection is exported
 //! WITH its LightCraft edits through [`crate::export`] (sized for the web, sRGB, sharpened for
 //! screen, optional watermark) into a folder in the shoot (`<shoot>/gallery/<name>/`), then
-//! registered with Second Brain. Which library photo each file came from is kept in the catalog
+//! registered in the store. Which library photo each file came from is kept in the catalog
 //! ([`GalleryLink`], record `gallery.link.<galleryId>`), so the client's picks map back onto the
 //! library (flags / stars / labels, a "client picks" collection), a gallery photo opens its source
 //! photo in Develop, and a re-export replaces each photo's own file in place.
 //!
 //! Creating a gallery is three steps so a front end can export on a worker thread (like
 //! [`crate::publish`]): [`prepare_create`] (needs the session), [`CreateJob::run`] (no session:
-//! render, write, register over the API) and [`finish_create`] (records the link).
+//! render, write, register in the store) and [`finish_create`] (records the link).
+//!
+//! **LOT48:** [`publish`] / [`unpublish`] put a gallery on the NAS (or take it off) through
+//! [`crate::gallery_nas`] and keep `published` / `publicLink` on the record; [`pull_into_store`]
+//! brings the client's hearts home. The NAS is [`nas_config`]; without one `pub.` says "no NAS set up"
+//! and the links stay local / LAN. Every NAS call can block on a dead share: workers only.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use lightcraft_catalog::{Catalog, Op, PhotoId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::export::{Conflict, Destination, ExportOptions, PreparedExport};
+use crate::gallery_media as media;
+use crate::gallery_server::{self, ServerConfig};
+use crate::gallery_store::{Store, now_ms, random_hex};
+use crate::gallery_sync;
 
-/// Catalog records: `gallery.link.<second brain gallery id>` → [`GalleryLink`].
+/// Catalog records: `gallery.link.<gallery id>` → [`GalleryLink`].
 pub const LINK_PREFIX: &str = "gallery.link.";
-/// The discovery file Second Brain writes in its userData folder.
-pub const DISCOVERY_FILE: &str = "gallery-api.json";
 /// The collection set the per-gallery "client picks" collections live in.
 pub const PICKS_SET: &str = "Client Picks";
-/// Largest API reply read (a gallery list with a few thousand photos is far below this).
-const MAX_REPLY: u64 = 64 << 20;
-/// Largest discovery / galleries.json file read.
-const MAX_FILE: u64 = 32 << 20;
 
 /// What a gallery made in LightCraft remembers: where its files are and which photo each one is.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GalleryLink {
-    /// Second Brain's gallery id.
+    /// the gallery's id.
     pub gallery: String,
     pub name: String,
     /// The gallery folder the photos were exported into.
@@ -87,191 +89,681 @@ pub(crate) fn drop_link(gallery: &str) -> Op {
     Op::SetRecord { key: format!("{LINK_PREFIX}{gallery}"), value: None }
 }
 
-// ---------- finding Second Brain
+// ---------- where the data and the server are
 
-/// Second Brain's userData folder: `dir` when set (tests, `LIGHTCRAFT_SECOND_BRAIN_DIR`), else
-/// `~/Library/Application Support/second-brain`.
-pub fn sb_dir(dir: Option<&Path>) -> Option<PathBuf> {
-    if let Some(d) = dir {
-        return Some(d.to_path_buf());
-    }
-    if let Some(d) = std::env::var_os("LIGHTCRAFT_SECOND_BRAIN_DIR").filter(|d| !d.is_empty()) {
-        return Some(PathBuf::from(d));
-    }
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
-    Some(PathBuf::from(home).join("Library").join("Application Support").join("second-brain"))
+fn env_dir(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).filter(|d| !d.is_empty()).map(PathBuf::from)
 }
 
-/// [`read_capped_now`] on a helper thread, given up after [`READ_WAIT`]: Second Brain's `client`
-/// folder can be a link onto a network share (LOT48), and a share that stopped answering parks the
-/// reader in the kernel — that must never be the UI thread (it froze the app, 2026-11-22). A read
-/// still stuck from before isn't started again: the answer is the same error until it returns.
-fn read_capped(path: &Path) -> Result<Vec<u8>, String> {
-    use std::collections::HashSet;
-    use std::sync::{Mutex, PoisonError};
-    // the files whose read is still in flight (per file: other files read on)
-    static IN_FLIGHT: Mutex<Option<HashSet<std::path::PathBuf>>> = Mutex::new(None);
-    let slow = || format!("{}: the drive it's on isn't answering (a network share that dropped?)", path.display());
-    let owned = path.to_path_buf();
-    {
-        let mut g = IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner);
-        if !g.get_or_insert_with(HashSet::new).insert(owned.clone()) {
-            return Err(slow());
+/// The folder the galleries are kept in: the session's `galleries_dir` (tests, scripts), else
+/// `LIGHTCRAFT_GALLERIES_DIR`, else `<settings>/galleries`.
+pub fn store_dir(s: &crate::Session) -> Option<PathBuf> {
+    s.galleries_dir
+        .clone()
+        .or_else(|| env_dir("LIGHTCRAFT_GALLERIES_DIR"))
+        .or_else(|| crate::camera_profiles::config_dir().map(|d| d.join("galleries")))
+}
+
+/// The gallery store of this session. On a store that was never filled it also copies Second
+/// Brain's galleries in (once; see [`crate::gallery_store`]): from `second_brain_dir`, else
+/// `LIGHTCRAFT_SECOND_BRAIN_DIR`, else Second Brain's usual place, the last only when the store is
+/// in its usual place too (a session pointed at a folder of its own never reads the real one).
+pub fn store_for(s: &crate::Session) -> Result<Store, String> {
+    let dir = store_dir(s).ok_or("no settings folder to keep the galleries in")?;
+    Ok(Store::new(dir).with_import(second_brain_for_galleries(s)))
+}
+
+/// The Second Brain folder this session's galleries are copied from and kept in step with, by the
+/// same rule as [`store_for`]: the session's / the environment's, else the usual place only for a
+/// session on the real store (a session pointed at a folder of its own never touches the real one).
+pub fn second_brain_for_galleries(s: &crate::Session) -> Option<PathBuf> {
+    let explicit = s.galleries_dir.is_some() || env_dir("LIGHTCRAFT_GALLERIES_DIR").is_some();
+    if cfg!(target_arch = "wasm32") {
+        None
+    } else if s.second_brain_dir.is_some() || env_dir("LIGHTCRAFT_SECOND_BRAIN_DIR").is_some() {
+        crate::sb_api::sb_dir(s.second_brain_dir.as_deref())
+    } else if explicit || cfg!(test) {
+        None
+    } else {
+        crate::sb_api::sb_dir(None)
+    }
+}
+
+/// Second Brain's galleries file (`<userData>/client/galleries.json`) that LightCraft's is kept in
+/// step with ([`crate::gallery_sync`]); `None` when this session has no Second Brain to sync with.
+pub fn sb_galleries_file(s: &crate::Session) -> Option<PathBuf> {
+    second_brain_for_galleries(s).map(|d| d.join("client").join(crate::gallery_store::FILE))
+}
+
+/// `gallery.sync`: start keeping LightCraft's galleries and Second Brain's in step (a second call
+/// finds it running), `now` syncs right away → `{state, note, lastSyncAt, generation}`; `state` is
+/// `off` when this session has no Second Brain. Never waits for the share.
+pub fn sync_with_second_brain(s: &crate::Session, now: bool) -> Result<Value, String> {
+    let store = store_for(s)?;
+    if let Some(file) = sb_galleries_file(s) {
+        gallery_sync::start(&store, file);
+        if now {
+            gallery_sync::sync_now(store.dir());
         }
     }
-    let done = |p: &Path| {
-        if let Some(set) = IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
-            set.remove(p);
+    Ok(gallery_sync::status(store.dir()).to_json())
+}
+
+/// How this session's page server listens: `gallery_port` (0 = any free port), else
+/// `LIGHTCRAFT_GALLERY_PORT`, else 8798; `gallery_loopback` keeps it to this Mac (tests).
+pub fn server_config(s: &crate::Session) -> ServerConfig {
+    let env_port = std::env::var("LIGHTCRAFT_GALLERY_PORT").ok().and_then(|p| p.trim().parse::<u16>().ok());
+    ServerConfig { port: s.gallery_port.or(env_port).unwrap_or(gallery_server::DEFAULT_PORT), loopback: s.gallery_loopback }
+}
+
+/// Start the page server (a second call finds it running) → its port.
+pub fn ensure_server(s: &crate::Session) -> Result<u16, String> {
+    gallery_server::ensure(&store_for(s)?, &server_config(s))
+}
+
+/// The desktop app calls this at launch: the Second Brain copy and the server start on their own
+/// thread, so a slow share or a taken port never delays the window.
+pub fn start_server_in_background(s: &crate::Session) {
+    if cfg!(target_arch = "wasm32") {
+        return;
+    }
+    let (Ok(store), cfg) = (store_for(s), server_config(s)) else { return };
+    let sb_file = sb_galleries_file(s);
+    let _ = std::thread::Builder::new().name("gallery-start".into()).spawn(move || {
+        store.ensure_imported();
+        // and from here on the two apps' galleries are kept in step (each still works alone)
+        if let Some(file) = sb_file {
+            gallery_sync::start(&store, file);
+        }
+        if let Err(e) = gallery_server::ensure(&store, &cfg) {
+            log::warn!("galleries: {e}");
+        }
+    });
+}
+
+// ---------- LOT48
+
+use crate::gallery_nas::{self, NasConfig};
+
+/// The NAS this session publishes to: the session's own (`gallery_nas`: tests, scripts), else — only
+/// for a session on the real store, never one pointed at a folder of its own — what this machine's
+/// settings say ([`NasConfig::discover`]). `None`: no NAS set up.
+pub fn nas_config(s: &crate::Session) -> Option<NasConfig> {
+    if let Some(c) = &s.gallery_nas {
+        return Some(c.clone());
+    }
+    if cfg!(target_arch = "wasm32") || s.galleries_dir.is_some() || env_dir("LIGHTCRAFT_GALLERIES_DIR").is_some() {
+        return None;
+    }
+    NasConfig::discover()
+}
+
+const NO_NAS: &str = "no NAS set up: the link works at home and on this network (gallery.link) while LightCraft is open";
+
+/// `gallery.publish` (`on`) / `gallery.unpublish`: copy the photos to LOT48 and write the record the
+/// gallery server reads (or remove it), then mark the record here. Blocks on the share: a worker.
+/// → `{published, link, photos, linked, note?}`.
+pub fn publish(store: &Store, nas: Option<&NasConfig>, id: &str, on: bool) -> Result<Value, String> {
+    let cfg = nas.ok_or(NO_NAS)?;
+    let rec = store.get(id)?.ok_or_else(|| format!("no gallery {id}"))?;
+    if !on {
+        let removed = gallery_nas::unpublish(cfg, id)?;
+        store.update(id, |m| {
+            m.insert("published".into(), Value::Bool(false));
+            m.remove("publicLink");
+        })?;
+        return Ok(json!({"published": false, "removed": removed}));
+    }
+    let out = gallery_nas::publish(cfg, &rec)?;
+    let link = if out.link.is_empty() { gallery_nas::public_link(cfg, &rec) } else { out.link.clone() };
+    // the album host needs its DNS record once (on his machine only; a test config has DNS off)
+    let mut note = None;
+    if cfg.dns_enabled
+        && !cfg.zone.is_empty()
+        && !cfg.tunnel_id.is_empty()
+        && let Err(e) = gallery_nas::ensure_album_host(cfg, &gallery_nas::host_for(&rec))
+    {
+        note = Some(format!("the link may not open yet: {e}"));
+    }
+    store.update(id, |m| {
+        m.insert("published".into(), Value::Bool(true));
+        m.insert("publishedAt".into(), json!(crate::gallery_store::now_ms()));
+        if link.is_empty() {
+            m.remove("publicLink");
+        } else {
+            m.insert("publicLink".into(), json!(link));
+        }
+    })?;
+    Ok(json!({"published": true, "link": link, "photos": out.photos, "linked": out.linked, "note": note}))
+}
+
+/// What the client did on the public link, from the NAS copy, into the record here (the hearts
+/// always; the tile order when it is newer) → `Ok(Some(n))` hearts now, `Ok(None)` when there is
+/// nothing to pull (not published, or no NAS), `Err(note)` when LOT48 didn't answer: a quiet note for
+/// the card, the data here stays as it was. Blocks on the share: a worker.
+pub fn pull_into_store(store: &Store, nas: Option<&NasConfig>, id: &str) -> Result<Option<usize>, String> {
+    let rec = store.get(id)?.ok_or_else(|| format!("no gallery {id}"))?;
+    if rec.get("published").and_then(Value::as_bool) != Some(true) {
+        return Ok(None);
+    }
+    let Some(cfg) = nas else { return Ok(None) };
+    let picks = gallery_nas::pull_picks(cfg, id)?;
+    store.update(id, |m| {
+        let mut v = Value::Object(m.clone());
+        picks.apply_to(&mut v);
+        if let Some(o) = v.as_object() {
+            for k in ["selected", "arrange", "arrangeAt"] {
+                if let Some(x) = o.get(k) {
+                    m.insert(k.to_string(), x.clone());
+                }
+            }
+        }
+    })?;
+    Ok(Some(picks.selected.len()))
+}
+
+// ---------- the records
+
+fn strings(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
+}
+
+fn str_of<'a>(p: &'a Value, k: &str) -> &'a str {
+    p.get(k).and_then(Value::as_str).unwrap_or("")
+}
+
+/// A gallery record as LightCraft shows it: no link key, the password only as "set", the counts
+/// of picks / views / downloads / orders next to it.
+pub fn public_record(mut g: Value) -> Value {
+    if let Some(o) = g.as_object_mut() {
+        o.remove("token");
+        let has = o.remove("password").and_then(|p| p.as_str().map(|s| !s.is_empty())).unwrap_or(false);
+        o.insert("hasPassword".into(), Value::Bool(has));
+        let picks = o.get("selected").and_then(Value::as_array).map_or(0, Vec::len);
+        o.insert("picks".into(), json!(picks));
+        o.entry("published").or_insert(Value::Bool(false));
+        if let Some(c) = o.get("cover").cloned() {
+            o.entry("cardCover").or_insert(c);
+        }
+    }
+    g
+}
+
+/// The galleries.
+#[derive(Clone, Debug, Default)]
+pub struct Listing {
+    pub galleries: Vec<Value>,
+    /// Something to tell the person (a damaged file, …); `None` when all is well.
+    pub notice: Option<String>,
+}
+
+/// [`Listing`] for the tab and `gallery.list`: no session needed (the app runs it on a worker).
+pub fn fetch_list(store: &Store) -> Result<Listing, String> {
+    // a damaged file shows as an empty list with the reason (never a crash, never overwritten)
+    let list = match store.list() {
+        Ok(l) => l,
+        Err(e) => return Ok(Listing { galleries: Vec::new(), notice: Some(e) }),
+    };
+    let counts = store.activity_counts();
+    let orders = store.orders();
+    let galleries = list
+        .into_iter()
+        .map(|g| {
+            let id = str_of(&g, "id").to_string();
+            let (views, viewers, downloads) = counts.get(&id).copied().unwrap_or((0, 0, 0));
+            let n_orders = orders.iter().filter(|o| str_of(o, "galleryId") == id).count();
+            let mut g = public_record(g);
+            if let Some(o) = g.as_object_mut() {
+                o.insert("views".into(), json!(views));
+                o.insert("viewers".into(), json!(viewers));
+                o.insert("downloads".into(), json!(downloads));
+                o.insert("orders".into(), json!(n_orders));
+            }
+            g
+        })
+        .collect();
+    Ok(Listing { galleries, notice: None })
+}
+
+/// One gallery with its photos → `{gallery, photos: [{name, picked, highlight, hidden}], videos,
+/// files}` (no session needed). The record carries its password (so it can be edited) but never
+/// the link key.
+pub fn fetch_gallery(store: &Store, id: &str) -> Result<Value, String> {
+    let g = store.get(id)?.ok_or_else(|| format!("no gallery {id}"))?;
+    let folder = media::live_folder(str_of(&g, "folder"));
+    let (sel, hi, hid) = (strings(g.get("selected")), strings(g.get("highlights")), strings(g.get("hidden")));
+    let names = media::scan_photos(&folder);
+    let size = |n: &str| std::fs::metadata(Path::new(&folder).join(n)).map(|m| m.len()).unwrap_or(0);
+    let photos: Vec<Value> = names
+        .iter()
+        .map(|n| json!({"name": n, "size": size(n), "picked": sel.contains(n), "highlight": hi.contains(n), "hidden": hid.contains(n)}))
+        .collect();
+    let counts = store.activity_counts();
+    let (views, viewers, downloads) = counts.get(id).copied().unwrap_or((0, 0, 0));
+    let mut rec = g.clone();
+    if let Some(o) = rec.as_object_mut() {
+        o.remove("token");
+        o.insert("folder".into(), json!(folder));
+        o.insert("hasPassword".into(), json!(!str_of(&g, "password").is_empty()));
+        o.insert("picks".into(), json!(sel.len()));
+        o.insert("views".into(), json!(views));
+        o.insert("viewers".into(), json!(viewers));
+        o.insert("downloads".into(), json!(downloads));
+        o.entry("published").or_insert(Value::Bool(false));
+    }
+    let videos: Vec<Value> = media::scan_videos(&folder).into_iter().map(|n| json!({"name": n, "size": size(&n)})).collect();
+    let files: Vec<Value> = media::scan_files(&folder).into_iter().map(|n| json!({"name": n, "size": size(&n)})).collect();
+    Ok(json!({"gallery": rec, "photos": photos, "videos": videos, "files": files}))
+}
+
+/// Make the record of a new gallery: Second Brain's `create()` field for field (a 10-hex id, a
+/// 16-hex link key, layout `editorial`, `host` frozen from the name) and put it first in the list.
+fn new_record(store: &Store, n: &NewGallery, folder: &str, lightcraft: Option<Value>) -> Result<Value, String> {
+    if !Path::new(folder).is_dir() {
+        return Err("folder not found".into());
+    }
+    let photos = media::scan_photos(folder);
+    let name = if n.name.trim().is_empty() {
+        Path::new(folder).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()
+    } else {
+        n.name.trim().to_string()
+    };
+    let films = media::scan_videos(folder).len();
+    let created = store.edit(|list| {
+        let mut id = random_hex(5);
+        while list.iter().any(|g| str_of(g, "id") == id) {
+            id = random_hex(5);
+        }
+        // the address is frozen the day the gallery is made, so a rename never moves a link already sent
+        let taken: HashSet<String> = list.iter().filter(|g| g.is_object()).map(gallery_server::host_for).collect();
+        let slug = gallery_server::slugify(&name);
+        let mut host = if slug.is_empty() { id.clone() } else { slug };
+        if taken.contains(&host) {
+            host = format!("{host}-{id}");
+        }
+        let mut g = json!({
+            "id": id, "name": name, "clientName": n.client_name, "clientEmail": n.client_email,
+            "folder": folder, "token": random_hex(8),
+            "password": n.password, "allowDownload": n.allow_download,
+            "cover": photos.first().cloned().unwrap_or_default(),
+            "count": photos.len(), "films": films,
+            "layout": "editorial", "highlights": [],
+            "expires": n.expires, "allowPrints": n.allow_prints,
+            "selected": [], "createdAt": now_ms(), "host": host,
+        });
+        if let (Some(o), Some(l)) = (g.as_object_mut(), lightcraft) {
+            o.insert("lightcraft".into(), l);
+        }
+        list.insert(0, g.clone());
+        g
+    })?;
+    Ok(created)
+}
+
+/// Re-count a gallery's folder (after photos were written into it, or it was pointed elsewhere).
+pub fn recount(store: &Store, id: &str, folder: Option<&str>) -> Result<Value, String> {
+    let cur = store.get(id)?.ok_or_else(|| format!("no gallery {id}"))?;
+    let folder = folder.map(str::to_string).unwrap_or_else(|| media::live_folder(str_of(&cur, "folder")));
+    let (photos, films) = (media::scan_photos(&folder), media::scan_videos(&folder).len());
+    store
+        .update(id, |g| {
+            g.insert("folder".into(), json!(folder));
+            g.insert("count".into(), json!(photos.len()));
+            g.insert("films".into(), json!(films));
+            let cover = g.get("cover").and_then(Value::as_str).unwrap_or("").to_string();
+            if cover.is_empty() || !photos.contains(&cover) {
+                g.insert("cover".into(), json!(photos.first().cloned().unwrap_or_default()));
+            }
+        })?
+        .ok_or_else(|| format!("no gallery {id}"))
+}
+
+/// The fields `gallery.update` takes, checked → the patch.
+pub fn checked_patch(p: &Value, folder: &str) -> Result<serde_json::Map<String, Value>, String> {
+    let mut patch = serde_json::Map::new();
+    let text = |k: &str, max: usize| -> Result<Option<Value>, String> {
+        match p.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) if s.chars().count() <= max => Ok(Some(Value::String(s.clone()))),
+            Some(_) => Err(format!("`{k}` is text of at most {max} characters")),
         }
     };
-    let (tx, rx) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new().name("gallery-read".into()).spawn(move || {
-        let r = read_capped_now(&owned);
-        done(&owned);
-        let _ = tx.send(r);
-    });
-    if let Err(e) = spawned {
-        done(path);
-        return Err(format!("{}: {e}", path.display()));
-    }
-    rx.recv_timeout(READ_WAIT).unwrap_or_else(|_| Err(slow()))
-}
-
-/// How long a read of Second Brain's files may take before the drive counts as not answering.
-const READ_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-
-fn read_capped_now(path: &Path) -> Result<Vec<u8>, String> {
-    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut buf = Vec::new();
-    f.take(MAX_FILE + 1).read_to_end(&mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
-    if buf.len() as u64 > MAX_FILE {
-        return Err(format!("{}: larger than {} MB", path.display(), MAX_FILE >> 20));
-    }
-    Ok(buf)
-}
-
-/// Errors talking to Second Brain.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ApiError {
-    /// Not running (no discovery file, or nothing listening on its port).
-    Offline(String),
-    /// It answered with an error.
-    Failed(String),
-}
-
-impl std::fmt::Display for ApiError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ApiError::Offline(why) => write!(f, "Second Brain isn't running ({why}) — start it to change galleries"),
-            ApiError::Failed(why) => write!(f, "{why}"),
+    for (k, max) in [("name", 200), ("clientName", 200), ("clientEmail", 320), ("password", 200), ("subtitle", 300)] {
+        if let Some(v) = text(k, max)? {
+            patch.insert(k.into(), v);
         }
     }
-}
-
-/// Second Brain's gallery API: where it listens and its token.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Api {
-    pub port: u16,
-    token: String,
-    /// How long one request may take (publishing copies a whole gallery to LOT48).
-    pub timeout: Duration,
-}
-
-impl std::fmt::Debug for Api {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Api {{ port: {} }}", self.port)
-    }
-}
-
-/// A raw reply: status, content type, body.
-pub struct Reply {
-    pub status: u16,
-    pub content_type: String,
-    pub body: Vec<u8>,
-}
-
-impl Api {
-    pub fn new(port: u16, token: &str) -> Api {
-        Api { port, token: token.to_string(), timeout: Duration::from_secs(20) }
-    }
-
-    /// Read `<dir>/gallery-api.json` → the API (not yet checked to be up: [`Api::ping`]).
-    pub fn discover(dir: &Path) -> Result<Api, ApiError> {
-        let file = dir.join(DISCOVERY_FILE);
-        let bytes = read_capped(&file).map_err(|_| ApiError::Offline(format!("no {}", file.display())))?;
-        let v: Value = serde_json::from_slice(&bytes).map_err(|e| ApiError::Offline(format!("{} is not JSON: {e}", file.display())))?;
-        let port = v.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0);
-        let token =
-            v.get("token").and_then(Value::as_str).filter(|t| !t.is_empty() && t.len() <= 256 && t.chars().all(|c| c.is_ascii_alphanumeric()));
-        match (port, token) {
-            (Some(port), Some(token)) => Ok(Api::new(port, token)),
-            _ => Err(ApiError::Offline(format!("{} has no port / token", file.display()))),
+    for k in ["allowDownload", "allowPrints"] {
+        match p.get(k) {
+            None | Some(Value::Null) => {}
+            Some(Value::Bool(b)) => {
+                patch.insert(k.into(), json!(b));
+            }
+            Some(_) => return Err(format!("`{k}` is true or false")),
         }
     }
+    match p.get("expires") {
+        None | Some(Value::Null) => {}
+        Some(v) => {
+            let ms = v.as_u64().ok_or("`expires` is a time in ms since 1970 (0 = never)")?;
+            patch.insert("expires".into(), json!(ms));
+        }
+    }
+    if let Some(l) = text("layout", 20)? {
+        let l = l.as_str().unwrap_or("").to_string();
+        if !matches!(l.as_str(), "editorial" | "classic" | "single") {
+            return Err(format!("layout is editorial | classic | single, not “{l}”"));
+        }
+        patch.insert("layout".into(), json!(l));
+    }
+    if let Some(h) = text("heroText", 20)? {
+        let h = h.as_str().unwrap_or("").to_string();
+        if !matches!(h.as_str(), "over" | "below" | "none" | "nohero") {
+            return Err("heroText is over | below | none | nohero".into());
+        }
+        patch.insert("heroText".into(), json!(h));
+    }
+    if let Some(c) = text("cover", 255)? {
+        let c = c.as_str().unwrap_or("").to_string();
+        if !c.is_empty() && media::safe_photo(folder, &c).is_none() {
+            return Err(format!("no photo {c} in this gallery"));
+        }
+        patch.insert("cover".into(), json!(c));
+    }
+    for k in ["highlights", "hidden"] {
+        match p.get(k) {
+            None | Some(Value::Null) => {}
+            Some(v) => {
+                if !v.as_array().is_some_and(|a| a.len() <= 5000 && a.iter().all(Value::is_string)) {
+                    return Err(format!("`{k}` is a list of file names"));
+                }
+                patch.insert(k.into(), v.clone());
+            }
+        }
+    }
+    if let Some(v) = p.get("sizes").filter(|v| !v.is_null()) {
+        let ok = v.as_object().is_some_and(|o| o.len() <= 5000 && o.values().all(|x| x.as_str().is_some_and(|s| matches!(s, "s" | "m" | "l"))));
+        if !ok {
+            return Err("`sizes` is {file name: s | m | l}".into());
+        }
+        patch.insert("sizes".into(), v.clone());
+    }
+    if let Some(v) = p.get("lightcraft").filter(|v| v.is_object()) {
+        patch.insert("lightcraft".into(), v.clone());
+    }
+    Ok(patch)
+}
 
-    /// One HTTP/1.1 request to `127.0.0.1:<port>` → the raw reply.
-    pub fn raw(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Reply, ApiError> {
-        let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
-        let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
-            .map_err(|e| ApiError::Offline(format!("nothing on port {}: {e}", self.port)))?;
-        let _ = s.set_read_timeout(Some(self.timeout));
-        let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
-        let payload = body.map(|b| b.to_string()).unwrap_or_default();
-        let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n",
-            self.port, self.token
+/// `gallery.update`: apply a checked patch; the first rename also freezes the address the gallery
+/// has now (so a link already sent keeps working), and a hidden cover is dropped.
+pub fn update_gallery(store: &Store, id: &str, p: &Value) -> Result<Value, String> {
+    let cur = store.get(id)?.ok_or_else(|| format!("no gallery {id}"))?;
+    let folder = media::live_folder(str_of(&cur, "folder"));
+    let patch = checked_patch(p, &folder)?;
+    if patch.is_empty() {
+        return Err(
+            "nothing to change (name, clientName, clientEmail, password, expires, allowDownload, allowPrints, layout, cover, highlights, hidden, sizes, subtitle, heroText)".into(),
         );
-        if body.is_some() {
-            req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", payload.len()));
-        }
-        req.push_str("\r\n");
-        req.push_str(&payload);
-        s.write_all(req.as_bytes()).map_err(|e| ApiError::Offline(format!("send failed: {e}")))?;
-        let mut buf = Vec::new();
-        (&mut s).take(MAX_REPLY + 1).read_to_end(&mut buf).map_err(|e| ApiError::Failed(format!("no answer from Second Brain: {e}")))?;
-        if buf.len() as u64 > MAX_REPLY {
-            return Err(ApiError::Failed("Second Brain's answer is too large".into()));
-        }
-        parse_reply(&buf).ok_or_else(|| ApiError::Failed("Second Brain's answer isn't HTTP".into()))
     }
+    let rec = store
+        .update(id, |g| {
+            if str_of(&Value::Object(g.clone()), "host").is_empty() {
+                let host = gallery_server::host_for(&Value::Object(g.clone()));
+                g.insert("host".into(), json!(host));
+            }
+            for (k, v) in &patch {
+                g.insert(k.clone(), v.clone());
+            }
+            // a hidden photo can't stay the cover, or the gallery opens on a 404
+            let hidden = strings(g.get("hidden"));
+            if g.get("cover").and_then(Value::as_str).is_some_and(|c| hidden.iter().any(|h| h == c)) {
+                g.insert("cover".into(), json!(""));
+            }
+        })?
+        .ok_or_else(|| format!("no gallery {id}"))?;
+    Ok(public_record(rec))
+}
 
-    /// A JSON request → the JSON answer (`{ok: false, error}` answers are errors).
-    pub fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
-        let r = self.raw(method, path, body)?;
-        let v: Value = serde_json::from_slice(&r.body).map_err(|_| ApiError::Failed(format!("Second Brain answered {} without JSON", r.status)))?;
-        if r.status == 401 {
-            return Err(ApiError::Offline("its token changed — reopen the tab".into()));
+/// Take photos out of the client's gallery (`hide`) or put them back. The files are never touched.
+pub fn set_hidden(store: &Store, id: &str, names: &[String], hide: bool) -> Result<Value, String> {
+    let rec = store
+        .update(id, |g| {
+            let mut set: Vec<String> = strings(g.get("hidden"));
+            for n in names {
+                if hide {
+                    if !set.contains(n) {
+                        set.push(n.clone());
+                    }
+                } else {
+                    set.retain(|x| x != n);
+                }
+            }
+            if hide && g.get("cover").and_then(Value::as_str).is_some_and(|c| set.iter().any(|h| h == c)) {
+                g.insert("cover".into(), json!(""));
+            }
+            g.insert("hidden".into(), json!(set));
+        })?
+        .ok_or_else(|| format!("no gallery {id}"))?;
+    Ok(json!({"hidden": rec.get("hidden"), "cover": rec.get("cover")}))
+}
+
+/// Delete a gallery's record and what was made for it (its resized photos, its activity); the
+/// folder and the photos are never touched.
+pub fn delete_gallery(store: &Store, id: &str) -> Result<(), String> {
+    if !store.remove(id)? {
+        return Err(format!("no gallery {id}"));
+    }
+    let _ = std::fs::remove_dir_all(store.cache_dir(id));
+    store.clear_events(id);
+    Ok(())
+}
+
+// ---------- the link and the email
+
+/// The address of a gallery on this network: `{url, local, lan, port, public, permanent, links}`.
+/// `url` is the LAN link (`http://<lan-ip>:<port>/g/<id>?k=<key>`) a phone on the same wifi opens,
+/// `local` the same on this Mac, `links` one per person the gallery is shared with. `preview`
+/// makes the owner's own link (never counted as a visit, password filled in).
+pub fn link_info(store: &Store, cfg: &ServerConfig, nas: Option<&NasConfig>, id: &str, preview: bool) -> Result<Value, String> {
+    let g = store.get(id)?.ok_or_else(|| format!("no gallery {id}"))?;
+    let port = gallery_server::ensure(store, cfg)?;
+    let key = str_of(&g, "token").to_string();
+    if key.is_empty() {
+        return Err("this gallery has no link key (its record is damaged)".into());
+    }
+    let tail = |recipient: Option<&str>| {
+        let mut p = format!("/g/{}?k={}", enc(id), enc(&key));
+        if let Some(r) = recipient {
+            p.push_str(&format!("&c={}", enc(r)));
         }
-        if !(200..300).contains(&r.status) || v.get("ok").and_then(Value::as_bool) == Some(false) {
-            let why = v.get("error").and_then(Value::as_str).unwrap_or("failed");
-            return Err(ApiError::Failed(why.to_string()));
+        if preview {
+            p.push_str("&preview=1");
+            if !str_of(&g, "password").is_empty() {
+                p.push_str(&format!("&pw={}", enc(str_of(&g, "password"))));
+            }
         }
-        Ok(v)
-    }
-
-    pub fn get(&self, path: &str) -> Result<Value, ApiError> {
-        self.call("GET", path, None)
-    }
-
-    pub fn post(&self, path: &str, body: &Value) -> Result<Value, ApiError> {
-        self.call("POST", path, Some(body))
-    }
-
-    /// Is it up (`/v1/ping`)?
-    pub fn ping(&self) -> Result<(), ApiError> {
-        let v = self.get("/v1/ping")?;
-        if v.get("app").and_then(Value::as_str) == Some("second-brain") {
-            Ok(())
-        } else {
-            Err(ApiError::Offline("something else answers on its port".into()))
+        p
+    };
+    let lan = gallery_server::lan_ip();
+    let url = format!("http://{lan}:{port}{}", tail(None));
+    let local = format!("http://127.0.0.1:{port}{}", tail(None));
+    let links: Vec<Value> = g
+        .get("recipients")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|r| json!({"id": r.get("id"), "name": r.get("name"), "email": r.get("email"), "url": format!("http://{lan}:{port}{}", tail(r.get("id").and_then(Value::as_str)))}))
+        .collect();
+    // published: the address that works anywhere leads (`url`); the LAN and local ones stay
+    let published = g.get("published").and_then(Value::as_bool).unwrap_or(false);
+    let public = nas.filter(|_| published).map(|c| gallery_nas::public_link(c, &g)).filter(|l| !l.is_empty());
+    let mut v = json!({
+        "url": public.clone().unwrap_or_else(|| url.clone()), "lanUrl": url, "local": local, "lan": lan, "port": port,
+        "public": public.is_some(), "publicUrl": public, "permanent": public.is_some(), "published": published, "links": links,
+    });
+    if let (Some(c), Some(arr)) = (nas.filter(|_| public.is_some()), v.get_mut("links").and_then(Value::as_array_mut)) {
+        for l in arr.iter_mut() {
+            let rid = l.get("id").and_then(Value::as_str).map(str::to_string);
+            if let (Some(rid), Some(o)) = (rid, l.as_object_mut()) {
+                o.insert("url".into(), json!(gallery_nas::public_link_for(c, &g, Some(&rid))));
+            }
         }
     }
+    Ok(v)
+}
 
-    /// A gallery photo's thumbnail (JPEG bytes).
-    pub fn thumb(&self, gallery: &str, name: &str, size: u32) -> Result<Vec<u8>, ApiError> {
-        let r = self.raw("GET", &format!("/v1/galleries/{}/thumb?name={}&size={size}", enc(gallery), enc(name)), None)?;
-        if r.status == 200 && r.content_type.starts_with("image/") { Ok(r.body) } else { Err(ApiError::Failed(format!("no thumbnail for {name}"))) }
+/// Second Brain's default email (`DEFAULT_MAIL`).
+const DEFAULT_SUBJECT: &str = "Your photos are ready — {gallery}";
+const DEFAULT_BODY: &str = "Hi{name},\n\nYour gallery is ready. View, favorite the ones you love, and download singles or the whole set here:\n\n{link}{password}\n\n{prints}Enjoy!\n";
+
+/// What the tokens fill to for one gallery.
+pub struct MailContext<'a> {
+    pub url: &'a str,
+    pub gallery: &'a str,
+    pub name: &'a str,
+    pub password: &'a str,
+    pub prints: bool,
+}
+
+/// Every gallery link in `text` that is not `url` (a link with a `k=` key of 12+ hex digits)
+/// becomes `url`: a message pasted from an older email can't carry another gallery's link.
+pub fn fix_gallery_links(text: &str, url: &str) -> String {
+    fn key_of(u: &str) -> String {
+        u.split_once("k=").map(|(_, r)| r.chars().take_while(char::is_ascii_alphanumeric).collect()).unwrap_or_default()
     }
+    let mine = key_of(url);
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("http") {
+        let tail = rest.get(i..).unwrap_or("");
+        let starts = tail.starts_with("http://") || tail.starts_with("https://");
+        let end = tail.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | ')' | ']')).unwrap_or(tail.len());
+        out.push_str(rest.get(..i).unwrap_or(""));
+        let raw = tail.get(..end).unwrap_or("");
+        let core = raw.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        let trail = raw.get(core.len()..).unwrap_or("");
+        let key = key_of(core);
+        let other_gallery = starts && key.len() >= 12 && key.chars().all(|c| c.is_ascii_hexdigit()) && key != mine && !url.is_empty();
+        out.push_str(if other_gallery { url } else { core });
+        out.push_str(trail);
+        rest = tail.get(end..).unwrap_or("");
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Second Brain's `fillMail`: `{link} {gallery} {name} {password} {prints}` → subject and body.
+pub fn fill_mail(subject: &str, body: &str, c: &MailContext) -> (String, String) {
+    let put = |t: &str| -> String {
+        let mut out = String::new();
+        let mut rest = t;
+        while let Some(i) = rest.find('{') {
+            out.push_str(rest.get(..i).unwrap_or(""));
+            let tail = rest.get(i..).unwrap_or("");
+            let fill = [
+                ("{link}", c.url.to_string()),
+                ("{gallery}", c.gallery.to_string()),
+                ("{name}", if c.name.is_empty() { String::new() } else { format!(" {}", c.name) }),
+                ("{password}", if c.password.is_empty() { String::new() } else { format!("\n\n(password: {})", c.password) }),
+                (
+                    "{prints}",
+                    if c.prints { "You can also order prints, frames, and books right from the gallery.\n\n".to_string() } else { String::new() },
+                ),
+            ]
+            .into_iter()
+            .find(|(t, _)| tail.starts_with(t));
+            match fill {
+                Some((t, v)) => {
+                    out.push_str(&v);
+                    rest = tail.get(t.len()..).unwrap_or("");
+                }
+                None => {
+                    out.push('{');
+                    rest = tail.get(1..).unwrap_or("");
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    };
+    let mut body = put(body);
+    // a template with no {link} still carries the link
+    if !c.url.is_empty() && !body.contains(c.url) {
+        body = format!("{}\n\n{}\n", body.trim_end(), c.url);
+    }
+    (put(subject), fix_gallery_links(&body, c.url))
+}
+
+/// The email draft for a gallery (and one person on its share list, or everyone with an address):
+/// `{to, subject, body, url, custom}`. A draft: nothing is sent.
+pub fn mail_draft(
+    store: &Store,
+    cfg: &ServerConfig,
+    nas: Option<&NasConfig>,
+    sb_dir: Option<&Path>,
+    id: &str,
+    recipient: Option<&str>,
+    all: bool,
+) -> Result<Value, String> {
+    let g = store.get(id)?.ok_or_else(|| format!("no gallery {id}"))?;
+    let info = link_info(store, cfg, nas, id, false)?;
+    let links: Vec<Value> = info.get("links").and_then(Value::as_array).cloned().unwrap_or_default();
+    let one = recipient.and_then(|r| links.iter().find(|l| str_of(l, "id") == r));
+    let people: Vec<&Value> = match (one, all) {
+        (Some(o), _) => vec![o],
+        (None, true) => links.iter().filter(|l| !str_of(l, "email").is_empty()).collect(),
+        _ => vec![],
+    };
+    let url = one.map(|o| str_of(o, "url")).unwrap_or_else(|| str_of(&info, "url")).to_string();
+    let mut to: Vec<&str> = people.iter().map(|p| str_of(p, "email")).filter(|e| !e.is_empty()).collect();
+    if to.is_empty() && !str_of(&g, "clientEmail").is_empty() {
+        to.push(str_of(&g, "clientEmail"));
+    }
+    // his own wording, when he saved one (mail.json), here or in Second Brain
+    let saved: Option<Value> = std::fs::read(store.dir().join("mail.json"))
+        .ok()
+        .or_else(|| sb_dir.and_then(|d| crate::gallery_store::read_capped(&d.join("client").join("mail.json")).ok()))
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    let tpl = |k: &str, default: &str| saved.as_ref().map(|s| str_of(s, k)).filter(|t| !t.is_empty()).unwrap_or(default).to_string();
+    let custom = saved.as_ref().is_some_and(|s| !str_of(s, "body").is_empty());
+    let (subject, body) = fill_mail(
+        &tpl("subject", DEFAULT_SUBJECT),
+        &tpl("body", DEFAULT_BODY),
+        &MailContext {
+            url: &url,
+            gallery: str_of(&g, "name"),
+            name: one.map(|o| str_of(o, "name")).unwrap_or(""),
+            password: str_of(&g, "password"),
+            prints: g.get("allowPrints").and_then(Value::as_bool) == Some(true),
+        },
+    );
+    Ok(json!({"to": to.join(", "), "subject": subject, "body": body, "url": url, "custom": custom}))
+}
+
+/// The client's picks for a gallery, from its record (the hearts they gave on the page), with the
+/// notes on its print orders as `comments`.
+pub fn picks_of(store: &Store, id: &str) -> Result<Value, String> {
+    let g = store.get(id)?.ok_or_else(|| format!("no gallery {id}"))?;
+    let comments: Vec<Value> = store
+        .orders()
+        .into_iter()
+        .filter(|o| str_of(o, "galleryId") == id && !str_of(o, "note").is_empty())
+        .map(|o| {
+            let photos: Vec<String> = o
+                .get("items")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|i| str_of(i, "photo").to_string())
+                .filter(|p| !p.is_empty())
+                .collect();
+            json!({"who": o.get("contactName"), "note": o.get("note"), "at": o.get("at"), "photos": photos})
+        })
+        .collect();
+    Ok(json!({
+        "selected": strings(g.get("selected")), "highlights": strings(g.get("highlights")), "hidden": strings(g.get("hidden")),
+        "arrange": strings(g.get("arrange")), "comments": comments,
+    }))
 }
 
 /// Percent-encode a path segment / query value.
@@ -292,164 +784,6 @@ pub fn enc(s: &str) -> String {
 pub fn mailto_url(to: &str, subject: &str, body: &str) -> String {
     let to = enc(to.trim()).replace("%40", "@").replace("%2C", ",");
     format!("mailto:{to}?subject={}&body={}", enc(subject), enc(&body.replace("\r\n", "\n")))
-}
-
-fn parse_reply(buf: &[u8]) -> Option<Reply> {
-    let end = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head = std::str::from_utf8(buf.get(..end)?).ok()?;
-    let mut lines = head.split("\r\n");
-    let status: u16 = lines.next()?.split_whitespace().nth(1)?.parse().ok()?;
-    let mut content_type = String::new();
-    let mut chunked = false;
-    let mut length: Option<usize> = None;
-    for l in lines {
-        let Some((k, v)) = l.split_once(':') else { continue };
-        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
-        match k.as_str() {
-            "content-type" => content_type = v.to_ascii_lowercase(),
-            "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
-            "content-length" => length = v.parse().ok(),
-            _ => {}
-        }
-    }
-    let rest = buf.get(end + 4..)?;
-    let body = if chunked {
-        dechunk(rest)?
-    } else {
-        match length {
-            Some(n) => rest.get(..n.min(rest.len()))?.to_vec(),
-            None => rest.to_vec(),
-        }
-    };
-    Some(Reply { status, content_type, body })
-}
-
-fn dechunk(mut b: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    for _ in 0..1_000_000 {
-        let nl = b.windows(2).position(|w| w == b"\r\n")?;
-        let size = std::str::from_utf8(b.get(..nl)?).ok()?.split(';').next()?.trim().to_string();
-        let n = usize::from_str_radix(&size, 16).ok()?;
-        b = b.get(nl + 2..)?;
-        if n == 0 {
-            return Some(out);
-        }
-        out.extend_from_slice(b.get(..n)?);
-        b = b.get(n.checked_add(2)?..).unwrap_or(&[]);
-    }
-    None
-}
-
-/// The API when Second Brain is up, else why not.
-pub fn connect(dir: Option<&Path>) -> Result<Api, ApiError> {
-    let dir = sb_dir(dir).ok_or_else(|| ApiError::Offline("no home folder".into()))?;
-    let api = Api::discover(&dir)?;
-    api.ping()?;
-    Ok(api)
-}
-
-/// The galleries straight from Second Brain's `client/galleries.json` (read-only: never written
-/// here), each without its link key or password → `[gallery]`.
-pub fn offline_galleries(dir: Option<&Path>) -> Result<Vec<Value>, String> {
-    let dir = sb_dir(dir).ok_or("no home folder")?;
-    let file = dir.join("client").join("galleries.json");
-    let bytes = read_capped(&file).map_err(|e| format!("can't read the galleries ({e})"))?;
-    let v: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{} is not JSON ({e})", file.display()))?;
-    let list = v.get("galleries").and_then(Value::as_array).cloned().unwrap_or_default();
-    Ok(list.into_iter().filter(Value::is_object).map(public_record).collect())
-}
-
-/// A gallery record as LightCraft shows it: no link key, the password only as "set".
-pub fn public_record(mut g: Value) -> Value {
-    if let Some(o) = g.as_object_mut() {
-        o.remove("token");
-        let has = o.remove("password").and_then(|p| p.as_str().map(|s| !s.is_empty())).unwrap_or(false);
-        o.entry("hasPassword").or_insert(Value::Bool(has));
-        let picks = o.get("selected").and_then(Value::as_array).map_or(0, Vec::len);
-        o.entry("picks").or_insert(json!(picks));
-    }
-    g
-}
-
-/// The galleries, from the API when Second Brain is up, else read-only from its file.
-#[derive(Clone, Debug, Default)]
-pub struct Listing {
-    pub online: bool,
-    pub galleries: Vec<Value>,
-    /// Why it is read-only (offline), in words for the notice.
-    pub notice: Option<String>,
-}
-
-/// [`Listing`] (no session needed: the app runs it on a worker thread).
-pub fn fetch_list(dir: Option<&Path>) -> Result<Listing, String> {
-    match connect(dir) {
-        Ok(a) => {
-            let v = a.get("/v1/galleries").map_err(|e| e.to_string())?;
-            let galleries = v.get("galleries").and_then(Value::as_array).cloned().unwrap_or_default().into_iter().filter(Value::is_object).collect();
-            Ok(Listing { online: true, galleries, notice: None })
-        }
-        Err(why) => {
-            log::info!("galleries: {why}");
-            Ok(match offline_galleries(dir) {
-                Ok(l) => Listing {
-                    online: false,
-                    galleries: l,
-                    notice: Some("Second Brain isn't running: its galleries are shown read-only. start. opens it.".into()),
-                },
-                Err(e) => Listing { online: false, galleries: Vec::new(), notice: Some(format!("Second Brain isn't running, and {e}.")) },
-            })
-        }
-    }
-}
-
-fn strings(v: Option<&Value>) -> Vec<String> {
-    v.and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
-}
-
-fn is_photo_name(n: &str) -> bool {
-    let ext = n.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "heic" | "heif" | "gif" | "tif" | "tiff" | "avif")
-}
-
-/// One gallery with its photos → `{online, readOnly, notice?, gallery, photos: [{name, picked,
-/// highlight, hidden}], videos, files}` (no session needed). Offline: the record from Second
-/// Brain's file and the photos read from its folder.
-pub fn fetch_gallery(dir: Option<&Path>, id: &str) -> Result<Value, String> {
-    let marks = |names: Vec<String>, g: &Value| -> Vec<Value> {
-        let (sel, hi, hid) = (strings(g.get("selected")), strings(g.get("highlights")), strings(g.get("hidden")));
-        names.into_iter().map(|n| json!({"picked": sel.contains(&n), "highlight": hi.contains(&n), "hidden": hid.contains(&n), "name": n})).collect()
-    };
-    match connect(dir) {
-        Ok(a) => {
-            let v = a.get(&format!("/v1/galleries/{}", enc(id))).map_err(|e| e.to_string())?;
-            let g = v.get("gallery").cloned().unwrap_or(Value::Null);
-            let names: Vec<String> = v
-                .get("photos")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(|x| x.get("name").and_then(Value::as_str)).map(str::to_string).collect())
-                .unwrap_or_default();
-            let photos = marks(names, &g);
-            Ok(json!({"online": true, "readOnly": false, "gallery": g, "photos": photos, "videos": v.get("videos"), "files": v.get("files")}))
-        }
-        Err(why) => {
-            let list = offline_galleries(dir).map_err(|e| format!("{why}, and {e}"))?;
-            let g = list.into_iter().find(|g| g.get("id").and_then(Value::as_str) == Some(id)).ok_or_else(|| format!("no gallery {id}"))?;
-            let folder = g.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
-            let mut names: Vec<String> = std::fs::read_dir(&folder)
-                .map(|rd| {
-                    rd.filter_map(|e| e.ok())
-                        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-                        .map(|e| e.file_name().to_string_lossy().to_string())
-                        .filter(|n| !n.starts_with('.') && is_photo_name(n))
-                        .take(20_000)
-                        .collect()
-                })
-                .unwrap_or_default();
-            names.sort();
-            let photos = marks(names, &g);
-            Ok(json!({"online": false, "readOnly": true, "notice": format!("{why}. Read-only."), "gallery": g, "photos": photos}))
-        }
-    }
 }
 
 /// What LightCraft knows about a gallery record: made here, how many photos map back, its
@@ -562,7 +896,7 @@ fn export_options(params: &Value) -> Result<ExportOptions, String> {
     Ok(o)
 }
 
-/// What a new gallery is: the record fields Second Brain gets.
+/// What a new gallery is: the record fields it starts with.
 #[derive(Clone, Debug, Default)]
 pub struct NewGallery {
     pub name: String,
@@ -587,7 +921,8 @@ pub struct CreateJob {
     facts: HashMap<u64, (u64, Option<String>)>,
     /// File names other photos already have there.
     others: HashSet<String>,
-    api: Option<Api>,
+    /// Where to register the gallery afterwards (`None`: just the files).
+    store: Option<Store>,
     at: String,
 }
 
@@ -607,14 +942,10 @@ pub struct CreateOutcome {
     /// (photo id, fingerprint, file name in the folder).
     pub written: Vec<(u64, u64, String)>,
     pub errors: Vec<Value>,
-    /// The gallery record Second Brain registered (new galleries), or why it didn't.
+    /// The gallery record made (new galleries), or why it wasn't.
     pub registered: Option<Result<Value, String>>,
     pub cancelled: bool,
     pub at: String,
-}
-
-fn str_of<'a>(p: &'a Value, k: &str) -> &'a str {
-    p.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
 /// The photos a gallery is made of: `ids`, else `source`: `selection` | `view` (what the grid
@@ -704,13 +1035,11 @@ pub fn prepare_create(s: &mut crate::Session, p: &Value) -> Result<CreateJob, St
         allow_download: p.get("allowDownload").and_then(Value::as_bool).unwrap_or(true),
         allow_prints: p.get("allowPrints").and_then(Value::as_bool).unwrap_or(false),
     };
-    let api = connect(s.second_brain_dir.as_deref()).ok();
-    if api.is_none() && !p.get("exportOnly").and_then(Value::as_bool).unwrap_or(false) {
-        return Err(ApiError::Offline("no answer from its gallery API".into()).to_string());
-    }
+    // exportOnly: just the files, no gallery record
+    let store = if p.get("exportOnly").and_then(Value::as_bool).unwrap_or(false) { None } else { Some(store_for(s)?) };
     let facts = ids.iter().filter_map(|id| s.catalog.photo(*id).map(|ph| (id.0, (crate::publish::fingerprint(ph), None)))).collect();
     let items = crate::export::prepare_batch(s, &ids, &opts)?;
-    Ok(CreateJob { existing: None, new, folder, items, opts, params, facts, others: HashSet::new(), api, at: (s.clock)() })
+    Ok(CreateJob { existing: None, new, folder, items, opts, params, facts, others: HashSet::new(), store, at: (s.clock)() })
 }
 
 /// Step 1 of a re-export (`gallery.reexport`): the gallery's photos whose edits changed since
@@ -736,7 +1065,7 @@ pub fn prepare_reexport(s: &mut crate::Session, gallery: &str, add: &[PhotoId], 
     let others: HashSet<String> = l.files.iter().filter(|(_, p)| !facts.contains_key(p)).map(|(f, _)| f.clone()).collect();
     let opts = export_options(&l.export)?;
     let items = crate::export::prepare_batch(s, &ids, &opts)?;
-    let api = connect(s.second_brain_dir.as_deref()).ok();
+    let store = Some(store_for(s)?);
     Ok(CreateJob {
         existing: Some(gallery.to_string()),
         new: NewGallery { name: l.name.clone(), ..Default::default() },
@@ -746,7 +1075,7 @@ pub fn prepare_reexport(s: &mut crate::Session, gallery: &str, add: &[PhotoId], 
         params: l.export.clone(),
         facts,
         others,
-        api,
+        store,
         at: (s.clock)(),
     })
 }
@@ -774,7 +1103,7 @@ pub(crate) fn shoot_name(s: &crate::Session, ids: &[PhotoId]) -> String {
 
 impl CreateJob {
     /// Render and write the photos into the folder (each photo's own earlier file is replaced in
-    /// place), then register a new gallery with Second Brain (or tell it the folder changed).
+    /// place), then register a new gallery in the store (or re-count the folder).
     /// Never fails as a whole: each photo's error is in the outcome. `progress(done, file)` before
     /// each photo; false cancels the rest.
     pub fn run(self, write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>, progress: &mut dyn FnMut(usize, &str) -> bool) -> CreateOutcome {
@@ -824,25 +1153,12 @@ impl CreateJob {
                 Err(e) => out.errors.push(json!({"photo": photo, "error": e})),
             }
         }
-        let Some(api) = self.api else { return out };
+        let Some(store) = self.store else { return out };
         out.registered = Some(match &self.existing {
-            // the folder's contents changed: Second Brain re-counts it
-            Some(id) => api.post(&format!("/v1/galleries/{}/folder", enc(id)), &json!({"folder": folder})).map_err(|e| e.to_string()),
+            // the folder's contents changed: re-count it
+            Some(id) => recount(&store, id, Some(&folder)).map(public_record),
             None if out.written.is_empty() => Err("no photo could be exported, so no gallery was made".into()),
-            None => {
-                let body = json!({
-                    "folder": folder,
-                    "name": self.new.name,
-                    "clientName": self.new.client_name,
-                    "clientEmail": self.new.client_email,
-                    "password": self.new.password,
-                    "expires": self.new.expires,
-                    "allowDownload": self.new.allow_download,
-                    "allowPrints": self.new.allow_prints,
-                    "lightcraft": {"photos": out.written.len(), "at": out.at},
-                });
-                api.post("/v1/galleries", &body).map(|v| v.get("gallery").cloned().unwrap_or(Value::Null)).map_err(|e| e.to_string())
-            }
+            None => new_record(&store, &self.new, &folder, Some(json!({"photos": out.written.len(), "at": out.at}))).map(public_record),
         });
         out
     }
@@ -868,7 +1184,7 @@ pub fn finish_create(s: &mut crate::Session, out: CreateOutcome) -> crate::Resul
             "errors": out.errors,
             "cancelled": out.cancelled,
             "registered": false,
-            "note": registered_error.unwrap_or_else(|| "exported only: Second Brain isn't running, so no gallery was registered".into()),
+            "note": registered_error.unwrap_or_else(|| "exported only: no gallery was registered".into()),
         }));
     };
     let mut l = link(&s.catalog, &gid).unwrap_or_else(|| GalleryLink {
@@ -901,41 +1217,32 @@ pub fn finish_create(s: &mut crate::Session, out: CreateOutcome) -> crate::Resul
     }))
 }
 
-// ---------- a folder into a gallery (the album package export)
+// ---------- a folder into a gallery (the album package export, the folder. button)
 
-/// Put `folder` in the gallery called `name` (compared without case): the gallery that has the
-/// name is pointed at the folder (its link, password and client picks stay), else a new one is
-/// made. → `{gallery: id, updated, record}`. `Err(Offline)` when Second Brain isn't running.
-pub fn from_folder(dir: Option<&Path>, folder: &str, name: &str) -> Result<Value, ApiError> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err(ApiError::Failed("missing gallery `name`".into()));
-    }
+/// Put `folder` in the gallery called `name` (compared without case; an empty `name` is the
+/// folder's own name): the gallery that has the name is pointed at the folder (its link, password
+/// and client picks stay), else a new one is made. → `{gallery: id, updated, record}`.
+pub fn from_folder(store: &Store, folder: &str, name: &str) -> Result<Value, String> {
     if !Path::new(folder).is_dir() {
-        return Err(ApiError::Failed(format!("{folder}: no such folder")));
+        return Err(format!("{folder}: no such folder"));
     }
-    let api = connect(dir)?;
-    let list = api.get("/v1/galleries")?;
-    let found = list
-        .get("galleries")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|g| g.get("name").and_then(Value::as_str).is_some_and(|n| n.trim().eq_ignore_ascii_case(name)))
-        .and_then(|g| g.get("id").and_then(Value::as_str));
+    let name = if name.trim().is_empty() {
+        Path::new(folder).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()
+    } else {
+        name.trim().to_string()
+    };
+    if name.is_empty() {
+        return Err("missing gallery `name`".into());
+    }
+    let found = store.list()?.into_iter().find(|g| str_of(g, "name").trim().eq_ignore_ascii_case(&name)).map(|g| str_of(&g, "id").to_string());
     match found {
         Some(id) => {
-            let v = api.post(&format!("/v1/galleries/{}/folder", enc(id)), &json!({"folder": folder}))?;
-            Ok(json!({"gallery": id, "updated": true, "record": v.get("gallery").cloned().unwrap_or(Value::Null)}))
+            let rec = recount(store, &id, Some(folder))?;
+            Ok(json!({"gallery": id, "updated": true, "record": public_record(rec)}))
         }
         None => {
-            let v = api.post("/v1/galleries", &json!({"folder": folder, "name": name}))?;
-            let g = v.get("gallery").cloned().unwrap_or(Value::Null);
-            let id = g.get("id").and_then(Value::as_str).map(str::to_string);
-            match id {
-                Some(id) => Ok(json!({"gallery": id, "updated": false, "record": g})),
-                None => Err(ApiError::Failed("Second Brain made the gallery but sent no id".into())),
-            }
+            let g = new_record(store, &NewGallery { name, allow_download: true, ..Default::default() }, folder, None)?;
+            Ok(json!({"gallery": str_of(&g, "id"), "updated": false, "record": public_record(g)}))
         }
     }
 }
@@ -985,273 +1292,6 @@ pub fn sync_picks_album(s: &mut crate::Session, l: &mut GalleryLink, picks: &[Ph
     Ok(id.0)
 }
 
-/// A stand-in for Second Brain's gallery API, for tests (engine, app, MCP): an in-memory list of
-/// galleries over the same routes, on a free 127.0.0.1 port, announced through a discovery file
-/// in `dir` like the real one. Never reads or writes the real Second Brain.
-#[doc(hidden)]
-pub mod fake {
-    use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, PoisonError};
-
-    use serde_json::{Value, json};
-
-    pub const TOKEN: &str = "faketoken0123456789";
-
-    #[derive(Default)]
-    pub struct State {
-        pub galleries: Vec<Value>,
-        /// Every request: (method, path, body).
-        pub requests: Vec<(String, String, Value)>,
-        next: u32,
-    }
-
-    pub struct FakeSecondBrain {
-        pub port: u16,
-        pub dir: PathBuf,
-        pub state: Arc<Mutex<State>>,
-        stop: Arc<AtomicBool>,
-    }
-
-    fn photos_in(folder: &str) -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(folder)
-            .map(|rd| {
-                rd.filter_map(|e| e.ok())
-                    .map(|e| e.file_name().to_string_lossy().to_string())
-                    .filter(|n| !n.starts_with('.') && n.contains('.'))
-                    .collect()
-            })
-            .unwrap_or_default();
-        v.sort();
-        v
-    }
-
-    impl FakeSecondBrain {
-        /// Start it; `dir` gets `gallery-api.json` (and `client/galleries.json` on [`Self::stop`]).
-        pub fn start(dir: &Path) -> std::io::Result<FakeSecondBrain> {
-            std::fs::create_dir_all(dir)?;
-            let l = TcpListener::bind("127.0.0.1:0")?;
-            let port = l.local_addr()?.port();
-            std::fs::write(dir.join(super::DISCOVERY_FILE), json!({"api": 1, "port": port, "token": TOKEN}).to_string())?;
-            let state = Arc::new(Mutex::new(State::default()));
-            let stop = Arc::new(AtomicBool::new(false));
-            let (st, sp) = (state.clone(), stop.clone());
-            std::thread::Builder::new().name("fake-second-brain".into()).spawn(move || {
-                for conn in l.incoming() {
-                    if sp.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    if let Ok(c) = conn {
-                        let st = st.clone();
-                        let _ = std::thread::Builder::new().name("fake-sb-conn".into()).spawn(move || serve(c, &st));
-                    }
-                }
-            })?;
-            Ok(FakeSecondBrain { port, dir: dir.to_path_buf(), state, stop })
-        }
-
-        pub fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-            self.state.lock().unwrap_or_else(PoisonError::into_inner)
-        }
-
-        /// A client hearts these files in gallery `id`.
-        pub fn set_selected(&self, id: &str, names: &[&str]) {
-            let mut s = self.lock();
-            if let Some(g) = s.galleries.iter_mut().find(|g| g["id"] == id) {
-                g["selected"] = json!(names);
-            }
-        }
-
-        /// Add a gallery that wasn't made in LightCraft → its id.
-        pub fn add(&self, name: &str, folder: &str) -> String {
-            let mut s = self.lock();
-            s.next += 1;
-            let id = format!("sb{}", s.next);
-            let count = photos_in(folder).len();
-            s.galleries.push(json!({"id": id, "name": name, "folder": folder, "count": count, "token": "secret", "password": "", "selected": [], "published": false, "views": 0, "orders": 0}));
-            id
-        }
-
-        /// Stop answering, and leave the list behind as `client/galleries.json` (what Second Brain
-        /// keeps on disk), so the app falls back to reading it.
-        pub fn stop(&self) {
-            self.stop.store(true, Ordering::Relaxed);
-            let _ = TcpStream::connect(("127.0.0.1", self.port));
-            let gl = self.lock().galleries.clone();
-            let _ = std::fs::create_dir_all(self.dir.join("client"));
-            let _ = std::fs::write(self.dir.join("client").join("galleries.json"), json!({"galleries": gl}).to_string());
-            let _ = std::fs::remove_file(self.dir.join(super::DISCOVERY_FILE));
-        }
-    }
-
-    impl Drop for FakeSecondBrain {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
-            let _ = TcpStream::connect(("127.0.0.1", self.port));
-        }
-    }
-
-    fn reply(c: &mut TcpStream, code: u16, v: &Value) {
-        let body = v.to_string();
-        let _ = write!(c, "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-    }
-
-    fn serve(mut c: TcpStream, st: &Mutex<State>) {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 8192];
-        let head_end = loop {
-            match c.read(&mut chunk) {
-                Ok(0) | Err(_) => return,
-                Ok(n) => buf.extend_from_slice(chunk.get(..n).unwrap_or(&[])),
-            }
-            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break i;
-            }
-            if buf.len() > 1 << 20 {
-                return;
-            }
-        };
-        let head = String::from_utf8_lossy(buf.get(..head_end).unwrap_or(&[])).to_string();
-        let len: usize =
-            head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0))).unwrap_or(0);
-        while buf.len() < head_end + 4 + len {
-            match c.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => buf.extend_from_slice(chunk.get(..n).unwrap_or(&[])),
-            }
-        }
-        let body: Value = serde_json::from_slice(buf.get(head_end + 4..).unwrap_or(&[])).unwrap_or(json!({}));
-        let mut first = head.lines().next().unwrap_or("").split_whitespace();
-        let (method, path) = (first.next().unwrap_or("").to_string(), first.next().unwrap_or("").to_string());
-        if !head.contains(&format!("Bearer {TOKEN}")) {
-            return reply(&mut c, 401, &json!({"ok": false, "error": "bad token"}));
-        }
-        let mut s = st.lock().unwrap_or_else(PoisonError::into_inner);
-        s.requests.push((method.clone(), path.clone(), body.clone()));
-        let (code, v) = route(&mut s, &method, &path, &body);
-        drop(s);
-        reply(&mut c, code, &v);
-    }
-
-    fn public(g: &Value) -> Value {
-        let mut g = g.clone();
-        if let Some(o) = g.as_object_mut() {
-            o.remove("token");
-            let has = o.remove("password").is_some_and(|p| p.as_str().is_some_and(|x| !x.is_empty()));
-            o.insert("hasPassword".into(), json!(has));
-            let n = o.get("selected").and_then(Value::as_array).map_or(0, Vec::len);
-            o.insert("picks".into(), json!(n));
-        }
-        g
-    }
-
-    fn set(s: &mut State, i: usize, k: &str, v: Value) {
-        if let Some(t) = s.galleries.get_mut(i).and_then(Value::as_object_mut) {
-            t.insert(k.into(), v);
-        }
-    }
-
-    fn route(s: &mut State, method: &str, path: &str, b: &Value) -> (u16, Value) {
-        let path = path.split_once('?').map_or(path, |(p, _)| p);
-        let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
-        match (method, parts.as_slice()) {
-            ("GET", ["v1", "ping"]) => (200, json!({"ok": true, "app": "second-brain", "api": 1})),
-            ("GET", ["v1", "galleries"]) => (200, json!({"ok": true, "galleries": s.galleries.iter().map(public).collect::<Vec<_>>()})),
-            ("POST", ["v1", "galleries"]) => {
-                let folder = b["folder"].as_str().unwrap_or("").to_string();
-                if !Path::new(&folder).is_dir() {
-                    return (422, json!({"ok": false, "error": "folder not found"}));
-                }
-                s.next += 1;
-                let mut g = b.clone();
-                if let Some(o) = g.as_object_mut() {
-                    o.insert("id".into(), json!(format!("g{}", s.next)));
-                    o.insert("token".into(), json!("secret"));
-                    o.insert("count".into(), json!(photos_in(&folder).len()));
-                    o.insert("selected".into(), json!([]));
-                    o.insert("published".into(), json!(false));
-                    o.insert("views".into(), json!(0));
-                    o.insert("orders".into(), json!(0));
-                }
-                s.galleries.push(g.clone());
-                (200, json!({"ok": true, "gallery": public(&g)}))
-            }
-            (m, ["v1", "galleries", id, rest @ ..]) => {
-                let Some(i) = s.galleries.iter().position(|g| g["id"] == *id) else {
-                    return (404, json!({"ok": false, "error": format!("no gallery {id}")}));
-                };
-                let g = s.galleries.get(i).cloned().unwrap_or(Value::Null);
-                match (m, rest) {
-                    ("GET", []) => {
-                        let photos: Vec<Value> =
-                            photos_in(g["folder"].as_str().unwrap_or("")).into_iter().map(|n| json!({"name": n, "size": 1})).collect();
-                        let mut full = public(&g);
-                        if let Some(o) = full.as_object_mut() {
-                            o.insert("password".into(), g["password"].clone());
-                        }
-                        (200, json!({"ok": true, "gallery": full, "photos": photos, "videos": [], "files": []}))
-                    }
-                    ("PATCH", []) => {
-                        for (k, v) in b.as_object().cloned().unwrap_or_default() {
-                            set(s, i, &k, v);
-                        }
-                        (200, json!({"ok": true, "gallery": s.galleries.get(i).map(public)}))
-                    }
-                    ("DELETE", []) => {
-                        s.galleries.remove(i);
-                        (200, json!({"ok": true}))
-                    }
-                    ("POST", ["folder"]) => {
-                        let f = b["folder"].as_str().unwrap_or("").to_string();
-                        set(s, i, "count", json!(photos_in(&f).len()));
-                        set(s, i, "folder", json!(f));
-                        (200, json!({"ok": true, "gallery": s.galleries.get(i).map(public)}))
-                    }
-                    ("GET", ["picks"]) => (
-                        200,
-                        json!({"ok": true, "selected": g["selected"], "highlights": g.get("highlights").cloned().unwrap_or(json!([])), "hidden": [], "comments": []}),
-                    ),
-                    // the real template: "Hi{name}, … {link}{password} … {prints}" filled for this gallery
-                    ("POST", ["mail-draft"]) => {
-                        let url = format!("https://gallery.test/{id}?k=secret");
-                        let pw = g["password"].as_str().filter(|p| !p.is_empty()).map(|p| format!("\n\n(password: {p})")).unwrap_or_default();
-                        let prints =
-                            if g["allowPrints"] == true { "You can also order prints, frames, and books right from the gallery.\n\n" } else { "" };
-                        let body = format!("Hi,\n\nYour gallery is ready.\n\n{url}{pw}\n\n{prints}Enjoy!\n");
-                        (
-                            200,
-                            json!({"ok": true, "to": g["clientEmail"].as_str().unwrap_or(""), "subject": format!("Your photos are ready — {}", g["name"].as_str().unwrap_or("")), "body": body, "url": url, "custom": false}),
-                        )
-                    }
-                    ("POST", ["picks", "pull"]) => (200, json!({"ok": true, "pulled": true, "selected": g["selected"]})),
-                    ("GET", ["link"]) => (
-                        200,
-                        json!({"ok": true, "url": format!("https://gallery.test/{id}?k=secret"), "public": true, "permanent": true, "links": []}),
-                    ),
-                    ("POST", ["publish"]) => {
-                        set(s, i, "published", json!(true));
-                        (200, json!({"ok": true}))
-                    }
-                    ("POST", ["unpublish"]) => {
-                        set(s, i, "published", json!(false));
-                        (200, json!({"ok": true}))
-                    }
-                    ("POST", ["hidden"]) => (200, json!({"ok": true, "hidden": b["names"]})),
-                    ("POST", ["slideshow"]) => (200, json!({"ok": true, "renderId": "r1"})),
-                    _ => (404, json!({"ok": false, "error": "no route"})),
-                }
-            }
-            ("GET", ["v1", "slideshows", r]) => (200, json!({"ok": true, "renderId": r, "state": "done", "path": "/tmp/show.mp4"})),
-            ("GET", ["v1", "clientbook"]) => {
-                (200, json!({"ok": true, "clients": [{"id": "c1", "name": "Stand-in Client", "shoots": 1}], "pending": []}))
-            }
-            _ => (404, json!({"ok": false, "error": "no route"})),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1274,35 +1314,7 @@ mod tests {
     }
 
     #[test]
-    fn replies_parse_plain_chunked_and_junk() {
-        let r = parse_reply(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}").unwrap();
-        assert_eq!((r.status, r.body.as_slice()), (200, b"{\"ok\":true}".as_slice()));
-        let r = parse_reply(b"HTTP/1.1 422 X\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"ok\r\n6\r\n\":true\r\n1\r\n}\r\n0\r\n\r\n").unwrap();
-        assert_eq!((r.status, r.body.as_slice()), (422, b"{\"ok\":true}".as_slice()));
-        assert!(parse_reply(b"garbage").is_none());
-        assert!(parse_reply(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n").is_none());
-        // a length past the end is cut at the end, never a panic
-        assert_eq!(parse_reply(b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\nab").unwrap().body, b"ab");
-    }
-
-    #[test]
-    fn discovery_needs_a_port_and_a_clean_token() {
-        let dir = std::env::temp_dir().join(format!("lc-gal-disc-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert!(matches!(Api::discover(&dir), Err(ApiError::Offline(_))));
-        std::fs::write(dir.join(DISCOVERY_FILE), "{not json").unwrap();
-        assert!(matches!(Api::discover(&dir), Err(ApiError::Offline(_))));
-        std::fs::write(dir.join(DISCOVERY_FILE), r#"{"port": 70000, "token": "abc"}"#).unwrap();
-        assert!(Api::discover(&dir).is_err());
-        std::fs::write(dir.join(DISCOVERY_FILE), r#"{"port": 8796, "token": "ab\r\nX: y"}"#).unwrap();
-        assert!(Api::discover(&dir).is_err(), "a token that would inject a header is refused");
-        std::fs::write(dir.join(DISCOVERY_FILE), r#"{"port": 8796, "token": "abc123"}"#).unwrap();
-        assert_eq!(Api::discover(&dir).unwrap().port, 8796);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn offline_records_drop_the_key_and_password() {
+    fn records_hide_the_key_and_the_password() {
         let g = public_record(json!({"id": "a", "token": "secret", "password": "pw", "selected": ["x.jpg"]}));
         assert!(g.get("token").is_none() && g.get("password").is_none());
         assert_eq!(g["hasPassword"], true);
@@ -1317,5 +1329,39 @@ mod tests {
             "mailto:ann@x.com,%20bo@y.org?subject=Your%20photos%20%E2%80%94%20A%26B&body=Hi%2C%0A%0Ahttps%3A%2F%2Fg.test%2Fa%3Fk%3D1%26x%3D2%0A"
         );
         assert_eq!(mailto_url("", "s", "b"), "mailto:?subject=s&body=b");
+    }
+
+    #[test]
+    fn the_email_fills_like_second_brains_and_swaps_other_galleries_links() {
+        let url = "http://192.168.1.5:8798/g/abc?k=0123456789abcdef";
+        let c = MailContext { url, gallery: "Erika", name: "Ann", password: "pw", prints: true };
+        let (subj, body) = fill_mail(DEFAULT_SUBJECT, DEFAULT_BODY, &c);
+        assert_eq!(subj, "Your photos are ready — Erika");
+        assert!(body.starts_with("Hi Ann,\n\nYour gallery is ready."));
+        assert!(body.contains(&format!("{url}\n\n(password: pw)\n\nYou can also order prints")));
+        // no name, no password, no prints: the tokens vanish
+        let (_, plain) = fill_mail(DEFAULT_SUBJECT, DEFAULT_BODY, &MailContext { url, gallery: "G", name: "", password: "", prints: false });
+        assert!(plain.starts_with("Hi,\n\n") && !plain.contains("password") && !plain.contains("prints"));
+        // a template with no {link} still carries it; another gallery's link is swapped for this one's
+        let (_, b) = fill_mail("s", "Look: http://old.example/g/zzz?k=ffffffffffffffff.\nbye", &c);
+        assert!(b.contains(&format!("Look: {url}.")), "{b}");
+        assert!(!b.contains("ffffffffffffffff"));
+        // a link to this gallery's own file stays
+        let (_, b2) = fill_mail("s", "{link} and https://x.test/file.pdf", &c);
+        assert!(b2.contains("https://x.test/file.pdf"));
+    }
+
+    #[test]
+    fn a_patch_is_checked() {
+        let d = std::env::temp_dir();
+        let f = d.to_string_lossy().to_string();
+        assert!(checked_patch(&json!({"layout": "weird"}), &f).is_err());
+        assert!(checked_patch(&json!({"highlights": [1]}), &f).is_err());
+        assert!(checked_patch(&json!({"cover": "../x.jpg"}), &f).is_err());
+        assert!(checked_patch(&json!({"allowDownload": "yes"}), &f).is_err());
+        assert!(checked_patch(&json!({"expires": -1}), &f).is_err());
+        assert!(checked_patch(&json!({"sizes": {"a.jpg": "huge"}}), &f).is_err());
+        let ok = checked_patch(&json!({"name": "N", "layout": "single", "expires": 0, "hidden": ["a.jpg"], "unknownKey": 1}), &f).unwrap();
+        assert_eq!(ok.len(), 4, "only the known fields go in: {ok:?}");
     }
 }

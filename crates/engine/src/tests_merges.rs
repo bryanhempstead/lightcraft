@@ -603,3 +603,74 @@ fn merge_settings_decide_what_a_group_merge_does() {
     assert_eq!(r["found"], 1, "{r}");
     let _ = std::fs::remove_dir_all(&plain);
 }
+
+/// Three panorama frames (PNG files, one body, a few seconds apart) in a new session.
+fn pano_session(tag: &str) -> (Session, std::path::PathBuf, Vec<PhotoId>) {
+    let dir = temp_dir(tag);
+    let mut s = Session::new().with_fs();
+    let ids = import(&mut s, pano_files(&dir, "H_", &[-25.0, 0.0, 25.0], &[0.0, 0.0, 0.0]));
+    for (i, id) in ids.iter().enumerate() {
+        exif(&mut s, *id, &format!("2026-11-20T12:00:0{}", i * 2), "1/250", None);
+    }
+    (s, dir, ids)
+}
+
+/// Ask the suggestion about `ids` and wait for its verdict.
+fn hint(s: &mut Session, ids: &[PhotoId]) -> (String, bool) {
+    s.pano_hint_check(ids);
+    let t = std::time::Instant::now();
+    loop {
+        if let Some(v) = s.pano_hint_poll() {
+            return v;
+        }
+        assert!(t.elapsed().as_secs() < 60, "the panorama look never answered");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn the_panorama_suggestion_follows_the_finders_own_verdict() {
+    let (mut s, dir, ids) = pano_session("hint-look");
+    let key = crate::merge_find::group_id(&ids);
+    // no group yet: the frames' pixels are looked at (a worker thread), then remembered
+    assert_eq!(hint(&mut s, &ids), (key.clone(), true));
+    s.pano_hint_check(&ids);
+    assert!(!s.pano_hint_running(), "the verdict is remembered");
+    assert_eq!(s.pano_hint_poll(), Some((key, true)));
+    assert_eq!(s.pano_hint_poll(), None, "a verdict comes once");
+    // a lone photo is never a panorama
+    assert!(!hint(&mut s, &ids[..1]).1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_stored_open_panorama_group_is_suggested_for_any_of_its_frames_and_a_dismissed_one_is_not() {
+    let (mut s, dir, ids) = pano_session("hint-group");
+    let r = s.execute("merge.find", &json!({})).unwrap();
+    assert_eq!(r["groups"][0]["kind"], "pano", "{r}");
+    let gid = r["groups"][0]["id"].as_str().unwrap().to_string();
+    assert!(hint(&mut s, &ids).1);
+    assert!(hint(&mut s, &ids[..2]).1, "two of its three frames");
+    assert!(hint(&mut s, &ids[1..]).1);
+    s.execute("merge.dismiss", &json!({"ids": [gid]})).unwrap();
+    assert!(!hint(&mut s, &ids).1, "a skipped group is never suggested again");
+    assert!(!hint(&mut s, &ids[..2]).1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn photos_of_different_cameras_or_far_apart_are_not_suggested() {
+    let (mut s, dir, ids) = pano_session("hint-rig");
+    // one frame from another body
+    let mut m = s.catalog.photo(ids[2]).unwrap().meta.clone();
+    m.camera = "Canon EOS R5".into();
+    s.catalog.apply(Op::SetMeta { id: ids[2], meta: Box::new(m) }).unwrap();
+    assert!(!hint(&mut s, &ids).1, "two bodies are never one run");
+    // the same body an hour later
+    let mut m = s.catalog.photo(ids[2]).unwrap().meta.clone();
+    m.camera = "LEICA M (Typ 262)".into();
+    s.catalog.apply(Op::SetMeta { id: ids[2], meta: Box::new(m) }).unwrap();
+    s.catalog.apply(Op::SetCaptured { id: ids[2], captured: Some("2026-11-20T13:00:00".into()) }).unwrap();
+    assert!(!hint(&mut s, &ids).1, "shot an hour apart");
+    let _ = std::fs::remove_dir_all(&dir);
+}

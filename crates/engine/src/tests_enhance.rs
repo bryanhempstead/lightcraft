@@ -129,6 +129,11 @@ fn in_place_denoise_renders_from_the_cache_and_can_be_removed() {
     let dir = temp_dir("inplace");
     let (mut s, id) = session_with(&dir);
     let before = noise_of(&mut s, id);
+    // the same raw with the noise reduction Denoise takes over switched off: what a missing cache falls back to
+    s.execute("develop.set", &json!({"control": "detail.nrColor", "value": 0.0})).unwrap();
+    let plain_without_nr = noise_of(&mut s, id);
+    s.execute("develop.set", &json!({"control": "detail.nrColor", "value": 25.0})).unwrap();
+    assert_eq!(noise_of(&mut s, id), before);
     let r = s.execute("photo.enhance", &json!({"denoise": 100, "inPlace": true})).unwrap();
     assert_eq!(r["photos"][0]["denoiser"], "builtin", "{r}");
     let st = s.execute("enhance.status", &json!({})).unwrap();
@@ -138,14 +143,17 @@ fn in_place_denoise_renders_from_the_cache_and_can_be_removed() {
     assert!(after < before * 0.7, "in-place denoise renders cleaner: {before} → {after}");
     // undo goes back to the mosaic
     s.execute("enhance.remove", &json!({})).unwrap();
+    // the noise reduction Denoise took over comes back with it (a raw's default colour noise reduction is 25)
+    let d = s.develop_of(lightcraft_catalog::PhotoId(id)).unwrap();
+    assert_eq!((d.detail.nr_color, d.enhance), (25.0, Default::default()), "{d:?}");
     let removed = noise_of(&mut s, id);
     assert!((removed - before).abs() < before * 0.15, "{before} vs {removed}");
-    // a missing cache file: the plain raw renders and the status says so
+    // a missing cache file: the plain raw renders (Denoise had switched the noise reduction off) and the status says so
     s.execute("edit.undo", &json!({})).unwrap();
     let e = crate::enhance::enhanced_source(s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap()).unwrap();
     std::fs::remove_file(&e.product).unwrap();
     s.media.forget(lightcraft_catalog::PhotoId(id));
-    assert!((noise_of(&mut s, id) - before).abs() < before * 0.15);
+    assert!((noise_of(&mut s, id) - plain_without_nr).abs() < plain_without_nr * 0.15);
     let st = s.execute("enhance.status", &json!({})).unwrap();
     assert_eq!(st["photos"][0]["missing"], true, "{st}");
 }

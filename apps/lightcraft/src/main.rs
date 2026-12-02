@@ -643,6 +643,11 @@ fn main() -> eframe::Result {
             // Sky / Landscape / People models (SegFormer parsers) in <config>/models/<id>, or LIGHTCRAFT_MODELS_DIR
             session.segmenter.models =
                 std::env::var_os("LIGHTCRAFT_MODELS_DIR").map(std::path::PathBuf::from).or_else(|| config_dir().map(|d| d.join("models")));
+            // client galleries: the page server (and the one-time copy of Second Brain's galleries) starts on its
+            // own thread, so the window never waits for a share or a taken port
+            if !in_memory {
+                lightcraft_engine::galleries::start_server_in_background(&session);
+            }
             let mut app = LightcraftApp::new(session, services());
             app.hdr_view =
                 cc.wgpu_render_state.clone().and_then(edr::EdrView::new).map(|v| Box::new(v) as Box<dyn lightcraft_ui_egui::hdr_view::HdrView>);

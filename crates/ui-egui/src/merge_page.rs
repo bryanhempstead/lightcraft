@@ -61,6 +61,7 @@ pub fn on(app: &LightcraftApp) -> bool {
 pub fn run_ui(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     Some(match id {
         "merge.filter" => set_filter(app, p),
+        "merge.cropAspect" => crate::merge::set_crop_aspect(app, p),
         "merge.step" => {
             let by = p.get("by").and_then(Value::as_i64).unwrap_or(1);
             step(app, by)

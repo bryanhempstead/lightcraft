@@ -43,6 +43,7 @@ pub mod missing;
 pub mod overlay_pins;
 pub mod pan_zoom;
 pub mod panels;
+pub mod pano_hint;
 pub mod publish_ui;
 pub mod recheck;
 pub mod render;
@@ -146,6 +147,8 @@ mod tests_offline;
 mod tests_overlay_pins;
 #[cfg(test)]
 mod tests_panels;
+#[cfg(test)]
+mod tests_pano_hint;
 #[cfg(test)]
 mod tests_paste_box;
 #[cfg(test)]
@@ -409,6 +412,8 @@ pub struct LightcraftApp {
     pub loupe_shown: Option<(lightcraft_catalog::PhotoId, &'static str)>,
     /// Photo Merge dialog previews and background merges.
     pub merge: merge::MergeState,
+    /// The "merge as panorama?" card for neighbouring selected photos ([`pano_hint`]).
+    pub pano_hint: pano_hint::PanoHint,
     /// Photo ▸ Enhance: its dialog's preview and the running Enhance.
     pub enhance: enhance::EnhanceState,
     /// An import in progress (the import review dialog's batches).
@@ -552,6 +557,7 @@ impl LightcraftApp {
             gesture: None,
             loupe_shown: None,
             merge: merge::MergeState::default(),
+            pano_hint: Default::default(),
             enhance: enhance::EnhanceState::default(),
             import: None,
             scan: None,
@@ -1153,6 +1159,7 @@ impl LightcraftApp {
         self.renderer.poll(ctx, &mut self.session);
         merge::poll(self, ctx);
         merges::tick(self, ctx);
+        pano_hint::tick(self, ctx);
         enhance::poll(self, ctx);
         import::poll_scan(self, ctx);
         import::tick(self, ctx);
@@ -1431,6 +1438,7 @@ impl LightcraftApp {
         });
         // the identity plate: over the panels and the photo area, under dialogs and menus
         identity::paint(self, ui, canvas.response.rect);
+        pano_hint::show(self, &ctx, canvas.response.rect);
         panels::edge_toggles(self, &ctx);
         panels::second::show(self, &ctx);
         panels::notices::show(self, &ctx);
