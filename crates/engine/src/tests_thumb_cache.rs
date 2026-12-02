@@ -213,7 +213,8 @@ fn a_loupe_answer_says_which_view_it_is() {
 #[test]
 fn a_call_asks_about_at_most_the_cap_and_a_large_list_leaves_the_grids_hash_cache_alone() {
     use crate::thumb_cache::MAX_THUMB_ASKS;
-    assert!(MAX_THUMB_ASKS >= 200, "Second Brain asks about 200 at a time");
+    // (Second Brain asks about 200 at a time)
+    const { assert!(MAX_THUMB_ASKS >= 200) };
     let dir = temp_dir("cap");
     let (mut s, ids) = setup(&dir, 3);
     render_grid(&mut s, ids[0], 256);
