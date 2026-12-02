@@ -12,14 +12,14 @@ use serde_json::{Value, json};
 
 use crate::Session;
 
-fn temp_dir(tag: &str) -> PathBuf {
+pub(crate) fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("lc-thumbcache-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
 }
 
-fn write_png(path: &Path, seed: u8) {
+pub(crate) fn write_png(path: &Path, seed: u8) {
     let (w, h) = (48usize, 32usize);
     let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 5) as u8, (i / w * 7) as u8, seed, 255]).collect();
     let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
@@ -42,7 +42,7 @@ fn setup(dir: &Path, n: u8) -> (Session, Vec<PhotoId>) {
 }
 
 /// Render `id`'s grid thumbnail at `edge` into the disk cache; the file it went to.
-fn render_grid(s: &mut Session, id: PhotoId, edge: usize) -> PathBuf {
+pub(crate) fn render_grid(s: &mut Session, id: PhotoId, edge: usize) -> PathBuf {
     let job = s.thumb_job(id, edge).unwrap();
     let (cache, key) = job.cache.clone().unwrap();
     assert!(job.run().rendered.is_ok());

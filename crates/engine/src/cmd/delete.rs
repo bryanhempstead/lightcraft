@@ -17,8 +17,9 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use lightcraft_catalog::{Flag, Op, PhotoId, Source};
+use lightcraft_catalog::{Flag, Op, Photo, PhotoId, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, has_selection};
@@ -107,6 +108,14 @@ fn owned_files(s: &Session, id: PhotoId, leaving: &HashSet<PhotoId>) -> Vec<Path
 /// that have none), as one undo step that remembers where the files went. Returns `{trashed,
 /// removed, failed}`.
 fn delete_from_disk(s: &mut Session, label: &str, ids: &[PhotoId], kept_copies: bool) -> Result<Value> {
+    Ok(delete_from_disk_reporting(s, label, ids, kept_copies)?.0)
+}
+
+/// [`delete_from_disk`], and the photos that left the library with their original really moved to
+/// the Trash by this call (a master whose file went, and the virtual copies that left with it):
+/// the only photos whose tiles `photo.deleteFromDisk` deletes. A photo whose file was already gone
+/// (an unplugged drive, deleted elsewhere) or that shows its kept copy is not one of them.
+fn delete_from_disk_reporting(s: &mut Session, label: &str, ids: &[PhotoId], kept_copies: bool) -> Result<(Value, Vec<Arc<Photo>>)> {
     let all = with_copies(s, ids);
     let leaving: HashSet<PhotoId> = all.iter().copied().collect();
     let mut ok_ids = Vec::new();
@@ -115,6 +124,8 @@ fn delete_from_disk(s: &mut Session, label: &str, ids: &[PhotoId], kept_copies: 
     // a master's virtual copies go only if the master does
     let masters: Vec<PhotoId> = all.iter().copied().filter(|id| s.catalog.photo(*id).is_some_and(|p| p.copy_of.is_none())).collect();
     let mut gone_masters: HashSet<PhotoId> = HashSet::new();
+    // masters whose original itself (not only a sidecar) went to the Trash in this call
+    let mut original_trashed: HashSet<PhotoId> = HashSet::new();
     for id in &masters {
         // favorites kept safe: a photo showing its kept copy (its original is gone) leaves the
         // library, but the copy stays unless the delete says so (`keptCopies`)
@@ -140,6 +151,11 @@ fn delete_from_disk(s: &mut Session, label: &str, ids: &[PhotoId], kept_copies: 
         if all_ok {
             ok_ids.push(*id);
             gone_masters.insert(*id);
+            if let Some(Source::File { path }) = s.catalog.photo(*id).map(|p| &p.source)
+                && mine.iter().any(|f| f.original == *path)
+            {
+                original_trashed.insert(*id);
+            }
             trashed.extend(mine);
         } else {
             // the photo stays: so do its sidecars
@@ -153,6 +169,12 @@ fn delete_from_disk(s: &mut Session, label: &str, ids: &[PhotoId], kept_copies: 
             .filter(|id| s.catalog.photo(*id).and_then(|p| p.copy_of).is_some_and(|m| !leaving.contains(&m) || gone_masters.contains(&m))),
     );
     let gone = (!trashed.is_empty()).then(|| LastDelete::of(s, label, &with_copies(s, &ok_ids), trashed.clone()));
+    // (taken before the removal: the photos are still in the catalog)
+    let tiles_leave: Vec<Arc<Photo>> = ok_ids
+        .iter()
+        .filter(|id| original_trashed.contains(id) || s.catalog.photo(**id).and_then(|p| p.copy_of).is_some_and(|m| original_trashed.contains(&m)))
+        .filter_map(|id| s.catalog.photo(*id).cloned())
+        .collect();
     let removed = match remove(s, label, &ok_ids) {
         Ok(n) => n,
         Err(e) => {
@@ -173,7 +195,7 @@ fn delete_from_disk(s: &mut Session, label: &str, ids: &[PhotoId], kept_copies: 
         remember_last_delete(s, gone);
     }
     let trashed: Vec<Value> = trashed.iter().map(|f| json!({"path": f.original, "trash": f.trash})).collect();
-    Ok(json!({"trashed": trashed, "removed": removed, "failed": failed}))
+    Ok((json!({"trashed": trashed, "removed": removed, "failed": failed}), tiles_leave))
 }
 
 /// Put files that went to the Trash back where they were (a delete that didn't happen).
@@ -324,11 +346,14 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove and Trash Photo",
             ["Photo"],
             Some("Alt+Cmd+Shift+Delete"),
-            "{ids?, keptCopies?: bool (default false: a favorite's kept copy stays, and a photo showing its kept copy only leaves the library)} — moves each original and its XMP sidecar to the system Trash, then removes the photo (and its virtual copies) from the library; a virtual copy is only removed; a photo whose file can't be trashed stays → {trashed: [{path, trash}], removed, failed: [{id, path, error}]}",
+            "{ids?, keptCopies?: bool (default false: a favorite's kept copy stays, and a photo showing its kept copy only leaves the library)} — moves each original and its XMP sidecar to the system Trash, then removes the photo (and its virtual copies) from the library; a virtual copy is only removed; a photo whose file can't be trashed stays; the grid and view tiles of a photo whose original really went to the Trash leave the thumbnail cache once the removal is saved (none that a remaining photo would use; no other command deletes a tile) → {trashed: [{path, trash}], removed, failed: [{id, path, error}]}",
             has_selection,
             |s, p| {
                 let t = targets_or_none(s, p, "photo.deleteFromDisk")?;
-                delete_from_disk(s, "Delete from Disk", &t, bool_or(p, "keptCopies", false))
+                let (v, tiles_leave) = delete_from_disk_reporting(s, "Delete from Disk", &t, bool_or(p, "keptCopies", false))?;
+                // only this command: their tiles go once the removal is saved (see `tile_drop`)
+                s.queue_tile_drops(&tiles_leave);
+                Ok(v)
             }
         ),
         cmd!(

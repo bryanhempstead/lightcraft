@@ -84,6 +84,7 @@ pub mod slideshow_draw;
 pub mod slideshow_render;
 pub mod smart;
 pub mod thumb_cache;
+mod tile_drop;
 pub mod time_files;
 pub mod trash;
 pub mod video;
@@ -342,6 +343,9 @@ pub struct Session {
     /// The last delete that moved files to the Trash, for Put Back Last Delete after the undo
     /// history has moved on (the library's `last-delete.json`, so it survives a reopen).
     pub last_delete: Option<trash::LastDelete>,
+    /// Disk-cache tiles that leave with the photos `photo.deleteFromDisk` just trashed: deleted at
+    /// the end of that top-level command if its removal was saved, dropped if not ([`tile_drop`]).
+    pub(crate) tile_drops: Vec<lightcraft_preview::Hash128>,
     /// Files the last undo couldn't bring back from the Trash (emptied, or their path taken):
     /// `edit.undo` reports them.
     pub not_back: Vec<String>,
@@ -564,6 +568,7 @@ impl Session {
             gallery_loopback: false,
             gallery_nas: None,
             last_delete: None,
+            tile_drops: Vec::new(),
             not_back: Vec::new(),
             file_notes: Vec::new(),
             serials: Default::default(),
@@ -734,8 +739,16 @@ impl Session {
                 && produced
                 && r.is_ok()
             {
+                // not saved: the tiles of the photos this command removed stay
+                self.finish_tile_drops(false);
                 return Err(e);
             }
+        }
+        if self.depth == 0 {
+            // saved = the log took every queued change (`persist` cleared the queue); no library
+            // (nothing is saved anywhere) or anything still queued means nothing is deleted
+            let saved = self.library.is_some() && self.pending_log.is_empty();
+            self.finish_tile_drops(saved);
         }
         r
     }
@@ -1585,6 +1598,8 @@ mod tests_targeted;
 mod tests_tether;
 #[cfg(test)]
 mod tests_thumb_cache;
+#[cfg(test)]
+mod tests_thumb_delete;
 #[cfg(test)]
 mod tests_validate_dng;
 #[cfg(test)]

@@ -418,3 +418,22 @@ fn file_of_only_looks() {
     assert_eq!((d.hits.load(std::sync::atomic::Ordering::Relaxed), d.misses.load(std::sync::atomic::Ordering::Relaxed)), (hits, misses));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn remove_deletes_one_file_and_keeps_the_byte_count() {
+    let dir = temp_dir("remove");
+    let d = DiskCache::new(&dir, 1 << 26);
+    let (a, b) = (hash_bytes(b"tile a"), hash_bytes(b"tile b"));
+    assert!(!d.remove(a), "nothing there");
+    d.put(a, &gradient(24, 24, 4));
+    d.put(b, &gradient(24, 24, 9));
+    let both = d.size();
+    assert!(both > 0);
+    assert!(d.remove(a));
+    assert!(d.file_of(a).is_none() && d.file_of(b).is_some(), "only that file");
+    assert!(d.size() > 0 && d.size() < both);
+    assert!(d.remove(b));
+    assert_eq!(d.size(), 0, "the total followed the files");
+    assert!(!d.remove(b));
+    let _ = std::fs::remove_dir_all(&dir);
+}

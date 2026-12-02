@@ -75,6 +75,20 @@ impl DiskCache {
         std::fs::metadata(&p).is_ok_and(|m| m.is_file()).then_some(p)
     }
 
+    /// Delete `key`'s file (a photo whose original went to the Trash takes its tile with it); the
+    /// byte count follows. → whether a file was there.
+    pub fn remove(&self, key: Hash128) -> bool {
+        let p = self.path(key);
+        let Ok(len) = std::fs::metadata(&p).map(|m| m.len()) else { return false };
+        if std::fs::remove_file(&p).is_err() {
+            return false;
+        }
+        if let Some(t) = self.total.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            *t = t.saturating_sub(len);
+        }
+        true
+    }
+
     pub fn get(&self, key: Hash128) -> Option<Rgba8> {
         let p = self.path(key);
         let Ok(bytes) = std::fs::read(&p) else {
