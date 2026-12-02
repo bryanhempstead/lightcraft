@@ -58,6 +58,27 @@ impl MergeKind {
             MergeKind::Take { .. } => "Take",
         }
     }
+    /// The command that makes this kind (`merge.hdr` …).
+    pub fn command(&self) -> &'static str {
+        match self {
+            MergeKind::Hdr { .. } => "merge.hdr",
+            MergeKind::Panorama { .. } => "merge.panorama",
+            MergeKind::HdrPanorama { .. } => "merge.hdrPanorama",
+            MergeKind::Focus { .. } => "merge.focus",
+            MergeKind::Take { .. } => "merge.take",
+        }
+    }
+    /// What the library tags a photo this merge makes with (`None`: Take makes a plain photo).
+    pub fn merge_type(&self) -> Option<lightcraft_catalog::MergeType> {
+        use lightcraft_catalog::MergeType;
+        match self {
+            MergeKind::Hdr { .. } => Some(MergeType::Hdr),
+            MergeKind::Panorama { .. } => Some(MergeType::Pano),
+            MergeKind::HdrPanorama { .. } => Some(MergeType::HdrPano),
+            MergeKind::Focus { .. } => Some(MergeType::Stack),
+            MergeKind::Take { .. } => None,
+        }
+    }
     fn min_photos(&self) -> usize {
         match self {
             MergeKind::HdrPanorama { .. } => 4,
@@ -125,7 +146,16 @@ impl MergeJob {
             .par_iter()
             .map(|(_, path)| {
                 let bytes = (self.read)(path)?;
-                let f = lightcraft_merge::load_frame(&bytes, self.preview, orient).map_err(|e| format!("{path}: {e}"));
+                let f = lightcraft_merge::load_frame(&bytes, self.preview, orient).map_err(|e| format!("{path}: {e}")).map(|mut f| {
+                    // a vendor raw's Adobe render has an exposure offset a DNG would lose (see `vendor_raw_exposure`),
+                    // read from the file's own header the way its render reads it. A merge takes the reference frame's
+                    // tags, so in a set of vendor raws and DNGs the result follows the reference frame (each frame
+                    // carries what makes it render as it does, so they render alike).
+                    if let Ok(info) = lightcraft_raw::probe_info(&bytes) {
+                        f.baseline_exposure += crate::adobe::vendor_raw_exposure(&info);
+                    }
+                    f
+                });
                 let k = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 progress(span.0 + (span.1 - span.0) * k as f32 / n as f32, "Reading photos");
                 f
@@ -415,14 +445,28 @@ impl Session {
             .map_err(|e| EngineError::Other(format!("could not write the merged DNG next to {first}: {e}")))?
             .to_string_lossy()
             .to_string();
-        let report = crate::import::import(self, std::slice::from_ref(&path), crate::import::ImportMode::Add)?;
-        let id = report.imported.first().copied().map(PhotoId).ok_or_else(|| {
-            EngineError::Other(format!(
-                "the merged file {path} could not be imported: {:?}{}",
-                report.failed,
-                if report.duplicates.is_empty() { "" } else { " (the same bytes are already in the library)" }
-            ))
-        })?;
+        // (a file this run wrote and the library did not take is removed again, only that one: never an orphan beside the photos)
+        let report = match crate::import::import(self, std::slice::from_ref(&path), crate::import::ImportMode::Add) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                return Err(EngineError::Other(format!("the merged file could not be imported ({e}); the file this merge wrote was removed")));
+            }
+        };
+        let Some(id) = report.imported.first().copied().map(PhotoId) else {
+            let removed = std::fs::remove_file(&path).is_ok();
+            let why = match report.duplicates.first() {
+                Some(d) => format!(
+                    "the same picture is already in the library{} (merging the same photos with the same options makes the same file)",
+                    d.existing.map(|e| format!(" as photo {e}")).unwrap_or_default()
+                ),
+                None => format!("{:?}", report.failed),
+            };
+            return Err(EngineError::Other(format!(
+                "the merge made no new photo: {why}. {}",
+                if removed { "The file it wrote was removed again." } else { "The file it wrote could not be removed; it is next to the sources." }
+            )));
+        };
         if job.finish.stack {
             // (the ones kept out of it stay where they are, visible)
             let sources: Vec<PhotoId> = job.sources.iter().map(|(p, _)| *p).filter(|p| !job.finish.keep.contains(&p.0)).collect();
@@ -432,6 +476,8 @@ impl Session {
                 self.commit("Stack with Sources", op)?;
             }
         }
+        // what it was made from, so Develop's merge. drop-down can merge again with other options
+        self.record_merge_recipe(id, job);
         self.selection = crate::Selection::single(id);
         if job.finish.auto_settings {
             self.execute("develop.auto", &json!({}))?;

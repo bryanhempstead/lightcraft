@@ -168,20 +168,66 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
         .into_iter()
         .find(|w| w.to_lowercase().ends_with(ext) || w.to_lowercase().ends_with(".psb"))
         .ok_or_else(|| bad(C, "nothing was written"))?;
-    let r = s.execute("library.import", &json!({"paths": [out]}))?;
-    let new = r["imported"].get(0).and_then(Value::as_u64).ok_or_else(|| bad(C, "the edit copy could not be added"))?;
-    // stack: the edit on top of the original, expanded so both show
-    let _ = s.execute("stack.group", &json!({"ids": [new, id.0], "top": new, "collapsed": false}));
-    let new_id = lightcraft_catalog::PhotoId(new);
-    if hold_grain && let Some(d) = s.develop_of(new_id) {
-        let mut d = (*d).clone();
-        // the original's grain (same seed, so the same pattern) on the copy, kept through every
-        // save from the editor (a reload keeps develop settings)
-        d.grain = ph.develop.grain;
-        s.set_develop(new_id, d, "Grain (from the original)")?;
-    }
+    // everything the library records of the copy (the copy, its stack, its marks, its grain) is one undo step, also
+    // when a step of it fails (the copy is then left as far as it got, as one step that removes it)
+    let new_id = s.one_undo_step("Edit copy", |s| {
+        let r = s.execute("library.import", &json!({"paths": [out]}))?;
+        let new = r["imported"].get(0).and_then(Value::as_u64).ok_or_else(|| bad(C, "the edit copy could not be added"))?;
+        // stack: the edit on top of the original, expanded so both show
+        let _ = s.execute("stack.group", &json!({"ids": [new, id.0], "top": new, "collapsed": false}));
+        let new_id = lightcraft_catalog::PhotoId(new);
+        // (the copy is made and stacked either way: marks that could not be carried over are not worth losing it)
+        if let Err(e) = inherit_marks(s, id, new_id) {
+            log::warn!("Edit In: the edit copy did not take the original's marks: {e}");
+        }
+        if hold_grain && let Some(d) = s.develop_of(new_id) {
+            let mut d = (*d).clone();
+            // the original's grain (same seed, so the same pattern) on the copy, kept through every
+            // save from the editor (a reload keeps develop settings)
+            d.grain = ph.develop.grain;
+            s.set_develop(new_id, d, "Grain (from the original)")?;
+        }
+        Ok(new_id)
+    })?;
+    let new = new_id.0;
     s.selection = crate::Selection::single(new_id);
     Ok(json!({"path": out, "id": new, "original": id.0, "grainHeld": hold_grain}))
+}
+
+/// The edit copy is the same picture, so it keeps what the user said about it: the original's
+/// rating, flag, colour label, title, caption, copyright, keywords and its normal albums (smart
+/// albums pick it up by their own rules). Develop settings are not copied: the edits are baked
+/// into the copy's pixels. The original is not changed.
+pub(crate) fn inherit_marks(s: &mut Session, from: lightcraft_catalog::PhotoId, to: lightcraft_catalog::PhotoId) -> Result<()> {
+    let (Some(src), Some(dst)) = (s.catalog.photo(from).cloned(), s.catalog.photo(to).cloned()) else { return Ok(()) };
+    let mut ops = Vec::new();
+    if dst.rating != src.rating {
+        ops.push(Op::SetRating { id: to, rating: src.rating });
+    }
+    if dst.flag != src.flag {
+        ops.push(Op::SetFlag { id: to, flag: src.flag });
+    }
+    if dst.label != src.label {
+        ops.push(Op::SetLabel { id: to, label: src.label });
+    }
+    let mut meta = dst.meta.clone();
+    meta.title = src.meta.title.clone();
+    meta.caption = src.meta.caption.clone();
+    meta.copyright = src.meta.copyright.clone();
+    meta.keywords = src.meta.keywords.clone();
+    if meta != dst.meta {
+        ops.push(Op::SetMeta { id: to, meta: Box::new(meta) });
+    }
+    for a in s.catalog.albums().filter(|a| !a.is_smart() && !a.folder && a.photos.contains(&from) && !a.photos.contains(&to)) {
+        let mut photos = a.photos.clone();
+        photos.push(to);
+        ops.push(Op::SetAlbumPhotos { id: a.id, photos });
+    }
+    if ops.is_empty() {
+        return Ok(());
+    }
+    s.commit("Edit copy", Op::Batch { ops })?;
+    Ok(())
 }
 
 /// The op that brings a photo up to date with what its file is now (`info`, a fresh probe), or
@@ -367,7 +413,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
             "Edit Copy for External Editor",
             [],
             None,
-            "{colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, dir?} — render the active photo with its edits as a 16-bit TIFF `<name>-Edit.tif` next to it, add it stacked on the original and select it → {path, id, original} (the app then opens it in the external editor)",
+            "{colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, dir?} — render the active photo with its edits as a 16-bit TIFF `<name>-Edit.tif` next to it, add it stacked on the original (with the original's rating, flag, label, title, caption, copyright, keywords and normal albums) and select it, as one undo step → {path, id, original} (the app then opens it in the external editor)",
             has_active,
             edit_external
         ),

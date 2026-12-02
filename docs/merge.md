@@ -25,6 +25,55 @@ All algorithms are our own implementations from published papers (cited in the m
   of photos; remembered in `ui.json` as `settings.panoHintNo`, the newest 500). A single photo, photos apart from each
   other, photos in a merged or skipped group or from different cameras get no card. Widgets: `panoHint`,
   `button:panoHintPano`, `button:panoHintNo`.
+- **Merge again** (Bryan, 2026-11-24 docket): a merged photo remembers what it was made from (library record
+  `merge.recipe.<photo id>`: the command, its options, the frames; a merged photo from before that, made by a
+  merges. group, still knows its frames and takes its kind's defaults from Settings ▸ merge.). In Develop it shows a
+  `merge.` drop-down at the top left of the photo; `options.` opens the Merge box on the original frames with the
+  options it was merged with. Confirmed, it merges the frames again as a NEW photo (`<name>-Pano-2.dng`) that takes
+  the old one's place (its merges. kind, where it shows, its albums); the old photo stays, untouched; one undo step.
+  A frame that is missing, offline or deleted refuses with a message naming it and changes nothing (the file is
+  looked at before anything is read). `stack` is never repeated (the frames are already tucked away).
+  The new photo also gets the old one's rating, flag, colour label, title, caption, copyright, keywords and normal albums
+  (the same code as Edit In's copy) and its develop settings except crop / straighten / aspect, transform / upright,
+  lens distortion, masks, spots, red eye, lens blur and Enhance (the frame's shape changes; the old photo's edits win over
+  Auto Settings), all in the same undo step; it is tagged with the kind of the merge just made, and `stack` is ignored.
+  A merge that makes the same bytes as a photo already in the library (same frames, same options) says so and removes
+  the file it wrote (only that one). Commands: `merge.remerge {id?, options?}` (no box; works by `id` whatever is active),
+  `merge.recipe {id?}`, UI `merge.remergeOptions {id?}`. The `merge.` chip sits at the top left of the photo in Develop
+  (top right when the suggestion cards are set to the top left), and not in the Crop tool or before / after.
+  Widgets: `remerge`, `dropdown:remerge`, `menu:remergeOptions`.
+- **White balance of a merged DNG** (fixed 2026-12-02): a vendor raw (ARW, CR3, RAF, NEF …) records its as-shot
+  white balance as multipliers beside the colour tags, not as `AsShotNeutral`, and the merged image — a new
+  LinearRaw `RawImage` — has no multipliers, so merged DNGs of such raws had **no white balance tag at all** and
+  every reader fell back to daylight (it read another Temp / Tint than its frames). `lightcraft_merge::camera_color`
+  now turns the multipliers into `AsShotNeutral` (their reciprocal, as the DNG writer does for a raw it converts);
+  a DNG source's tags pass through unchanged. DNGs merged before the fix keep no white balance on disk: merge them
+  again (`merge.` ▸ `options.`), never rewritten in place. Enhance writes its DNG through the same
+  `camera_color`, so an enhanced vendor raw reads its source's Temp / Tint too.
+- **Exposure of a merged DNG** (fixed 2026-12-02): on the Adobe path the decode adds the camera's measured exposure
+  offset (`adobe::MEASURED_EXPOSURE`, X-T2 -0.53 EV below ISO 500) for the camera's own raw format only; a DNG
+  carries its own `BaselineExposure`, so a merged (or enhanced) DNG of a RAF rendered that much brighter than its
+  frames (mean +30 of 255). `adobe::vendor_raw_exposure` is added to the `BaselineExposure` written for vendor raws
+  (merge frames in `MergeJob::load`, enhance's `dng_color`), read from the file's own header the way its render reads it
+  (the decoded make / model / ISO, and only when the profile's colour decodes for the file: a raw that renders without the
+  offset never gets it); 0 for any DNG source (a merged or enhanced DNG merged or enhanced again gets no second offset,
+  and `camera_color` passes a DNG's tags through whatever they are) and for a camera with no Adobe profile. A set of
+  vendor raws and DNGs: each frame carries the offset its own render has, the result takes the reference frame's tags, and
+  the two renderings are alike, so the merge follows either.
+- **What is measured** (his X-T2 RAFs, a frame merged with a byte-different copy of itself so the content is the same,
+  Adobe path, `tests_merge_real.rs` with `LC_REAL_RAF_DIR`): as-shot Temp / Tint the pipeline reads, frame 5590 K / 6
+  and merged the same (5502 / 10 before); default render mean dE76 1.17 and 0.47 (10.2 / 10.7 before the exposure
+  fix); the same Temp / Tint set on both 1.1 / 0.5; a frame moved to 7200 K / -10 before merging 1.2 / 0.5; a
+  two-frame panorama's mean colour within 4 % of its frames' and its channel balance within 1.5 %.
+- **Known gaps of a merged vendor-raw DNG**: (1) with no Adobe Standard profile for the camera (LightCraft's own path)
+  its frames read white as *relative* to 6500 K / 0 with a look fitted to the camera's own JPEG; the merged DNG has
+  neither (no JPEG, absolute white from the fallback matrix), so it renders dE76 10–16 off its frames and a moved
+  frame's merge 29–37 off. (2) The Temp / Tint the catalog shows for the merged DNG comes from the cheap header probe,
+  which has no matrices to read the white with (6593 K / 110 for the frame the pipeline reads as 5590 K / 6); the
+  pipeline and the render are right, the number shown beside the slider is not. Neither is fixed yet. Options: (1) bake the
+  fitted look (matrix, tone curve, hue / saturation table) and a relative-white marker into the merged DNG's profile
+  tags; (2) read the white of a matrix-less DNG through the camera's Adobe profile in the probe. Until then the
+  Adobe path is the one that matches.
 - **CLI:** `lightcraft-cli merge hdr|panorama|hdr-panorama [options] FILES…`;
   `lightcraft-cli synth-merge hdr|panorama -o DIR` writes synthetic inputs (procedural scene).
 
