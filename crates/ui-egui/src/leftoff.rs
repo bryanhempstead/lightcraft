@@ -137,6 +137,7 @@ fn view_name(app: &LightcraftApp) -> String {
         ViewMode::People => "people",
         ViewMode::Map => "map",
         ViewMode::Galleries => "galleries",
+        ViewMode::Slideshow => "slideshow",
         ViewMode::Export => "export",
         ViewMode::Detail | ViewMode::Reference if app.ui.module == crate::state::Module::Develop => "edit",
         ViewMode::Reference => "edit",
@@ -408,6 +409,9 @@ fn resume_in(app: &mut LightcraftApp, in_folder: bool) -> Result<Value, String> 
         }
         "galleries" => {
             let _ = app.run("view.galleries", json!({}));
+        }
+        "slideshow" => {
+            let _ = app.run("view.slideshowEditor", json!({}));
         }
         "export" => {
             let _ = app.run("view.export", json!({}));

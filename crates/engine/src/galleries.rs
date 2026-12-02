@@ -62,6 +62,9 @@ pub struct GalleryLink {
     pub fingerprints: BTreeMap<u64, u64>,
     /// The "client picks" collection kept in step with the client's hearts.
     pub picks_album: Option<u64>,
+    /// The collection the gallery was made from (its slideshow's collection goes beside it,
+    /// [`crate::slideshow_render::place_in_library`]).
+    pub source_album: Option<u64>,
     /// When the files were last written (ISO 8601).
     pub at: String,
 }
@@ -924,6 +927,8 @@ pub struct CreateJob {
     /// Where to register the gallery afterwards (`None`: just the files).
     store: Option<Store>,
     at: String,
+    /// The collection the photos came from, when they came from one.
+    source_album: Option<u64>,
 }
 
 impl CreateJob {
@@ -946,6 +951,7 @@ pub struct CreateOutcome {
     pub registered: Option<Result<Value, String>>,
     pub cancelled: bool,
     pub at: String,
+    pub source_album: Option<u64>,
 }
 
 /// The photos a gallery is made of: `ids`, else `source`: `selection` | `view` (what the grid
@@ -1039,7 +1045,15 @@ pub fn prepare_create(s: &mut crate::Session, p: &Value) -> Result<CreateJob, St
     let store = if p.get("exportOnly").and_then(Value::as_bool).unwrap_or(false) { None } else { Some(store_for(s)?) };
     let facts = ids.iter().filter_map(|id| s.catalog.photo(*id).map(|ph| (id.0, (crate::publish::fingerprint(ph), None)))).collect();
     let items = crate::export::prepare_batch(s, &ids, &opts)?;
-    Ok(CreateJob { existing: None, new, folder, items, opts, params, facts, others: HashSet::new(), store, at: (s.clock)() })
+    // the collection it was made from: named, or the one the grid shows
+    let source_album = match str_of(p, "source") {
+        "album" => p.get("album").and_then(Value::as_u64),
+        _ => match s.source {
+            crate::LibrarySource::Album(a) => Some(a.0),
+            _ => None,
+        },
+    };
+    Ok(CreateJob { existing: None, new, folder, items, opts, params, facts, others: HashSet::new(), store, at: (s.clock)(), source_album })
 }
 
 /// Step 1 of a re-export (`gallery.reexport`): the gallery's photos whose edits changed since
@@ -1077,6 +1091,7 @@ pub fn prepare_reexport(s: &mut crate::Session, gallery: &str, add: &[PhotoId], 
         others,
         store,
         at: (s.clock)(),
+        source_album: None,
     })
 }
 
@@ -1114,6 +1129,7 @@ impl CreateJob {
             folder: folder.clone(),
             params: self.params.clone(),
             at: self.at.clone(),
+            source_album: self.source_album,
             ..Default::default()
         };
         if let Err(e) = std::fs::create_dir_all(&self.folder) {
@@ -1200,6 +1216,9 @@ pub fn finish_create(s: &mut crate::Session, out: CreateOutcome) -> crate::Resul
         l.fingerprints.insert(*photo, *fp);
     }
     l.at = out.at.clone();
+    if out.source_album.is_some() {
+        l.source_album = out.source_album;
+    }
     s.apply_bookkeeping(set_link(&l))?;
     let record = match &out.registered {
         Some(Ok(g)) if g.is_object() => g.clone(),

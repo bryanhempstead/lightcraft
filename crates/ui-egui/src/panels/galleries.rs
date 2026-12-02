@@ -858,6 +858,14 @@ fn header(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     if app.galleries.open.is_some() {
         page_chips(app, &mut right);
+        if text_button(&mut right, "galleriesSlideshow", "slide.", false)
+            .on_hover_text(crate::i18n::tr("Make a slideshow film of this gallery"))
+            .clicked()
+        {
+            let id = app.galleries.open.clone().unwrap_or_default();
+            let r = app.run("view.slideshowEditor", json!({"id": id}));
+            toast_err(app, right.ctx(), r);
+        }
     }
     let left_edge = right.min_rect().left();
     let room = Rect::from_min_max(inner.min, pos2((left_edge - 12.0).max(inner.left()), inner.max.y));
@@ -1209,7 +1217,7 @@ fn photos(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 
 /// A side panel's section title, foldable: a click folds the section to its title (remembered,
 /// `crate::folds`, id `galleries.<title>`). Returns whether the section is open.
-fn side_title(ui: &mut egui::Ui, title: &str, t: &Tokens) -> bool {
+pub(super) fn side_title(ui: &mut egui::Ui, title: &str, t: &Tokens) -> bool {
     let (hr, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
     let id = format!("galleries.{}", super::right::fold_slug(title));
     let open = crate::folds::toggle_on_click(ui, &resp, &id);

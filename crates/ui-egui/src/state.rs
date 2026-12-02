@@ -23,6 +23,8 @@ pub enum ViewMode {
     Map,
     /// The galleries. tab (LC-GALLERIES): Second Brain's client galleries.
     Galleries,
+    /// The slideshow. tab (LC-SLIDESHOW): a gallery made into a film.
+    Slideshow,
     /// The export. tab (LC-EXPORT-PAGE): the photos to export, every export option and the
     /// albums and folders to take them from, on one page.
     Export,
@@ -50,7 +52,8 @@ impl Module {
             | ViewMode::People
             | ViewMode::Map
             | ViewMode::Galleries
-            | ViewMode::Export => Some(Module::Library),
+            | ViewMode::Export
+            | ViewMode::Slideshow => Some(Module::Library),
             ViewMode::Detail | ViewMode::Reference => None,
         }
     }
@@ -1837,7 +1840,7 @@ impl UiState {
             self.view = ViewMode::Detail;
         }
         // (the map is a module of its own: Library goes back to the grid or loupe from it)
-        if self.module == Module::Library && !matches!(self.view, ViewMode::Map | ViewMode::Galleries | ViewMode::Export) {
+        if self.module == Module::Library && !matches!(self.view, ViewMode::Map | ViewMode::Galleries | ViewMode::Export | ViewMode::Slideshow) {
             self.library_view = self.view;
         }
     }

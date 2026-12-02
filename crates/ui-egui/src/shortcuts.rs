@@ -289,6 +289,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     if app.ui.view == crate::state::ViewMode::Galleries && crate::panels::galleries::keys(app, ctx) {
         return;
     }
+    if app.ui.view == crate::state::ViewMode::Slideshow && crate::panels::slideshow::keys(app, ctx) {
+        return;
+    }
     // the export. tab: ⌘A checks every photo, Esc brings a full screen pane back
     if app.ui.view == crate::state::ViewMode::Export && crate::export_page::keys(app, ctx) {
         return;

@@ -79,6 +79,9 @@ pub mod sb_api;
 pub mod sb_pipeline;
 pub mod segment;
 pub mod sidecar;
+pub mod slideshow;
+pub mod slideshow_draw;
+pub mod slideshow_render;
 pub mod smart;
 pub mod time_files;
 pub mod trash;
@@ -1567,6 +1570,8 @@ mod tests_sb_pipeline;
 mod tests_segment;
 #[cfg(test)]
 mod tests_settings_files;
+#[cfg(test)]
+mod tests_slideshow;
 #[cfg(test)]
 mod tests_spots;
 #[cfg(test)]

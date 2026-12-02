@@ -31,6 +31,7 @@ pub mod map;
 pub mod mask_effect_files;
 pub mod mask_effects;
 mod masks;
+mod slideshow;
 pub(crate) use masks::spot_source;
 mod merge;
 pub mod metadata;
@@ -180,6 +181,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(tether::specs());
         v.extend(map::specs());
         v.extend(galleries::specs());
+        v.extend(slideshow::specs());
         v.extend(sb_pipeline::specs());
         v.extend(publish::specs());
         v.extend(video::specs());
