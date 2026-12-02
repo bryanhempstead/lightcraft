@@ -103,3 +103,17 @@ tone table (Exposure +3 clips as Camera Raw does); Whites + is `exp(c · w^0.55)
 whose 99th percentile is low (`tone::lr::whites_gain`, Sony's is high: unchanged); Contrast's pivot follows the key
 at 0.35 EV per EV from -1.82 (`lr::CONTRAST_PIVOT`). Contrast ± still acts like CR 70-85 %: the ramp tables' shape, not
 only the pivot, differs (a plain gain on the shift made every raw worse).
+
+Contrast / Blacks / Sony base vs Camera Raw (2026-11-25 round 3, `tone2_study.py` + Blacks +-50 / +-100 steps, `tone3_ana.py BUILD`
+(dL* per base-L* band, CR vs LC), `tone3_sweep.py BIN SLIDER TAG VAR=val...` (one slider's steps under a tuning build's
+environment knobs)). Kept: Sony's dark key reads gentler under -9 EV (`black_cr::KEY_KNEE` / `KEY_SLOPE`: base crush 9.3 -> 7.5 %,
+Camera Raw 7.6 %). Tried and dropped (all measured, none improved mean dE and "acts like" on three raws): a Contrast pivot offset
+(+0.3 EV lifts R6 / GR III "acts like" 69 / 85 -> 94 / 116 but every raw's dE rises; the dE-best offsets are 0 / -0.15 / +0.1 / 0), a
+local warp of the table's index near the pivot, an EV-axis stretch, plain gains on the positive / negative side (0.9x on negative
+Contrast: dE -0.03, "acts like" further from 100), a cap on negative Contrast's deep-shadow lift (Camera Raw lifts L* 0-5 by 5-6, LightCraft 8:
+dE -0.02 on three raws, "acts like" unchanged), and a Blacks gain (Leica 82 % of Camera Raw in L* 30-60, but dE flat). Findings:
+Contrast's "acts like" is the mean dL* of base L* 30-70, i.e. dominated by the zero crossing, which Camera Raw puts 4-5 L* higher on R6
+and GR III, 1 lower on Leica; the dE-best pivot does not follow the key. Leica's Blacks +-100 error (dE 4.5, p95 13.9) is chroma, not tone:
+the shot is 81 % saturated orange (hue 45), and LightCraft's rgb_tone lifts / crushes the small channel more than Camera Raw does
+(Blacks +100: min channel +0.3..0.5 EV more, chroma 56 -> 49 against Camera Raw's 59 -> 62). A common-gain (chroma-preserving) Blacks
+shift blended in on the CPU made dE worse everywhere (Leica 3.07 -> 3.44 at half, 3.9 at full): Camera Raw sits between the two models.

@@ -755,7 +755,7 @@ impl FinishParams {
         let ev = self.ev;
         let sh = (s.light.shadows / 100.0) as f32;
         let shift = if hs && sh != 0.0 { m.shadows_key_shift(ev, sh) } else { 0.0 };
-        let key = m.dark + ev;
+        let key = b::read_key(m.dark + ev);
         let from = if mode == b::Mode::Shift { key } else { b::RAMP_KEY + ev };
         let Some(c) = b::correction(key + shift, from, b::remaining((s.light.blacks / 100.0) as f32)) else { return };
         self.tone = ToneMap::adobe_lr_black(&a.base, s.light.exposure, s.light.contrast, s.light.whites, s.light.blacks, self.tone_stats, Some(&c[..]))

@@ -63,6 +63,16 @@ const Y_FIRST: f32 = -16.0;
 const Y_STEP: f32 = 0.125;
 /// The dark key of the ramp `tone_adobe` was measured on (its darkest patch, −14 EV, at Exposure 0).
 pub const RAMP_KEY: f32 = -14.0;
+/// Dark keys under `KEY_KNEE` count `KEY_SLOPE` EV per EV below it ([`read_key`]): a very dark photo's
+/// toe is gentler than its measured key's. Fitted on one raw (Sony A7S III, ISO 12800, key -9.46: 9.3 % of the pixels crushed with
+/// the table at its own key, 7.6 % in Camera Raw; the ramp's key gives 6.0 %); photos whose key is above the knee (Canon R6 -8.9,
+/// Leica M -8.0, Ricoh GR III -8.9) are unchanged. `tools/lr-compare/oracle/tone3_sweep.py`.
+const KEY_KNEE: f32 = -9.0;
+const KEY_SLOPE: f32 = 3.0;
+/// A photo's dark key as the toe reads it: under `KEY_KNEE` each EV counts `KEY_SLOPE`.
+pub fn read_key(key: f32) -> f32 {
+    if key < KEY_KNEE { key - (KEY_SLOPE - 1.0) * (KEY_KNEE - key) } else { key }
+}
 /// Positive Blacks removes the default black by +25 (RAWmakase: +25 renders as no default black at 0).
 const BLACK_REMOVED: f32 = 0.25;
 
@@ -187,6 +197,20 @@ mod tests {
         assert_eq!(remaining(0.3), 0.0);
         assert_eq!(remaining(-0.5), 1.0);
         assert!(remaining(0.125) > 0.85);
+    }
+
+    #[test]
+    fn a_very_dark_key_reads_gentler() {
+        // above the knee nothing moves; under it the key counts KEY_SLOPE EV per EV
+        assert_eq!(read_key(-8.0), -8.0);
+        assert_eq!(read_key(KEY_KNEE), KEY_KNEE);
+        assert!((read_key(KEY_KNEE - 1.0) - (KEY_KNEE - KEY_SLOPE)).abs() < 1e-5);
+        assert!(read_key(-9.46) > read_key(-10.0) && read_key(-10.0) > read_key(-11.0), "monotone");
+        let a = correction(read_key(KEY_KNEE), -14.0, 1.0).unwrap();
+        let b = correction(read_key(KEY_KNEE - 0.5), -14.0, 1.0).unwrap();
+        let y = 2f32.powi(-9);
+        assert!(evaluate(&b[..], y) > evaluate(&a[..], y), "a darker key must not deepen the toe");
+        assert!(read_key(f32::NAN).is_nan());
     }
 
     #[test]

@@ -20,7 +20,7 @@ import dng  # noqa: E402
 from common import lab  # noqa: E402
 
 WORK = os.environ.get("T2_WORK", "/private/tmp/lightcraft-tone2")
-OUT = os.path.expanduser("~/Library/Application Support/LightCraft/compare/2026-11-25/fix-tone2")
+OUT = os.path.expanduser("~/Library/Application Support/LightCraft/compare/2026-11-25/" + os.environ.get("T2_OUT", "fix-tone2"))
 BANKDIR = os.path.expanduser("~/Library/Application Support/LightCraft/reference/RICOH_IMAGING_COMPANY_LTD_RICOH_GR_III")
 RAWS = {
     "BHM_9815": "/Users/bryanhempstead/Pictures/Lightroom/SYNC/BHM_9815.CR3",
@@ -29,11 +29,12 @@ RAWS = {
     "R0003064": "/Volumes/BONUSBOY/*Katherine & Blake Engagement - August 2026/griii/R0003064.DNG",
 }
 cc.SLIDER_BAND["Contrast2012"] = "mid"
+cc.SLIDER_BAND["Blacks2012"] = "sh"
 
 
 def steps():
     out = [("base", "base", 0, {})]
-    for s, vals in (("Exposure2012", (-3, -2, -1, 1, 2, 3)), ("Whites2012", (-100, -50, 50, 100)), ("Contrast2012", (-100, -50, 50, 100))):
+    for s, vals in (("Exposure2012", (-3, -2, -1, 1, 2, 3)), ("Whites2012", (-100, -50, 50, 100)), ("Contrast2012", (-100, -50, 50, 100)), ("Blacks2012", (-100, -50, 50, 100))):
         for v in vals:
             out.append((f"{s}_{v:+d}", s, v, {s: f"{v:+d}"}))
     return out
@@ -116,7 +117,7 @@ def slider_means(builds):
     R = {b: json.load(open(f"{WORK}/res_{b}.json")) for b in builds}
     print("mean dE by raw x slider (+base):")
     for k in RAWS:
-        for sl in ("base", "Exposure2012", "Whites2012", "Contrast2012"):
+        for sl in ("base", "Exposure2012", "Whites2012", "Contrast2012", "Blacks2012"):
             vals = []
             for b in builds:
                 v = [r["dE_mean"] for r in R[b][k].values() if r["slider"] == sl]
@@ -126,7 +127,7 @@ def slider_means(builds):
 
 def strips(builds):
     os.makedirs(OUT, exist_ok=True)
-    pick = ["Exposure2012_+3", "Whites2012_+100", "Contrast2012_+100", "Contrast2012_-100"]
+    pick = ["Contrast2012_+100", "Contrast2012_-100", "Blacks2012_+100", "Blacks2012_-100"]
     tw = 360
     for k in RAWS:
         rows = []
