@@ -199,6 +199,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // frame the Enhance / Merge previews (what dragging and the wheel do over them)
     ("enhance.view", "Frame Enhance Preview", None, ""),
     ("merge.view", "Frame Merge Preview", None, ""),
+    ("merge.remergeOptions", "Merge Again…", None, "Photo>Photo Merge"),
     ("merge.hintPano", "Merge Suggested Panorama", None, ""),
     ("merge.hintNo", "Don't Suggest This Panorama", None, ""),
     ("dialog.mergeHdr", "HDR…", Some("Ctrl+H"), "Photo>Photo Merge"),
@@ -654,6 +655,9 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         return Some(r);
     }
     if let Some(r) = crate::pano_hint::run_command(app, id, p) {
+        return Some(r);
+    }
+    if let Some(r) = crate::remerge::run_command(app, id, p) {
         return Some(r);
     }
     if let Some(r) = crate::panels::galleries::run_command(app, id, p) {
@@ -2517,6 +2521,7 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
             app.session.active().is_some() || s == "panel.close" || crate::panels::order::COMMANDS.contains(&s)
         }
         "dialog.syncSettings" => app.session.selection.ids.len() > 1,
+        "merge.remergeOptions" => app.session.active().is_some_and(|id| app.session.merge_recipe(id).is_some()) && app.merge.final_task.is_none(),
         "dialog.publish" => matches!(app.session.source, lightcraft_engine::LibrarySource::Published(_)),
         "dialog.exportToPhotos" => app.session.active().is_some() && lightcraft_engine::apple_photos::available(),
         "app.export" | "dialog.export" | "dialog.createPreset" | "dialog.rename" | "dialog.captureTime" | "dialog.copySettings" => {

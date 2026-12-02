@@ -657,11 +657,11 @@ pub struct DecodeColor {
 }
 
 /// The as-shot camera neutral (raw RGB of white, green-normalised) of a raw file.
-fn shot_neutral(raw: &lightcraft_raw::RawImage) -> Option<[f64; 3]> {
-    if let Some(n) = raw.color.as_shot_neutral.filter(|n| n.iter().all(|v| v.is_finite() && *v > 0.0)) {
+fn shot_neutral(color: &lightcraft_raw::ColorData, wb_multipliers: Option<[f32; 3]>) -> Option<[f64; 3]> {
+    if let Some(n) = color.as_shot_neutral.filter(|n| n.iter().all(|v| v.is_finite() && *v > 0.0)) {
         return Some(n);
     }
-    let m = raw.wb_multipliers.filter(|m| m.iter().all(|v| v.is_finite() && *v > 0.0))?;
+    let m = wb_multipliers.filter(|m| m.iter().all(|v| v.is_finite() && *v > 0.0))?;
     let n = [1.0 / m[0] as f64, 1.0 / m[1] as f64, 1.0 / m[2] as f64];
     Some(n.map(|v| v / n[1]))
 }
@@ -673,8 +673,20 @@ fn pcs_to_working() -> Mat3 {
 
 /// The colour the raw decode applies for `cam` (`None` → LightCraft's own path).
 pub fn decode_color(cam: &Arc<Camera>, raw: &lightcraft_raw::RawImage) -> Option<DecodeColor> {
-    let analog = raw.color.analog_balance.filter(|a| a.iter().all(|v| v.is_finite() && *v > 0.0));
-    let white = match (shot_neutral(raw), raw.color.as_shot_white_xy) {
+    decode_color_of(cam, &raw.color, raw.wb_multipliers, raw.format, raw.metadata.iso)
+}
+
+/// [`decode_color`] from what it reads of the raw: its colour tags, white-balance multipliers, format and ISO
+/// (a header probe has these without the samples).
+pub fn decode_color_of(
+    cam: &Arc<Camera>,
+    color: &lightcraft_raw::ColorData,
+    wb_multipliers: Option<[f32; 3]>,
+    format: lightcraft_raw::RawFormat,
+    iso: Option<u32>,
+) -> Option<DecodeColor> {
+    let analog = color.analog_balance.filter(|a| a.iter().all(|v| v.is_finite() && *v > 0.0));
+    let white = match (shot_neutral(color, wb_multipliers), color.as_shot_white_xy) {
         (_, Some(xy)) => sdk::White::Xy(xy.x, xy.y),
         (Some(n), None) => sdk::White::Neutral(n),
         // no white balance recorded: Camera Raw falls back to D55-ish daylight
@@ -710,8 +722,8 @@ pub fn decode_color(cam: &Arc<Camera>, raw: &lightcraft_raw::RawImage) -> Option
     let (temp, tint) = if temp.is_finite() && temp > 0.0 { (1e6 / (1e6 / temp - dm).clamp(20.0, 667.0), tint - dt) } else { (temp, tint) };
     // the file's baseline exposure (DNG tag; Fujifilm's raw exposure bias), the profile's offset
     // (a DNG carries its own baseline exposure: the measured offsets are for the camera's own format)
-    let measured = if raw.format == lightcraft_raw::RawFormat::Dng { 0.0 } else { exposure_offset(&cam.info.unique_model, raw.metadata.iso) };
-    let gain_ev = raw.color.baseline_exposure + cam.info.baseline_exposure_offset + measured;
+    let measured = if format == lightcraft_raw::RawFormat::Dng { 0.0 } else { exposure_offset(&cam.info.unique_model, iso) };
+    let gain_ev = color.baseline_exposure + cam.info.baseline_exposure_offset + measured;
     let camera_wb = wb_model(cam, analog, n, &matrix)?;
     Some(DecodeColor { matrix, wb, hue_sat, gain_ev, as_shot_temp: temp, as_shot_tint: tint, camera_wb })
 }
@@ -962,6 +974,29 @@ pub fn exposure_offset(unique_model: &str, iso: Option<u32>) -> f64 {
     });
     let Some(by) = m.get(&lower(unique_model)) else { return 0.0 };
     by.range(..=iso.unwrap_or(0)).next_back().or_else(|| by.iter().next()).map_or(0.0, |(_, v)| *v)
+}
+
+/// The exposure (EV) the camera's Adobe render of a vendor raw (ARW, CR3, RAF, NEF …) has that a DNG
+/// made from its pixels would lose: [`decode_color`] adds [`exposure_offset`] for the camera's own
+/// raw format only ("a DNG carries its own baseline exposure"), so a merged or enhanced DNG of such a
+/// raw rendered that much brighter than its frames. Writers of those DNGs add this to the
+/// `BaselineExposure` they write.
+///
+/// It is read the way the raw's own render reads it (`load_raw`): the decoded file's own make / model /
+/// ISO, the camera's Adobe Standard profile, and only when that profile's colour decodes for this file
+/// ([`decode_color_of`] succeeds), so a raw that renders without the offset never gets it. 0 for a DNG source
+/// (a merged or enhanced DNG merged again included: it keeps its own), for a camera without an Adobe
+/// Standard profile here (LightCraft's own colour has no such offset) and for no Adobe data.
+pub fn vendor_raw_exposure(info: &lightcraft_raw::RawInfo) -> f64 {
+    if info.format == lightcraft_raw::RawFormat::Dng {
+        return 0.0;
+    }
+    let Some(model) = info.metadata.model.as_deref() else { return 0.0 };
+    let Some(cam) = standard_for(info.metadata.make.as_deref(), model) else { return 0.0 };
+    if decode_color_of(&cam, &info.color, info.wb_multipliers, info.format, info.metadata.iso).is_none() {
+        return 0.0;
+    }
+    exposure_offset(&cam.info.unique_model, info.metadata.iso)
 }
 
 // ------------------------------------------------------------------------------------- looks
