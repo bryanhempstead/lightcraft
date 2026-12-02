@@ -63,6 +63,32 @@ impl DiskCache {
         self.dir.join(&hex[..2]).join(format!("{hex}.jpg"))
     }
 
+    /// Where `key`'s file is (or would be).
+    pub fn path_of(&self, key: Hash128) -> PathBuf {
+        self.path(key)
+    }
+
+    /// `key`'s file, when it is on disk. Only looks: nothing is read, written or touched (a
+    /// [`Self::get`] refreshes the file's recency; this does not).
+    pub fn file_of(&self, key: Hash128) -> Option<PathBuf> {
+        let p = self.path(key);
+        std::fs::metadata(&p).is_ok_and(|m| m.is_file()).then_some(p)
+    }
+
+    /// Delete `key`'s file (a photo that left the library took its tile with it); the byte count
+    /// follows. → whether a file was there.
+    pub fn remove(&self, key: Hash128) -> bool {
+        let p = self.path(key);
+        let Ok(len) = std::fs::metadata(&p).map(|m| m.len()) else { return false };
+        if std::fs::remove_file(&p).is_err() {
+            return false;
+        }
+        if let Some(t) = self.total.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            *t = t.saturating_sub(len);
+        }
+        true
+    }
+
     pub fn get(&self, key: Hash128) -> Option<Rgba8> {
         let p = self.path(key);
         let Ok(bytes) = std::fs::read(&p) else {

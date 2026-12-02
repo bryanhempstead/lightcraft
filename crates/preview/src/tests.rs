@@ -396,3 +396,30 @@ fn a_panicking_job_releases_its_group() {
     assert_eq!(q.run_inline(5), 2);
     assert_eq!(q.try_recv().map(|d| d.result), Some(22));
 }
+
+#[test]
+fn file_of_only_looks_and_remove_keeps_the_byte_count() {
+    let dir = temp_dir("file-of");
+    let d = DiskCache::new(&dir, 1 << 26);
+    let img = gradient(24, 24, 4);
+    let key = hash_bytes(b"one tile");
+    assert!(d.file_of(key).is_none() && !d.remove(key));
+    d.put(key, &img);
+    let file = d.file_of(key).expect("the tile is there");
+    assert!(file.starts_with(&dir) && file.extension().is_some_and(|e| e == "jpg"));
+    // looking changes nothing: not the recency, not the counters
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(old).unwrap();
+    let (hits, misses) = (d.hits.load(std::sync::atomic::Ordering::Relaxed), d.misses.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(d.file_of(key).is_some());
+    let after = std::fs::metadata(&file).unwrap().modified().unwrap();
+    assert!(after.duration_since(old).unwrap_or_default() < std::time::Duration::from_secs(2), "recency untouched");
+    assert_eq!((d.hits.load(std::sync::atomic::Ordering::Relaxed), d.misses.load(std::sync::atomic::Ordering::Relaxed)), (hits, misses));
+    let bytes = d.size();
+    assert!(bytes > 0);
+    assert!(d.remove(key));
+    assert!(d.file_of(key).is_none());
+    assert_eq!(d.size(), 0, "the total followed the file");
+    assert!(!d.remove(key));
+    let _ = std::fs::remove_dir_all(&dir);
+}

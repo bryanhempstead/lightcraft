@@ -83,6 +83,7 @@ pub mod slideshow;
 pub mod slideshow_draw;
 pub mod slideshow_render;
 pub mod smart;
+pub mod thumb_cache;
 pub mod time_files;
 pub mod trash;
 pub mod video;
@@ -748,7 +749,10 @@ impl Session {
     /// Apply an op as one undoable step.
     pub fn commit(&mut self, label: &str, op: Op) -> Result<()> {
         let fwd = op.clone();
+        // photos leaving the library take the tiles only they use (an undo just renders them again)
+        let leaving = self.photos_leaving(&op);
         let inv = self.catalog.apply(op)?;
+        self.drop_tiles_of(leaving);
         self.pending_log.push(fwd);
         self.edit_seq = self.edit_seq.wrapping_add(1);
         self.undo.push(UndoEntry { label: label.to_string(), op: inv, folder: None, trashed: Vec::new(), files: Vec::new() });
@@ -1582,6 +1586,8 @@ mod tests_sync_speed;
 mod tests_targeted;
 #[cfg(test)]
 mod tests_tether;
+#[cfg(test)]
+mod tests_thumb_cache;
 #[cfg(test)]
 mod tests_validate_dng;
 #[cfg(test)]

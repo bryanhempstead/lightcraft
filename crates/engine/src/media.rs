@@ -339,6 +339,12 @@ impl MediaCache {
         }
     }
 
+    /// The settings hash a grid thumbnail of `p` is keyed by ([`Session::thumb_job`]'s).
+    pub(crate) fn grid_hash(&mut self, p: &Photo) -> u64 {
+        let settings = if p.kind == MediaKind::Video { Arc::new(crate::video::video_settings(&p.develop)) } else { p.develop.clone() };
+        self.settings_hashes.get(p.id, &settings) ^ crate::genremove::render_key(&settings)
+    }
+
     /// Forget every decoded source (photo ids changed meaning, e.g. another library was opened).
     pub fn clear_sources(&mut self) {
         self.settings_hashes = SettingsHashes::default();
@@ -1000,6 +1006,19 @@ pub fn base_profile_source(p: &Photo, profile: &str) -> Option<Arc<str>> {
     (p.kind == MediaKind::Raw && lightcraft_pipeline::adobe::is_camera_profile(profile)).then(|| Arc::from(profile))
 }
 
+/// The disk-cache key of the grid thumbnail of the photo with `content_key` at `settings_hash`
+/// (its settings hash, xor the Generative Remove render key), long edge `bucket`
+/// ([`thumb_bucket`]): the key [`Session::thumb_job`] renders under.
+pub fn thumb_disk_key(content_key: &str, settings_hash: u64, bucket: usize) -> Hash128 {
+    Hasher128::new()
+        .str(content_key)
+        .u64(settings_hash)
+        .u64(bucket as u64)
+        .u64(RENDER_CACHE_VERSION)
+        .u64(crate::camera_profiles::cache_key())
+        .finish()
+}
+
 pub fn content_key(p: &Photo) -> String {
     let key = match (&p.content_hash, &p.source) {
         (Some(h), _) => h.clone(),
@@ -1110,13 +1129,7 @@ impl crate::Session {
             ^ id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ content.rotate_left(17);
         let cache = thumb_bucket.map(|b| {
-            let k = Hasher128::new()
-                .str(&content_key)
-                .u64(settings_hash)
-                .u64(b as u64)
-                .u64(RENDER_CACHE_VERSION)
-                .u64(crate::camera_profiles::cache_key())
-                .finish();
+            let k = thumb_disk_key(&content_key, settings_hash, b);
             (self.media.rendered.clone(), k)
         });
         Some(RenderJob {
@@ -1299,7 +1312,7 @@ impl crate::Session {
     }
 
     /// Size-independent cache key of a photo's view render (loupe) for its current settings.
-    fn view_key(p: &Photo, apply_crop: bool) -> Hash128 {
+    pub(crate) fn view_key(p: &Photo, apply_crop: bool) -> Hash128 {
         Hasher128::new()
             .str(&content_key(p))
             .str("view")
