@@ -282,6 +282,13 @@ pub fn specs() -> Vec<CommandSpec> {
                         && crate::enhance::options_of(&d).any()
                     {
                         let mut d = (*d).clone();
+                        // the noise reduction Enhance took over comes back (unless it was changed since)
+                        if d.detail.nr_luminance == 0.0 {
+                            d.detail.nr_luminance = d.enhance.nr_luminance_before;
+                        }
+                        if d.detail.nr_color == 0.0 {
+                            d.detail.nr_color = d.enhance.nr_color_before;
+                        }
                         d.enhance = Default::default();
                         s.media.forget(id);
                         s.set_develop(id, d, "Remove Enhance")?;

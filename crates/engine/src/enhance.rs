@@ -476,6 +476,11 @@ impl Session {
                     .map_err(|err| EngineError::Other(format!("could not keep the enhanced picture: {err}")))?;
                 if let Some(d) = self.develop_of(photo.id) {
                     let mut d = (*d).clone();
+                    if job.options.denoise > 0.0 && d.enhance.denoise <= 0.0 {
+                        // (a second Enhance keeps what the first one saved: the sliders are 0 by now)
+                        d.enhance.nr_luminance_before = d.detail.nr_luminance;
+                        d.enhance.nr_color_before = d.detail.nr_color;
+                    }
                     d.enhance.denoise = f64::from(job.options.denoise);
                     d.enhance.raw_details = job.options.raw_details;
                     d.enhance.super_resolution = job.options.super_resolution;

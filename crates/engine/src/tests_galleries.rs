@@ -1,14 +1,21 @@
-//! LC-GALLERIES: client galleries owned by Second Brain, driven from LightCraft — with a stand-in
-//! for Second Brain's gallery API ([`crate::galleries::fake`]): never the real app or its files.
+//! LC-GALLERIES: client galleries owned by LightCraft — its own store and its own page server,
+//! with Second Brain nowhere in sight (a test never reads the real one: every session here has a
+//! `galleries_dir` of its own and no `second_brain_dir`). The server tests talk to it over real TCP.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::galleries::fake::FakeSecondBrain;
+use crate::gallery_nas::NasConfig;
+use crate::gallery_store::Store;
 
 struct Tmp(std::path::PathBuf);
 impl Drop for Tmp {
     fn drop(&mut self) {
+        crate::gallery_server::stop(&self.0.join("galleries"));
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -26,103 +33,176 @@ fn files_in(dir: &std::path::Path) -> Vec<String> {
     v
 }
 
-fn session(sb: &std::path::Path) -> Session {
+/// A session with its own galleries folder and a server on any free port of this Mac only.
+fn session(t: &Tmp) -> Session {
     let mut s = Session::with_demo();
-    s.second_brain_dir = Some(sb.to_path_buf());
+    s.galleries_dir = Some(t.0.join("galleries"));
+    s.gallery_port = Some(0);
+    s.gallery_loopback = true;
     s
 }
 
+fn store(t: &Tmp) -> Store {
+    Store::new(t.0.join("galleries"))
+}
+
+/// A JPEG of `w`x`h` in one colour.
+fn jpeg(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let data: Vec<u8> = (0..w * h).flat_map(|_| rgb).collect();
+    let img = lightcraft_codecs::EncodeImage::new(w, h, 3, lightcraft_codecs::Samples::U8(&data));
+    lightcraft_codecs::encode_jpeg(&img, 80, lightcraft_codecs::ChromaSubsampling::S444, &Default::default()).unwrap()
+}
+
+/// A folder of three web JPEGs.
+fn shoot(t: &Tmp, name: &str) -> std::path::PathBuf {
+    let d = t.0.join(name);
+    std::fs::create_dir_all(&d).unwrap();
+    for (i, n) in ["a.jpg", "b.jpg", "c.jpg"].iter().enumerate() {
+        std::fs::write(d.join(n), jpeg(800, 600, [40 * i as u8 + 20, 90, 160])).unwrap();
+    }
+    d
+}
+
+struct Reply {
+    status: u16,
+    head: String,
+    body: Vec<u8>,
+}
+impl Reply {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).to_string()
+    }
+}
+
+/// One real HTTP request to `127.0.0.1:port`.
+fn http(port: u16, method: &str, path: &str, body: Option<&str>) -> Reply {
+    let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let body = body.unwrap_or("");
+    let req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    let _ = c.write_all(req.as_bytes());
+    let mut raw = Vec::new();
+    let _ = c.read_to_end(&mut raw);
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |i| i + 4);
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    let status = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    Reply { status, head, body: raw[split..].to_vec() }
+}
+fn get(port: u16, path: &str) -> Reply {
+    http(port, "GET", path, None)
+}
+
+/// A gallery made from a folder → (id, token, port).
+fn folder_gallery(s: &mut Session, t: &Tmp, extra: Value) -> (String, String, u16) {
+    let folder = shoot(t, "shoot");
+    let mut p = json!({"folder": folder.to_string_lossy(), "name": "Erika & Connor"});
+    if let (Some(o), Some(x)) = (p.as_object_mut(), extra.as_object()) {
+        o.extend(x.clone());
+    }
+    let r = s.execute("gallery.fromFolder", &p).unwrap();
+    let id = r["gallery"].as_str().unwrap().to_string();
+    let token = store(t).get(&id).unwrap().unwrap()["token"].as_str().unwrap().to_string();
+    let port = s.execute("gallery.link", &json!({"id": id})).unwrap()["port"].as_u64().unwrap() as u16;
+    (id, token, port)
+}
+
 #[test]
-fn create_from_a_collection_exports_with_edits_and_registers_the_gallery() {
-    let t = tmp("create");
-    let sb = FakeSecondBrain::start(&t.0.join("sb")).unwrap();
-    let mut s = session(&sb.dir);
-    let ids: Vec<u64> = s.catalog.photos().take(3).map(|p| p.id.0).collect();
-    let album = s.execute("album.create", &json!({"name": "Erika & Connor"})).unwrap()["id"].as_u64().unwrap();
-    s.execute("album.addPhotos", &json!({"id": album, "ids": ids})).unwrap();
-    s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
-    // an edit that has to reach the client's copy
-    s.execute("develop.set", &json!({"ids": [ids[0]], "values": {"light.exposure": 1.0}})).unwrap();
-    let folder = t.0.join("shoot").join("gallery").join("Erika & Connor");
-    let r = s
-        .execute(
-            "gallery.create",
-            &json!({"source": "view", "folder": folder.to_string_lossy(), "clientName": "Erika", "password": "pw", "export": {"longEdge": 96}}),
-        )
-        .unwrap();
-    assert_eq!(r["exported"], 3, "{r}");
-    assert_eq!(r["registered"], true, "{r}");
-    let gid = r["gallery"].as_str().unwrap().to_string();
-    // the files are there, as web JPEGs sized as asked
-    let files = files_in(&folder);
-    assert_eq!(files.len(), 3, "{files:?}");
-    assert!(files.iter().all(|f| f.ends_with(".jpg")));
-    let bytes = std::fs::read(folder.join(&files[0])).unwrap();
-    let d = lightcraft_codecs::decode(&bytes, Default::default()).unwrap();
-    assert!(d.width.max(d.height) <= 96, "{}x{}", d.width, d.height);
-    // Second Brain was asked to register it, with the collection's name and the settings
-    let reqs = sb.lock().requests.clone();
-    let made = reqs.iter().find(|(m, p, _)| m == "POST" && p == "/v1/galleries").expect("registered");
-    assert_eq!(made.2["name"], "Erika & Connor");
-    assert_eq!(made.2["clientName"], "Erika");
-    assert_eq!(made.2["password"], "pw");
-    assert_eq!(made.2["folder"], folder.to_string_lossy().as_ref());
-    // the link: every file maps back to its library photo
-    let l = crate::galleries::link(&s.catalog, &gid).unwrap();
-    let mut back: Vec<u64> = l.files.values().copied().collect();
-    back.sort();
-    let mut want = ids.clone();
-    want.sort();
-    assert_eq!(back, want);
-    // the list says it was made here
+fn a_gallery_from_a_folder_gets_an_id_a_key_and_a_page_over_real_tcp() {
+    let t = tmp("folder");
+    let mut s = session(&t);
+    let (id, token, port) = folder_gallery(&mut s, &t, json!({}));
+    // Second Brain's id / key formats, in our own store
+    assert_eq!(id.len(), 10, "{id}");
+    assert_eq!(token.len(), 16, "{token}");
+    assert!(id.chars().chain(token.chars()).all(|c| c.is_ascii_hexdigit()));
+    let rec = store(&t).get(&id).unwrap().unwrap();
+    assert_eq!(rec["name"], "Erika & Connor");
+    assert_eq!(rec["layout"], "editorial");
+    assert!(rec["createdAt"].as_u64().unwrap() > 0);
+    // the page
+    let ok = get(port, &format!("/g/{id}?k={token}"));
+    assert_eq!(ok.status, 200, "{}", ok.head);
+    assert!(ok.head.to_lowercase().contains("text/html"));
+    let page = ok.text();
+    assert!(page.contains("Erika"), "the title is on the page");
+    // the page asks the api for its photos
+    let api = get(port, &format!("/api/g/{id}?k={token}"));
+    assert_eq!(api.status, 200);
+    let j: Value = serde_json::from_slice(&api.body).unwrap();
+    assert_eq!(j["photos"], json!(["a.jpg", "b.jpg", "c.jpg"]));
+    // the wrong or no key, and a gallery that isn't there
+    assert!(matches!(get(port, &format!("/g/{id}?k=0000000000000000")).status, 403 | 404));
+    assert!(matches!(get(port, &format!("/g/{id}")).status, 403 | 404));
+    assert_eq!(get(port, &format!("/g/nosuchgallery?k={token}")).status, 404);
+    // it is in the list, with no key in it
     let list = s.execute("gallery.list", &json!({})).unwrap();
-    assert_eq!(list["online"], true);
-    let row = list["galleries"].as_array().unwrap().iter().find(|g| g["id"] == gid.as_str()).cloned().unwrap();
-    assert_eq!(row["linked"], true);
+    let row = list["galleries"].as_array().unwrap().iter().find(|g| g["id"] == id.as_str()).cloned().unwrap();
     assert_eq!(row["count"], 3);
-    assert!(row.get("token").is_none(), "no link key");
-    // each gallery photo knows its source photo; jump to it
-    let g = s.execute("gallery.get", &json!({"id": gid})).unwrap();
-    let first = &g["photos"][0];
-    assert!(first["photo"].is_u64(), "{g}");
-    let src = s.execute("gallery.sourcePhoto", &json!({"id": gid, "name": first["name"]})).unwrap();
-    assert_eq!(src["photo"], first["photo"]);
-    assert_eq!(s.selection.active.map(|p| p.0), first["photo"].as_u64());
+    assert!(row.get("token").is_none() && row.get("password").is_none(), "{row}");
+    assert!(list.get("notice").is_none_or(Value::is_null), "{list}");
+    assert_eq!(s.execute("gallery.status", &json!({})).unwrap()["serving"], true);
 }
 
 #[test]
-fn reexport_replaces_each_edited_photo_in_place() {
-    let t = tmp("reexport");
-    let sb = FakeSecondBrain::start(&t.0.join("sb")).unwrap();
-    let mut s = session(&sb.dir);
-    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
-    let folder = t.0.join("g");
-    let r = s.execute("gallery.create", &json!({"ids": ids, "name": "Two", "folder": folder.to_string_lossy(), "export": {"longEdge": 64}})).unwrap();
-    let gid = r["gallery"].as_str().unwrap().to_string();
-    let before = files_in(&folder);
-    // nothing changed: nothing to do
-    assert_eq!(s.execute("gallery.reexport", &json!({"id": gid})).unwrap()["exported"], 0);
-    s.execute("develop.set", &json!({"ids": [ids[1]], "values": {"light.exposure": -1.0}})).unwrap();
-    let r = s.execute("gallery.reexport", &json!({"id": gid})).unwrap();
-    assert_eq!(r["exported"], 1, "{r}");
-    assert_eq!(files_in(&folder), before, "same files, replaced in place (no -2 copies)");
-    // Second Brain was told the folder changed
-    assert!(sb.lock().requests.iter().any(|(m, p, _)| m == "POST" && p == &format!("/v1/galleries/{gid}/folder")));
+fn a_password_gates_the_page_and_ten_wrong_tries_lock_it() {
+    let t = tmp("password");
+    let mut s = session(&t);
+    let (id, token, port) = folder_gallery(&mut s, &t, json!({"password": "sesame"}));
+    let base = format!("/g/{id}?k={token}");
+    let locked = get(port, &base);
+    assert_eq!(locked.status, 200);
+    assert!(!locked.text().contains("Erika & Connor") || locked.text().contains("password"), "the login page, not the album");
+    assert_eq!(get(port, &format!("{base}&pw=sesame")).status, 200);
+    // the api and the pictures need it too
+    assert_eq!(get(port, &format!("/api/g/{id}?k={token}")).status, 403);
+    assert!(get(port, &format!("/api/g/{id}?k={token}&pw=sesame")).text().contains("b.jpg"));
+    assert_eq!(get(port, &format!("/thumb/{id}/a.jpg?k={token}")).status, 403);
+    assert_eq!(get(port, &format!("/thumb/{id}/a.jpg?k={token}&pw=sesame")).status, 200);
+    for _ in 0..12 {
+        get(port, &format!("{base}&pw=nope"));
+    }
+    assert_eq!(get(port, &format!("{base}&pw=sesame")).status, 429, "locked out for a while, even with the right one");
 }
 
 #[test]
-fn client_picks_flow_back_as_flags_and_a_collection() {
+fn the_client_ticks_hearts_and_they_land_in_the_store() {
+    let t = tmp("select");
+    let mut s = session(&t);
+    let (id, token, port) = folder_gallery(&mut s, &t, json!({}));
+    let r = http(port, "POST", &format!("/api/g/{id}/select?k={token}"), Some(r#"{"selected":["a.jpg","c.jpg","../../etc/passwd"]}"#));
+    assert_eq!(r.status, 200, "{}", r.head);
+    let rec = store(&t).get(&id).unwrap().unwrap();
+    assert_eq!(rec["selected"], json!(["a.jpg", "c.jpg"]), "only real photos of this gallery");
+    assert!(get(port, &format!("/api/g/{id}?k={token}")).text().contains("c.jpg"));
+    // and LightCraft sees them
+    let p = s.execute("gallery.picks", &json!({"id": id})).unwrap();
+    assert_eq!(p["selected"], json!(["a.jpg", "c.jpg"]));
+    // a wrong key changes nothing
+    http(port, "POST", &format!("/api/g/{id}/select?k=bad"), Some(r#"{"selected":["b.jpg"]}"#));
+    assert_eq!(store(&t).get(&id).unwrap().unwrap()["selected"], json!(["a.jpg", "c.jpg"]));
+    // a body over the cap is refused, not read
+    let big = format!("{{\"selected\":[\"{}\"]}}", "x".repeat(2 << 20));
+    assert!(matches!(http(port, "POST", &format!("/api/g/{id}/select?k={token}"), Some(&big)).status, 400 | 413 | 0));
+    assert_eq!(store(&t).get(&id).unwrap().unwrap()["selected"], json!(["a.jpg", "c.jpg"]));
+}
+
+#[test]
+fn client_picks_flag_the_library_photos_they_were_made_from() {
     let t = tmp("picks");
-    let sb = FakeSecondBrain::start(&t.0.join("sb")).unwrap();
-    let mut s = session(&sb.dir);
+    let mut s = session(&t);
     let ids: Vec<u64> = s.catalog.photos().take(3).map(|p| p.id.0).collect();
     let folder = t.0.join("g");
-    let r = s.execute("gallery.create", &json!({"ids": ids, "name": "Ann", "folder": folder.to_string_lossy(), "export": {"longEdge": 48}})).unwrap();
+    let r = s.execute("gallery.create", &json!({"ids": ids, "name": "Ann", "folder": folder.to_string_lossy(), "export": {"longEdge": 96}})).unwrap();
+    assert_eq!(r["exported"], 3, "{r}");
     let gid = r["gallery"].as_str().unwrap().to_string();
+    let token = store(&t).get(&gid).unwrap().unwrap()["token"].as_str().unwrap().to_string();
+    let port = s.execute("gallery.link", &json!({"id": gid})).unwrap()["port"].as_u64().unwrap() as u16;
     let l = crate::galleries::link(&s.catalog, &gid).unwrap();
     let file_of = |id: u64| l.file_of(id).unwrap().to_string();
     let (a, c) = (file_of(ids[0]), file_of(ids[2]));
-    sb.set_selected(&gid, &[a.as_str(), c.as_str(), "not-there.jpg"]);
+    // the client's two hearts, over the wire
+    let body = json!({"selected": [a, c]}).to_string();
+    assert_eq!(http(port, "POST", &format!("/api/g/{gid}/select?k={token}"), Some(&body)).status, 200);
     let p = s.execute("gallery.picks", &json!({"id": gid})).unwrap();
     let mut got: Vec<u64> = p["photos"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
     got.sort();
@@ -144,79 +224,385 @@ fn client_picks_flow_back_as_flags_and_a_collection() {
     let set = s.catalog.album(al.parent.unwrap()).unwrap();
     assert!(set.folder && set.name == crate::galleries::PICKS_SET);
     // the client changes their mind: the collection follows, the same one
-    sb.set_selected(&gid, &[a.as_str()]);
+    let body = json!({"selected": [a]}).to_string();
+    http(port, "POST", &format!("/api/g/{gid}/select?k={token}"), Some(&body));
     let r2 = s.execute("gallery.applyPicks", &json!({"id": gid})).unwrap();
     assert_eq!(r2["album"].as_u64(), Some(album));
     assert_eq!(s.catalog.album(lightcraft_catalog::AlbumId(album)).unwrap().photos.len(), 1);
 }
 
 #[test]
-fn offline_reads_galleries_json_and_refuses_changes() {
-    let t = tmp("offline");
-    let sb = FakeSecondBrain::start(&t.0.join("sb")).unwrap();
-    let shoot = t.0.join("their shoot");
-    std::fs::create_dir_all(&shoot).unwrap();
-    std::fs::write(shoot.join("a.jpg"), b"x").unwrap();
-    std::fs::write(shoot.join(".hidden.jpg"), b"x").unwrap();
-    let id = sb.add("Made in Second Brain", &shoot.to_string_lossy());
-    sb.stop();
-    let galleries_json = sb.dir.join("client").join("galleries.json");
-    let before = std::fs::read(&galleries_json).unwrap();
-    let mut s = session(&sb.dir);
-    let st = s.execute("gallery.status", &json!({})).unwrap();
-    assert_eq!(st["online"], false);
+fn create_from_a_collection_exports_with_edits_and_registers_the_gallery() {
+    let t = tmp("create");
+    let mut s = session(&t);
+    let ids: Vec<u64> = s.catalog.photos().take(3).map(|p| p.id.0).collect();
+    let album = s.execute("album.create", &json!({"name": "Erika & Connor"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("album.addPhotos", &json!({"id": album, "ids": ids})).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+    s.execute("develop.set", &json!({"ids": [ids[0]], "values": {"light.exposure": 1.0}})).unwrap();
+    let folder = t.0.join("shoot").join("gallery").join("Erika & Connor");
+    let r = s
+        .execute(
+            "gallery.create",
+            &json!({"source": "view", "folder": folder.to_string_lossy(), "clientName": "Erika", "password": "pw", "export": {"longEdge": 96}}),
+        )
+        .unwrap();
+    assert_eq!(r["exported"], 3, "{r}");
+    let gid = r["gallery"].as_str().unwrap().to_string();
+    let files = files_in(&folder);
+    assert_eq!(files.len(), 3, "{files:?}");
+    assert!(files.iter().all(|f| f.ends_with(".jpg")));
+    let bytes = std::fs::read(folder.join(&files[0])).unwrap();
+    let d = lightcraft_codecs::decode(&bytes, Default::default()).unwrap();
+    assert!(d.width.max(d.height) <= 96, "{}x{}", d.width, d.height);
+    // registered in our own store, with the collection's name and the settings
+    let rec = store(&t).get(&gid).unwrap().expect("registered");
+    assert_eq!(rec["name"], "Erika & Connor");
+    assert_eq!(rec["clientName"], "Erika");
+    assert_eq!(rec["password"], "pw");
+    assert_eq!(rec["folder"], folder.to_string_lossy().as_ref());
+    // the link: every file maps back to its library photo
+    let l = crate::galleries::link(&s.catalog, &gid).unwrap();
+    let mut back: Vec<u64> = l.files.values().copied().collect();
+    back.sort();
+    let mut want = ids.clone();
+    want.sort();
+    assert_eq!(back, want);
     let list = s.execute("gallery.list", &json!({})).unwrap();
-    assert_eq!(list["readOnly"], true);
-    assert!(list["notice"].as_str().unwrap().contains("isn't running"), "{list}");
-    let g = &list["galleries"][0];
-    assert_eq!(g["id"], id.as_str());
-    assert!(g.get("token").is_none() && g.get("password").is_none(), "no key, no password: {g}");
-    let one = s.execute("gallery.get", &json!({"id": id})).unwrap();
-    assert_eq!(one["photos"].as_array().unwrap().len(), 1, "{one}");
-    // every change is an error that says why, and the file is never written
-    for (c, p) in [
-        ("gallery.update", json!({"id": id, "name": "x"})),
-        ("gallery.publish", json!({"id": id})),
-        ("gallery.delete", json!({"id": id})),
-        ("gallery.create", json!({"ids": [1], "folder": t.0.join("x").to_string_lossy()})),
-    ] {
-        let e = s.execute(c, &p).unwrap_err().to_string();
-        assert!(e.contains("isn't running"), "{c}: {e}");
-    }
-    assert_eq!(std::fs::read(&galleries_json).unwrap(), before, "galleries.json untouched");
-    // a missing or broken file: an empty list with a notice, never a crash
-    std::fs::write(&galleries_json, b"{broken").unwrap();
-    let l = s.execute("gallery.list", &json!({})).unwrap();
-    assert_eq!(l["galleries"].as_array().unwrap().len(), 0);
-    assert!(l["notice"].as_str().unwrap().contains("not JSON"), "{l}");
-    std::fs::remove_file(&galleries_json).unwrap();
-    assert!(s.execute("gallery.list", &json!({})).unwrap()["notice"].as_str().unwrap().contains("can't read"));
+    let row = list["galleries"].as_array().unwrap().iter().find(|g| g["id"] == gid.as_str()).cloned().unwrap();
+    assert_eq!(row["linked"], true);
+    assert_eq!(row["count"], 3);
+    let g = s.execute("gallery.get", &json!({"id": gid})).unwrap();
+    let first = &g["photos"][0];
+    assert!(first["photo"].is_u64(), "{g}");
+    let src = s.execute("gallery.sourcePhoto", &json!({"id": gid, "name": first["name"]})).unwrap();
+    assert_eq!(src["photo"], first["photo"]);
+    assert_eq!(s.selection.active.map(|p| p.0), first["photo"].as_u64());
 }
 
 #[test]
-fn api_errors_are_errors_not_crashes() {
+fn reexport_replaces_each_edited_photo_in_place() {
+    let t = tmp("reexport");
+    let mut s = session(&t);
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    let folder = t.0.join("g");
+    let r = s.execute("gallery.create", &json!({"ids": ids, "name": "Two", "folder": folder.to_string_lossy(), "export": {"longEdge": 64}})).unwrap();
+    let gid = r["gallery"].as_str().unwrap().to_string();
+    let before = files_in(&folder);
+    assert_eq!(s.execute("gallery.reexport", &json!({"id": gid})).unwrap()["exported"], 0);
+    s.execute("develop.set", &json!({"ids": [ids[1]], "values": {"light.exposure": -1.0}})).unwrap();
+    let r = s.execute("gallery.reexport", &json!({"id": gid})).unwrap();
+    assert_eq!(r["exported"], 1, "{r}");
+    assert_eq!(files_in(&folder), before, "same files, replaced in place (no -2 copies)");
+}
+
+#[test]
+fn thumbnails_are_small_jpegs_and_a_path_out_of_the_folder_is_refused() {
+    let t = tmp("thumb");
+    let mut s = session(&t);
+    let (id, token, port) = folder_gallery(&mut s, &t, json!({}));
+    let r = get(port, &format!("/thumb/{id}/a.jpg?k={token}"));
+    assert_eq!(r.status, 200, "{}", r.head);
+    assert!(r.head.to_lowercase().contains("image/jpeg"));
+    let d = lightcraft_codecs::decode(&r.body, Default::default()).unwrap();
+    assert!(d.width.max(d.height) <= 500 && d.width.max(d.height) > 100, "{}x{}", d.width, d.height);
+    let p = get(port, &format!("/prev/{id}/b.jpg?k={token}"));
+    assert_eq!(p.status, 200);
+    // a file from the folder's parent, by every spelling
+    std::fs::write(t.0.join("secret.jpg"), jpeg(40, 40, [1, 2, 3])).unwrap();
+    for path in ["..%2Fsecret.jpg", "../secret.jpg", "%2e%2e/secret.jpg", "..%5Csecret.jpg", ".%2e%2fsecret.jpg", "a.jpg%00", ".hidden.jpg"] {
+        let r = get(port, &format!("/thumb/{id}/{path}?k={token}"));
+        assert!(matches!(r.status, 400 | 403 | 404), "{path}: {} {}", r.status, r.head);
+        let r = get(port, &format!("/dl/{id}/{path}?k={token}"));
+        assert!(matches!(r.status, 400 | 403 | 404), "{path}: {}", r.status);
+    }
+    assert!(matches!(get(port, "/../../etc/passwd").status, 400 | 403 | 404));
+}
+
+#[test]
+fn the_things_not_built_yet_say_so_cleanly() {
+    let t = tmp("nope");
+    let mut s = session(&t);
+    let (id, token, port) = folder_gallery(&mut s, &t, json!({}));
+    for path in [format!("/vid/{id}/x.mp4?k={token}"), format!("/pf/{id}/x.pdf?k={token}"), format!("/proofs/{id}?k={token}")] {
+        assert!(matches!(get(port, &path).status, 404 | 501), "{path}");
+    }
+    let r = http(port, "POST", &format!("/api/g/{id}/order?k={token}"), Some("{}"));
+    assert!(matches!(r.status, 404 | 501), "{}", r.status);
+    // garbage on the wire isn't a crash
+    let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let _ = c.write_all(b"\x00\x01garbage\r\n\r\n");
+    let mut sink = Vec::new();
+    let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = c.read_to_end(&mut sink);
+    assert_eq!(get(port, &format!("/g/{id}?k={token}")).status, 200, "still serving");
+}
+
+#[test]
+fn editing_a_gallery_keeps_the_keys_this_app_does_not_know() {
+    let t = tmp("unknown");
+    let mut s = session(&t);
+    let dir = t.0.join("galleries");
+    std::fs::create_dir_all(&dir).unwrap();
+    let folder = shoot(&t, "theirs");
+    // a record as Second Brain wrote it, with keys of its own
+    let rec = json!({
+        "id": "abcdef0123", "token": "0123456789abcdef", "name": "Old", "folder": folder.to_string_lossy(), "layout": "grid",
+        "createdAt": 1700000000000u64, "selected": ["a.jpg"], "recipients": [{"id": "r1", "name": "Pat", "email": "p@x.org"}],
+        "someNewSecondBrainKey": {"deep": [1, 2, 3]}
+    });
+    std::fs::write(dir.join("galleries.json"), json!({"galleries": [rec], "topLevelExtra": 7}).to_string()).unwrap();
+    s.execute("gallery.update", &json!({"id": "abcdef0123", "name": "New name", "clientName": "Pat"})).unwrap();
+    let raw: Value = serde_json::from_slice(&std::fs::read(dir.join("galleries.json")).unwrap()).unwrap();
+    let g = &raw["galleries"][0];
+    assert_eq!(g["name"], "New name");
+    assert_eq!(g["clientName"], "Pat");
+    assert_eq!(g["someNewSecondBrainKey"], json!({"deep": [1, 2, 3]}));
+    assert_eq!(g["recipients"][0]["email"], "p@x.org");
+    assert_eq!(g["selected"], json!(["a.jpg"]));
+    assert_eq!(g["token"], "0123456789abcdef", "the link keeps working");
+    assert_eq!(raw["topLevelExtra"], 7, "the file's own extras stay");
+    assert!(dir.join("galleries.json.bak").exists(), "the previous file is kept");
+    // delete: the record goes, the photos stay
+    s.execute("gallery.delete", &json!({"id": "abcdef0123"})).unwrap();
+    assert!(store(&t).get("abcdef0123").unwrap().is_none());
+    assert!(folder.join("a.jpg").exists());
+}
+
+#[test]
+fn second_brains_galleries_copy_over_once_and_its_file_is_only_read() {
+    let t = tmp("import");
+    let mut s = session(&t);
+    let sb = t.0.join("sb");
+    std::fs::create_dir_all(sb.join("client")).unwrap();
+    let folder = shoot(&t, "old shoot");
+    let theirs = json!({"galleries": [
+        {"id": "1111111111", "token": "aaaaaaaaaaaaaaaa", "name": "Wedding", "folder": folder.to_string_lossy(), "password": "pw", "selected": ["b.jpg"], "layout": "editorial"},
+        {"id": "2222222222", "token": "bbbbbbbbbbbbbbbb", "name": "Second", "folder": folder.to_string_lossy()},
+    ]});
+    let file = sb.join("client").join("galleries.json");
+    std::fs::write(&file, theirs.to_string()).unwrap();
+    let before = std::fs::read(&file).unwrap();
+    let r = s.execute("gallery.importSecondBrain", &json!({"dir": sb.to_string_lossy()})).unwrap();
+    assert_eq!(r["added"], 2, "{r}");
+    // the same link, password and picks
+    let rec = store(&t).get("1111111111").unwrap().unwrap();
+    assert_eq!(rec["token"], "aaaaaaaaaaaaaaaa");
+    assert_eq!(rec["password"], "pw");
+    assert_eq!(rec["selected"], json!(["b.jpg"]));
+    let port = s.execute("gallery.link", &json!({"id": "1111111111"})).unwrap()["port"].as_u64().unwrap() as u16;
+    assert_eq!(get(port, "/g/1111111111?k=aaaaaaaaaaaaaaaa&pw=pw").status, 200, "the old link still opens");
+    // a second run adds nothing, and never writes their file
+    assert_eq!(s.execute("gallery.importSecondBrain", &json!({"dir": sb.to_string_lossy()})).unwrap()["added"], 0);
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert_eq!(s.execute("gallery.list", &json!({})).unwrap()["galleries"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn bad_input_is_an_error_not_a_crash() {
     let t = tmp("errors");
-    let sb = FakeSecondBrain::start(&t.0.join("sb")).unwrap();
-    let mut s = session(&sb.dir);
+    let mut s = session(&t);
     assert!(s.execute("gallery.get", &json!({"id": "nope"})).unwrap_err().to_string().contains("no gallery"));
     assert!(s.execute("gallery.update", &json!({"id": "nope", "name": "x"})).is_err());
-    assert!(s.execute("gallery.update", &json!({"id": "x"})).unwrap_err().to_string().contains("nothing to change"));
     assert!(s.execute("gallery.applyPicks", &json!({"id": "nope"})).is_err());
     assert!(s.execute("gallery.create", &json!({"ids": [999999]})).is_err());
-    // a discovery file with the wrong token: offline, with a notice
-    std::fs::write(sb.dir.join(crate::galleries::DISCOVERY_FILE), json!({"port": sb.port, "token": "wrong"}).to_string()).unwrap();
-    assert_eq!(s.execute("gallery.status", &json!({})).unwrap()["online"], false);
-    // something that isn't HTTP on the port
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = l.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for c in l.incoming().take(3).flatten() {
-            use std::io::Write;
-            let mut c = c;
-            let _ = c.write_all(b"garbage\n");
-        }
-    });
-    std::fs::write(sb.dir.join(crate::galleries::DISCOVERY_FILE), json!({"port": port, "token": "abc"}).to_string()).unwrap();
-    let st = s.execute("gallery.status", &json!({})).unwrap();
-    assert_eq!(st["online"], false, "{st}");
+    assert!(s.execute("gallery.fromFolder", &json!({"folder": t.0.join("missing").to_string_lossy()})).is_err());
+    assert!(s.execute("gallery.fromFolder", &json!({})).is_err());
+    // a damaged galleries.json: the list is empty with a notice, the file set aside, the app carries on
+    let dir = t.0.join("galleries");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("galleries.json"), b"{broken").unwrap();
+    let l = s.execute("gallery.list", &json!({})).unwrap();
+    assert_eq!(l["galleries"].as_array().unwrap().len(), 0);
+    assert!(l["notice"].is_string(), "{l}");
+    // the file is never overwritten; once he fixes or removes it a new gallery can be made
+    let folder = shoot(&t, "after");
+    assert!(s.execute("gallery.fromFolder", &json!({"folder": folder.to_string_lossy()})).is_err());
+    assert_eq!(std::fs::read(dir.join("galleries.json")).unwrap(), b"{broken");
+    std::fs::remove_file(dir.join("galleries.json")).unwrap();
+    assert!(s.execute("gallery.fromFolder", &json!({"folder": folder.to_string_lossy()})).is_ok());
+}
+
+// ---------- LOT48 (a folder of the test's stands in for the share)
+
+/// The share: `<t>/lot48/BRAIN/Galleries`, and the session publishing to it.
+fn with_nas(t: &Tmp, s: &mut Session) -> NasConfig {
+    let root = t.0.join("lot48");
+    std::fs::create_dir_all(root.join("BRAIN").join("Galleries")).unwrap();
+    let cfg = NasConfig::at(&root);
+    s.gallery_nas = Some(cfg.clone());
+    cfg
+}
+
+fn nas_state(cfg: &NasConfig) -> Value {
+    serde_json::from_slice(&std::fs::read(cfg.galleries.join("_state").join("galleries.json")).unwrap()).unwrap()
+}
+
+fn nas_ids(cfg: &NasConfig) -> Vec<String> {
+    nas_state(cfg)["galleries"].as_array().unwrap().iter().filter_map(|g| g["id"].as_str().map(str::to_string)).collect()
+}
+
+#[test]
+fn publish_pull_and_unpublish_go_through_the_nas_module() {
+    let t = tmp("nas");
+    let mut s = session(&t);
+    let cfg = with_nas(&t, &mut s);
+    let ids: Vec<u64> = s.catalog.photos().take(3).map(|p| p.id.0).collect();
+    let folder = t.0.join("shoot").join("Ann Wedding");
+    let made = s
+        .execute("gallery.create", &json!({"ids": ids, "name": "Ann Wedding", "folder": folder.to_string_lossy(), "export": {"longEdge": 96}}))
+        .unwrap();
+    let gid = made["gallery"].as_str().unwrap().to_string();
+    let token = store(&t).get(&gid).unwrap().unwrap()["token"].as_str().unwrap().to_string();
+    // before: links are this Mac / this network
+    let lan = s.execute("gallery.link", &json!({"id": gid})).unwrap();
+    assert_eq!(lan["public"], false);
+    assert!(lan["url"].as_str().unwrap().starts_with("http://"), "{lan}");
+
+    // publish: the photos on the share, our record in its _state, marked here
+    let r = s.execute("gallery.publish", &json!({"id": gid})).unwrap();
+    assert_eq!(r["published"], true, "{r}");
+    let link = r["link"].as_str().unwrap().to_string();
+    assert!(link.starts_with("https://") && link.ends_with(&format!("?k={token}")), "{link}");
+    assert_eq!(nas_ids(&cfg), vec![gid.clone()]);
+    let on_nas = nas_state(&cfg)["galleries"][0].clone();
+    assert_eq!(on_nas["token"], token.as_str());
+    assert_eq!(on_nas["name"], "Ann Wedding");
+    assert_eq!(files_in(&cfg.galleries.join("Ann Wedding")).len(), 3, "the photos were copied over");
+    let rec = store(&t).get(&gid).unwrap().unwrap();
+    assert_eq!(rec["published"], true);
+    assert_eq!(rec["publicLink"], link.as_str());
+    // the link now leads with the public address, the LAN and local ones stay
+    let l = s.execute("gallery.link", &json!({"id": gid})).unwrap();
+    assert_eq!((l["public"].clone(), l["url"].as_str()), (json!(true), Some(link.as_str())), "{l}");
+    assert!(l["lanUrl"].as_str().unwrap().starts_with("http://") && l["local"].as_str().unwrap().starts_with("http://127.0.0.1:"), "{l}");
+
+    // the client hearts two photos on the public link: that lands in the NAS copy only
+    let lk = crate::galleries::link(&s.catalog, &gid).unwrap();
+    let names = [lk.file_of(ids[0]).unwrap().to_string(), lk.file_of(ids[2]).unwrap().to_string()];
+    let state_file = cfg.galleries.join("_state").join("galleries.json");
+    let mut st = nas_state(&cfg);
+    st["galleries"][0]["selected"] = json!(names);
+    std::fs::write(&state_file, st.to_string()).unwrap();
+    assert!(store(&t).get(&gid).unwrap().unwrap()["selected"].as_array().is_none_or(Vec::is_empty), "nothing here yet");
+    // pulling brings them home and flags the library photos
+    let p = s.execute("gallery.picks", &json!({"id": gid})).unwrap();
+    assert_eq!(p["selected"], json!(names), "{p}");
+    assert!(p["pullNote"].is_null(), "{p}");
+    assert_eq!(store(&t).get(&gid).unwrap().unwrap()["selected"], json!(names));
+    let r = s.execute("gallery.applyPicks", &json!({"id": gid, "flag": "pick"})).unwrap();
+    assert_eq!(r["photos"].as_array().unwrap().len(), 2);
+    for id in [ids[0], ids[2]] {
+        assert_eq!(s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().flag, lightcraft_catalog::Flag::Pick);
+    }
+    assert_ne!(s.catalog.photo(lightcraft_catalog::PhotoId(ids[1])).unwrap().flag, lightcraft_catalog::Flag::Pick);
+
+    // another gallery already on the share must survive our unpublish
+    let mut st = nas_state(&cfg);
+    st["galleries"].as_array_mut().unwrap().push(json!({"id": "other00000", "token": "x", "name": "Other", "folder": "/galleries/Other"}));
+    std::fs::write(&state_file, st.to_string()).unwrap();
+    let u = s.execute("gallery.unpublish", &json!({"id": gid})).unwrap();
+    assert_eq!((u["published"].clone(), u["removed"].clone()), (json!(false), json!(true)), "{u}");
+    assert_eq!(nas_ids(&cfg), vec!["other00000".to_string()], "only our record left the state file");
+    assert_eq!(files_in(&cfg.galleries.join("Ann Wedding")).len(), 3, "the photos on the share stay");
+    assert_eq!(files_in(&folder).len(), 3, "and so do ours");
+    let rec = store(&t).get(&gid).unwrap().unwrap();
+    assert_ne!(rec["published"], true);
+    assert!(rec.get("publicLink").is_none(), "{rec}");
+    assert_eq!(s.execute("gallery.link", &json!({"id": gid})).unwrap()["public"], false);
+}
+
+#[test]
+fn without_a_nas_pub_says_so_and_links_stay_local() {
+    let t = tmp("no-nas");
+    let mut s = session(&t);
+    let (id, token, port) = folder_gallery(&mut s, &t, json!({}));
+    for c in ["gallery.publish", "gallery.unpublish"] {
+        let e = s.execute(c, &json!({"id": id})).unwrap_err().to_string();
+        assert!(e.contains("no NAS set up"), "{c}: {e}");
+    }
+    let l = s.execute("gallery.link", &json!({"id": id})).unwrap();
+    assert_eq!(l["public"], false);
+    assert_eq!(l["local"], format!("http://127.0.0.1:{port}/g/{id}?k={token}").as_str());
+    // picks come from the record here, with nothing to pull and no note
+    let p = s.execute("gallery.picks", &json!({"id": id})).unwrap();
+    assert!(p["pullNote"].is_null(), "{p}");
+}
+
+#[test]
+fn an_unmounted_lot48_is_a_note_for_picks_and_an_error_for_publish_never_a_hang() {
+    let t = tmp("nas-off");
+    let mut s = session(&t);
+    // the share's folder isn't there: not mounted
+    s.gallery_nas = Some(NasConfig::at(t.0.join("not-mounted")));
+    let (id, _token, _port) = folder_gallery(&mut s, &t, json!({}));
+    let e = s.execute("gallery.publish", &json!({"id": id})).unwrap_err().to_string();
+    assert!(e.contains("not mounted"), "{e}");
+    assert_ne!(store(&t).get(&id).unwrap().unwrap()["published"], true);
+    // a gallery that was published earlier: the picks saved here are used, the reason is a note
+    store(&t)
+        .update(&id, |m| {
+            m.insert("published".into(), json!(true));
+            m.insert("selected".into(), json!(["b.jpg"]));
+        })
+        .unwrap();
+    let start = std::time::Instant::now();
+    let p = s.execute("gallery.picks", &json!({"id": id})).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(15), "the probe gives up on its own");
+    assert_eq!(p["selected"], json!(["b.jpg"]), "{p}");
+    assert!(p["pullNote"].as_str().unwrap().contains("not mounted"), "{p}");
+    assert_eq!(store(&t).get(&id).unwrap().unwrap()["selected"], json!(["b.jpg"]), "the data here is untouched");
+    // pull: false never looks at the share
+    assert!(s.execute("gallery.picks", &json!({"id": id, "pull": false})).unwrap()["pullNote"].is_null());
+}
+
+#[test]
+fn a_heart_made_in_second_brain_reaches_our_store_and_flags_the_photo() {
+    let t = tmp("sync-heart");
+    let mut s = session(&t);
+    let ids: Vec<u64> = s.catalog.photos().take(3).map(|p| p.id.0).collect();
+    let folder = t.0.join("shoot").join("Ann Wedding");
+    let made = s
+        .execute("gallery.create", &json!({"ids": ids, "name": "Ann Wedding", "folder": folder.to_string_lossy(), "export": {"longEdge": 96}}))
+        .unwrap();
+    let gid = made["gallery"].as_str().unwrap().to_string();
+    // Second Brain's galleries file, as a stand-in on a temp folder
+    let sb = t.0.join("sb").join("client").join("galleries.json");
+    std::fs::create_dir_all(sb.parent().unwrap()).unwrap();
+    let st = store(&t);
+    crate::gallery_sync::sync_once(&st, &sb).unwrap();
+    let read = || -> Value { serde_json::from_slice(&std::fs::read(&sb).unwrap()).unwrap() };
+    assert_eq!(read()["galleries"][0]["id"], gid.as_str(), "the gallery made here is in Second Brain's file, link key and all");
+    assert_eq!(read()["galleries"][0]["token"], st.get(&gid).unwrap().unwrap()["token"]);
+
+    // the client hearts a photo on Second Brain's link: its file gets the pick
+    let lk = crate::galleries::link(&s.catalog, &gid).unwrap();
+    let name = lk.file_of(ids[0]).unwrap().to_string();
+    let mut theirs = read();
+    theirs["galleries"][0]["selected"] = json!([name]);
+    std::fs::write(&sb, theirs.to_string()).unwrap();
+    crate::gallery_sync::sync_once(&st, &sb).unwrap();
+
+    // here: the pick is in the store (nothing to pull: this is the Second Brain path) and flags the photo
+    let p = s.execute("gallery.picks", &json!({"id": gid, "pull": false})).unwrap();
+    assert_eq!(p["selected"], json!([name]), "{p}");
+    s.execute("gallery.applyPicks", &json!({"id": gid, "flag": "pick"})).unwrap();
+    assert_eq!(s.catalog.photo(lightcraft_catalog::PhotoId(ids[0])).unwrap().flag, lightcraft_catalog::Flag::Pick);
+    assert_ne!(s.catalog.photo(lightcraft_catalog::PhotoId(ids[1])).unwrap().flag, lightcraft_catalog::Flag::Pick);
+}
+
+#[test]
+fn gallery_sync_has_nothing_to_do_without_a_second_brain_and_never_blocks() {
+    let t = tmp("sync-off");
+    let mut s = session(&t);
+    // a session with a galleries folder of its own never looks at the real Second Brain
+    assert!(crate::galleries::sb_galleries_file(&s).is_none());
+    let r = s.execute("gallery.sync", &json!({"now": true})).unwrap();
+    assert_eq!(r["state"], "off", "{r}");
+    // pointed at a Second Brain folder it is on, and says how it is going without waiting for it
+    s.second_brain_dir = Some(t.0.join("sb"));
+    std::fs::create_dir_all(t.0.join("sb").join("client")).unwrap();
+    let r = s.execute("gallery.sync", &json!({"now": true})).unwrap();
+    assert!(["off", "in_step", "waiting"].contains(&r["state"].as_str().unwrap()), "{r}");
+    crate::gallery_sync::stop(&t.0.join("galleries"));
 }

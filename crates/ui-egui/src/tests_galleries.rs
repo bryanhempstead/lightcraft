@@ -1,11 +1,39 @@
-//! LC-GALLERIES in the app: the galleries. module tab over a stand-in for Second Brain's gallery
-//! API (`lightcraft_engine::galleries::fake`), headless. With `LIGHTCRAFT_TEST_SHOTS=<dir>` each
-//! test writes real-size screenshots there.
+//! LC-GALLERIES in the app: the galleries. module tab over LightCraft's own gallery store (a folder
+//! of the test's, Second Brain nowhere), headless. With `LIGHTCRAFT_TEST_SHOTS=<dir>` each test
+//! writes real-size screenshots there.
 
 use serde_json::{Value, json};
 
 use crate::tests_library2::{T, click, headless, settle, shot, temp};
-use lightcraft_engine::galleries::fake::FakeSecondBrain;
+use lightcraft_engine::gallery_store::{Store, random_hex};
+
+/// Point a session at a galleries folder of the test's own (never the real one) and a page server
+/// on any free port of this Mac only.
+pub(crate) fn own_galleries(s: &mut lightcraft_engine::Session, dir: &std::path::Path) -> Store {
+    s.galleries_dir = Some(dir.join("galleries"));
+    s.gallery_port = Some(0);
+    s.gallery_loopback = true;
+    Store::new(dir.join("galleries"))
+}
+
+/// A gallery record in the store (the way Second Brain keeps them) → its id.
+pub(crate) fn add_gallery(store: &Store, name: &str, folder: &str) -> String {
+    let id = random_hex(5);
+    let rec = json!({"id": id, "token": random_hex(8), "name": name, "folder": folder, "layout": "editorial", "createdAt": 1_700_000_000_000u64});
+    store.edit(|l| l.push(rec)).unwrap();
+    id
+}
+
+/// Change keys of a gallery record in the store (what the client's page or Second Brain would).
+pub(crate) fn set_keys(store: &Store, id: &str, keys: Value) {
+    store
+        .update(id, |m| {
+            if let Some(k) = keys.as_object() {
+                m.extend(k.clone());
+            }
+        })
+        .unwrap();
+}
 
 fn wait(h: &mut crate::headless::Headless) {
     let ctx = h.view.ctx.clone();
@@ -40,16 +68,15 @@ fn library_in_a_shoot(dir: &std::path::Path) -> (lightcraft_engine::Session, Vec
 #[test]
 fn galleries_tab_makes_a_gallery_from_the_collection_and_brings_picks_back() {
     let dir = temp("galleries-tab");
-    let sb = FakeSecondBrain::start(&dir.0.join("sb")).unwrap();
     let (mut s, ids) = library_in_a_shoot(&dir.0);
     assert_eq!(ids.len(), 3);
-    s.second_brain_dir = Some(sb.dir.clone());
+    let store = own_galleries(&mut s, &dir.0);
     let album = s.execute("album.create", &json!({"name": "Ann & Bo"})).unwrap()["id"].as_u64().unwrap();
     s.execute("album.addPhotos", &json!({"id": album, "ids": ids})).unwrap();
     s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
     let other = dir.0.join("made in second brain");
     std::fs::create_dir_all(&other).unwrap();
-    sb.add("Wedding (Second Brain)", &other.to_string_lossy());
+    add_gallery(&store, "Wedding (made before)", &other.to_string_lossy());
     let mut h = headless(s);
     h.app.services.write_shared = Some(std::sync::Arc::new(|p: &str, b: &[u8]| lightcraft_engine::export::write_file(p, b)));
     settle(&mut h);
@@ -58,7 +85,7 @@ fn galleries_tab_makes_a_gallery_from_the_collection_and_brings_picks_back() {
     click(&mut h, "module:galleries");
     assert_eq!(h.app.ui.view, crate::state::ViewMode::Galleries);
     wait(&mut h);
-    assert!(h.app.galleries.online, "{:?}", h.app.galleries.notice);
+    assert!(h.app.galleries.notice.is_none(), "{:?}", h.app.galleries.notice);
     assert_eq!(h.app.galleries.list.len(), 1);
     shot(&mut h, "galleries-list.png");
     // new gallery from… what the grid showed (the collection): exported on a worker, registered
@@ -68,9 +95,8 @@ fn galleries_tab_makes_a_gallery_from_the_collection_and_brings_picks_back() {
     let folder = dir.0.join("Ann & Bo").join("gallery").join("Ann & Bo");
     let files: Vec<String> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
     assert_eq!(files.len(), 3, "exported into <shoot>/gallery/<name>: {files:?} {:?}", h.app.ui.toast);
-    let made = sb.lock().requests.iter().find(|(m, p, _)| m == "POST" && p == "/v1/galleries").cloned().expect("registered");
-    assert_eq!(made.2["name"], "Ann & Bo");
-    assert_eq!(made.2["clientName"], "Ann");
+    let made = store.list().unwrap().into_iter().find(|g| g["name"] == "Ann & Bo").expect("registered in LightCraft's own store");
+    assert_eq!(made["clientName"], "Ann");
     // it opened: the photos, each from the library
     let gid = h.app.galleries.open.clone().expect("the new gallery opens");
     wait(&mut h);
@@ -79,7 +105,7 @@ fn galleries_tab_makes_a_gallery_from_the_collection_and_brings_picks_back() {
     assert!(photos.iter().all(|p| p["photo"].is_u64()), "{photos:?}");
     // the client hearts two on the link
     let names: Vec<String> = photos.iter().map(|p| p["name"].as_str().unwrap().to_string()).collect();
-    sb.set_selected(&gid, &[names[0].as_str(), names[2].as_str()]);
+    set_keys(&store, &gid, json!({"selected": [names[0], names[2]]}));
     click(&mut h, "button:galleriesRefresh");
     wait(&mut h);
     shot(&mut h, "galleries-gallery.png");
@@ -109,9 +135,9 @@ fn galleries_tab_makes_a_gallery_from_the_collection_and_brings_picks_back() {
     settle(&mut h);
     click(&mut h, "button:gallerySave");
     wait(&mut h);
-    let patch = sb.lock().requests.iter().rev().find(|(m, _, _)| m == "PATCH").cloned().expect("patched");
-    assert_eq!(patch.2["clientName"], "Ann Lee");
-    assert_eq!(patch.2["expires"], 1_801_353_600_000u64);
+    let saved = store.get(&gid).unwrap().unwrap();
+    assert_eq!(saved["clientName"], "Ann Lee");
+    assert_eq!(saved["expires"], 1_801_353_600_000u64);
     // a gallery photo → its source in Develop
     h.app.run("galleries.pick", json!({"names": [names[1]]})).unwrap();
     click(&mut h, "button:galleriesDevelop");
@@ -130,45 +156,91 @@ fn galleries_tab_makes_a_gallery_from_the_collection_and_brings_picks_back() {
 }
 
 #[test]
-fn galleries_tab_offline_is_read_only_with_start() {
-    let dir = temp("galleries-offline");
-    let sb = FakeSecondBrain::start(&dir.0.join("sb")).unwrap();
-    let shoot = dir.0.join("their shoot");
-    std::fs::create_dir_all(&shoot).unwrap();
-    let id = sb.add("Made in Second Brain", &shoot.to_string_lossy());
-    sb.set_selected(&id, &["a.jpg"]);
-    sb.stop();
-    let before = std::fs::read(sb.dir.join("client").join("galleries.json")).unwrap();
+fn galleries_tab_works_with_second_brain_nowhere_and_makes_one_from_a_folder() {
+    let dir = temp("galleries-own");
     let mut s = lightcraft_engine::Session::with_demo();
-    s.second_brain_dir = Some(sb.dir.clone());
+    let store = own_galleries(&mut s, &dir.0);
+    let shoot = page_folder(&dir.0, 3);
+    let id = add_gallery(&store, "Made before", &shoot.to_string_lossy());
     let mut h = headless(s);
-    let started = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let rec = started.clone();
-    h.app.services.open_with = Some(Box::new(move |p: &str, _a: &str| {
-        rec.lock().unwrap().push(p.to_string());
+    let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let (rec_url, rec_with) = (opened.clone(), opened.clone());
+    h.app.services.open_url = Some(Box::new(move |u: &str| {
+        rec_url.lock().unwrap().push(u.to_string());
         Ok(())
     }));
+    h.app.services.open_with = Some(Box::new(move |p: &str, _a: &str| {
+        rec_with.lock().unwrap().push(p.to_string());
+        Ok(())
+    }));
+    let picked = dir.0.join("a folder of web photos");
+    std::fs::create_dir_all(&picked).unwrap();
+    for n in ["x.png", "y.png"] {
+        std::fs::copy(shoot.join("P01.png"), picked.join(n)).unwrap();
+    }
+    let chosen = picked.to_string_lossy().to_string();
+    h.app.services.pick_folder = Some(Box::new(move || Some(chosen.clone())));
     h.app.run("view.galleries", json!({})).unwrap();
     wait(&mut h);
-    assert!(!h.app.galleries.online);
-    assert_eq!(h.app.galleries.list.len(), 1, "read from galleries.json");
+    assert_eq!(h.app.galleries.list.len(), 1, "from the store");
+    // no offline state, no read-only, no way to start anything
     let w = widgets(&mut h);
-    assert!(w.iter().any(|x| x == "notice:galleriesOffline"), "the notice");
-    // no way to make one while it's down
-    let r = h.app.run("galleries.newFrom", json!({"source": "view"}));
-    assert!(r.unwrap_err().contains("isn't running"));
-    shot(&mut h, "galleries-offline.png");
+    assert!(h.app.galleries.notice.is_none());
+    assert!(!w.iter().any(|x| x.starts_with("notice:") || x == "button:galleriesStart"), "{w:?}");
+    assert!(w.iter().any(|x| x == "button:galleryFromFolder"), "folder. beside selected. and view.");
+    shot(&mut h, "galleries-own.png");
     click(&mut h, &format!("galleryCard:{id}"));
     wait(&mut h);
     let w = widgets(&mut h);
-    assert!(!w.iter().any(|x| x == "button:gallerySave" || x == "button:galleryPublish"), "read-only: no save. / pub.");
-    shot(&mut h, "galleries-offline-gallery.png");
-    // start. (only when Second Brain is installed here)
-    if w.iter().any(|x| x == "button:galleriesStart") {
-        click(&mut h, "button:galleriesStart");
-        assert!(started.lock().unwrap().iter().any(|p| p.ends_with("Second Brain.app")));
+    for want in [
+        "button:gallerySave",
+        "button:galleryPublish",
+        "button:galleryCopyLink",
+        "button:galleryOpenLink",
+        "button:galleriesClient",
+        "button:galleriesPreview",
+    ] {
+        assert!(w.iter().any(|x| x == want), "{want} is there: everything is editable");
     }
-    assert_eq!(std::fs::read(sb.dir.join("client").join("galleries.json")).unwrap(), before, "never written");
+    // edit and save: into the store
+    h.app.galleries.form.client = "Pat".into();
+    settle(&mut h);
+    click(&mut h, "button:gallerySave");
+    wait(&mut h);
+    assert_eq!(store.get(&id).unwrap().unwrap()["clientName"], "Pat");
+    // prev. works, and client. opens the page this Mac serves
+    click(&mut h, "button:galleriesPreview");
+    for _ in 0..3 {
+        wait(&mut h);
+    }
+    assert!(h.app.galleries.preview);
+    click(&mut h, "button:galleriesClient");
+    let url = opened.lock().unwrap().iter().find(|u| u.starts_with("http://127.0.0.1:")).cloned().expect("the local page opened");
+    assert!(url.contains(&id) && url.contains("k="), "{url}");
+    let port: u16 = url["http://127.0.0.1:".len()..].split('/').next().unwrap().parse().unwrap();
+    {
+        use std::io::{Read, Write};
+        let path = &url[url.find("/g/").unwrap()..];
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = c.read_to_string(&mut out);
+        assert!(out.starts_with("HTTP/1.1 200"), "{}", out.lines().next().unwrap_or(""));
+    }
+    assert!(!opened.lock().unwrap().iter().any(|p| p.ends_with("Second Brain.app")), "Second Brain is never opened");
+    // folder.: a native pick, then a gallery of what is in it, opened
+    click(&mut h, "button:galleriesPhotos");
+    h.app.run("galleries.newFromFolder", json!({})).unwrap();
+    wait(&mut h);
+    let made = store.list().unwrap().into_iter().find(|g| g["folder"] == picked.to_string_lossy().as_ref()).expect("made from the folder");
+    assert_eq!(made["name"], "a folder of web photos");
+    assert_eq!(h.app.galleries.open.as_deref(), made["id"].as_str());
+    assert_eq!(h.app.galleries.photos().len(), 2);
+    assert_eq!(h.app.galleries.list.len(), 2);
+    // cancelling the picker changes nothing
+    h.app.services.pick_folder = Some(Box::new(|| None));
+    h.app.run("galleries.newFromFolder", json!({})).unwrap();
+    assert_eq!(store.list().unwrap().len(), 2);
 }
 
 /// A folder of photos for a gallery made in Second Brain: gradients, landscape and portrait.
@@ -191,28 +263,23 @@ pub(crate) fn page_folder(dir: &std::path::Path, n: usize) -> std::path::PathBuf
     folder
 }
 
-fn last_patch(sb: &FakeSecondBrain) -> Value {
-    sb.lock().requests.iter().rev().find(|(m, _, _)| m == "PATCH").map(|r| r.2.clone()).expect("a PATCH")
+/// The saved record of a gallery (what the last save. wrote).
+fn saved(store: &Store, id: &str) -> Value {
+    store.get(id).unwrap().expect("the gallery is in the store")
 }
 
 #[test]
 fn galleries_page_look_layout_cover_feature_are_saved_and_preview_follows() {
     let dir = temp("galleries-page");
-    let sb = FakeSecondBrain::start(&dir.0.join("sb")).unwrap();
     let folder = page_folder(&dir.0, 7);
-    let id = sb.add("Spring Wedding", &folder.to_string_lossy());
-    {
-        let mut st = sb.lock();
-        if let Some(g) = st.galleries.iter_mut().find(|g| g["id"] == id.as_str()) {
-            g["clientName"] = json!("Ann & Bo");
-            g["layout"] = json!("classic");
-            g["allowPrints"] = json!(true);
-            g["password"] = json!("rose");
-            g["clientEmail"] = json!("ann@example.com");
-        }
-    }
     let mut s = lightcraft_engine::Session::with_demo();
-    s.second_brain_dir = Some(sb.dir.clone());
+    let store = own_galleries(&mut s, &dir.0);
+    let id = add_gallery(&store, "Spring Wedding", &folder.to_string_lossy());
+    set_keys(
+        &store,
+        &id,
+        json!({"clientName": "Ann & Bo", "layout": "classic", "allowPrints": true, "password": "rose", "clientEmail": "ann@example.com"}),
+    );
     let mut h = headless(s);
     let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let (rec_url, rec_with) = (opened.clone(), opened.clone());
@@ -251,7 +318,7 @@ fn galleries_page_look_layout_cover_feature_are_saved_and_preview_follows() {
     assert_eq!(h.app.galleries.form.layout, "single");
     click(&mut h, "button:gallerySave");
     wait(&mut h);
-    assert_eq!(last_patch(&sb)["layout"], "single");
+    assert_eq!(saved(&store, &id)["layout"], "single");
     assert_eq!(h.app.galleries.gallery().unwrap()["layout"], "single");
 
     // cover.: needs the one picked photo; feat. toggles ★ on the picked ones
@@ -269,7 +336,7 @@ fn galleries_page_look_layout_cover_feature_are_saved_and_preview_follows() {
     assert_eq!(h.app.galleries.form.highlights, want);
     click(&mut h, "button:gallerySave");
     wait(&mut h);
-    let patch = last_patch(&sb);
+    let patch = saved(&store, &id);
     assert_eq!(patch["cover"], names[3].as_str());
     assert_eq!(patch["highlights"], json!(want));
     assert_eq!(patch["layout"], "single");
@@ -351,7 +418,7 @@ fn galleries_page_look_layout_cover_feature_are_saved_and_preview_follows() {
 
     // client.: the real client page, in the browser
     click(&mut h, "button:galleriesClient");
-    assert!(opened.lock().unwrap().iter().any(|u| u.starts_with("https://gallery.test/") && u.contains(&id)), "{:?}", opened.lock().unwrap());
+    assert!(opened.lock().unwrap().iter().any(|u| u.starts_with("http://127.0.0.1:") && u.contains(&id)), "{:?}", opened.lock().unwrap());
 
     // mail.: the tokens, the draft, copy. / open.
     wait(&mut h);
@@ -363,7 +430,6 @@ fn galleries_page_look_layout_cover_feature_are_saved_and_preview_follows() {
     let draft = h.app.galleries.mail.clone().unwrap().unwrap();
     assert_eq!(draft["to"], "ann@example.com");
     assert!(draft["body"].as_str().unwrap().contains("(password: rose)") && draft["body"].as_str().unwrap().contains("prints"));
-    assert!(sb.lock().requests.iter().any(|(m, p, _)| m == "POST" && p == &format!("/v1/galleries/{id}/mail-draft")));
     click(&mut h, "button:galleryMailCopy");
     click(&mut h, "button:galleryMailOpen");
     let mail = opened.lock().unwrap().iter().find(|u| u.starts_with("mailto:")).cloned().expect("mailto opened");
@@ -378,9 +444,8 @@ fn galleries_page_look_layout_cover_feature_are_saved_and_preview_follows() {
 #[test]
 fn galleries_new_name_takes_tokens_with_a_live_line_and_expands_on_create() {
     let dir = temp("galleries-name-tokens");
-    let sb = FakeSecondBrain::start(&dir.0.join("sb")).unwrap();
     let (mut s, ids) = library_in_a_shoot(&dir.0);
-    s.second_brain_dir = Some(sb.dir.clone());
+    let store = own_galleries(&mut s, &dir.0);
     let album = s.execute("album.create", &json!({"name": "Ann & Bo"})).unwrap()["id"].as_u64().unwrap();
     s.execute("album.addPhotos", &json!({"id": album, "ids": ids})).unwrap();
     s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
@@ -388,7 +453,7 @@ fn galleries_new_name_takes_tokens_with_a_live_line_and_expands_on_create() {
     h.app.services.write_shared = Some(std::sync::Arc::new(|p: &str, b: &[u8]| lightcraft_engine::export::write_file(p, b)));
     h.app.run("view.galleries", json!({})).unwrap();
     wait(&mut h);
-    assert!(h.app.galleries.online);
+    assert!(h.app.galleries.notice.is_none());
     // no token: no "→" line
     h.app.galleries.new.name = "Plain name".into();
     settle(&mut h);
@@ -401,8 +466,8 @@ fn galleries_new_name_takes_tokens_with_a_live_line_and_expands_on_create() {
     shot(&mut h, "gal-page/new-name-tokens.png");
     click(&mut h, "button:galleryFromView");
     wait(&mut h);
-    let made = sb.lock().requests.iter().find(|(m, p, _)| m == "POST" && p == "/v1/galleries").cloned().expect("registered");
-    assert_eq!(made.2["name"], "Ann & Bo · Ann · 30.Sep.2026 · 3", "{made:?}");
+    let made = store.list().unwrap().into_iter().next().expect("registered");
+    assert_eq!(made["name"], "Ann & Bo · Ann · 30.Sep.2026 · 3", "{made:?}");
     let folder = dir.0.join("Ann & Bo").join("gallery").join("Ann & Bo · Ann · 30.Sep.2026 · 3");
     assert!(folder.is_dir(), "{folder:?}");
 }
@@ -418,4 +483,45 @@ fn expiry_dates_round_trip() {
         assert_eq!(date_to_ms(bad), None, "{bad}");
     }
     let _: Value = json!(null);
+}
+
+#[test]
+fn galleries_tab_shows_the_sync_chip_and_reads_again_when_second_brain_changes() {
+    let dir = temp("galleries-sync");
+    let mut s = lightcraft_engine::Session::with_demo();
+    let store = own_galleries(&mut s, &dir.0);
+    // a stand-in for Second Brain's folder: sync is on only when the session points at one
+    let sb_file = dir.0.join("sb").join("client").join("galleries.json");
+    std::fs::create_dir_all(sb_file.parent().unwrap()).unwrap();
+    s.second_brain_dir = Some(dir.0.join("sb"));
+    add_gallery(&store, "Made here", "/x");
+    let mut h = headless(s);
+    h.app.run("view.galleries", json!({})).unwrap();
+    wait(&mut h);
+    assert!(!widgets(&mut h).iter().any(|w| w == "button:galleriesSync"), "no chip until the sync runs");
+    // the sync starts (the desktop app does this at launch): the chip says how it is going
+    let sync_dir = lightcraft_engine::galleries::store_dir(&h.app.session).unwrap();
+    lightcraft_engine::galleries::sync_with_second_brain(&h.app.session, true).unwrap();
+    let t0 = std::time::Instant::now();
+    while lightcraft_engine::gallery_sync::status(&sync_dir).state != "in_step" {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(20), "{:?}", lightcraft_engine::gallery_sync::status(&sync_dir));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    settle(&mut h);
+    assert!(widgets(&mut h).iter().any(|w| w == "button:galleriesSync"), "the sync. chip");
+    shot(&mut h, "galleries-sync-chip.png");
+    // Second Brain makes a gallery: the next sync brings it in and the tab shows it without a refresh. click
+    let mut theirs: Value = serde_json::from_slice(&std::fs::read(&sb_file).unwrap()).unwrap();
+    theirs["galleries"].as_array_mut().unwrap().push(json!({"id": "sbmade0001", "token": "t", "name": "Made in Second Brain", "folder": "/y"}));
+    std::fs::write(&sb_file, theirs.to_string()).unwrap();
+    click(&mut h, "button:galleriesSync");
+    let t0 = std::time::Instant::now();
+    while h.app.galleries.list.len() < 2 {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(20), "the tab never showed it");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        settle(&mut h);
+        wait(&mut h);
+    }
+    assert!(h.app.galleries.list.iter().any(|g| g["name"] == "Made in Second Brain"));
+    lightcraft_engine::gallery_sync::stop(&sync_dir);
 }

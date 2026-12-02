@@ -113,11 +113,15 @@ needless_range_loop = "allow"
 type_complexity = "allow"
 excessive_precision = "allow"
 
+# Debug info was most of target/debug (100+ GB with many agents building). Panics and backtraces keep file:line for
+# our crates; only debugger variable inspection is lost. Bryan's call, 2026-12-01.
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
 
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only"
 
 [profile.release]
 debug = "line-tables-only"

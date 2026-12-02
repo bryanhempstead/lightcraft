@@ -1,0 +1,2592 @@
+//! LC-EXPORT-PAGE: the export. tab (left of galleries. in the top bar) — one page about exporting
+//! and choosing what to export. Three panes with draggable dividers:
+//!
+//! - **photos.** (left): the photos of the source as a grid of thumbnails, every one with a check
+//!   mark (checked = it exports). Click = just this one, ⌘-click = add / remove one, ⇧-click = the
+//!   run from the last click, the box on a tile toggles it; `all.` / `none.` (and ⌘A), `dates.`
+//!   (the capture days of the source with their counts: click one to check only that day),
+//!   `add.` (photos of another collection or folder, or files from disk). Count and size shown.
+//! - **export options** (middle): everything the Export dialog has, inline ([`crate::export_dialog`]
+//!   draws the sections for both), plus the metadata sets ([`crate::export_sets`]), recent exports
+//!   and the big `export.` button.
+//! - **sources.** (far right): the catalog — collections and folders. Clicking one makes it the
+//!   source and checks all its photos.
+//!
+//! Each pane has `full.` (Esc returns); the dividers drag (double-click resets); panes have minimum
+//! widths and collapse to a narrow strip before they would clip. Pane widths, the full screen pane,
+//! the source, the unchecked photos per source, the metadata sets and the options in hand are saved
+//! with the UI state ([`PagePrefs`], `ui.json`).
+//!
+//! The page opens on the collection or folder the Library was last on, all its photos checked.
+//! Exporting goes through `app.export` on the export thread ([`crate::export_task`]) — `ids` are the
+//! checked photos; the ticked sets' keywords go in `extraKeywords`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use egui::{Align, Align2, Color32, CornerRadius, Layout, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use lightcraft_catalog::{Filter, PhotoId};
+use lightcraft_engine::LibrarySource;
+use lightcraft_engine::export::{ExportOptions, ExportService, ExportTo, Resize};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::LightcraftApp;
+use crate::export_dialog::{self, ROW_H};
+use crate::export_sets::{KeywordSet, SetView, SetsPrefs};
+use crate::theme::Tokens;
+use crate::widgets::{register, text_button, text_button_min};
+
+/// Narrowest each pane gets before something collapses.
+pub const MIN_PHOTOS: f32 = 280.0;
+pub const MIN_OPTIONS: f32 = 440.0;
+pub const MIN_SOURCES: f32 = 200.0;
+/// A collapsed pane: a narrow strip.
+pub const STRIP: f32 = 44.0;
+/// The room between two panes (the divider's grab zone is as wide).
+pub const GAP: f32 = 12.0;
+/// The page's margin.
+pub const MARGIN: f32 = 12.0;
+/// A pane's header, its padding.
+pub const HEAD_H: f32 = 44.0;
+pub const PAD: f32 = 12.0;
+/// The gap between thumbnails.
+pub const TILE_GAP: f32 = 8.0;
+/// Between rows of tiles (stacked blocks: 12 pt).
+pub const TILE_ROW_GAP: f32 = 12.0;
+/// The bar at the foot of the options: summary, progress and the export. button.
+pub const BAR_H: f32 = 140.0;
+/// The bar's text lines: one control height each, 10 pt apart.
+const LINE: f32 = ROW_H + 10.0;
+pub const GO_W: f32 = 200.0;
+pub const GO_H: f32 = 52.0;
+/// The most photos a recent export remembers (more are exported again from the source).
+const RECENT_IDS: usize = 3000;
+const DEFAULT_PHOTOS: f32 = 0.42;
+const DEFAULT_SOURCES: f32 = 0.18;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Pane {
+    Photos,
+    Options,
+    Sources,
+}
+
+impl Pane {
+    pub fn name(self) -> &'static str {
+        match self {
+            Pane::Photos => "photos",
+            Pane::Options => "options",
+            Pane::Sources => "sources",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Pane> {
+        match s {
+            "photos" => Some(Pane::Photos),
+            "options" => Some(Pane::Options),
+            "sources" => Some(Pane::Sources),
+            _ => None,
+        }
+    }
+    fn title(self) -> &'static str {
+        match self {
+            Pane::Photos => "photos.",
+            Pane::Options => "export options.",
+            Pane::Sources => "sources.",
+        }
+    }
+}
+
+/// What is checked in a source, in the smaller of two ways: the unchecked photos, or (when most
+/// are unchecked) the checked ones.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Picks {
+    pub only: bool,
+    pub ids: Vec<u64>,
+}
+
+/// One export the page started (the recent. list).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Recent {
+    pub when: String,
+    pub count: usize,
+    pub dir: String,
+    pub label: String,
+    pub source: String,
+    pub params: Value,
+    pub ids: Vec<u64>,
+}
+
+/// A saved destination folder (the quick locations bar). The label is LightCraft's own (named
+/// after the folder to start with); the folder on disk is never renamed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Location {
+    pub path: String,
+    pub label: String,
+}
+
+/// The most saved locations.
+pub const MAX_LOCATIONS: usize = 30;
+
+/// The last part of a folder's path: `/Volumes/Work/Weddings 2026/` → `Weddings 2026`.
+pub fn folder_label(path: &str) -> String {
+    let leaf = path.trim().trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("");
+    crate::export_sets::clean(leaf).unwrap_or_else(|| path.trim().to_string())
+}
+
+/// What the page remembers between sessions (`ui.json` → `exportPage`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PagePrefs {
+    /// The photos pane's and the sources pane's share of the page's width.
+    pub photos_frac: f32,
+    pub sources_frac: f32,
+    pub full: Option<Pane>,
+    /// The source on show (`all`, `album:<id>`, `folder:<0|1>:<path>`, `recent`, `previous`,
+    /// `picks`), and the Library's source when the page last looked (a new Library source takes
+    /// the page over).
+    pub source: String,
+    pub library_seen: String,
+    pub picks: BTreeMap<String, Picks>,
+    /// Photos added from elsewhere, per source.
+    pub added: BTreeMap<String, Vec<u64>>,
+    pub sets: SetsPrefs,
+    /// The export options in hand (`app.export` params + `dir`).
+    pub options: Option<Value>,
+    /// Per source: the options to use whenever it is chosen (remember for this source).
+    pub remembered: BTreeMap<String, Value>,
+    pub recent: Vec<Recent>,
+    /// The quick locations bar: saved destination folders, in his order.
+    pub locations: Vec<Location>,
+    pub dates_open: bool,
+    /// Thumbnail size (points).
+    pub tile: f32,
+}
+
+impl Default for PagePrefs {
+    fn default() -> Self {
+        PagePrefs {
+            photos_frac: DEFAULT_PHOTOS,
+            sources_frac: DEFAULT_SOURCES,
+            full: None,
+            source: String::new(),
+            library_seen: String::new(),
+            picks: BTreeMap::new(),
+            added: BTreeMap::new(),
+            sets: SetsPrefs::default(),
+            options: None,
+            remembered: BTreeMap::new(),
+            recent: Vec::new(),
+            locations: Vec::new(),
+            dates_open: true,
+            tile: 120.0,
+        }
+    }
+}
+
+impl PagePrefs {
+    /// Values restored from a damaged or hand-edited file, back within bounds.
+    pub fn sanitized(mut self) -> Self {
+        let frac = |v: f32, d: f32| if v.is_finite() { v.clamp(0.1, 0.7) } else { d };
+        self.photos_frac = frac(self.photos_frac, DEFAULT_PHOTOS);
+        self.sources_frac = frac(self.sources_frac, DEFAULT_SOURCES);
+        self.tile = if self.tile.is_finite() { self.tile.clamp(80.0, 260.0) } else { 120.0 };
+        self.source.truncate(4096);
+        self.library_seen.truncate(4096);
+        if self.picks.len() > 200 {
+            self.picks = std::mem::take(&mut self.picks).into_iter().take(200).collect();
+        }
+        for p in self.picks.values_mut() {
+            p.ids.truncate(200_000);
+        }
+        if self.added.len() > 200 {
+            self.added = std::mem::take(&mut self.added).into_iter().take(200).collect();
+        }
+        for a in self.added.values_mut() {
+            a.truncate(20_000);
+        }
+        self.sets = std::mem::take(&mut self.sets).sanitized();
+        self.options = self.options.take().filter(Value::is_object);
+        self.remembered.retain(|_, v| v.is_object());
+        if self.remembered.len() > 200 {
+            self.remembered = std::mem::take(&mut self.remembered).into_iter().take(200).collect();
+        }
+        self.locations.retain(|l| !l.path.trim().is_empty());
+        self.locations.truncate(MAX_LOCATIONS);
+        for l in &mut self.locations {
+            l.path.truncate(4096);
+            l.label = crate::export_sets::clean(&l.label).unwrap_or_else(|| folder_label(&l.path));
+        }
+        self.recent.truncate(5);
+        for r in &mut self.recent {
+            r.ids.truncate(RECENT_IDS);
+        }
+        self
+    }
+}
+
+/// The dialog's state, held by the page (what [`export_dialog::State`] borrows).
+pub struct OptState {
+    pub opts: ExportOptions,
+    pub full_size: bool,
+    pub resize: Resize,
+    pub preset_name: String,
+    pub limit_kb: u32,
+    pub dir: String,
+    pub selected: Option<String>,
+    pub checked: Vec<String>,
+    pub album: String,
+}
+
+impl Default for OptState {
+    fn default() -> Self {
+        OptState {
+            opts: ExportOptions::default(),
+            full_size: false,
+            resize: Resize::default(),
+            preset_name: String::new(),
+            limit_kb: 0,
+            dir: crate::control::default_export_dir(),
+            selected: None,
+            checked: Vec::new(),
+            album: "LightCraft".into(),
+        }
+    }
+}
+
+impl OptState {
+    fn state(&mut self) -> export_dialog::State<'_> {
+        export_dialog::State {
+            opts: &mut self.opts,
+            full_size: &mut self.full_size,
+            resize: &mut self.resize,
+            preset_name: &mut self.preset_name,
+            limit_kb: &mut self.limit_kb,
+            dir: &mut self.dir,
+            selected: &mut self.selected,
+            checked: &mut self.checked,
+            album: &mut self.album,
+        }
+    }
+
+    /// The options as `app.export` params, with the folder.
+    pub fn value(&self) -> Value {
+        let mut v = export_dialog::params_of(&self.opts, self.full_size, &self.resize, self.limit_kb);
+        v["dir"] = json!(self.dir.trim());
+        v
+    }
+
+    /// Take saved options (the dialog's own rules for a size: none saved = 2048 px).
+    pub fn apply(&mut self, v: &Value) {
+        let v = ExportOptions::known_keys_only(v);
+        let opts = ExportOptions::from_json(&v);
+        self.full_size = opts.resize.is_none() && ExportOptions::has_size_param(&v);
+        self.resize = opts.resize.unwrap_or_default();
+        self.limit_kb = opts.limit_kb.unwrap_or(0);
+        self.opts = ExportOptions { extra_keywords: Vec::new(), ..opts };
+        if let Some(d) = v.get("dir").and_then(Value::as_str).filter(|d| !d.trim().is_empty()) {
+            self.dir = d.to_string();
+        }
+        self.selected = None;
+        self.checked.clear();
+    }
+}
+
+/// An album in the sources pane (depth-first).
+#[derive(Clone, Debug)]
+struct AlbumRow {
+    id: u64,
+    name: String,
+    depth: usize,
+    /// A set of collections: opens, is not a source.
+    set: bool,
+    kids: bool,
+    count: Option<usize>,
+}
+
+/// A folder in the sources pane (depth-first).
+#[derive(Clone, Debug)]
+struct FolderRow {
+    name: String,
+    path: String,
+    count: usize,
+    depth: usize,
+    selectable: bool,
+    kids: bool,
+}
+
+#[derive(Default)]
+struct Tree {
+    rev: u64,
+    albums: Vec<AlbumRow>,
+    folders: Vec<FolderRow>,
+}
+
+/// The photos of the source on show, as of a catalog revision.
+struct SourceData {
+    key: String,
+    rev: u64,
+    ids: Arc<Vec<PhotoId>>,
+    /// `YYYY-MM-DD` → photos (a photo without a capture date counts under `""`).
+    days: Vec<(String, usize)>,
+    name: String,
+    premade: Vec<KeywordSet>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub checked: usize,
+    pub total: usize,
+    pub bytes: u64,
+    pub offline: usize,
+}
+
+/// How the last export from the page ended.
+#[derive(Clone, Debug, Default)]
+pub struct Done {
+    pub dir: String,
+    pub count: usize,
+    /// The online gallery the export made or updated: its name and link.
+    pub gallery: Option<String>,
+    pub link: Option<String>,
+}
+
+/// What the page holds between frames (not saved; [`PagePrefs`] is).
+#[derive(Default)]
+pub struct Runtime {
+    /// The options sections are being drawn: the dialog's helpers read [`Runtime::targets`].
+    pub drawing: bool,
+    /// The checked photos (what the options sections describe while `drawing`).
+    pub targets: Vec<PhotoId>,
+    pub ready: bool,
+    /// The source on show.
+    pub source: String,
+    pub unchecked: HashSet<u64>,
+    pub added: Vec<u64>,
+    pub opts: OptState,
+    options_loaded: bool,
+    options_json: String,
+    anchor: Option<u64>,
+    src: Option<SourceData>,
+    all: Arc<Vec<PhotoId>>,
+    version: u64,
+    checked: (u64, Arc<Vec<PhotoId>>),
+    stats: ((u64, u64, u64), Stats),
+    tree: Option<Tree>,
+    inputs: HashMap<String, String>,
+    renaming: Option<String>,
+    /// A quick location being renamed, and a chip being dragged.
+    renaming_loc: Option<usize>,
+    /// The last export started from the page, once it is written.
+    pub done: Option<Done>,
+    started: Option<String>,
+    /// The capture-day chips are all shown (`more.`), not just the first lines.
+    pub dates_more: bool,
+    /// Commands asked for while the options were drawn (the dialog's state is out of the app then).
+    deferred: Vec<(&'static str, Value)>,
+}
+
+impl Runtime {
+    pub fn checked_ids(&self) -> Arc<Vec<PhotoId>> {
+        self.checked.1.clone()
+    }
+    pub fn stats(&self) -> Stats {
+        self.stats.1
+    }
+    pub fn all_ids(&self) -> Arc<Vec<PhotoId>> {
+        self.all.clone()
+    }
+    pub fn is_checked(&self, id: PhotoId) -> bool {
+        !self.unchecked.contains(&id.0)
+    }
+    /// The sets of the source on show, with the ticks.
+    pub fn sets(&self, prefs: &PagePrefs) -> Vec<SetView> {
+        prefs.sets.resolve(&self.source, self.src.as_ref().map(|s| s.premade.as_slice()).unwrap_or_default())
+    }
+    /// The ticked sets' keywords, once each.
+    pub fn ticked_keywords(&self, prefs: &PagePrefs) -> Vec<String> {
+        prefs.sets.ticked_keywords(&self.source, self.src.as_ref().map(|s| s.premade.as_slice()).unwrap_or_default())
+    }
+    pub fn source_name(&self) -> String {
+        self.src.as_ref().map(|s| s.name.clone()).unwrap_or_default()
+    }
+    /// The capture days of the source: (`YYYY-MM-DD` or empty, photos).
+    pub fn days(&self) -> Vec<(String, usize)> {
+        self.src.as_ref().map(|s| s.days.clone()).unwrap_or_default()
+    }
+    fn touch(&mut self) {
+        self.version += 1;
+    }
+}
+
+// ------------------------------------------------------------------------------- sources
+
+/// A source of photos.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Kind {
+    All,
+    Recent,
+    Previous,
+    Picks,
+    Album(u64),
+    Folder { path: String, deep: bool },
+}
+
+fn parse_key(key: &str) -> Option<Kind> {
+    match key {
+        "all" => return Some(Kind::All),
+        "recent" => return Some(Kind::Recent),
+        "previous" => return Some(Kind::Previous),
+        "picks" => return Some(Kind::Picks),
+        _ => {}
+    }
+    if let Some(a) = key.strip_prefix("album:") {
+        return a.parse().ok().map(Kind::Album);
+    }
+    let f = key.strip_prefix("folder:")?;
+    let (deep, path) = f.split_once(':')?;
+    (!path.is_empty()).then(|| Kind::Folder { path: path.to_string(), deep: deep == "1" })
+}
+
+/// The key of a source (`album:3`, `folder:1:/shoots/Smith`).
+fn key_of(k: &Kind) -> String {
+    match k {
+        Kind::All => "all".into(),
+        Kind::Recent => "recent".into(),
+        Kind::Previous => "previous".into(),
+        Kind::Picks => "picks".into(),
+        Kind::Album(a) => format!("album:{a}"),
+        Kind::Folder { path, deep } => format!("folder:{}:{path}", u8::from(*deep)),
+    }
+}
+
+/// The Library's source as a page source (what is not one — a browsed disk folder, a published
+/// collection, merges — is All Photos).
+fn library_key(app: &LightcraftApp) -> String {
+    let s = &app.session;
+    let k = match s.source {
+        LibrarySource::Album(a) => Kind::Album(a.0),
+        LibrarySource::RecentlyAdded => Kind::Recent,
+        LibrarySource::PreviousImport => Kind::Previous,
+        LibrarySource::Picks => Kind::Picks,
+        LibrarySource::LibraryFolder => match s.library_folder.clone() {
+            Some(path) => Kind::Folder { path, deep: s.library_folder_subfolders.unwrap_or(s.library_subfolders) },
+            None => Kind::All,
+        },
+        _ => Kind::All,
+    };
+    key_of(&k)
+}
+
+fn filter_of(app: &LightcraftApp, k: &Kind) -> Filter {
+    let cat = &app.session.catalog;
+    match k {
+        Kind::All => Filter::default(),
+        Kind::Recent => LibrarySource::RecentlyAdded.to_filter(&Filter::default(), cat),
+        Kind::Previous => LibrarySource::PreviousImport.to_filter(&Filter::default(), cat),
+        Kind::Picks => LibrarySource::Picks.to_filter(&Filter::default(), cat),
+        Kind::Album(a) => Filter { album: Some(lightcraft_catalog::AlbumId(*a)), ..Default::default() },
+        Kind::Folder { path, deep } => Filter { library_folder: Some(path.clone()), library_folder_only: !*deep, ..Default::default() },
+    }
+}
+
+fn name_of(app: &LightcraftApp, k: &Kind) -> String {
+    match k {
+        Kind::All => "All Photos".into(),
+        Kind::Recent => "Recently Added".into(),
+        Kind::Previous => "Previous Import".into(),
+        Kind::Picks => "Picks".into(),
+        Kind::Album(a) => app.session.catalog.album(lightcraft_catalog::AlbumId(*a)).map(|a| a.name.trim().to_string()).unwrap_or_default(),
+        Kind::Folder { path, .. } => path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("").to_string(),
+    }
+}
+
+/// Whether a source still exists and has something in it.
+fn usable(app: &LightcraftApp, k: &Kind) -> bool {
+    match k {
+        Kind::Album(a) => app.session.catalog.album(lightcraft_catalog::AlbumId(*a)).is_some_and(|a| !a.folder),
+        Kind::Folder { path, .. } => !app
+            .session
+            .catalog
+            .query(&Filter { library_folder: Some(path.clone()), ..Default::default() }, &lightcraft_catalog::Sort::default())
+            .is_empty(),
+        _ => true,
+    }
+}
+
+/// Bring the source's photo list up to date with the catalog.
+fn refresh(app: &mut LightcraftApp) {
+    let rev = app.session.catalog.revision;
+    let key = app.export_page.source.clone();
+    if key.is_empty() || app.export_page.src.as_ref().is_some_and(|s| s.key == key && s.rev == rev) {
+        return;
+    }
+    let Some(kind) = parse_key(&key) else { return };
+    let filter = filter_of(app, &kind);
+    let ids = app.session.catalog.query(&filter, &app.session.sort);
+    let mut days: BTreeMap<String, usize> = BTreeMap::new();
+    for id in &ids {
+        let d = app.session.catalog.photo(*id).and_then(|p| p.captured.as_deref()).and_then(|c| c.get(..10)).unwrap_or("").to_string();
+        *days.entry(d).or_default() += 1;
+    }
+    let name = name_of(app, &kind);
+    let premade = crate::export_sets::premade(&app.session.catalog, &ids, if kind == Kind::All { "" } else { &name });
+    app.export_page.src = Some(SourceData { key, rev, ids: Arc::new(ids), days: days.into_iter().collect(), name, premade });
+    rebuild_all(app);
+}
+
+/// The photos the page lists: the source's, then the ones added.
+fn rebuild_all(app: &mut LightcraftApp) {
+    let cat = &app.session.catalog;
+    let rt = &mut app.export_page;
+    let mut all: Vec<PhotoId> = rt.src.as_ref().map(|s| s.ids.to_vec()).unwrap_or_default();
+    let mut seen: HashSet<u64> = all.iter().map(|p| p.0).collect();
+    rt.added.retain(|id| cat.photo(PhotoId(*id)).is_some_and(|p| !p.deleted));
+    for id in &rt.added {
+        if seen.insert(*id) {
+            all.push(PhotoId(*id));
+        }
+    }
+    rt.all = Arc::new(all);
+    rt.touch();
+}
+
+/// Show `key` (the source's own checks come back unless `fresh`: choosing a source checks all of it).
+fn set_source(app: &mut LightcraftApp, key: &str, fresh: bool) -> Result<(), String> {
+    let kind = parse_key(key).ok_or_else(|| format!("`{key}` is not a source (all, recent, previous, picks, album:<id>, folder:<0|1>:<path>)"))?;
+    if !usable(app, &kind) {
+        return Err(format!("{key}: no such collection or folder, or nothing in it"));
+    }
+    // the source changed (not the first look): the file name and package start from its name
+    let before = if app.export_page.source.is_empty() { app.ui.export_page.source.clone() } else { app.export_page.source.clone() };
+    app.export_page.source = key.to_string();
+    app.export_page.src = None;
+    app.export_page.anchor = None;
+    let (unchecked, added) = if fresh {
+        (Picks::default(), Vec::new())
+    } else {
+        (app.ui.export_page.picks.get(key).cloned().unwrap_or_default(), app.ui.export_page.added.get(key).cloned().unwrap_or_default())
+    };
+    app.export_page.added = added;
+    refresh(app);
+    let rt = &mut app.export_page;
+    rt.unchecked = if unchecked.only {
+        let keep: HashSet<u64> = unchecked.ids.iter().copied().collect();
+        rt.all.iter().map(|p| p.0).filter(|i| !keep.contains(i)).collect()
+    } else {
+        unchecked.ids.iter().copied().collect()
+    };
+    rt.touch();
+    if let Some(v) = app.ui.export_page.remembered.get(key).cloned() {
+        app.export_page.opts.apply(&v);
+    } else if before != key {
+        let name = app.export_page.source_name();
+        if matches!(kind, Kind::Album(_) | Kind::Folder { .. }) && !name.is_empty() {
+            let o = &mut app.export_page.opts;
+            o.opts.custom_text = name.clone();
+            if let Some(p) = o.opts.package.as_mut() {
+                p.name = name;
+            }
+        }
+    }
+    persist(app);
+    Ok(())
+}
+
+/// The page opens (the tab was clicked, or the app started on it).
+pub fn enter(app: &mut LightcraftApp) {
+    load_options(app);
+    let lib = library_key(app);
+    let kept = app.ui.export_page.source.clone();
+    let key = if kept.is_empty() || app.ui.export_page.library_seen != lib { lib.clone() } else { kept.clone() };
+    app.ui.export_page.library_seen = lib;
+    let fresh = key != kept;
+    if set_source(app, &key, fresh).is_err() && set_source(app, "all", true).is_err() {
+        log::warn!("export page: no source to show");
+    }
+    app.export_page.ready = true;
+    app.export_page.done = None;
+}
+
+/// The options in hand come from the last session (else the last export, as the dialog does).
+fn load_options(app: &mut LightcraftApp) {
+    if app.export_page.options_loaded {
+        return;
+    }
+    app.export_page.options_loaded = true;
+    let v = app.ui.export_page.options.clone().or_else(|| {
+        let prev = app.session.last_export.clone()?;
+        Some(prev)
+    });
+    if let Some(v) = v {
+        app.export_page.opts.apply(&v);
+    }
+    app.export_page.options_json = serde_json::to_string(&app.export_page.opts.value()).unwrap_or_default();
+}
+
+/// Write what changed to the saved prefs.
+fn persist(app: &mut LightcraftApp) {
+    let rt = &app.export_page;
+    if rt.source.is_empty() {
+        return;
+    }
+    let key = rt.source.clone();
+    let total = rt.all.len();
+    let picks = if rt.unchecked.is_empty() {
+        None
+    } else if rt.unchecked.len() <= total.saturating_sub(rt.unchecked.len()) {
+        let mut ids: Vec<u64> = rt.unchecked.iter().copied().collect();
+        ids.sort_unstable();
+        Some(Picks { only: false, ids })
+    } else {
+        let mut ids: Vec<u64> = rt.all.iter().map(|p| p.0).filter(|i| !rt.unchecked.contains(i)).collect();
+        ids.sort_unstable();
+        Some(Picks { only: true, ids })
+    };
+    let added = rt.added.clone();
+    let prefs = &mut app.ui.export_page;
+    prefs.source = key.clone();
+    match picks {
+        Some(p) => {
+            prefs.picks.insert(key.clone(), p);
+        }
+        None => {
+            prefs.picks.remove(&key);
+        }
+    }
+    if added.is_empty() {
+        prefs.added.remove(&key);
+    } else {
+        prefs.added.insert(key, added);
+    }
+}
+
+/// Per frame: the options in hand are saved when they changed.
+fn persist_options(app: &mut LightcraftApp) {
+    let v = app.export_page.opts.value();
+    let s = serde_json::to_string(&v).unwrap_or_default();
+    if s == app.export_page.options_json {
+        return;
+    }
+    app.export_page.options_json = s;
+    let key = app.export_page.source.clone();
+    if app.ui.export_page.remembered.contains_key(&key) {
+        app.ui.export_page.remembered.insert(key, v.clone());
+    }
+    app.ui.export_page.options = Some(v);
+}
+
+// ------------------------------------------------------------------------------- checking photos
+
+fn mode_of(m: egui::Modifiers) -> &'static str {
+    crate::panels::grid::pick_mode(m)
+}
+
+/// Check photos: `replace` (just these), `toggle` (add or take away), `range` (from the last click to `ids[0]`).
+fn pick(app: &mut LightcraftApp, ids: &[u64], mode: &str) {
+    let all = app.export_page.all.clone();
+    let rt = &mut app.export_page;
+    match mode {
+        "range" => {
+            let to = ids.first().copied();
+            let pos = |id: u64| all.iter().position(|p| p.0 == id);
+            if let (Some(to), Some(a)) = (to.and_then(pos), rt.anchor.and_then(pos)) {
+                for p in all.iter().take(a.max(to) + 1).skip(a.min(to)) {
+                    rt.unchecked.remove(&p.0);
+                }
+            } else if let Some(id) = to {
+                rt.unchecked.remove(&id);
+                rt.anchor = Some(id);
+            }
+        }
+        "toggle" => {
+            for id in ids {
+                if !rt.unchecked.remove(id) {
+                    rt.unchecked.insert(*id);
+                }
+            }
+            rt.anchor = ids.first().copied();
+        }
+        "add" => {
+            for id in ids {
+                rt.unchecked.remove(id);
+            }
+            rt.anchor = ids.first().copied();
+        }
+        "remove" => {
+            for id in ids {
+                rt.unchecked.insert(*id);
+            }
+        }
+        _ => {
+            // replace: just these
+            rt.unchecked = all.iter().map(|p| p.0).collect();
+            for id in ids {
+                rt.unchecked.remove(id);
+            }
+            rt.anchor = ids.first().copied();
+        }
+    }
+    rt.touch();
+    persist(app);
+}
+
+fn check_all(app: &mut LightcraftApp) {
+    app.export_page.unchecked.clear();
+    app.export_page.touch();
+    persist(app);
+}
+
+fn check_none(app: &mut LightcraftApp) {
+    let all: HashSet<u64> = app.export_page.all.iter().map(|p| p.0).collect();
+    app.export_page.unchecked = all;
+    app.export_page.touch();
+    persist(app);
+}
+
+/// The photos of these capture days.
+fn photos_of_days(app: &LightcraftApp, days: &[String]) -> Vec<u64> {
+    let cat = &app.session.catalog;
+    app.export_page
+        .all
+        .iter()
+        .filter(|id| {
+            let d = cat.photo(**id).and_then(|p| p.captured.as_deref()).and_then(|c| c.get(..10)).unwrap_or("");
+            days.iter().any(|x| x == d)
+        })
+        .map(|p| p.0)
+        .collect()
+}
+
+/// Add the photos of another collection or folder (checked).
+fn add_photos(app: &mut LightcraftApp, ids: Vec<u64>) -> usize {
+    let cat = &app.session.catalog;
+    let have: HashSet<u64> = app.export_page.all.iter().map(|p| p.0).collect();
+    let new: Vec<u64> = ids.into_iter().filter(|i| !have.contains(i) && cat.photo(PhotoId(*i)).is_some_and(|p| !p.deleted)).collect();
+    let n = new.len();
+    let rt = &mut app.export_page;
+    for id in &new {
+        rt.unchecked.remove(id);
+    }
+    rt.added.extend(new);
+    rt.added.truncate(20_000);
+    rebuild_all(app);
+    persist(app);
+    n
+}
+
+/// The photos of a source other than the one on show.
+fn photos_of_source(app: &LightcraftApp, key: &str) -> Result<Vec<u64>, String> {
+    let kind = parse_key(key).ok_or_else(|| format!("`{key}` is not a source"))?;
+    if !usable(app, &kind) {
+        return Err(format!("{key}: no such collection or folder, or nothing in it"));
+    }
+    Ok(app.session.catalog.query(&filter_of(app, &kind), &app.session.sort).into_iter().map(|p| p.0).collect())
+}
+
+/// Totals for the title line, kept until something changes.
+fn update_stats(app: &mut LightcraftApp) {
+    let key = (app.session.catalog.revision, app.export_page.version, app.session.media.availability.generation());
+    if app.export_page.stats.0 == key && app.export_page.checked.0 == app.export_page.version {
+        return;
+    }
+    let all = app.export_page.all.clone();
+    let checked: Vec<PhotoId> = all.iter().copied().filter(|p| !app.export_page.unchecked.contains(&p.0)).collect();
+    let (mut bytes, mut offline) = (0u64, 0usize);
+    for (i, id) in checked.iter().enumerate() {
+        let Some(p) = app.session.catalog.photo(*id) else { continue };
+        bytes = bytes.saturating_add(p.file_size);
+        // (a check of the disk per photo: the first few thousand are enough to warn)
+        if i < 3000
+            && let lightcraft_catalog::Source::File { path } = &p.source
+            && app.session.media.availability.is_offline(path)
+        {
+            offline += 1;
+        }
+    }
+    let stats = Stats { checked: checked.len(), total: all.len(), bytes, offline };
+    app.export_page.stats = (key, stats);
+    app.export_page.checked = (app.export_page.version, Arc::new(checked));
+}
+
+// ------------------------------------------------------------------------------- commands
+
+fn state_json(app: &LightcraftApp) -> Value {
+    let rt = &app.export_page;
+    let s = rt.stats();
+    json!({
+        "source": rt.source,
+        "name": rt.source_name(),
+        "total": rt.all.len(),
+        "checked": rt.checked.1.len().max(s.checked.min(rt.all.len().saturating_sub(rt.unchecked.len()))),
+        "full": app.ui.export_page.full,
+        "photosFrac": app.ui.export_page.photos_frac,
+        "sourcesFrac": app.ui.export_page.sources_frac,
+    })
+}
+
+fn ids_param(p: &Value, key: &str) -> Vec<u64> {
+    p.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default()
+}
+
+/// The page's commands (`view.export`, `exportPage.*`).
+pub fn run_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if id != "view.export" && !id.starts_with("exportPage.") {
+        return None;
+    }
+    let r = (|| -> Result<Value, String> {
+        if id == "view.export" {
+            crate::menus::enter_library(app, Some(crate::state::ViewMode::Export));
+            enter(app);
+            update_stats(app);
+            return Ok(state_json(app));
+        }
+        if !app.export_page.ready {
+            enter(app);
+        }
+        match id {
+            "exportPage.full" => {
+                // {pane: photos|options|sources} (again: back); none or null: back to the three panes
+                let pane = p.get("pane").and_then(Value::as_str).and_then(Pane::parse);
+                let cur = app.ui.export_page.full;
+                app.ui.export_page.full = if pane.is_some() && pane != cur { pane } else { None };
+            }
+            "exportPage.divider" => {
+                let pane =
+                    p.get("pane").and_then(Value::as_str).and_then(Pane::parse).filter(|p| *p != Pane::Options).ok_or("pane: photos or sources")?;
+                let w = p.get("width").and_then(Value::as_f64).filter(|w| w.is_finite()).ok_or("width: points")? as f32;
+                let total = p.get("total").and_then(Value::as_f64).map(|t| t as f32).unwrap_or(1.0);
+                set_width(&mut app.ui.export_page, pane, w, total.max(1.0));
+            }
+            "exportPage.reset" => {
+                let u = &mut app.ui.export_page;
+                (u.photos_frac, u.sources_frac, u.full) = (DEFAULT_PHOTOS, DEFAULT_SOURCES, None);
+            }
+            "exportPage.source" => {
+                let key = if let Some(k) = p.get("key").and_then(Value::as_str) {
+                    k.to_string()
+                } else if let Some(a) = p.get("album").and_then(Value::as_u64) {
+                    key_of(&Kind::Album(a))
+                } else if let Some(f) = p.get("folder").and_then(Value::as_str) {
+                    key_of(&Kind::Folder { path: f.to_string(), deep: p.get("deep").and_then(Value::as_bool).unwrap_or(true) })
+                } else {
+                    return Err("source: {key} or {album: id} or {folder: path}".into());
+                };
+                set_source(app, &key, true)?;
+            }
+            "exportPage.pick" => {
+                let mode = p.get("mode").and_then(Value::as_str).unwrap_or("replace");
+                match mode {
+                    "all" => check_all(app),
+                    "none" => check_none(app),
+                    "invert" => {
+                        let all: Vec<u64> = app.export_page.all.iter().map(|p| p.0).collect();
+                        pick(app, &all, "toggle");
+                    }
+                    "replace" | "toggle" | "range" | "add" | "remove" => pick(app, &ids_param(p, "ids"), mode),
+                    other => return Err(format!("mode `{other}`: all|none|invert|replace|toggle|range|add|remove")),
+                }
+            }
+            "exportPage.dates" => {
+                let days: Vec<String> = p
+                    .get("days")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                let ids = photos_of_days(app, &days);
+                let mode = p.get("mode").and_then(Value::as_str).unwrap_or("replace");
+                pick(
+                    app,
+                    &ids,
+                    if mode == "toggle" {
+                        "toggle"
+                    } else if mode == "add" {
+                        "add"
+                    } else {
+                        "replace"
+                    },
+                );
+            }
+            "exportPage.add" => {
+                let mut ids = ids_param(p, "ids");
+                if let Some(a) = p.get("album").and_then(Value::as_u64) {
+                    ids.extend(photos_of_source(app, &key_of(&Kind::Album(a)))?);
+                }
+                if let Some(f) = p.get("folder").and_then(Value::as_str) {
+                    ids.extend(photos_of_source(
+                        app,
+                        &key_of(&Kind::Folder { path: f.to_string(), deep: p.get("deep").and_then(Value::as_bool).unwrap_or(true) }),
+                    )?);
+                }
+                if let Some(paths) = p.get("paths").and_then(Value::as_array) {
+                    let paths: Vec<&str> = paths.iter().filter_map(Value::as_str).collect();
+                    if !paths.is_empty() {
+                        // files from disk come into the library as usual, then count like any added photo
+                        let r = app.run("library.import", json!({"paths": paths, "mode": "add"}))?;
+                        ids.extend(ids_param(&r, "imported"));
+                    }
+                }
+                let n = add_photos(app, ids);
+                let mut out = state_json(app);
+                out["added"] = json!(n);
+                update_stats(app);
+                return Ok(out);
+            }
+            "exportPage.setTick" => {
+                let id = p.get("id").and_then(Value::as_str).ok_or("id: a metadata set")?;
+                let on = p.get("on").and_then(Value::as_bool).unwrap_or(true);
+                let key = app.export_page.source.clone();
+                app.ui.export_page.sets.tick(&key, id, on);
+            }
+            "exportPage.setEdit" => {
+                let id = p.get("id").and_then(Value::as_str).ok_or("id: a metadata set")?.to_string();
+                let key = app.export_page.source.clone();
+                let premade = app.export_page.src.as_ref().map(|s| s.premade.clone()).unwrap_or_default();
+                let sets = &mut app.ui.export_page.sets;
+                if p.get("reset").and_then(Value::as_bool) == Some(true) {
+                    sets.reset(&key, &id);
+                } else {
+                    let (name, add, remove) = (
+                        p.get("name").and_then(Value::as_str).map(str::to_string),
+                        p.get("add").and_then(Value::as_str).map(str::to_string),
+                        p.get("remove").and_then(Value::as_str).map(str::to_string),
+                    );
+                    let set = sets.edit(&key, &premade, &id, |s| {
+                        if let Some(n) = name.as_deref().and_then(crate::export_sets::clean) {
+                            s.name = n;
+                        }
+                        if let Some(k) = &add {
+                            // (several at once: `a, b`)
+                            for k in k.split(',') {
+                                crate::export_sets::add_keyword(&mut s.keywords, k);
+                            }
+                        }
+                        if let Some(k) = &remove {
+                            s.keywords.retain(|x| !x.eq_ignore_ascii_case(k.trim()));
+                        }
+                    })?;
+                    return Ok(json!({"set": set}));
+                }
+            }
+            "exportPage.setNew" => {
+                let name = p.get("name").and_then(Value::as_str).unwrap_or("");
+                let kw: Vec<String> = p
+                    .get("keywords")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                let id = app.ui.export_page.sets.new_set(name, &kw)?;
+                if p.get("tick").and_then(Value::as_bool).unwrap_or(true) {
+                    let key = app.export_page.source.clone();
+                    app.ui.export_page.sets.tick(&key, &id, true);
+                }
+                return Ok(json!({"id": id}));
+            }
+            "exportPage.setDelete" => {
+                let id = p.get("id").and_then(Value::as_str).ok_or("id: one of your sets")?;
+                if !app.ui.export_page.sets.delete(id) {
+                    return Err(format!("`{id}` is not one of your sets (a premade set is reset, not deleted)"));
+                }
+            }
+            "exportPage.locationSave" => {
+                let path = p.get("path").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| app.export_page.opts.dir.trim().to_string());
+                if path.trim().is_empty() {
+                    return Err("Choose a folder first, then save. it.".into());
+                }
+                let label = p.get("label").and_then(Value::as_str).and_then(crate::export_sets::clean).unwrap_or_else(|| folder_label(&path));
+                let locs = &mut app.ui.export_page.locations;
+                if let Some(l) = locs.iter().find(|l| l.path == path) {
+                    return Ok(json!({"saved": false, "location": l}));
+                }
+                if locs.len() >= MAX_LOCATIONS {
+                    return Err(format!("{MAX_LOCATIONS} saved locations is the most: remove one first."));
+                }
+                locs.push(Location { path, label });
+                return Ok(json!({"saved": true, "locations": locs}));
+            }
+            "exportPage.locationRename" => {
+                // LightCraft's label only: the folder on disk is not touched
+                let i = location_index(app, p)?;
+                let label = p.get("label").and_then(Value::as_str).and_then(crate::export_sets::clean).ok_or("label: the new name")?;
+                if let Some(l) = app.ui.export_page.locations.get_mut(i) {
+                    l.label = label;
+                }
+                return Ok(json!({"locations": app.ui.export_page.locations}));
+            }
+            "exportPage.locationRemove" => {
+                let i = location_index(app, p)?;
+                if i < app.ui.export_page.locations.len() {
+                    app.ui.export_page.locations.remove(i);
+                }
+                return Ok(json!({"locations": app.ui.export_page.locations}));
+            }
+            "exportPage.locationMove" => {
+                let from = location_index(app, p)?;
+                let to =
+                    (p.get("to").and_then(Value::as_u64).ok_or("to: a position")? as usize).min(app.ui.export_page.locations.len().saturating_sub(1));
+                let locs = &mut app.ui.export_page.locations;
+                if from < locs.len() {
+                    let l = locs.remove(from);
+                    locs.insert(to.min(locs.len()), l);
+                }
+                return Ok(json!({"locations": app.ui.export_page.locations}));
+            }
+            "exportPage.locationUse" => {
+                let i = location_index(app, p)?;
+                let l = app.ui.export_page.locations.get(i).cloned().ok_or("no such location")?;
+                let st = &mut app.export_page.opts;
+                st.dir = l.path.clone();
+                st.opts.export_to = ExportTo::SpecificFolder;
+                let offline = location_problem(app, &l.path);
+                return Ok(json!({"dir": l.path, "warning": offline}));
+            }
+            "exportPage.export" => {
+                update_stats(app);
+                return do_export(app);
+            }
+            "exportPage.again" => {
+                let i = p.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                return again(app, i);
+            }
+            "exportPage.openFolder" => return open_folder(app),
+            other => return Err(format!("unknown command `{other}`")),
+        }
+        update_stats(app);
+        Ok(state_json(app))
+    })();
+    Some(r)
+}
+
+/// Which saved location a command means: `index`, or `path`.
+fn location_index(app: &LightcraftApp, p: &Value) -> Result<usize, String> {
+    let locs = &app.ui.export_page.locations;
+    if let Some(i) = p.get("index").and_then(Value::as_u64) {
+        return if (i as usize) < locs.len() { Ok(i as usize) } else { Err("no such location".into()) };
+    }
+    let path = p.get("path").and_then(Value::as_str).ok_or("index or path: which location")?;
+    locs.iter().position(|l| l.path == path).ok_or_else(|| "no such location".into())
+}
+
+/// Why a saved location can't be used right now (an unmounted drive, a moved folder), if so.
+pub fn location_problem(app: &LightcraftApp, path: &str) -> Option<String> {
+    // a drive the app knows is unmounted; for a folder on this Mac's own disk, one that is gone or moved
+    // (a stat on a network or external volume can hang, so those go by the drive check only)
+    let gone = app.session.media.availability.is_offline(path)
+        || (cfg!(not(target_arch = "wasm32")) && !path.starts_with("/Volumes/") && !path.starts_with("//") && !std::path::Path::new(path).is_dir());
+    gone.then(|| format!("{path} isn't there right now: the drive may be unmounted, or the folder moved."))
+}
+
+/// Set a divider: the photos pane's or the sources pane's width in points of a page `total` wide.
+fn set_width(prefs: &mut PagePrefs, pane: Pane, width: f32, total: f32) {
+    let f = (width / total).clamp(0.1, 0.7);
+    match pane {
+        Pane::Photos => prefs.photos_frac = f,
+        Pane::Sources => prefs.sources_frac = f,
+        Pane::Options => {}
+    }
+}
+
+// ------------------------------------------------------------------------------- exporting
+
+/// Where the files go (for `open.` and the summary), when it is known before they are written.
+pub fn destination(o: &ExportOptions, dir: &str) -> Option<String> {
+    let base = match o.export_to {
+        ExportTo::SpecificFolder | ExportTo::ChooseLater => dir.trim().to_string(),
+        ExportTo::SameFolder => return None,
+        t => t.resolve(""),
+    };
+    if base.is_empty() {
+        return None;
+    }
+    let mut p = std::path::PathBuf::from(base);
+    if let Some(pkg) = o.package.as_ref() {
+        p.push(pkg.folder_name());
+    }
+    if !o.subfolder.trim().is_empty() {
+        p.push(o.subfolder.trim());
+    }
+    Some(p.to_string_lossy().into_owned())
+}
+
+fn do_export(app: &mut LightcraftApp) -> Result<Value, String> {
+    let ids = app.export_page.checked_ids();
+    if ids.is_empty() {
+        return Err("Check at least one photo to export.".into());
+    }
+    let keywords = app.export_page.ticked_keywords(&app.ui.export_page);
+    let (mut p, dir, checked_presets, album, mut o) = {
+        let st = &app.export_page.opts;
+        let mut o = st.opts.clone();
+        o.extra_keywords = keywords;
+        (export_dialog::params_of(&o, st.full_size, &st.resize, st.limit_kb), st.dir.clone(), st.checked.clone(), st.album.clone(), o)
+    };
+    p["ids"] = json!(ids.iter().map(|i| i.0).collect::<Vec<_>>());
+    // Email and Apple Photos take the selection: it is the checked photos
+    if matches!(o.service, ExportService::Email | ExportService::Photos) {
+        app.run("library.select", json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()}))?;
+    }
+    let dest = destination(&o, &dir);
+    let label = format!(
+        "{} photo{} · {}",
+        ids.len(),
+        if ids.len() == 1 { "" } else { "s" },
+        dest.as_deref().map(short).unwrap_or_else(|| "next to the originals".into())
+    );
+    let r = crate::export_task::start_from_dialog(app, &mut p, &dir, &checked_presets, &album)?;
+    // (a question about existing files, or a failed start, is an Err or leaves a dialog: not recorded)
+    o.extra_keywords.clear();
+    let when = lightcraft_catalog::dates::display_time(&(app.session.clock)());
+    let rec = Recent {
+        when,
+        count: ids.len(),
+        dir: dest.clone().unwrap_or_default(),
+        label,
+        source: app.export_page.source.clone(),
+        params: {
+            let mut q = p.clone();
+            if let Some(m) = q.as_object_mut() {
+                m.remove("ids");
+                m.remove("background");
+            }
+            q
+        },
+        ids: ids.iter().take(RECENT_IDS).map(|i| i.0).collect(),
+    };
+    let recent = &mut app.ui.export_page.recent;
+    recent.insert(0, rec);
+    recent.truncate(5);
+    set_started(app, dest, &r);
+    Ok(json!({"started": ids.len(), "result": r}))
+}
+
+/// An export was started: wait for it, or (when it was written right away) say how it went.
+fn set_started(app: &mut LightcraftApp, dir: Option<String>, result: &Value) {
+    app.export_page.done = None;
+    app.export_page.started = None;
+    if result.get("files").is_some_and(Value::is_array) {
+        let d = done_from(app, dir.unwrap_or_default(), result);
+        app.export_page.done = Some(d);
+    } else if app.export.is_some() {
+        app.export_page.started = dir.or_else(|| Some(String::new()));
+    }
+}
+
+fn again(app: &mut LightcraftApp, i: usize) -> Result<Value, String> {
+    let rec = app.ui.export_page.recent.get(i).cloned().ok_or("no such recent export")?;
+    let ids: Vec<u64> = rec.ids.iter().copied().filter(|i| app.session.catalog.photo(PhotoId(*i)).is_some_and(|p| !p.deleted)).collect();
+    if ids.is_empty() {
+        return Err("The photos of that export are no longer in the library.".into());
+    }
+    let mut p = rec.params.clone();
+    p["ids"] = json!(ids);
+    let dir = p.get("dir").and_then(Value::as_str).unwrap_or("").to_string();
+    let r = crate::export_task::start_from_dialog(app, &mut p, &dir, &[], "LightCraft")?;
+    set_started(app, Some(rec.dir.clone()).filter(|d| !d.is_empty()), &r);
+    Ok(json!({"started": ids.len(), "result": r}))
+}
+
+fn open_folder(app: &mut LightcraftApp) -> Result<Value, String> {
+    let dir = app.export_page.done.as_ref().map(|d| d.dir.clone()).filter(|d| !d.is_empty()).or_else(|| app.export_page.started.clone());
+    let dir = dir.ok_or("Nothing exported from this page yet.")?;
+    let reveal = app.services.reveal.as_mut().ok_or("This build can't open folders.")?;
+    reveal(&dir)?;
+    Ok(json!({"opened": dir}))
+}
+
+/// How an export ended, from its result (`{files, package}`): the folder, how many files, and the
+/// online gallery the package made or updated, with its link.
+fn done_from(app: &mut LightcraftApp, dir: String, result: &Value) -> Done {
+    let n = result["files"].as_array().map_or(0, |f| f.iter().filter(|f| f.get("path").is_some()).count());
+    let g = result["package"]["galleries"].as_array().and_then(|a| a.iter().find(|g| g["part"] == "jpg")).cloned();
+    let (gallery, link) = match g {
+        Some(g) => {
+            let link = g["gallery"]
+                .as_str()
+                .and_then(|id| app.run("gallery.link", json!({"id": id})).ok())
+                .and_then(|l| l["url"].as_str().map(str::to_string));
+            (g["name"].as_str().map(str::to_string), link)
+        }
+        None => (None, None),
+    };
+    Done { dir, count: n, gallery, link }
+}
+
+/// Each frame: when the export that started here is written, say where (`open.`).
+fn watch_done(app: &mut LightcraftApp) {
+    if app.export.is_some() || app.export_page.started.is_none() {
+        return;
+    }
+    let Some(started) = app.export_page.started.take() else { return };
+    let result = app.last_export_result.clone().unwrap_or_default();
+    app.export_page.done = Some(done_from(app, started, &result));
+}
+
+/// ⌘A checks every photo (outside a text box), Esc brings a full screen pane back.
+pub fn keys(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
+    if ctx.egui_wants_keyboard_input() {
+        return false;
+    }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A)) {
+        check_all(app);
+        return true;
+    }
+    if app.ui.export_page.full.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        app.ui.export_page.full = None;
+        return true;
+    }
+    false
+}
+
+fn short(p: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    match p.strip_prefix(home.as_str()).filter(|_| !home.is_empty()) {
+        Some(rest) => format!("~{rest}"),
+        None => p.to_string(),
+    }
+}
+
+// ------------------------------------------------------------------------------- layout
+
+/// Where the panes go for a page `total` wide.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Panes {
+    pub photos: f32,
+    pub options: f32,
+    pub sources: f32,
+    pub photos_strip: bool,
+    pub sources_strip: bool,
+}
+
+/// The pane widths for a page `total` wide: what was left off, within the minimums; the options
+/// pane takes what the others leave. When even the minimums don't fit, the sources pane, then the
+/// photos pane, collapse to a strip.
+pub fn panes(total: f32, prefs: &PagePrefs) -> Panes {
+    let room = (total - 2.0 * GAP).max(0.0);
+    let mut s = (prefs.sources_frac * total).max(MIN_SOURCES);
+    let mut p = (prefs.photos_frac * total).max(MIN_PHOTOS);
+    let mut o = room - p - s;
+    if o < MIN_OPTIONS {
+        // the others give way, the photos first
+        let mut need = MIN_OPTIONS - o;
+        let t = (p - MIN_PHOTOS).min(need).max(0.0);
+        p -= t;
+        need -= t;
+        let t = (s - MIN_SOURCES).min(need).max(0.0);
+        s -= t;
+        o = room - p - s;
+    }
+    let (mut photos_strip, mut sources_strip) = (false, false);
+    if o < MIN_OPTIONS {
+        sources_strip = true;
+        s = STRIP;
+        o = room - p - s;
+        if o < MIN_OPTIONS {
+            photos_strip = true;
+            p = STRIP;
+            o = room - p - s;
+        }
+    }
+    Panes { photos: p, options: o.max(0.0), sources: s, photos_strip, sources_strip }
+}
+
+/// The rects of the panes inside `area`, and the dividers between them.
+fn arrange(area: Rect, p: &Panes) -> [Rect; 3] {
+    let photos = Rect::from_min_size(area.min, vec2(p.photos, area.height()));
+    let options = Rect::from_min_size(pos2(photos.right() + GAP, area.top()), vec2(p.options, area.height()));
+    let sources = Rect::from_min_size(pos2(options.right() + GAP, area.top()), vec2(p.sources, area.height()));
+    [photos, options, sources]
+}
+
+/// The whole page.
+pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    if !app.export_page.ready {
+        enter(app);
+    }
+    refresh(app);
+    update_stats(app);
+    watch_done(app);
+    persist_options(app);
+    let t = Tokens::get(ui.ctx());
+    let area = ui.available_rect_before_wrap();
+    let inner = area.shrink(MARGIN);
+    register(ui.ctx(), "page:export", area);
+    app.export_page.targets = app.export_page.checked_ids().to_vec();
+    let full = app.ui.export_page.full;
+    if let Some(pane) = full {
+        draw_pane(app, ui, pane, inner, false);
+        return;
+    }
+    let layout = panes(inner.width(), &app.ui.export_page);
+    let [photos, options, sources] = arrange(inner, &layout);
+    draw_pane(app, ui, Pane::Photos, photos, layout.photos_strip);
+    draw_pane(app, ui, Pane::Options, options, false);
+    draw_pane(app, ui, Pane::Sources, sources, layout.sources_strip);
+    // the dividers: drag to resize, double-click to reset
+    for (pane, left, right) in [(Pane::Photos, photos, options), (Pane::Sources, options, sources)] {
+        let zone = Rect::from_min_max(pos2(left.right(), inner.top()), pos2(right.left(), inner.bottom()));
+        let resp = ui.interact(zone, egui::Id::new(("export-divider", pane.name())), Sense::click_and_drag());
+        register(ui.ctx(), format!("divider:export-{}", pane.name()), zone);
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        let on = resp.hovered() || resp.dragged();
+        let line = Rect::from_center_size(zone.center(), vec2(if on { 3.0 } else { 1.0 }, (zone.height() - 24.0).max(0.0)));
+        ui.painter().rect_filled(line, 1.0, if on { t.accent } else { t.divider });
+        if resp.double_clicked() {
+            let _ = app.run("exportPage.reset", json!({}));
+        } else if resp.dragged()
+            && let Some(x) = resp.interact_pointer_pos().map(|p| p.x)
+        {
+            let w = match pane {
+                Pane::Photos => x - inner.left() - GAP / 2.0,
+                _ => inner.right() - x - GAP / 2.0,
+            };
+            let w = match pane {
+                Pane::Photos => w.min(inner.width() - 2.0 * GAP - layout.sources - MIN_OPTIONS),
+                _ => w.min(inner.width() - 2.0 * GAP - layout.photos - MIN_OPTIONS),
+            };
+            let min = if pane == Pane::Photos { MIN_PHOTOS } else { MIN_SOURCES };
+            set_width(&mut app.ui.export_page, pane, w.max(min), inner.width());
+        }
+    }
+}
+
+fn draw_pane(app: &mut LightcraftApp, ui: &mut egui::Ui, pane: Pane, rect: Rect, strip: bool) {
+    let t = Tokens::get(ui.ctx());
+    ui.painter().rect(rect, 6.0, t.chrome, Stroke::new(1.0, t.divider), StrokeKind::Inside);
+    register(ui.ctx(), format!("pane:export-{}", pane.name()), rect);
+    if strip {
+        // a collapsed pane: its name down the side; a click brings it back full screen
+        let resp = ui.interact(rect, egui::Id::new(("export-strip", pane.name())), Sense::click());
+        register(ui.ctx(), format!("button:exportOpen-{}", pane.name()), rect);
+        let g = ui.painter().layout_no_wrap(crate::i18n::tr(pane.title()).to_string(), t.semibold(13.0), t.text);
+        let c = rect.center_top() + vec2(0.0, 28.0);
+        let mut shape = egui::epaint::TextShape::new(pos2(c.x + g.size().y / 2.0, c.y), g, if resp.hovered() { t.text } else { t.text_label });
+        shape.angle = std::f32::consts::FRAC_PI_2;
+        ui.painter().add(shape);
+        if resp.clicked() {
+            app.ui.export_page.full = Some(pane);
+        }
+        return;
+    }
+    let head = Rect::from_min_size(rect.min, vec2(rect.width(), HEAD_H));
+    ui.painter().rect_filled(head.shrink(1.0), CornerRadius { nw: 5, ne: 5, sw: 0, se: 0 }, t.header);
+    ui.painter().text(pos2(head.left() + PAD, head.center().y), Align2::LEFT_CENTER, crate::i18n::tr(pane.title()), t.semibold(14.0), t.text);
+    let full = app.ui.export_page.full == Some(pane);
+    let mut head_ui =
+        ui.new_child(egui::UiBuilder::new().max_rect(head.shrink2(vec2(PAD, (HEAD_H - 24.0) / 2.0))).layout(Layout::right_to_left(Align::Center)));
+    head_ui.spacing_mut().item_spacing.x = 8.0;
+    let label = if full { "back." } else { "full." };
+    if text_button(&mut head_ui, &format!("exportFull-{}", pane.name()), label, full)
+        .on_hover_text(crate::i18n::tr(if full { "Back to the three panes (Esc)" } else { "This pane on the whole page" }))
+        .clicked()
+    {
+        app.ui.export_page.full = if full { None } else { Some(pane) };
+    }
+    let body = Rect::from_min_max(pos2(rect.left() + PAD, head.bottom() + PAD), pos2(rect.right() - PAD, rect.bottom() - PAD));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(Layout::top_down(Align::Min)));
+    child.set_clip_rect(rect.shrink(1.0).intersect(ui.clip_rect()));
+    child.spacing_mut().item_spacing = vec2(8.0, 12.0);
+    child.spacing_mut().interact_size.y = ROW_H;
+    match pane {
+        Pane::Photos => photos_body(app, &mut child, body),
+        Pane::Options => options_body(app, &mut child, body),
+        Pane::Sources => sources_body(app, &mut child, body),
+    }
+}
+
+// ------------------------------------------------------------------------------- photos
+
+fn photos_body(app: &mut LightcraftApp, ui: &mut egui::Ui, body: Rect) {
+    let t = Tokens::get(ui.ctx());
+    let ctx = ui.ctx().clone();
+    // row 1: all. none. dates. add.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if text_button(ui, "exportAll", "all.", false).on_hover_text(crate::i18n::tr("Check every photo (⌘A)")).clicked() {
+            check_all(app);
+        }
+        if text_button(ui, "exportNone", "none.", false).on_hover_text(crate::i18n::tr("Uncheck every photo")).clicked() {
+            check_none(app);
+        }
+        let open = app.ui.export_page.dates_open;
+        if text_button(ui, "exportDates", "dates.", open)
+            .on_hover_text(crate::i18n::tr("The capture days of these photos: click one to check only that day"))
+            .clicked()
+        {
+            app.ui.export_page.dates_open = !open;
+        }
+        let r = text_button(ui, "exportAdd", "add.", false)
+            .on_hover_text(crate::i18n::tr("Photos from another collection or folder, or files from disk"));
+        add_menu(app, &r);
+    });
+    // row 2: the count and the size of the thumbnails
+    let s = app.export_page.stats();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.allocate_ui_with_layout(vec2((ui.available_width() - 108.0).max(60.0), ROW_H), Layout::left_to_right(Align::Center), |ui| {
+            let text = format!("{} of {} checked · {}", s.checked, s.total, lightcraft_engine::export::human_bytes(s.bytes));
+            let r = ui.add(egui::Label::new(egui::RichText::new(text).font(t.font(12.5)).color(t.text_label)).truncate());
+            register(ui.ctx(), "label:exportCount", Rect::from_center_size(r.rect.center(), vec2(r.rect.width(), ROW_H)));
+        });
+        ui.spacing_mut().slider_width = 90.0;
+        let r = ui.add(egui::Slider::new(&mut app.ui.export_page.tile, 80.0..=260.0).show_value(false));
+        register(ui.ctx(), "slider:exportTile", r.rect);
+        r.on_hover_text(crate::i18n::tr("Thumbnail size"));
+    });
+    // the capture days: chips that wrap (10 pt between lines); a long list ends with `more.`
+    if app.ui.export_page.dates_open {
+        dates_row(app, ui);
+    }
+    if s.offline > 0 {
+        let msg = format!(
+            "⚠ {} checked photo{} can't be found on disk (offline drive?): {} skipped.",
+            s.offline,
+            if s.offline == 1 { "" } else { "s" },
+            if s.offline == 1 { "it will be" } else { "they will be" }
+        );
+        ui.add(egui::Label::new(egui::RichText::new(msg).font(t.font(12.0)).color(t.caution)).wrap());
+    }
+    // the grid
+    let top = ui.cursor().top();
+    let grid = Rect::from_min_max(pos2(body.left(), top), body.max);
+    if grid.height() < 20.0 {
+        return;
+    }
+    if app.export_page.all.is_empty() {
+        crate::panels::empty_message(ui, grid, "Nothing to export here", "Pick a collection or folder on the right, or use add.");
+        return;
+    }
+    let mut grid_ui = ui.new_child(egui::UiBuilder::new().max_rect(grid).layout(Layout::top_down(Align::Min)));
+    grid_ui.set_clip_rect(grid.intersect(ui.clip_rect()));
+    tiles(app, &mut grid_ui, grid, &ctx);
+}
+
+/// Rows of capture-day chips shown before `more.`.
+const DATE_ROWS: usize = 2;
+/// Rows of chips when `more.` is open (then the list scrolls).
+const DATE_ROWS_OPEN: usize = 6;
+
+/// The capture days as chips that wrap onto more lines, never cut off at the side. A list longer
+/// than [`DATE_ROWS`] lines ends with a `more.` chip that opens it (and `less.` closes it).
+fn dates_row(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let t = Tokens::get(ui.ctx());
+    let days = app.export_page.days();
+    if days.is_empty() {
+        return;
+    }
+    let (gap, line) = (8.0, 10.0);
+    let avail = ui.available_width();
+    // each chip as text_button sizes it
+    let chips: Vec<(String, String, f32)> = days
+        .iter()
+        .map(|(day, n)| {
+            let label = format!("{} · {n}", day_label(day));
+            let w = (ui.painter().layout_no_wrap(label.clone(), t.semibold(11.5), t.text).size().x + 18.0).max(37.0);
+            (day.clone(), label, w)
+        })
+        .collect();
+    let toggle_w = 52.0;
+    // where each chip goes: (row, x); stops at `max_rows`, keeping room for `more.` on the last row
+    let place = |max_rows: usize, reserve: f32| -> (Vec<(usize, f32)>, usize) {
+        let (mut row, mut x) = (0usize, 0.0f32);
+        let mut out = Vec::new();
+        for (_, _, w) in &chips {
+            let room = if row + 1 == max_rows { avail - reserve } else { avail };
+            if x > 0.0 && x + w > room {
+                row += 1;
+                x = 0.0;
+            }
+            if row >= max_rows {
+                break;
+            }
+            out.push((row, x));
+            x += w + gap;
+        }
+        let rows = out.last().map_or(0, |r| r.0 + 1);
+        (out, rows)
+    };
+    let open = app.export_page.dates_more;
+    let overflow = place(DATE_ROWS, 0.0).0.len() < chips.len();
+    let (spots, rows) = if open || !overflow { place(if open { usize::MAX } else { DATE_ROWS }, 0.0) } else { place(DATE_ROWS, toggle_w + gap) };
+    // the toggle goes after the last chip shown (or on a line of its own when the list is open)
+    let shown = spots.len();
+    let (t_row, t_x) = match spots.last() {
+        Some((r, x)) => {
+            let w = chips.get(shown - 1).map_or(0.0, |c| c.2);
+            if open && x + w + gap + toggle_w > avail { (r + 1, 0.0) } else { (*r, x + w + gap) }
+        }
+        None => (0, 0.0),
+    };
+    let rows = if overflow && open { rows.max(t_row + 1) } else { rows };
+    let row_h = ROW_H + line;
+    let height = rows as f32 * row_h - line;
+    let view_h = if open { height.min(DATE_ROWS_OPEN as f32 * row_h - line) } else { height };
+    let mut clicked: Option<(String, egui::Modifiers)> = None;
+    let mut flip = false;
+    let mut draw = |ui: &mut egui::Ui| {
+        let (area, _) = ui.allocate_exact_size(vec2(avail, height), Sense::hover());
+        for ((day, label, w), (r, x)) in chips.iter().zip(spots.iter()) {
+            let rect = Rect::from_min_size(area.min + vec2(*x, *r as f32 * row_h), vec2(*w, ROW_H));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            let m = ui.input(|i| i.modifiers);
+            if text_button(&mut child, &format!("exportDate-{day}"), label, false)
+                .on_hover_text(crate::i18n::tr("Check only this day (⌘-click: add or remove it)"))
+                .clicked()
+            {
+                clicked = Some((day.clone(), m));
+            }
+        }
+        if overflow {
+            let rect = Rect::from_min_size(area.min + vec2(t_x, t_row as f32 * row_h), vec2(toggle_w, ROW_H));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            if text_button_min(&mut child, "exportDatesMore", if open { "less." } else { "more." }, open, toggle_w).clicked() {
+                flip = true;
+            }
+        }
+    };
+    if open && height > view_h {
+        egui::ScrollArea::vertical().id_salt("exportDatesScroll").max_height(view_h).auto_shrink([false, true]).show(ui, |ui| {
+            register(ui.ctx(), "scroll:exportDates", ui.clip_rect());
+            draw(ui);
+        });
+    } else {
+        let start = ui.cursor().min;
+        draw(ui);
+        register(ui.ctx(), "scroll:exportDates", Rect::from_min_size(start, vec2(avail, height)));
+    }
+    if flip {
+        app.export_page.dates_more = !open;
+    }
+    if let Some((day, m)) = clicked {
+        let ids = photos_of_days(app, std::slice::from_ref(&day));
+        pick(app, &ids, if m.command || m.shift { "toggle" } else { "replace" });
+    }
+}
+
+/// `may 12` for `2026-05-12`; `no date` for photos without a capture time.
+fn day_label(day: &str) -> String {
+    const M: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    let parts: Vec<&str> = day.split('-').collect();
+    match parts.as_slice() {
+        [y, m, d] => match m.parse::<usize>().ok().and_then(|m| m.checked_sub(1)).and_then(|i| M.get(i)) {
+            Some(mon) => format!("{mon} {} '{}", d.trim_start_matches('0'), y.get(2..).unwrap_or(y)),
+            None => day.to_string(),
+        },
+        _ => "no date".to_string(),
+    }
+}
+
+fn tiles(app: &mut LightcraftApp, ui: &mut egui::Ui, grid: Rect, ctx: &egui::Context) {
+    let t = Tokens::get(ui.ctx());
+    let all = app.export_page.all.clone();
+    let target = app.ui.export_page.tile;
+    // the columns follow the width: as many as fit at about the size asked for
+    let w = grid.width();
+    let cols = (((w + TILE_GAP) / (target + TILE_GAP)).floor() as usize).max(1);
+    let tile = ((w - TILE_GAP * (cols - 1) as f32) / cols as f32).floor().max(40.0);
+    let row_h = tile + TILE_ROW_GAP;
+    let rows = all.len().div_ceil(cols);
+    let ppp = ctx.pixels_per_point();
+    let mut clicks: Vec<(u64, egui::Modifiers, bool)> = Vec::new();
+    egui::ScrollArea::vertical().id_salt("exportPhotosScroll").auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+        let (area, _) = ui.allocate_exact_size(vec2(w, (rows as f32 * row_h - TILE_ROW_GAP).max(0.0)), Sense::hover());
+        register(ui.ctx(), "scroll:exportPhotos", grid);
+        let first = ((viewport.top() / row_h).floor() as usize).saturating_sub(1);
+        let last = (((viewport.bottom() / row_h).ceil() as usize) + 1).min(rows);
+        for row in first..last {
+            for col in 0..cols {
+                let Some(id) = all.get(row * cols + col).copied() else { break };
+                let r = Rect::from_min_size(area.min + vec2(col as f32 * (tile + TILE_GAP), row as f32 * row_h), vec2(tile, tile));
+                if !ui.clip_rect().intersects(r) {
+                    continue;
+                }
+                let checked = app.export_page.is_checked(id);
+                let (click, on_box) = tile_ui(app, ui, &t, id, r, checked, ppp);
+                if let Some(m) = click {
+                    clicks.push((id.0, m, on_box));
+                }
+            }
+        }
+    });
+    for (id, m, on_box) in clicks {
+        if on_box {
+            pick(app, &[id], "toggle");
+        } else {
+            pick(app, &[id], mode_of(m));
+        }
+    }
+}
+
+/// One thumbnail with its check box. Returns the click (its modifiers, and whether it was on the box).
+fn tile_ui(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, id: PhotoId, r: Rect, checked: bool, ppp: f32) -> (Option<egui::Modifiers>, bool) {
+    let resp = ui.interact(r, egui::Id::new(("export-tile", id.0)), Sense::click());
+    register(ui.ctx(), format!("exportTile:{}", id.0), r);
+    let p = ui.painter();
+    p.rect_filled(r, 3.0, t.cell);
+    crate::panels::grid::request_thumb(app, id, crate::panels::grid::thumb_px(r.width(), ppp), 10);
+    let mut img = r;
+    if let Some(tex) = app.export_page_thumb(id) {
+        img = crate::panels::detail::fit_texture_rect(r, tex.1);
+        ui.painter().image(tex.0, img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    } else {
+        ui.painter().rect_filled(r.shrink(2.0), 3.0, Color32::from_gray(38));
+    }
+    let p = ui.painter();
+    if !checked {
+        p.rect_filled(img, 0.0, Color32::from_black_alpha(150));
+    } else {
+        p.rect_stroke(r, 3.0, Stroke::new(2.0, t.accent), StrokeKind::Inside);
+    }
+    // not found on disk
+    if let Some(photo) = app.session.catalog.photo(id)
+        && let lightcraft_catalog::Source::File { path } = &photo.source
+        && app.session.media.availability.is_offline(path)
+    {
+        p.text(r.right_top() + vec2(-10.0, 12.0), Align2::CENTER_CENTER, "!", t.semibold(14.0), t.caution);
+    }
+    if resp.hovered()
+        && let Some(photo) = app.session.catalog.photo(id)
+    {
+        resp.clone().on_hover_text(crate::panels::grid::cell_tooltip(photo));
+    }
+    // the box (a click on it toggles just this photo)
+    let cb = Rect::from_min_size(r.min + vec2(6.0, 6.0), vec2(20.0, 20.0));
+    let cbr = ui.interact(cb, egui::Id::new(("export-check", id.0)), Sense::click());
+    register(ui.ctx(), format!("check:exportPhoto-{}", id.0), cb);
+    let p = ui.painter();
+    p.rect(
+        cb,
+        4.0,
+        if checked { t.accent } else { Color32::from_black_alpha(140) },
+        Stroke::new(1.5, if checked { t.accent } else { Color32::from_gray(210) }),
+        StrokeKind::Inside,
+    );
+    if checked {
+        let ink = crate::theme::text_on(t.accent);
+        let c = cb.center();
+        p.add(egui::Shape::line(vec![c + vec2(-5.0, 0.5), c + vec2(-1.5, 4.0), c + vec2(5.5, -3.5)], Stroke::new(2.0, ink)));
+    }
+    let m = ui.input(|i| i.modifiers);
+    if cbr.clicked() {
+        (Some(m), true)
+    } else if resp.clicked() {
+        (Some(m), false)
+    } else {
+        (None, false)
+    }
+}
+
+impl LightcraftApp {
+    /// A photo's thumbnail texture and size, if one is loaded.
+    pub(crate) fn export_page_thumb(&self, id: PhotoId) -> Option<(egui::TextureId, [usize; 2])> {
+        self.renderer.thumb(id).map(|t| (t.tex.id(), t.size))
+    }
+}
+
+/// `add.`: the collections and folders to take photos from, and files from disk.
+fn add_menu(app: &mut LightcraftApp, r: &egui::Response) {
+    ensure_tree(app);
+    let (albums, folders) = {
+        let tree = app.export_page.tree.as_ref();
+        (tree.map(|t| t.albums.clone()).unwrap_or_default(), tree.map(|t| t.folders.clone()).unwrap_or_default())
+    };
+    let mut pick_choice: Option<Value> = None;
+    let mut files = false;
+    egui::Popup::menu(r).show(|ui| {
+        ui.set_min_width(260.0);
+        if app.services.pick_files.is_some() && ui.button(crate::i18n::tr("Files from disk…")).clicked() {
+            files = true;
+            ui.close();
+        }
+        egui::ScrollArea::vertical().max_height(360.0).id_salt("exportAddScroll").show(ui, |ui| {
+            ui.label(egui::RichText::new(crate::i18n::tr("collections.")).strong());
+            for a in albums.iter().filter(|a| !a.set).take(300) {
+                if ui.button(format!("{}{}", "  ".repeat(a.depth), a.name)).clicked() {
+                    pick_choice = Some(json!({"album": a.id}));
+                    ui.close();
+                }
+            }
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(crate::i18n::tr("folders.")).strong());
+            for f in folders.iter().filter(|f| f.selectable).take(300) {
+                if ui.button(format!("{}{}", "  ".repeat(f.depth), f.name)).on_hover_text(&f.path).clicked() {
+                    pick_choice = Some(json!({"folder": f.path}));
+                    ui.close();
+                }
+            }
+        });
+    });
+    if files && let Some(pick) = app.services.pick_files.as_mut() {
+        let paths = pick();
+        if !paths.is_empty() {
+            pick_choice = Some(json!({"paths": paths}));
+        }
+    }
+    if let Some(p) = pick_choice
+        && let Err(e) = app.run("exportPage.add", p)
+    {
+        app.toast(&r.ctx, e);
+    }
+}
+
+// ------------------------------------------------------------------------------- sources
+
+fn ensure_tree(app: &mut LightcraftApp) {
+    let rev = app.session.catalog.revision + 1;
+    if app.export_page.tree.as_ref().is_some_and(|t| t.rev == rev) {
+        return;
+    }
+    let cat = &app.session.catalog;
+    let mut albums: Vec<AlbumRow> = Vec::new();
+    {
+        let all: Vec<&lightcraft_catalog::Album> = cat.albums().collect();
+        fn walk(
+            all: &[&lightcraft_catalog::Album],
+            cat: &lightcraft_catalog::Catalog,
+            parent: Option<lightcraft_catalog::AlbumId>,
+            depth: usize,
+            out: &mut Vec<AlbumRow>,
+        ) {
+            if depth > 8 || out.len() > 3000 {
+                return;
+            }
+            let mut kids: Vec<&&lightcraft_catalog::Album> = all.iter().filter(|a| a.parent == parent).collect();
+            kids.sort_by(|a, b| {
+                b.favorite.cmp(&a.favorite).then_with(|| b.folder.cmp(&a.folder)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+            for a in kids {
+                let has = all.iter().any(|c| c.parent == Some(a.id));
+                let count = if a.folder {
+                    None
+                } else if a.smart.is_some() {
+                    Some(cat.query(&Filter { album: Some(a.id), ..Default::default() }, &lightcraft_catalog::Sort::default()).len())
+                } else {
+                    Some(a.photos.len())
+                };
+                out.push(AlbumRow { id: a.id.0, name: a.name.clone(), depth, set: a.folder, kids: has, count });
+                walk(all, cat, Some(a.id), depth + 1, out);
+            }
+        }
+        walk(&all, cat, None, 0, &mut albums);
+    }
+    let mut folders: Vec<FolderRow> = Vec::new();
+    if let Ok(v) = app.session.execute("library.folders", &json!({"classic": true})) {
+        fn walk(v: &Value, depth: usize, out: &mut Vec<FolderRow>) {
+            if depth > 10 || out.len() > 3000 {
+                return;
+            }
+            for n in v.as_array().into_iter().flatten() {
+                let kids = n["children"].as_array().is_some_and(|c| !c.is_empty());
+                out.push(FolderRow {
+                    name: n["name"].as_str().unwrap_or("").to_string(),
+                    path: n["path"].as_str().unwrap_or("").to_string(),
+                    count: n["count"].as_u64().unwrap_or(0) as usize,
+                    depth,
+                    selectable: n["selectable"].as_bool().unwrap_or(true),
+                    kids,
+                });
+                walk(&n["children"], depth + 1, out);
+            }
+        }
+        walk(&v, 0, &mut folders);
+    }
+    app.export_page.tree = Some(Tree { rev, albums, folders });
+}
+
+/// One row of the sources list: returns (the row was clicked, the triangle was clicked).
+#[allow(clippy::too_many_arguments)]
+fn source_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    id: &str,
+    icon: crate::icons::Icon,
+    name: &str,
+    count: Option<usize>,
+    depth: usize,
+    current: bool,
+    tri: Option<bool>,
+) -> (bool, bool) {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+    register(ui.ctx(), format!("source:{id}"), r);
+    let p = ui.painter();
+    if current {
+        p.rect_filled(r, 4.0, t.tool_active);
+    } else if resp.hovered() {
+        p.rect_filled(r, 4.0, t.hover);
+    }
+    let x0 = r.left() + 6.0 + depth as f32 * 14.0;
+    let mut tri_clicked = false;
+    if let Some(open) = tri {
+        let tr = Rect::from_center_size(pos2(x0 + 7.0, r.center().y), vec2(16.0, 16.0));
+        let tresp = ui.interact(tr, egui::Id::new(("export-src-tri", id)), Sense::click());
+        register(ui.ctx(), format!("fold:export-src-{id}"), tr);
+        crate::icons::paint(
+            ui.painter(),
+            tr.shrink(3.0),
+            if open { crate::icons::Icon::ChevronDown } else { crate::icons::Icon::ChevronRight },
+            t.text_label,
+        );
+        tri_clicked = tresp.clicked();
+    }
+    let p = ui.painter();
+    crate::icons::paint(p, Rect::from_center_size(pos2(x0 + 28.0, r.center().y), vec2(14.0, 14.0)), icon, t.text_label);
+    let right = match count {
+        Some(n) => {
+            let g = p.layout_no_wrap(n.to_string(), t.font(11.5), t.text_dim);
+            let w = g.size().x;
+            p.galley(pos2(r.right() - 8.0 - w, r.center().y - g.size().y / 2.0), g, t.text_dim);
+            r.right() - 16.0 - w
+        }
+        None => r.right() - 8.0,
+    };
+    let g = p.layout_no_wrap(name.to_string(), if current { t.semibold(12.5) } else { t.font(12.5) }, t.text);
+    let room = (right - (x0 + 42.0)).max(0.0);
+    let clip = Rect::from_min_max(pos2(x0 + 42.0, r.top()), pos2(x0 + 42.0 + room, r.bottom()));
+    ui.painter().with_clip_rect(clip).galley(pos2(x0 + 42.0, r.center().y - g.size().y / 2.0), g, t.text);
+    (resp.clicked() && !tri_clicked, tri_clicked)
+}
+
+fn sources_body(app: &mut LightcraftApp, ui: &mut egui::Ui, body: Rect) {
+    let t = Tokens::get(ui.ctx());
+    ensure_tree(app);
+    let (albums, folders) = {
+        let tree = app.export_page.tree.as_ref();
+        (tree.map(|t| t.albums.clone()).unwrap_or_default(), tree.map(|t| t.folders.clone()).unwrap_or_default())
+    };
+    let current = app.export_page.source.clone();
+    let mut chosen: Option<String> = None;
+    let all_count = app.session.catalog.photos().filter(|p| p.in_library() && !p.deleted).count();
+    egui::ScrollArea::vertical().id_salt("exportSourcesScroll").auto_shrink([false, false]).max_height(body.height()).show(ui, |ui| {
+        register(ui.ctx(), "scroll:exportSources", ui.clip_rect());
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.set_width(body.width());
+        let (c, _) = source_row(ui, &t, "all", crate::icons::Icon::Photos, "All Photos", Some(all_count), 0, current == "all", None);
+        if c {
+            chosen = Some("all".into());
+        }
+        for (key, label) in [("recent", "Recently Added"), ("previous", "Previous Import"), ("picks", "Picks")] {
+            if current == key {
+                let (c, _) = source_row(ui, &t, key, crate::icons::Icon::Photos, label, None, 0, true, None);
+                if c {
+                    chosen = Some(key.into());
+                }
+            }
+        }
+        ui.add_space(10.0);
+        // collections
+        let fold = "export.src.collections";
+        let open = crate::folds::is_open_or(ui.ctx(), fold, true);
+        let (c, tri) = source_row(ui, &t, "collections", crate::icons::Icon::Album, "collections.", None, 0, false, Some(open));
+        if c || tri {
+            crate::folds::set(ui.ctx(), fold, !open);
+        }
+        if open {
+            let mut hide_below: Option<usize> = None;
+            for a in &albums {
+                if let Some(d) = hide_below {
+                    if a.depth > d {
+                        continue;
+                    }
+                    hide_below = None;
+                }
+                let fid = format!("export.src.album:{}", a.id);
+                let is_open = crate::folds::is_open_or(ui.ctx(), &fid, true);
+                let key = key_of(&Kind::Album(a.id));
+                let icon = if a.set { crate::icons::Icon::CollectionSet } else { crate::icons::Icon::Album };
+                let (c, tri) = source_row(ui, &t, &key, icon, &a.name, a.count, a.depth + 1, !a.set && current == key, a.kids.then_some(is_open));
+                if tri || (c && a.set) {
+                    crate::folds::set(ui.ctx(), &fid, !is_open);
+                } else if c {
+                    chosen = Some(key);
+                }
+                if a.kids && !is_open {
+                    hide_below = Some(a.depth);
+                }
+            }
+            if albums.is_empty() {
+                ui.label(egui::RichText::new(crate::i18n::tr("No collections yet")).font(t.font(12.0)).color(t.text_dim));
+            }
+        }
+        ui.add_space(10.0);
+        // folders
+        let fold = "export.src.folders";
+        let open = crate::folds::is_open_or(ui.ctx(), fold, true);
+        let (c, tri) = source_row(ui, &t, "folders", crate::icons::Icon::Folder, "folders.", None, 0, false, Some(open));
+        if c || tri {
+            crate::folds::set(ui.ctx(), fold, !open);
+        }
+        if open {
+            let mut hide_below: Option<usize> = None;
+            for f in &folders {
+                if let Some(d) = hide_below {
+                    if f.depth > d {
+                        continue;
+                    }
+                    hide_below = None;
+                }
+                let fid = format!("export.src.folder:{}", f.path);
+                // a folder opens on its way to the one on show
+                let on_way = current
+                    .strip_prefix("folder:")
+                    .and_then(|x| x.split_once(':'))
+                    .is_some_and(|(_, c)| lightcraft_catalog::query::folder_within(c, &f.path));
+                let is_open = crate::folds::is_open_or(ui.ctx(), &fid, f.depth == 0 || on_way);
+                let key = key_of(&Kind::Folder { path: f.path.clone(), deep: true });
+                let here = current
+                    .strip_prefix("folder:")
+                    .and_then(|x| x.split_once(':'))
+                    .is_some_and(|(_, c)| lightcraft_catalog::query::folder_key(c) == lightcraft_catalog::query::folder_key(&f.path));
+                let (c, tri) = source_row(
+                    ui,
+                    &t,
+                    &format!("folder:{}", f.path),
+                    crate::icons::Icon::Folder,
+                    &f.name,
+                    Some(f.count),
+                    f.depth + 1,
+                    here,
+                    f.kids.then_some(is_open),
+                );
+                if tri || (c && !f.selectable) {
+                    crate::folds::set(ui.ctx(), &fid, !is_open);
+                } else if c {
+                    chosen = Some(key);
+                }
+                if f.kids && !is_open {
+                    hide_below = Some(f.depth);
+                }
+            }
+            if folders.is_empty() {
+                ui.label(egui::RichText::new(crate::i18n::tr("No folders yet")).font(t.font(12.0)).color(t.text_dim));
+            }
+        }
+    });
+    if let Some(key) = chosen
+        && let Err(e) = app.run("exportPage.source", json!({"key": key}))
+    {
+        let ctx = ui.ctx().clone();
+        app.toast(&ctx, e);
+    }
+}
+
+// ------------------------------------------------------------------------------- options
+
+fn options_body(app: &mut LightcraftApp, ui: &mut egui::Ui, body: Rect) {
+    let t = Tokens::get(ui.ctx());
+    let strip = Rect::from_min_size(body.min, vec2(body.width(), ROW_H));
+    let scroll = Rect::from_min_max(pos2(body.left(), strip.bottom() + PAD), pos2(body.right(), body.bottom() - BAR_H - PAD));
+    let bar = Rect::from_min_max(pos2(body.left(), body.bottom() - BAR_H), body.max);
+    // the dialog's state is the page's: taken out for the frame, so the sections can borrow it and the app together
+    let mut st = std::mem::take(&mut app.export_page.opts);
+    app.export_page.drawing = true;
+    locations_bar(app, ui, strip, &mut st);
+    let mut scroll_ui = ui.new_child(egui::UiBuilder::new().max_rect(scroll).layout(Layout::top_down(Align::Min)));
+    scroll_ui.set_clip_rect(scroll.intersect(ui.clip_rect()));
+    scroll_ui.spacing_mut().interact_size.y = ROW_H;
+    scroll_ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("export-row-pitch"), 12.0f32));
+    egui::ScrollArea::vertical().id_salt("exportOptionsScroll").auto_shrink([false, false]).max_height(scroll.height()).show(&mut scroll_ui, |ui| {
+        crate::widgets::register(ui.ctx(), "scroll:exportSettings", ui.clip_rect());
+        // room for the scroll bar: rows never run under it
+        egui::Frame::NONE.inner_margin(egui::Margin { right: 14, ..Default::default() }).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 12.0;
+            ui.set_width(scroll.width() - 14.0);
+            export_dialog::service_row(ui, &mut st.opts);
+            let current = st.value();
+            let mut s = st.state();
+            let preset = s.selected.clone().unwrap_or_else(|| "none".into());
+            export_dialog::section(ui, "presets", "Presets", &preset, false, |ui| export_dialog::presets_pane(app, ui, &mut s, 260.0));
+            let meta_full = s.opts.metadata.is_full();
+            if sets_section(app, ui, meta_full) {
+                s.opts.metadata = lightcraft_engine::export::MetadataPolicy::All;
+            }
+            remember_row(app, ui, &current);
+            export_dialog::settings(app, ui, &mut s);
+            recent_section(app, ui);
+        });
+        // automation: a control scrolled out of sight is brought in before it is clicked
+        crate::widgets::reveal_in_scroll(ui);
+    });
+    scroll_ui.ctx().data_mut(|d| d.remove::<f32>(egui::Id::new("export-row-pitch")));
+    let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(Layout::top_down(Align::Min)));
+    bar_ui.set_clip_rect(bar.intersect(ui.clip_rect()));
+    bottom_bar(app, &mut bar_ui, bar, &mut st, &t);
+    app.export_page.drawing = false;
+    app.export_page.opts = st;
+    // now the options are the app's again: what was asked for while drawing
+    for (id, p) in std::mem::take(&mut app.export_page.deferred) {
+        if let Err(e) = app.run(id, p) {
+            let ctx = ui.ctx().clone();
+            app.toast(&ctx, e);
+        }
+    }
+}
+
+/// online gallery.: the export also makes (or updates) a gallery of these photos, named after the
+/// album — the Album Package's jpg gallery, the one path there is.
+fn online_gallery(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, st: &mut OptState) {
+    let mut on = st.opts.package.as_ref().is_some_and(|p| p.jpg && p.gallery_jpg);
+    let name = {
+        let n = app.export_page.source_name();
+        if n.is_empty() { st.opts.custom_text.trim().to_string() } else { n }
+    };
+    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(Layout::right_to_left(Align::Center)));
+    let c = row.checkbox(&mut on, crate::i18n::tr("online gallery."));
+    register(row.ctx(), "check:exportOnlineGallery", c.rect);
+    c.clone().on_hover_text(crate::i18n::tr("Also make (or update) a client gallery of these photos, named after the album"));
+    if c.changed() {
+        if on {
+            let mut p = st.opts.package.take().unwrap_or_default();
+            if p.name.trim().is_empty() {
+                p.name = if name.is_empty() { "Export".into() } else { name };
+            }
+            p.jpg = true;
+            p.gallery_jpg = true;
+            st.opts.package = Some(p);
+        } else if let Some(p) = st.opts.package.as_mut() {
+            p.gallery_jpg = false;
+            if !(p.raw || p.catalog) {
+                st.opts.package = None;
+            }
+        }
+    }
+}
+
+/// The quick locations bar: a chip per saved destination folder, then `choose.` and `save.`.
+fn locations_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, strip: Rect, st: &mut OptState) {
+    let t = Tokens::get(ui.ctx());
+    let ctx = ui.ctx().clone();
+    let mut right = ui.new_child(egui::UiBuilder::new().max_rect(strip).layout(Layout::right_to_left(Align::Center)));
+    right.spacing_mut().item_spacing.x = 8.0;
+    let mut cmds: Vec<(&'static str, Value)> = Vec::new();
+    if text_button(&mut right, "exportLocSave", "save.", false).on_hover_text(crate::i18n::tr("Keep this folder as a quick location")).clicked() {
+        cmds.push(("exportPage.locationSave", json!({"path": st.dir.trim()})));
+    }
+    if app.services.pick_folder.is_some()
+        && text_button(&mut right, "exportLocChoose", "choose.", false).on_hover_text(crate::i18n::tr("Pick a folder in Finder")).clicked()
+        && let Some(d) = app.services.pick_folder.as_mut().and_then(|f| f())
+    {
+        st.dir = d;
+        st.opts.export_to = ExportTo::SpecificFolder;
+    }
+    let chips = Rect::from_min_max(strip.min, pos2((right.min_rect().left() - 8.0).max(strip.left() + 60.0), strip.bottom()));
+    let locs = app.ui.export_page.locations.clone();
+    let mut rects: Vec<Rect> = Vec::new();
+    let mut dragged: Option<(usize, f32)> = None;
+    let mut chip_ui = ui.new_child(egui::UiBuilder::new().max_rect(chips).layout(Layout::left_to_right(Align::Center)));
+    chip_ui.set_clip_rect(chips.intersect(ui.clip_rect()));
+    egui::ScrollArea::horizontal()
+        .id_salt("exportLocScroll")
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .auto_shrink([false, true])
+        .show(&mut chip_ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                register(ui.ctx(), "scroll:exportLocations", chips);
+                if locs.is_empty() {
+                    ui.label(
+                        egui::RichText::new(crate::i18n::tr("no saved folders yet: save. keeps the one below")).font(t.font(12.0)).color(t.text_dim),
+                    );
+                }
+                for (i, l) in locs.iter().enumerate() {
+                    let problem = location_problem(app, &l.path);
+                    let here = st.dir.trim() == l.path && st.opts.export_to == ExportTo::SpecificFolder;
+                    let text = if problem.is_some() { format!("⚠ {}", l.label) } else { l.label.clone() };
+                    let g = ui.painter().layout_no_wrap(text, t.font(12.0), t.text);
+                    let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 20.0, ROW_H), Sense::click_and_drag());
+                    register(ui.ctx(), format!("chip:exportLoc-{i}"), r);
+                    rects.push(r);
+                    let fill = if here {
+                        t.tools_accent.unwrap_or(t.pressed)
+                    } else if resp.hovered() {
+                        t.hover
+                    } else {
+                        t.button
+                    };
+                    ui.painter().rect(
+                        r,
+                        12.0,
+                        fill,
+                        Stroke::new(1.0, if problem.is_some() { t.caution } else { t.button_border }),
+                        StrokeKind::Inside,
+                    );
+                    let ink = if here && t.tools_accent.is_some() { crate::theme::text_on(fill) } else { t.text };
+                    ui.painter().galley(pos2(r.left() + 10.0, r.center().y - g.size().y / 2.0), g, ink);
+                    let tip = match &problem {
+                        Some(why) => format!("⚠ {why}"),
+                        None => l.path.clone(),
+                    };
+                    let resp = resp.on_hover_text(tip);
+                    if resp.drag_stopped()
+                        && resp.drag_delta().length() >= 0.0
+                        && let Some(pos) = ctx.pointer_latest_pos()
+                        && (pos.x < r.left() - 10.0 || pos.x > r.right() + 10.0)
+                    {
+                        dragged = Some((i, pos.x));
+                    } else if resp.clicked() {
+                        cmds.push(("exportPage.locationUse", json!({"index": i})));
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button(crate::i18n::tr("Rename…")).clicked() {
+                            app.export_page.renaming_loc = Some(i);
+                            app.export_page.inputs.insert("loc".into(), l.label.clone());
+                            ui.close();
+                        }
+                        if ui.button(crate::i18n::tr("Remove")).clicked() {
+                            cmds.push(("exportPage.locationRemove", json!({"index": i})));
+                            ui.close();
+                        }
+                    });
+                }
+            });
+        });
+    // reordered by dragging a chip over another
+    if let Some((from, x)) = dragged {
+        let to = rects.iter().position(|r| x >= r.left() && x <= r.right()).or(if x > rects.last().map_or(0.0, |r| r.right()) {
+            Some(rects.len().saturating_sub(1))
+        } else {
+            None
+        });
+        if let Some(to) = to.filter(|t| *t != from) {
+            cmds.push(("exportPage.locationMove", json!({"index": from, "to": to})));
+        }
+    }
+    // the rename row: LightCraft's label only
+    if let Some(i) = app.export_page.renaming_loc {
+        let mut buf = app.export_page.inputs.remove("loc").unwrap_or_default();
+        let at = Rect::from_min_size(pos2(strip.left(), strip.bottom() + 4.0), vec2(strip.width(), ROW_H));
+        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(at).layout(Layout::left_to_right(Align::Center)));
+        row.spacing_mut().item_spacing.x = 8.0;
+        let r = row.add_sized(
+            [(at.width() - 140.0).max(80.0), ROW_H],
+            egui::TextEdit::singleline(&mut buf).hint_text(crate::i18n::tr("a name for this folder (the folder itself isn't renamed)")),
+        );
+        register(row.ctx(), "field:exportLocName", r.rect);
+        let ok =
+            text_button(&mut row, "exportLocNameOk", "ok.", false).clicked() || (r.lost_focus() && row.input(|i| i.key_pressed(egui::Key::Enter)));
+        if ok {
+            cmds.push(("exportPage.locationRename", json!({"index": i, "label": buf})));
+            app.export_page.renaming_loc = None;
+        } else {
+            if text_button(&mut row, "exportLocNameCancel", "cancel.", false).clicked() {
+                app.export_page.renaming_loc = None;
+            }
+            app.export_page.inputs.insert("loc".into(), buf);
+        }
+    }
+    for (id, p) in cmds {
+        match app.run(id, p) {
+            Ok(v) => {
+                if let Some(w) = v["warning"].as_str() {
+                    app.toast(&ctx, w.to_string());
+                }
+                // a location just used: the dialog state is held here, not in the app
+                if id == "exportPage.locationUse"
+                    && let Some(d) = v["dir"].as_str()
+                {
+                    st.dir = d.to_string();
+                    st.opts.export_to = ExportTo::SpecificFolder;
+                }
+            }
+            Err(e) => app.toast(&ctx, e),
+        }
+    }
+}
+
+fn remember_row(app: &mut LightcraftApp, ui: &mut egui::Ui, current: &Value) {
+    let key = app.export_page.source.clone();
+    let mut on = app.ui.export_page.remembered.contains_key(&key);
+    let t = Tokens::get(ui.ctx());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let r = ui.checkbox(&mut on, crate::i18n::tr("remember for this source."));
+        register(ui.ctx(), "check:exportRemember", r.rect);
+        if r.changed() {
+            if on {
+                app.ui.export_page.remembered.insert(key, current.clone());
+            } else {
+                app.ui.export_page.remembered.remove(&key);
+            }
+        }
+        ui.label(
+            egui::RichText::new(crate::i18n::tr("these settings come back whenever this album or folder is chosen"))
+                .font(t.font(12.0))
+                .color(t.text_dim),
+        );
+    });
+}
+
+// ------------------------------------------------------------------------------- metadata sets
+
+/// A keyword chip: its × shows when the pointer is on it. Returns the click.
+fn kw_chip(ui: &mut egui::Ui, id: &str, text: &str) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    let g = ui.painter().layout_no_wrap(text.to_string(), t.font(12.0), t.text);
+    let size = vec2((g.size().x + 14.0 + 22.0).min(ui.available_width().max(60.0)), ROW_H);
+    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+    register(ui.ctx(), format!("chip:{id}"), r);
+    let p = ui.painter();
+    p.rect(r, 12.0, if resp.hovered() { t.hover } else { t.button }, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
+    let clip = Rect::from_min_max(r.min, pos2(r.right() - 20.0, r.bottom()));
+    ui.painter().with_clip_rect(clip).galley(pos2(r.left() + 10.0, r.center().y - g.size().y / 2.0), g, t.text);
+    if resp.hovered() {
+        let c = pos2(r.right() - 12.0, r.center().y);
+        let s = Stroke::new(1.5, t.text);
+        ui.painter().line_segment([c + vec2(-3.5, -3.5), c + vec2(3.5, 3.5)], s);
+        ui.painter().line_segment([c + vec2(3.5, -3.5), c + vec2(-3.5, 3.5)], s);
+    }
+    resp.on_hover_text(crate::i18n::tr("Click to take this keyword out of the set"))
+}
+
+/// The sets. Returns true when `fix.` was clicked (write all metadata).
+fn sets_section(app: &mut LightcraftApp, ui: &mut egui::Ui, meta_full: bool) -> bool {
+    let mut fix = false;
+    let sets = app.export_page.sets(&app.ui.export_page);
+    let ticked: Vec<&SetView> = sets.iter().filter(|s| s.ticked).collect();
+    let n = app.export_page.ticked_keywords(&app.ui.export_page).len();
+    let summary = if ticked.is_empty() {
+        "none ticked".to_string()
+    } else {
+        format!("{} set{} · {n} keyword{}", ticked.len(), if ticked.len() == 1 { "" } else { "s" }, if n == 1 { "" } else { "s" })
+    };
+    export_dialog::section(ui, "sets", "Metadata Sets", &summary, true, |ui| {
+        let t = Tokens::get(ui.ctx());
+        ui.label(
+            egui::RichText::new(crate::i18n::tr("Keywords added to every exported file. Tick the sets to use; edit any of them, or make your own."))
+                .font(t.font(12.0))
+                .color(t.text_dim),
+        );
+        let mut cmds: Vec<(&'static str, Value)> = Vec::new();
+        for v in &sets {
+            set_card(app, ui, v, &mut cmds);
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if text_button(ui, "exportSetNew", "new.", false).on_hover_text(crate::i18n::tr("Make a set of your own")).clicked() {
+                cmds.push(("exportPage.setNew", json!({"name": "new set"})));
+            }
+            if !meta_full && n > 0 {
+                ui.label(
+                    egui::RichText::new(crate::i18n::tr("⚠ Metadata (below) is set to copyright only: keywords are not written."))
+                        .font(t.font(12.0))
+                        .color(t.caution),
+                );
+                if text_button(ui, "exportSetFix", "fix.", false).on_hover_text(crate::i18n::tr("Write all metadata, keywords included")).clicked() {
+                    fix = true;
+                }
+            }
+        });
+        for (id, p) in cmds {
+            let r = app.run(id, p.clone());
+            // a new set opens for its name
+            if id == "exportPage.setNew"
+                && let Ok(v) = &r
+                && let Some(sid) = v["id"].as_str()
+            {
+                app.export_page.renaming = Some(sid.to_string());
+                app.export_page.inputs.insert(format!("name:{sid}"), "new set".into());
+            }
+            if let Err(e) = r {
+                let ctx = ui.ctx().clone();
+                app.toast(&ctx, e);
+            }
+        }
+    });
+    fix
+}
+
+fn set_card(app: &mut LightcraftApp, ui: &mut egui::Ui, v: &SetView, cmds: &mut Vec<(&'static str, Value)>) {
+    let t = Tokens::get(ui.ctx());
+    let id = v.set.id.clone();
+    egui::Frame::NONE.fill(t.inset).corner_radius(6.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
+        // title row: tick, name (click to rename), count, reset. / del.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let mut on = v.ticked;
+            let c = ui.checkbox(&mut on, "");
+            register(ui.ctx(), format!("check:exportSet-{id}"), c.rect);
+            if c.changed() {
+                cmds.push(("exportPage.setTick", json!({"id": id, "on": on})));
+            }
+            if app.export_page.renaming.as_deref() == Some(id.as_str()) {
+                let key = format!("name:{id}");
+                let mut buf = app.export_page.inputs.remove(&key).unwrap_or_else(|| v.set.name.clone());
+                let r = ui.add_sized([(ui.available_width() - 150.0).clamp(80.0, 260.0), ROW_H], egui::TextEdit::singleline(&mut buf));
+                register(ui.ctx(), format!("field:exportSetName-{id}"), r.rect);
+                if r.lost_focus() || text_button(ui, &format!("exportSetNameOk-{id}"), "ok.", false).clicked() {
+                    cmds.push(("exportPage.setEdit", json!({"id": id, "name": buf})));
+                    app.export_page.renaming = None;
+                } else {
+                    app.export_page.inputs.insert(key, buf);
+                    r.request_focus();
+                }
+            } else {
+                let g =
+                    ui.add(egui::Label::new(egui::RichText::new(&v.set.name).font(t.semibold(12.5)).color(t.text)).sense(Sense::click()).truncate());
+                register(ui.ctx(), format!("label:exportSetTitle-{id}"), Rect::from_center_size(g.rect.center(), vec2(g.rect.width(), ROW_H)));
+                if g.clicked() {
+                    app.export_page.renaming = Some(id.clone());
+                }
+                g.on_hover_text(crate::i18n::tr("Click to rename"));
+            }
+            ui.label(egui::RichText::new(format!("{}", v.set.keywords.len())).font(t.font(12.0)).color(t.text_dim));
+            if v.premade {
+                if text_button(ui, &format!("exportSetReset-{id}"), "reset.", false)
+                    .on_hover_text(crate::i18n::tr(if v.edited {
+                        "Back to what the photos give"
+                    } else {
+                        "Premade from the photos (edit it to change it)"
+                    }))
+                    .clicked()
+                {
+                    cmds.push(("exportPage.setEdit", json!({"id": id, "reset": true})));
+                }
+            } else if text_button(ui, &format!("exportSetDel-{id}"), "del.", false).on_hover_text(crate::i18n::tr("Delete this set")).clicked() {
+                cmds.push(("exportPage.setDelete", json!({"id": id})));
+            }
+        });
+        // the keywords: chips, wrapping
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
+            for k in &v.set.keywords {
+                if kw_chip(ui, &format!("exportKw-{id}-{k}"), k).clicked() {
+                    cmds.push(("exportPage.setEdit", json!({"id": id, "remove": k})));
+                }
+            }
+            if v.set.keywords.is_empty() {
+                ui.label(egui::RichText::new(crate::i18n::tr("No keywords yet: type one below")).font(t.font(12.0)).color(t.text_dim));
+            }
+        });
+        // add a keyword
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let key = format!("add:{id}");
+            let mut buf = app.export_page.inputs.remove(&key).unwrap_or_default();
+            let r = ui.add_sized(
+                [(ui.available_width() - 60.0).clamp(80.0, 260.0), ROW_H],
+                egui::TextEdit::singleline(&mut buf).hint_text(crate::i18n::tr("add a keyword")),
+            );
+            register(ui.ctx(), format!("field:exportSetAdd-{id}"), r.rect);
+            let go = text_button(ui, &format!("exportSetAdd-{id}"), "add.", false).clicked()
+                || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            if go && !buf.trim().is_empty() {
+                cmds.push(("exportPage.setEdit", json!({"id": id, "add": buf})));
+                buf.clear();
+            }
+            app.export_page.inputs.insert(key, buf);
+        });
+    });
+}
+
+// ------------------------------------------------------------------------------- recent, bar
+
+fn recent_section(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let recent = app.ui.export_page.recent.clone();
+    let summary = recent.first().map(|r| r.label.clone()).unwrap_or_else(|| "nothing yet".into());
+    export_dialog::section(ui, "recent", "Recent Exports", &summary, false, |ui| {
+        let t = Tokens::get(ui.ctx());
+        if recent.is_empty() {
+            ui.label(
+                egui::RichText::new(crate::i18n::tr("Exports started from this page show here, to run again.")).font(t.font(12.0)).color(t.text_dim),
+            );
+        }
+        let mut again: Option<usize> = None;
+        for (i, r) in recent.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if text_button(ui, &format!("exportAgain-{i}"), "again.", false)
+                    .on_hover_text(crate::i18n::tr("The same photos with the same settings"))
+                    .clicked()
+                {
+                    again = Some(i);
+                }
+                let text = format!("{} · {}", r.when, r.label);
+                let l = ui.add(egui::Label::new(egui::RichText::new(text).font(t.font(12.5)).color(t.text_label)).truncate());
+                l.on_hover_text(&r.dir);
+            });
+        }
+        if let Some(i) = again
+            && let Err(e) = app.run("exportPage.again", json!({"index": i}))
+        {
+            let ctx = ui.ctx().clone();
+            app.toast(&ctx, e);
+        }
+    });
+}
+
+/// The estimated size of everything checked: the average of up to three photos spread through the
+/// checked list (first, middle, last: one photo alone can be flat or busy), times the count. `None`
+/// until all the samples are rendered.
+pub fn estimate_total(app: &mut LightcraftApp, ctx: &egui::Context, st: &mut OptState) -> Option<u64> {
+    let ids = app.export_page.checked_ids();
+    let n = ids.len();
+    if n == 0 {
+        return Some(0);
+    }
+    let picks: Vec<PhotoId> = if n <= 3 { ids.to_vec() } else { [0, n / 2, n - 1].iter().filter_map(|i| ids.get(*i).copied()).collect() };
+    let mut total = 0u64;
+    let mut known = true;
+    let state = st.state();
+    for (lane, id) in picks.iter().enumerate() {
+        match export_dialog::estimate_for(app, ctx, &state, *id, lane + 1).and_then(|p| p.estimated_bytes) {
+            Some(b) => total = total.saturating_add(b),
+            None => known = false,
+        }
+    }
+    known.then(|| (total as f64 / picks.len().max(1) as f64 * n as f64).round() as u64)
+}
+
+/// `text` on one line, no wider than `max_w`: when it is too long the middle becomes `…`
+/// (`3 photos · 22.9 MB · to /var/folders/…/out`), so the start and the end both show.
+fn fit_middle(p: &egui::Painter, text: &str, font: egui::FontId, color: Color32, max_w: f32) -> std::sync::Arc<egui::Galley> {
+    let full = p.layout_no_wrap(text.to_string(), font.clone(), color);
+    if full.size().x <= max_w {
+        return full;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let build = |keep: usize| -> String {
+        let head = keep.div_ceil(2).min(chars.len());
+        let tail = (keep / 2).min(chars.len().saturating_sub(head));
+        let start: String = chars.iter().take(head).collect();
+        let end: String = chars.iter().skip(chars.len().saturating_sub(tail)).collect();
+        format!("{start}…{end}")
+    };
+    // the most characters that still fit (binary search: a longer text is never narrower)
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if p.layout_no_wrap(build(mid), font.clone(), color).size().x <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    p.layout_no_wrap(build(lo), font, color)
+}
+
+fn bottom_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, bar: Rect, st: &mut OptState, t: &Tokens) {
+    let ctx = ui.ctx().clone();
+    ui.painter().line_segment([pos2(bar.left(), bar.top() - PAD / 2.0), pos2(bar.right(), bar.top() - PAD / 2.0)], Stroke::new(1.0, t.divider));
+    let stats = app.export_page.stats();
+    let n = stats.checked;
+    // the text, left; the button, right
+    let go = Rect::from_min_size(pos2(bar.right() - GO_W, bar.bottom() - GO_H), vec2(GO_W, GO_H));
+    let text_w = (bar.width() - GO_W - PAD).max(80.0);
+    let mut y = bar.top();
+    let est = estimate_total(app, &ctx, st);
+    let size =
+        est.map(|b| format!("≈ {}", lightcraft_engine::export::human_bytes(b))).unwrap_or_else(|| if n == 0 { "0 B".into() } else { "…".into() });
+    let to = destination(&st.opts, &st.dir).map(|d| short(&d)).unwrap_or_else(|| "next to the originals".into());
+    let summary = format!("{n} photo{} · {size} · to {to}", if n == 1 { "" } else { "s" });
+    let line = |ui: &mut egui::Ui, y: &mut f32, text: String, color: Color32, id: &str, weight: bool| {
+        let r = Rect::from_min_size(pos2(bar.left(), *y), vec2(text_w, ROW_H));
+        let g = fit_middle(ui.painter(), &text, if weight { t.semibold(12.5) } else { t.font(12.0) }, color, text_w);
+        ui.painter().galley(pos2(r.left(), r.center().y - g.size().y / 2.0), g, color);
+        register(ui.ctx(), format!("label:{id}"), r);
+        *y += LINE;
+    };
+    line(ui, &mut y, summary, t.text, "exportSummary", true);
+    let first = {
+        let all = app.export_page.checked_ids();
+        let id = all.first().copied();
+        match id.and_then(|i| app.session.catalog.photo(i)) {
+            Some(p) => format!("first file: {}", st.opts.file_name_in(p, 1, all.len().max(1))),
+            None => "no photo checked".to_string(),
+        }
+    };
+    // second line: the first file's name, or (while exporting) the progress; third: its bar, or what the last export did
+    if app.export.is_none() {
+        line(ui, &mut y, first, t.text_label, "exportFirstFile", false);
+    }
+    if let Some(task) = app.export.as_ref() {
+        let (done, total, current) = task.counts();
+        let paused = task.paused.load(std::sync::atomic::Ordering::Relaxed);
+        let frac = done as f32 / total.max(1) as f32;
+        let label = format!(
+            "{} {} of {}{}",
+            if paused { "paused at" } else { "exporting" },
+            (done + 1).min(total),
+            total,
+            if current.is_empty() { String::new() } else { format!(" · {current}") }
+        );
+        line(ui, &mut y, label, t.text, "exportProgress", false);
+        let slot = Rect::from_min_size(pos2(bar.left(), y), vec2((text_w - 150.0).max(60.0), ROW_H));
+        let barr = Rect::from_center_size(slot.center(), vec2(slot.width(), 8.0));
+        ui.painter().rect_filled(barr, 4.0, t.inset);
+        ui.painter().rect_filled(Rect::from_min_size(barr.min, vec2(barr.width() * frac.clamp(0.0, 1.0), 8.0)), 4.0, t.accent);
+        register(ui.ctx(), "progress:exportPage", slot);
+        let mut row = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(Rect::from_min_size(pos2(slot.right() + 8.0, y), vec2(142.0, ROW_H)))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        row.spacing_mut().item_spacing.x = 8.0;
+        if text_button(&mut row, "exportPagePause", if paused { "resume." } else { "pause." }, paused).clicked() {
+            crate::export_task::toggle_pause(app);
+        }
+        if text_button(&mut row, "exportPageCancel", "cancel.", false).clicked() {
+            crate::export_task::cancel_all(app);
+        }
+    } else if let Some(d) = app.export_page.done.clone() {
+        let row_r = Rect::from_min_size(pos2(bar.left(), y), vec2(text_w, ROW_H));
+        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(row_r).layout(Layout::left_to_right(Align::Center)));
+        row.spacing_mut().item_spacing.x = 8.0;
+        let msg = format!("done · {} file{}", d.count, if d.count == 1 { "" } else { "s" });
+        row.label(egui::RichText::new(msg).font(t.font(12.5)).color(t.text));
+        if text_button(&mut row, "exportPageOpen", "open.", false).on_hover_text(crate::i18n::tr("Show the folder")).clicked()
+            && let Err(e) = app.run("exportPage.openFolder", json!({}))
+        {
+            app.toast(&ctx, e);
+        }
+    }
+    // the button: bigger than every other one, in the accent colour
+    // online gallery.: above the button
+    online_gallery(app, ui, Rect::from_min_size(pos2(bar.right() - GO_W, bar.top()), vec2(GO_W, ROW_H)), st);
+    // the gallery it makes: its name, and its link once made
+    let gallery_name = st.opts.package.as_ref().filter(|p| p.jpg && p.gallery_jpg).map(|p| p.folder_name());
+    if let Some(name) = gallery_name {
+        let done = app.export_page.done.clone().filter(|_| app.export.is_none());
+        let link = done.as_ref().and_then(|d| d.link.clone());
+        let text = match &link {
+            Some(_) => format!("gallery “{name}” is ready"),
+            None => format!("gallery “{name}” is made when you export"),
+        };
+        let r = Rect::from_min_size(pos2(bar.left(), bar.top() + 3.0 * LINE), vec2(text_w - if link.is_some() { 64.0 } else { 0.0 }, ROW_H));
+        let g = fit_middle(ui.painter(), &text, t.font(12.0), t.text_label, r.width());
+        ui.painter().galley(pos2(r.left(), r.center().y - g.size().y / 2.0), g, t.text_label);
+        register(ui.ctx(), "label:exportGalleryLink", r);
+        if let Some(l) = &link {
+            ui.interact(r, egui::Id::new("export-gallery-link"), Sense::hover()).on_hover_text(l);
+        }
+        if let Some(l) = link {
+            let b = Rect::from_min_size(pos2(r.right() + 8.0, r.top()), vec2(56.0, ROW_H));
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(b).layout(Layout::left_to_right(Align::Center)));
+            if text_button(&mut row, "exportGalleryCopy", "copy.", false).on_hover_text(crate::i18n::tr("Copy the gallery's link")).clicked() {
+                ctx.copy_text(l);
+            }
+        }
+    }
+    let (r, resp) = (go, ui.interact(go, egui::Id::new("export-page-go"), Sense::click()));
+    register(ui.ctx(), "button:exportPageGo", r);
+    let fill = if resp.is_pointer_button_down_on() {
+        t.accent.gamma_multiply(0.85)
+    } else if resp.hovered() {
+        crate::widgets::lerp(t.accent, Color32::WHITE, 0.12)
+    } else {
+        t.accent
+    };
+    ui.painter().rect_filled(r, CornerRadius::same(8), fill);
+    let label = "export.".to_string();
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, crate::i18n::tr(&label), t.semibold(20.0), crate::theme::text_on(fill));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "export."));
+    if resp.clicked() {
+        app.export_page.deferred.push(("exportPage.export", json!({})));
+    }
+    let _ = Sense::hover();
+}

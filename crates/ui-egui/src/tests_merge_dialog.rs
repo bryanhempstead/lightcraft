@@ -1,6 +1,6 @@
 //! Headless tests of the Panorama Merge Preview dialog: centred on the screen at any size, its own
 //! window, the crop frame drawn over the preview and dragged with the mouse (corner, edge, inside),
-//! and the aspect. menu that locks it to a shape.
+//! and the aspect. chips (free. + the Crop tool's list) that lock it to a shape.
 
 use std::time::Duration;
 
@@ -215,17 +215,14 @@ fn dragging_inside_the_frame_moves_it_and_outside_pans_the_zoomed_preview() {
     assert_eq!(opts(&h).crop, f, "the frame did not move");
 }
 
-/// The aspect. menu: 16:9 fits a 16:9 frame in the current one, then a corner drag keeps it.
+/// The aspect. chips: 16:9 fits a 16:9 frame in the current one, then a corner drag keeps it.
 #[test]
 fn picking_16_9_gives_that_ratio_and_a_corner_drag_keeps_it() {
     let mut h = demo([2000.0, 1000.0]);
+    h.app.ui.settings.crop_aspects = ["original", "16x9", "4x5"].map(String::from).to_vec();
     open(&mut h, [0.05, 0.1, 0.85, 0.7]);
     let start = frame(&h);
-    click(&mut h, "button:mergeAspect");
-    for key in crate::merge::ASPECTS {
-        let _ = widget(&h, &format!("button:mergeAspect-{key}"));
-    }
-    click(&mut h, "button:mergeAspect-16:9");
+    click(&mut h, "button:mergeAspect-16x9");
     let c = opts(&h).crop.expect("a frame was fitted");
     assert!((pixel_ratio(c) - 16.0 / 9.0).abs() < 1e-3, "{c:?} {}", pixel_ratio(c));
     assert!(
@@ -233,7 +230,7 @@ fn picking_16_9_gives_that_ratio_and_a_corner_drag_keeps_it() {
         "inside the old frame: {start:?} -> {c:?}"
     );
     assert!(((c[0] + c[2]) / 2.0 - (start[0] + start[2]) / 2.0).abs() < 1e-9, "centred on it");
-    assert_eq!(h.app.merge.crop_aspect, Some("16:9"));
+    assert_eq!(h.app.merge.crop_aspect.as_deref(), Some("16x9"));
     // a corner drag keeps the shape (bottom-right in, then top-left out)
     let br = widget(&h, "mergeCropHandle:2").center();
     drag(&mut h, br, br - egui::vec2(40.0, 5.0), 10);
@@ -241,20 +238,103 @@ fn picking_16_9_gives_that_ratio_and_a_corner_drag_keeps_it() {
     assert!((pixel_ratio(d) - 16.0 / 9.0).abs() < 1e-3, "{d:?} {}", pixel_ratio(d));
     assert!(d[2] - d[0] < c[2] - c[0] - 0.01, "it shrank: {c:?} -> {d:?}");
     assert!((d[0] - c[0]).abs() < 1e-9 && (d[1] - c[1]).abs() < 1e-9, "the opposite corner stayed");
-    // original. is the picture's own shape; free. lets go
-    click(&mut h, "button:mergeAspect");
-    click(&mut h, "button:mergeAspect-original.");
+    // original is the picture's own shape; free lets go
+    click(&mut h, "button:mergeAspect-original");
     let o = opts(&h).crop.expect("frame");
     assert!((pixel_ratio(o) - PIC[0] as f64 / PIC[1] as f64).abs() < 1e-3, "{o:?}");
-    click(&mut h, "button:mergeAspect");
-    click(&mut h, "button:mergeAspect-free.");
+    click(&mut h, "button:mergeAspect-free");
     assert_eq!(h.app.merge.crop_aspect, None);
-    // 16:9 once more, for the screenshot
-    click(&mut h, "button:mergeAspect");
-    click(&mut h, "button:mergeAspect-16:9");
+    // 16:9 once more
+    click(&mut h, "button:mergeAspect-16x9");
     let faults = layout_faults(&h, widget(&h, "dialog:window"));
     assert!(faults.is_empty(), "{}", faults.join("\n"));
-    shot(&mut h, "merge-dialog-16x9.png");
+}
+
+/// The merge window offers free. and exactly the Crop tool's list, in its order (no list of its own).
+#[test]
+fn the_merge_aspects_are_the_crop_strips_list() {
+    let mut h = demo([2000.0, 1000.0]);
+    h.app.ui.settings.crop_aspects = ["original", "4x5", "8.5x11"].map(String::from).to_vec();
+    open(&mut h, [0.05, 0.1, 0.85, 0.7]);
+    let ids = ["free", "original", "4x5", "8.5x11"];
+    let rects: Vec<egui::Rect> = ids.iter().map(|k| widget(&h, &format!("button:mergeAspect-{k}"))).collect();
+    assert!(!h.app.widgets.iter().any(|(w, _)| w == "button:mergeAspect-16x9"), "16x9 is not ticked in Settings");
+    assert!(!h.app.widgets.iter().any(|(w, _)| w == "button:mergeAspect"), "no hidden menu any more");
+    // (reading order: a chip that wrapped is on the next line)
+    assert!(rects.windows(2).all(|w| w[0].top() < w[1].top() - 1.0 || w[0].left() < w[1].left()), "in the strip's order: {rects:?}");
+    // the list changed in Settings: the chips follow
+    h.app.ui.settings.crop_aspects = ["21x9"].map(String::from).to_vec();
+    h.settle(SETTLE);
+    let _ = widget(&h, "button:mergeAspect-21x9");
+    assert!(!h.app.widgets.iter().any(|(w, _)| w == "button:mergeAspect-4x5"), "only what the list holds");
+}
+
+/// 4x5 is portrait as written: the frame is 4/5 in pixels, and a corner drag keeps it.
+#[test]
+fn picking_4x5_gives_a_portrait_frame_and_a_drag_keeps_it() {
+    let mut h = demo([2000.0, 1000.0]);
+    h.app.ui.settings.crop_aspects = ["original", "4x5", "8.5x11"].map(String::from).to_vec();
+    open(&mut h, [0.05, 0.1, 0.85, 0.7]);
+    click(&mut h, "button:mergeAspect-4x5");
+    let c = opts(&h).crop.expect("a frame was fitted");
+    assert!((pixel_ratio(c) / 0.8 - 1.0).abs() < 0.01, "{c:?} {}", pixel_ratio(c));
+    let br = widget(&h, "mergeCropHandle:2").center();
+    drag(&mut h, br, br - egui::vec2(30.0, 4.0), 10);
+    let d = opts(&h).crop.expect("frame");
+    assert!((pixel_ratio(d) / 0.8 - 1.0).abs() < 0.01, "{d:?} {}", pixel_ratio(d));
+    assert!(d[2] - d[0] < c[2] - c[0] - 0.005, "it shrank: {c:?} -> {d:?}");
+    // the dialog with its chips, measured: neighbours 8 px apart, a wrapped line 10 px below, 12 px from the block above and below
+    h.app.ui.settings.crop_aspects =
+        ["original", "1x1", "5x4", "4x5", "3x2", "2x3", "16x9", "9x16", "21x9", "8.5x11", "11x8.5", "4x3", "3x4", "2x1"].map(String::from).to_vec();
+    h.settle(SETTLE);
+    let win = widget(&h, "dialog:window");
+    let mut chips: Vec<egui::Rect> = h.app.widgets.iter().filter(|(w, _)| w.starts_with("button:mergeAspect-")).map(|(_, r)| *r).collect();
+    chips.sort_by(|a, b| a.top().total_cmp(&b.top()).then(a.left().total_cmp(&b.left())));
+    chips.dedup();
+    let mut lines: Vec<Vec<egui::Rect>> = Vec::new();
+    for r in &chips {
+        match lines.last_mut() {
+            Some(l) if (l[0].top() - r.top()).abs() < 2.0 => l.push(*r),
+            _ => lines.push(vec![*r]),
+        }
+    }
+    assert!(lines.len() >= 2, "a long list wraps: {lines:?}");
+    let mut side = f32::MAX;
+    for l in &lines {
+        for w in l.windows(2) {
+            side = side.min(w[1].left() - w[0].right());
+        }
+        assert!(l.iter().all(|r| r.right() <= win.right() - 16.0 + 0.5), "nothing touches the right edge: {l:?} in {win:?}");
+    }
+    let below = lines.windows(2).map(|w| w[1][0].top() - w[0][0].bottom()).fold(f32::MAX, f32::min);
+    println!("chip gaps: side {side:.1} px, wrapped lines {below:.1} px, {} lines of {} chips", lines.len(), chips.len());
+    assert!(side >= 8.0 - 0.5 && below >= 10.0 - 0.5, "side {side}, below {below}");
+    let faults = layout_faults(&h, win);
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
+    shot(&mut h, "merge-dialog-aspects.png");
+}
+
+/// merge.cropAspect: a shape that is not one is an error (nothing changes), free. and original work.
+#[test]
+fn the_crop_aspect_command_refuses_a_bogus_shape() {
+    let mut h = demo([2000.0, 1000.0]);
+    open(&mut h, [0.05, 0.1, 0.85, 0.7]);
+    let before = opts(&h).crop;
+    for bad in [json!({"aspect": "banana"}), json!({"aspect": "0x5"}), json!({"aspect": "1000x1"}), json!({}), json!({"aspect": 4})] {
+        let r = h.app.run("merge.cropAspect", bad.clone());
+        assert!(r.is_err(), "{bad}: {r:?}");
+    }
+    assert_eq!(opts(&h).crop, before);
+    assert_eq!(h.app.merge.crop_aspect, None);
+    let r = h.app.run("merge.cropAspect", json!({"aspect": "4x5"})).expect("4x5");
+    assert_eq!(r["aspect"], "4x5");
+    assert_eq!(h.app.merge.crop_aspect.as_deref(), Some("4x5"));
+    let r = h.app.run("merge.cropAspect", json!({"aspect": "free"})).expect("free");
+    assert_eq!(r["aspect"], "free");
+    assert_eq!(h.app.merge.crop_aspect, None);
+    // no Merge box open: an error too
+    h.app.ui.dialog = None;
+    assert!(h.app.run("merge.cropAspect", json!({"aspect": "4x5"})).is_err());
 }
 
 /// The crop frame is drawn over the preview in Bryan's crop green, and the preview's own pixels
