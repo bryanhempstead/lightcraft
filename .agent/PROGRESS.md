@@ -7,8 +7,14 @@
   export_page/galleries/spacing/wheel/leftoff 79 ok; clippy (vision, enhance, engine, pipeline, ui-egui, web, lightcraft)
   clean; fmt; parity; `xtask wasm` all ok. Live: "1 spot" card on L1008698, slideshow. tab lists his galleries.
 - Saved stranded subagent work: claude/blacks-knee (Sony dark-key knee for Blacks, 42e19d13d, pushed). Render change —
-  needs the Camera Raw bank check (≤0.2 ΔE worse per slider) before merging. Other agent-a* worktrees: landed/stale.
-- Still queued: agent-previews (previews session is producing the no-sweep clone proof).
+  bank-checked 12-01 and REJECTED (DECISIONS.md). Other agent-a* worktrees: a scout says landed/stale except a
+  README paragraph (a1302…) and a make_scene.py sweep tweak (ac623…); not re-checked, nothing deleted.
+- agent-previews is DEAD (12-01 22:40, agreed with its session): review found it deletes old tiles idle 30+ days on first
+  open, re-renders preset/profile/People tiles, and a half-written marker lets the sweep delete unmigrated tiles (those
+  three read in the code by the main session; the rest of the review not re-checked). Don't merge it. Replacement:
+  branch agent-thumbpaths — main's keys unchanged, no migration/sweep, read-only library.thumbPaths, golden keys.
+  Merge only with a main-vs-branch tile hit test that really requests tiles.
+- 22:45: target/debug 120 GB → 36 GB (files unread for 5 h); 104 GB free.
 
 ## 12-01 evening — spots card beside denoise (Claude, side session, branch `claude/spots-card`, NOT merged)
 Bryan: "with the noise area also have the spot removal thing be there as well, especially if you detect dust spots or
