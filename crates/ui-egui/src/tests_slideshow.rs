@@ -253,9 +253,30 @@ fn slideshow_tab_keeps_its_spacing() {
     let never = |_: &str| false;
     let (opts, left_view) = (rect(&all, "scroll:slideshowOptions"), rect(&all, "scroll:slideshowLeft"));
     let regions = [
-        Region { name: "left panel", bounds: left, y_edges: false, view: Some(left_view), fixed: &never, member: &|i, r| is_slideshow_widget(i) && inside(r, left) },
-        Region { name: "centre", bounds: centre, y_edges: false, view: None, fixed: &never, member: &|i, r| is_slideshow_widget(i) && inside(r, centre) && r.center().y > 48.0 },
-        Region { name: "right panel", bounds: right, y_edges: false, view: Some(opts), fixed: &|i| i.starts_with("button:slideshowRender") || i.starts_with("button:slideshowDraft") || i.starts_with("progress:"), member: &|i, r| is_slideshow_widget(i) && inside(r, right) },
+        Region {
+            name: "left panel",
+            bounds: left,
+            y_edges: false,
+            view: Some(left_view),
+            fixed: &never,
+            member: &|i, r| is_slideshow_widget(i) && inside(r, left),
+        },
+        Region {
+            name: "centre",
+            bounds: centre,
+            y_edges: false,
+            view: None,
+            fixed: &never,
+            member: &|i, r| is_slideshow_widget(i) && inside(r, centre) && r.center().y > 48.0,
+        },
+        Region {
+            name: "right panel",
+            bounds: right,
+            y_edges: false,
+            view: Some(opts),
+            fixed: &|i| i.starts_with("button:slideshowRender") || i.starts_with("button:slideshowDraft") || i.starts_with("progress:"),
+            member: &|i, r| is_slideshow_widget(i) && inside(r, right),
+        },
     ];
     let mut bad = Vec::new();
     for r in &regions {

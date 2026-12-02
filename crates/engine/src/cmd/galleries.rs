@@ -390,7 +390,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 false => Err(bad(C, format!("no order {o}"))),
             }
         }),
-        cmd!("gallery.slideshow", "Make Slideshow", [], None, "{id, …} — the same as slideshow.render (the slideshow. tab)", always, |s, p| s.execute("slideshow.render", p)),
+        cmd!("gallery.slideshow", "Make Slideshow", [], None, "{id, …} — the same as slideshow.render (the slideshow. tab)", always, |s, p| s
+            .execute("slideshow.render", p)),
         cmd!(query "gallery.slideshowStatus", "Slideshow Status", [], None, "{renderId?, id?} — the same as slideshow.status", always, |s, p| s.execute("slideshow.status", p)),
         cmd!(query "gallery.proofs", "Print Proofs", [], None, "{} → {proofs} (none: proofs are made in Second Brain)", always, |_, _| Ok(json!({"proofs": []}))),
         cmd!(query "gallery.clientBook", "Client Book", [], None, "{} → {clients: [{id, name, phone, email, shoots, …}], shoots, pending}: LightCraft's own book, else a read-only look at Second Brain's, else empty", always, |s, _| {

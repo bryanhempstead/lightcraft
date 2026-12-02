@@ -79,7 +79,13 @@ fn pool() -> Option<&'static rayon::ThreadPool> {
         {
             let cores = std::thread::available_parallelism().map_or(1, usize::from);
             let threads = (cores / 4).clamp(1, MAX_THREADS);
-            rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("lc-background-{i}")).build().ok()
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|i| format!("lc-background-{i}"))
+                // the OS runs these after the photo on screen (and after other apps' default work)
+                .start_handler(|_| crate::memory::set_thread_background(true))
+                .build()
+                .ok()
         }
     })
     .as_ref()

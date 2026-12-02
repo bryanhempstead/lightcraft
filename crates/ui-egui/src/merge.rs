@@ -228,8 +228,8 @@ pub struct MergeState {
     pub reveal: Option<String>,
     /// The screen size the window is on (`crate::merges::screen_bucket`).
     pub screen: String,
-    /// The crop frame's aspect lock (a key of [`ASPECTS`]); `None`: free.
-    pub crop_aspect: Option<&'static str>,
+    /// The crop frame's aspect lock: an id of the Crop tool's strip (`original`, `4x5`, …); `None`: free.
+    pub crop_aspect: Option<String>,
     /// A crop drag in progress: the handle grabbed and the frame it started from.
     pub crop_drag: Option<(lightcraft_geom::CropHandle, [f64; 4])>,
     /// The Merge box opened for merges. groups: their ids (the first is the one it shows; the
@@ -638,23 +638,16 @@ pub fn dialog_width(ctx: &egui::Context) -> f32 {
     preview_box(ctx).x + GAP + OPTIONS_W
 }
 
-/// The shapes the crop frame can be locked to (`free.`: none; `original.`: the picture's own).
-pub const ASPECTS: [&str; 7] = ["free.", "original.", "1:1", "3:2", "4:3", "16:9", "2:1"];
-
-/// The width / height ratio (in pixels) a key of [`ASPECTS`] locks the frame to, for a picture of
-/// `size` pixels; `None` for `free.`.
-pub fn aspect_ratio(key: &str, size: [usize; 2]) -> Option<f64> {
+/// The width / height ratio (in pixels) a Crop-strip aspect id locks the frame to, for a picture of
+/// `size` pixels: `original` the picture's own, `WxH` read as written (`4x5` is portrait); `None` for
+/// anything else.
+pub fn aspect_ratio(id: &str, size: [usize; 2]) -> Option<f64> {
     let (w, h) = (size[0] as f64, size[1] as f64);
-    let r = match key {
-        "original." if w > 0.0 && h > 0.0 => w / h,
-        "1:1" => 1.0,
-        "3:2" => 3.0 / 2.0,
-        "4:3" => 4.0 / 3.0,
-        "16:9" => 16.0 / 9.0,
-        "2:1" => 2.0,
-        _ => return None,
-    };
-    Some(r)
+    if id == "original" {
+        return (w > 0.0 && h > 0.0).then_some(w / h);
+    }
+    let (x, y) = lightcraft_geom::parse_aspect(id)?;
+    Some(x / y)
 }
 
 /// A crop frame (`[x0, y0, x1, y1]`, normalized) that lies inside the picture and has a size.
@@ -1076,7 +1069,7 @@ fn crop_drag(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response, opts
             && let Some(q) = resp.interact_pointer_pos()
         {
             let grab = ui.input(|i| i.pointer.press_origin()).map_or_else(|| g.norm(q), |o| g.norm(o));
-            let ratio = app.merge.crop_aspect.and_then(|k| aspect_ratio(k, size));
+            let ratio = app.merge.crop_aspect.as_deref().and_then(|k| aspect_ratio(k, size));
             let from = lightcraft_geom::CropGeometry { rect: lightcraft_geom::Rect::new(start[0], start[1], start[2], start[3]), angle: 0.0 };
             let r = lightcraft_geom::drag_crop(from, handle, grab, g.norm(q), size[0] as f64, size[1] as f64, ratio).rect;
             let c = [r.x0, r.y0, r.x1, r.y1];
@@ -1096,39 +1089,65 @@ fn crop_drag(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response, opts
     }
 }
 
-/// `crop.`: the shape the crop frame is locked to (an aspect. menu: free., the picture's own, …).
-/// Picking one fits the largest frame of that shape in the frame there is, centred on it.
+/// `crop.`: the shape the crop frame is locked to, as a row of chips: free., then the Crop tool's
+/// own aspect list (Settings ▸ crop.), in its order. Picking one (`merge.cropAspect`) fits the
+/// largest frame of that shape in the frame there is, centred on it.
 fn crop_section(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) {
     let t = crate::theme::Tokens::get(ui.ctx());
     ui.label(egui::RichText::new(crate::i18n::tr("crop.")).color(t.text_label));
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let btn = crate::widgets::text_button(ui, "mergeAspect", "aspect.", app.merge.crop_aspect.is_some())
-            .on_hover_text(crate::i18n::tr("The shape of the crop frame: drag its corners, edges or inside on the preview"));
-        ui.label(egui::RichText::new(crate::i18n::tr(app.merge.crop_aspect.unwrap_or("free."))).color(t.text_dim));
-        let close = egui::Popup::default_response_id(&btn);
-        egui::Popup::menu(&btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
-            for key in ASPECTS {
-                let picked = app.merge.crop_aspect.unwrap_or("free.") == key;
-                if crate::widgets::text_button(ui, &format!("mergeAspect-{key}"), key, picked).clicked() {
-                    pick_aspect(app, opts, key);
-                    egui::Popup::close_id(ui.ctx(), close);
-                }
+    ui.add_space(8.0);
+    let choices: Vec<String> =
+        std::iter::once("free".to_string()).chain(app.ui.settings.crop_aspects.iter().filter_map(|a| crate::crop_strip::norm(a))).collect();
+    let mut picked: Option<String> = None;
+    ui.horizontal_wrapped(|ui| {
+        // chips 8 px apart, wrapped lines 10 px apart (DESIGN.md §15)
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+        let on = app.merge.crop_aspect.as_deref().unwrap_or("free");
+        ui.label(egui::RichText::new(crate::i18n::tr("aspect.")).color(t.text_dim));
+        for id in &choices {
+            let label = if id == "free" { "free.".to_string() } else { crate::crop_strip::label(id) };
+            let r = crate::widgets::text_button(ui, &format!("mergeAspect-{id}"), &label, on == id)
+                .on_hover_text(crate::i18n::tr("The shape of the crop frame: drag its corners, edges or inside on the preview"));
+            if r.clicked() {
+                picked = Some(id.clone());
             }
-        });
+        }
     });
+    if let Some(id) = picked {
+        // through the command, on this dialog's options (the dialog on screen is a copy of the app's)
+        let held = app.ui.dialog.replace(crate::state::Dialog::Merge { opts: std::mem::take(opts) });
+        let _ = app.run("merge.cropAspect", json!({"aspect": id}));
+        if let Some(crate::state::Dialog::Merge { opts: o }) = app.ui.dialog.take() {
+            *opts = o;
+        }
+        app.ui.dialog = held;
+    }
 }
 
-/// Lock the crop frame to `key` of [`ASPECTS`] and fit it in the frame there is now.
-pub fn pick_aspect(app: &mut LightcraftApp, opts: &mut MergeDialog, key: &'static str) {
-    let Some((size, info)) = app.merge.preview.as_ref().map(|p| (p.1, p.3.clone())) else { return };
-    let Some(ratio) = aspect_ratio(key, size) else {
-        app.merge.crop_aspect = None;
-        return;
+/// `merge.cropAspect {aspect: "free" | "original" | "WxH"}`: lock the Merge box's crop frame to a
+/// shape of the Crop tool's strip and fit the largest frame of it in the frame there is, centred
+/// on it; `free` lets go of the lock.
+pub fn set_crop_aspect(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    let given = p.get("aspect").and_then(Value::as_str).ok_or("merge.cropAspect: {aspect: \"free\" | \"original\" | \"WxH\"}")?;
+    let id = if given.trim().eq_ignore_ascii_case("free") {
+        None
+    } else {
+        Some(crate::crop_strip::norm(given).ok_or_else(|| format!("merge.cropAspect: `{given}` is not a shape (free, original or WxH like 4x5)"))?)
     };
-    app.merge.crop_aspect = Some(key);
-    opts.crop = Some(fit_aspect(crop_frame(opts, &info), ratio, size));
+    let (size, info) = app.merge.preview.as_ref().map(|p| (p.1, p.3.clone())).ok_or("merge.cropAspect: the merge preview is not there yet")?;
+    let ratio = match &id {
+        Some(id) => Some(aspect_ratio(id, size).ok_or_else(|| format!("merge.cropAspect: `{given}` has no shape on this picture"))?),
+        None => None,
+    };
+    let Some(crate::state::Dialog::Merge { opts }) = app.ui.dialog.as_mut() else {
+        return Err("merge.cropAspect: the Merge box is not open".into());
+    };
+    if let Some(ratio) = ratio {
+        opts.crop = Some(fit_aspect(crop_frame(opts, &info), ratio, size));
+    }
+    let crop = opts.crop;
+    app.merge.crop_aspect = id.clone();
+    Ok(json!({"aspect": id.unwrap_or_else(|| "free".into()), "crop": crop}))
 }
 
 /// The options of a merge of `opts.command`'s kind — the Merge dialog's, and the merge. page's

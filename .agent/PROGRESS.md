@@ -1,5 +1,53 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-01 20:50 — main session: evening batch live
+- Merged + live (20:48 start, main a74785fe3): export page (e19ccbd30), left off per folder (563be002d), ⇧+wheel run pick
+  (a74785fe3), denoise-remove restores NR (5af576758), storage session's dev debug-info trim (04e2de3b2).
+- Checked: left-off/filmstrip/grid/shoot + wheel/detail tests green, clippy ui-egui clean, fmt, parity. Live screenshot:
+  export. tab present, filmstrip on the left-off photo. Bryan had quit the app; opened fresh with the new build.
+- Still queued: dust/spots card (claude/spots-card, ~/crafts/lc-hsl), agent-previews (needs no-sweep proof).
+## 12-01 — ⇧+wheel picks a run of photos (Claude, side session, branch `claude/shift-wheel`, NOT merged)
+Bryan 12-01 (wheel stepping works for him): "if i hit shift and scroll i want to be able to mass select them like that
+too". ⇧ + wheel over the photo (Steps Photos mode, same gates: Fit, no tool / brush / Crop / panel) steps one photo
+and picks the run from the photo clicked last (as ⇧-click; else the current one) on top of what was picked; scrolling
+back shrinks the run; any other pick ends it (`detail::shift_wheel_step`, `UiState::wheel_run`). macOS sends a mouse's
+⇧-wheel as a horizontal scroll: either axis counts while ⇧ is held. Plain wheel unchanged. `library.select`'s `range`
+mode only adds, so the run is kept in the UI and set with `replace`, the anchor first (the next ⇧-click runs from it).
+Tests `tests_wheel_photos.rs` (⇧×3 from photo 1 → 1–4, back ×1 → 1–3, vertical + sideways, a ⇧ burst, zoomed / Crop).
+## 12-01 evening — "left off" per folder (Claude, side session, branch claude/leftoff-folder, NOT merged)
+Bryan: clicking back on a folder "jump[ed] way ahead" of the photo being edited, and left off. "went to all photos and took
+me somewhere more random".
+- [x] **Strips follow a new list**: `grid::follow_active` now also takes a list fingerprint (`grid::list_id` = source +
+  left-off jump count). Opening another folder (or All Photos) with the same active photo used to keep the old scroll
+  offset, which pointed elsewhere in the new list; now grid and filmstrip bring the active photo into view, and a stale
+  filmstrip click no longer holds the strip still in the new list. A click on the strip still never scrolls it.
+- [x] **left off. stays in the open folder**: `leftoff::resume` with a folder open goes to the photo remembered there
+  (`remembered()`: this folder, one inside it or around it); into the subfolder that visit was in (a shoot's camera
+  folder), never to a folder beside it or to All Photos. Nothing remembered → "Nothing to go back to in this folder yet".
+  All Photos / albums and the launch resume keep the library-wide last spot.
+- Tests: `tests_leftoff_folder.rs` (5, all fail with the fixes off). ui-egui lib: all pass bar two crop timing tests that
+  pass alone. Not checked in his live app yet (needs merge + restart).
+- Merge note: claude/export-page also edits `leftoff::resume`'s view match (ViewMode::Export arms) — small overlap.
+## 12-01 — disk full: smaller dev builds + daily target trim (Claude, storage session)
+- Disk was 100% full; target/debug alone ~100 GB (deps 86 GB, incremental 30 GB, many agents' feature sets). Trimmed
+  stale incremental sessions + 51 clean agent worktrees (8 dirty/busy kept).
+- Cargo.toml: `[profile.dev] debug = "line-tables-only"`, `[profile.dev.package."*"] debug = false` → lightcraft-color
+  test build 223 MB → 108 MB. One-time full recompile for every session on next build.
+- `tools/clean-target.sh` + crontab `0 5 * * *`: deletes target files not read in 3 days (atime) and incremental
+  sessions untouched 3 days. Old full-debug artifacts age out within ~3 days.
+
+## 12-01 18:20 — main session: two restarts, everything handed over is live
+- Live (17:15 + 18:16 starts, main b33089f6a): missing photos (! badge, sweep, remove.missing., sync remove-missing; drive-off
+  never removed — live check: 164 BONUSBOY M262 files really deleted outside LightCraft, 100 on unmounted
+  hempstead.studio), merge finder 2 (LR panos 3/25 → 12/25), highlight reconstruction (no pink ring), A key, HSL fix +
+  denoise card, step-grab (wheel/next photo/grab; Bryan confirmed the wheel), pano pop-up, Monogram dial lag,
+  galleries-solo (12 galleries imported on start), rating pill margins + flag hover names.
+- Installed app: Info.plist LSEnvironment LIGHTCRAFT_CONTROL_PORT=7980 (Dock launches serve the control port).
+- Red: tests_enhance::in_place_denoise… with --features enhance (worker on claude/enhance-test-1201). Known pre-existing:
+  xtask wasm (cull.rs vision expression).
+- Queue (side sessions resume 8 pm): ⇧-scroll pick run (step-grab session), spots card (HSL session, claude/spots-card),
+  left off per folder (Monogram session), export page + slideshow (galleries session).
+
 ## 12-01 — galleries run on their own + two-way sync with Second Brain (Claude, galleries side session, branch claude/galleries-solo)
 - [x] Own store `~/Library/Application Support/LightCraft/galleries/galleries.json` (Second Brain's shape, imported once), own
   client-page server (port 8798+, Second Brain's page template), `folder.` → gallery, no offline/read-only state.
@@ -10,6 +58,97 @@
   propagates, his file byte-identical afterwards). Proof dirs in the galleries session scratchpad (proof-galleries, proof-sync).
 - Known: Second Brain's Client tab only re-reads on open/refresh (no timer) → a LightCraft change shows there on next open.
   Second Brain's own PATCH also writes the NAS _state record (a test record was removed by hand). Slideshows: not yet (next).
+## 12-01 — Monogram Temperature / Tint delay (Claude, side session of the render-fixes session, branch claude/pensive-elbakyan-691c1a)
+- [x] **Monogram dial delay** (Bryan: "if i use my monogram device there is a delay … it loads when i slow down or
+  stop"; "the increments are good it just feels like there is a delay"). His turns.log right before: Temperature at
+  ~55 lines/s. Cause: a white balance step changes the scene-linear key, so every draft rebuilt every spatial plane
+  (log_l, clarity/texture/dehaze bases, CPU texture detail, scene map, haze: 50–330 ms) and, on a CROPPED photo, also
+  re-measured the whole uncropped photo on the CPU (`analyse` → `globals`, ~0.5 s) before each draft. Exposure reuses
+  both. Fix: `Plan::bridge_key` (= lin_key without WB) — a `Quality::Draft` render whose image changed only in WB takes
+  the cached planes (GPU + CPU) and the cached whole-photo statistics (`StageCache::analysis(.., bridge)`); the sharp
+  render after the 350 ms settle rebuilds both. Spots / NR / optics / geometry are never bridged.
+- Measured (`console_dial_lag`, his R6 CR3 with NR/clarity/texture/dehaze edits, 2048×1122, ~55 ticks/s; new
+  `LC_BENCH_GAP_MS`): Temperature before 10 drafts in 2 s, tick→screen median 283 ms (Tint 450 ms); cropped
+  Temperature 0–1 drafts, median 2.1–8.3 s. After (machine load 300–450 from other sessions): Temperature 42 drafts,
+  median 73 ms vs Exposure 57 ms in the same run; cropped Temperature 63 drafts median 46 ms, Tint 54, Exposure 49.
+  Last draft vs fresh draft: mean |Δ| 0.1/255 on the GPU demo drag, up to ~7 on a 4000 K jump on a synthetic sun scene
+  (the sharp render replaces it).
+- Tests: `tests_wb_bridge` (planes kept / rebuilt, cropped statistics kept — fails without the fix), gpu
+  `tests/wb_drag.rs`. Not done: Bryan trying it on the console (needs.you test.); mouse drags of Temp/Tint get the
+  same speed-up.
+## 12-01 — "merge as panorama?" card + aspect in the panorama window (Claude side session, branch claude/pano-suggest-1201)
+- [x] **LC-MERGE-SUGGEST** (Bryan: "if I select two or more photos that are right beside each other, give me an optional
+  pop-up for merging for panoramic"). Library grid / loupe: 2–60 picked photos in one unbroken run of the shown order →
+  `Session::pano_hint_check` (engine `pano_hint.rs`, background, cached per set): yes when an open panorama group holds
+  them all, or the finder's own `plan` + `decide` on their thumbnails sees exactly them as one panorama (no new rules;
+  merge_find.rs untouched). Card bottom-right of the canvas (moves left if it would cover a picked photo):
+  `merge as panorama?` `pano.` (`merge.hintPano` → Panorama Merge Preview) `no.` (`merge.hintNo`, remembered per set in
+  ui.json `panoHintNo`, ≤ 500). Headless `busy()` waits for the check.
+- [x] **LR-MERGE-PANO aspect** ("in the panoramic area, give me aspect ratio … the same ones that we do in the crop
+  area"): the hidden 7-item `aspect.` menu is gone; crop. aspect. chips = `free.` + `settings.crop_aspects` (the Crop
+  strip's own ticked list, ids `original` / `WxH`), `merge.cropAspect {aspect}`; drags keep the shape.
+- Proof (headless release `lightcraft-cli snapshot`, fresh scratch library of his real C&J raws L1003335–45, no window):
+  ⇧-click L1003339–41 → card after ~4 s (finder said pano from pixels); pano. → preview; chips showed his list
+  free. orig. 1.1. 4.5. 3.2. 16.9.; 16.9 / 1.1 / 3.2 frames right; merge. → L1003341-Pano.dng rendered 1600×1066 (3:2).
+  ⌘-click 3341 + 3339 (not neighbours): no card. 3336 + 3335 (neighbours, same ceremony, not a pano): no card. no. →
+  re-picking the set: no card. Tests: tests_pano_hint.rs (5), tests_merge_dialog.rs (aspect: 3 new), tests_merges.rs (3).
+- Not done: card isn't offered in Develop (kept out of the way while editing); not seen in his live app (main session
+  merges + restarts).
+## 12-01 — next-photo delay, grab on click, wheel steps photos (Claude, side session, branch `claude/step-grab`, merged 7fc64b268; Bryan: wheel works)
+Bryan 12-01: "still dealing with the next photo delay and grab photo bug … nothing i asked for yesterday was actually
+done". Both reproduced in a release build (port 18741) on an APFS clone of his library, his real M262 DNGs
+(Erika and Connor wedding), load 120–220 (other sessions compiling) — before and after on fresh photos, interleaved.
+Proof (timings, screenshots): side-session notes `local_fea3235f…/step-grab-evidence/README.md`.
+- [x] **Next photo delay.** Arrow key → sharp photo: before median 6–12 s, worst 23 s, 5 of 12 never sharp in 30 s,
+  UI stalls to 2.7–4.8 s; after median 1.1–2.1 s, worst 1.8–6.1 s, UI stalls ≤ 0.1 s. Cause (trace + `sample`): the
+  sharp render started on time but ran 9–26 s — its decode/develop shared one CPU pool with filmstrip thumbnails,
+  neighbour prefetch, full-size background decodes and the merge-finder, all at the same OS priority as ~150 compiler
+  threads; and a quick step queued the new photo's sharp render behind the old photo's (one waited 11 s). Fix: on-screen
+  renders run on `memory::interactive` (own rayon pool, macOS QoS user-initiated), background pool / thumbnails /
+  prefetch at QoS utility (`lightcraft-sysmem::set_thread_urgency`, second FFI call there; CLAUDE.md/AGENTS.md updated);
+  sharp renders take turns between two groups per photo (`render::sharp_group`: a new photo never waits for the one
+  just left; a held arrow runs at most two). Review follow-ups: each job sets its own thread class (job threads are
+  shared — the stand-in and display prep stay interactive), the global rayon pool is made on the main thread before
+  any thread is lowered, and `lightcraft-cli` installs the same hook (headless / MCP). Timings above were taken before
+  these follow-ups (no extra windows allowed after 12-01 coordination; checked by tests + ci).
+- [x] **Grab on click.** Real-timed clicks (each press / move / release its own control request): before 4 of 6
+  ordinary clicks grabbed ("1 photo" pill) — a mouse still sliding, 7 px drift, slow 9 px wobble, 18 px flick; after
+  0 of 6 in the filmstrip and the Library grid, all select; a deliberate hold-and-drag still carries photos.
+  **Why the Nov 30 fix (6c2cd7081) missed:** its 6 px threshold equals egui's own click tolerance, so every click that
+  drifted ≥ 6 px still grabbed, and its test only jiggled 2–3 px in one frame. Now 12 pt AND 0.15 s held; a release that
+  never picked photos up is a click (`grid::photo_press`). Test `clicks_that_drift_or_flick_select_and_never_grab`.
+- [x] **Wheel over the photo steps photos** (Bryan 12-01, View ▸ Scroll Wheel ▸ Steps Photos, his saved setting): it
+  only stepped on line notches; his MX Master (Logi Options+) and trackpad send point deltas → nothing. Now one notch
+  or one smooth-scroll / trackpad burst (0.2 s quiet gap ends it; momentum never skips ten) = one photo, only at fit
+  with no Crop / Masking / Remove / Red Eye / brush / tool and not over the side panels (`detail::photo_wheel`);
+  zoomed in it zooms / pans as Auto; a picked side slider still takes the wheel. Tests `tests_wheel_photos.rs`.
+- Control channel: `ui.click {state: down|up}` (hold the button across frames), `ui.inspect` → `draggingPhotos`.
+- Not proven: which event kind his own mouse sends (both work now); the "All Photos" view rendered ~30 thumbnails of
+  Iceland 2022 photos while he stepped the wedding (not traced further: the folder view asks only filmstrip +
+  Navigator thumbs). His live app still has the old code until this branch is merged and restarted (12-01: Bryan tried the wheel there and
+  it didn't step — expected, main has no `photo_wheel`; his ui.json already says `wheel: "photos"`).
+## 12-01 afternoon — HSL "still trash" + noisy photos get the denoise card (Claude HSL side session, branch claude/hsl-fix in ~/crafts/lc-hsl, NOT merged)
+- [x] Live app (started 10:04) already had the overnight fix e01945f8c, so the complaint was real, not a stale build.
+- [x] **Targeted drag froze**: every 2-point step re-rendered a 1024 px sample; 25-step drag on his R6 raw 6.2 s → 1.6 s
+  (load ~95; one sample at the press now). Drag also scrolls the HSL sliders into view; all. has hue./sat./lum. targets;
+  hold-H/J/K drag shows that tab and a quick hold-H drag no longer toggles fav.
+- [x] **HSL sliders vs Camera Raw** (chart sweeps + BHM_4859 rendered in Camera Raw 18.6 at 11 HSL settings): vivid colours
+  clipped to black/white at ±100, Blue Lum −100 turned white water blue. Table chroma axis → 0.42 (LCT3, `hslfix.py`),
+  neutral Luminance nodes zeroed, ProPhoto clip; GPU mirrored. Chart >ΔE5 patches 637 → 94; real raw all settings ≤ 1.06 ΔE.
+- [x] **Denoise card** on measured noise (`pipeline::noise`, threshold 3.0), not only ISO: pushed ISO-100 night raw, Leica
+  ISO 400 pushed, Leica 2500 (and with ISO stripped) now get it; clean daylight R6 raws don't.
+- Proof files (scratchpad of this session): real/real_side_by_side_new.png, chart/hsl_chart_before_after.png,
+  noise/shots/card_11p.png. Not done: Up/Down arrows while hovering, slider hover highlight, ⌘⌥⇧G; chart's ultra-pale
+  vivid blue at Blue Lum −100 still ΔE 29 (Camera Raw clips it); GR3 ISO 125 pushed 2 EV reads 2.87 (no card).
+## 12-01 15:35 — coordination + disk (Claude, coordinator session, Bryan's ask)
+- Disk hit full again (2–9 GB free). Hogs: main target/debug 100G, target/agent-pano 42G, lc-step-grab/target 37G,
+  pensive-elbakyan 13G, lc-hsl 12G — all in use, so only merged idle lc-timesync + moire-1130 targets deleted (~1.8G).
+- Merge queue for the main session (only merger/restarter): step-grab, pano-suggest-1201, hsl-fix, Monogram dials
+  (pensive-elbakyan), galleries (galleries-solo / galleries-nas / export-page, uncommitted work in 2). Crop-knob session done.
+- Every side session told: delete your own target dir right after handoff. Main: after the final restart delete
+  target/debug/incremental + target/agent-*. tests_enhance::in_place_denoise… reported red by step-grab; passes on main for the main session (alone + full suite) — load/env flake.
+- Galleries session 15:40: removed lc-gal-nas, lc-akey + merged galleries branches. Still in progress, NOT ready to merge:
+  claude/galleries-solo (lc-galleries: two-way SB sync, then slideshow tab on the same branch) and claude/export-page (lc-export-page).
 
 ## 12-01 10:05 — main session: last night's work saved + live
 - Bryan: "i gave you all last night … it looks like you did nothing". Cause: the overnight tasks finished but the

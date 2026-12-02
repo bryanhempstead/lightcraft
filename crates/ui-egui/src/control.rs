@@ -91,6 +91,8 @@ pub fn inspect_with(app: &LightcraftApp, ctx: &egui::Context, with_memory: bool)
         "active": app.session.active().map(|p| p.0),
         "selection": app.session.selection.ids.iter().map(|p| p.0).collect::<Vec<_>>(),
         "activeMask": app.session.active_mask,
+        // photos picked up by a drag (grid / filmstrip), None when nothing is carried
+        "draggingPhotos": app.ui.dragging_photos,
         "widgetCount": app.widgets.len(),
         "perf": {"frameMs": app.perf.frame_ms, "logicMs": app.perf.logic_ms, "updateMs": app.perf.update_ms, "maxUpdateMs": app.perf.max_update_ms, "window": app.perf.window, "fps": app.perf.fps, "lastRenderMs": app.renderer.last_main_ms, "renderQueue": app.renderer.queued(), "rendersInFlight": app.renderer.in_flight(), "pendingSlots": app.renderer.pending_slots(), "mergeRunning": app.merge.busy(), "lastMerge": app.merge.last_result, "rendersDone": app.renderer.completed, "thumbTextures": app.renderer.thumb_textures(), "variantTextures": app.renderer.variant_textures(), "detail": crate::tiles::inspect(&app.renderer.tiles), "gpu": (lightcraft_engine::gpu::ready() && lightcraft_engine::gpu::available()).then(lightcraft_engine::gpu::adapter_name).flatten(), "gpuReason": lightcraft_engine::gpu::unavailable_reason(), "gpuFallback": lightcraft_engine::gpu::last_fallback()},
         "loupe": app.loupe_shown.map(|(p, src)| json!({"photo": p.0, "source": src, "pending": app.renderer.is_pending(crate::render::Slot::Main),
@@ -242,9 +244,20 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 push_drag(app, a, b, p.get("steps").and_then(Value::as_u64).unwrap_or(10), m);
             } else {
                 app.synthetic.push(egui::Event::PointerMoved(a));
+                // {state?: "down" | "up"}: only the press or only the release, so a script can hold the
+                // button across frames and real time (a click as a mouse or trackpad sends it)
+                let (press, release) = match s("state") {
+                    Some("down") => (true, false),
+                    Some("up") => (false, true),
+                    _ => (true, true),
+                };
                 for _ in 0..p.get("count").and_then(Value::as_u64).unwrap_or(1) {
-                    app.synthetic.push(egui::Event::PointerButton { pos: a, button, pressed: true, modifiers: m });
-                    app.synthetic.push(egui::Event::PointerButton { pos: a, button, pressed: false, modifiers: m });
+                    if press {
+                        app.synthetic.push(egui::Event::PointerButton { pos: a, button, pressed: true, modifiers: m });
+                    }
+                    if release {
+                        app.synthetic.push(egui::Event::PointerButton { pos: a, button, pressed: false, modifiers: m });
+                    }
                 }
             }
             ctx.request_repaint();

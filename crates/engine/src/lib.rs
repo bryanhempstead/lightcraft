@@ -66,6 +66,7 @@ pub mod merge;
 pub mod merge_find;
 pub mod merge_prefs;
 pub mod originals;
+pub mod pano_hint;
 pub mod people;
 pub mod places;
 pub mod preset_import;
@@ -181,6 +182,9 @@ pub struct Interaction {
     pub label: String,
     pub photo: PhotoId,
     pub original: Arc<DevelopSettings>,
+    /// The targeted tool's colour sample for this drag (`x`, `y`, OkLCh): taken once at the
+    /// press, not re-rendered at every step of the drag.
+    pub targeted_sample: Option<(f64, f64, [f32; 3])>,
 }
 
 /// The last develop edit that may be merged into: the next edit of the same photo and `key` (the
@@ -466,6 +470,8 @@ pub struct Session {
     pub merges_scope: Option<merge_find::Scope>,
     /// merges.: the finder looking on a worker thread ([`Session::merge_find_poll`]).
     pub merge_find_job: Option<merge_find::FindJob>,
+    /// merges.: the "merge as panorama?" suggestion for the selection ([`Session::pano_hint_check`]).
+    pub pano_hint: pano_hint::PanoHint,
     /// merges.: folders the automatic finder read this session (folder → fingerprint).
     pub merge_scanned: std::collections::BTreeMap<String, u64>,
     /// merges.: the defaults per kind (Settings ▸ merge.; the app sets them from its settings).
@@ -618,6 +624,7 @@ impl Session {
             tether: None,
             merges_scope: None,
             merge_find_job: None,
+            pano_hint: Default::default(),
             merge_scanned: Default::default(),
             merge_prefs: Default::default(),
             places: Default::default(),
@@ -1161,7 +1168,7 @@ impl Session {
         }
         let id = self.active().ok_or_else(|| EngineError::Other("no active photo".into()))?;
         let original = self.develop_of(id).unwrap_or_default();
-        self.interaction = Some(Interaction { label: label.into(), photo: id, original });
+        self.interaction = Some(Interaction { label: label.into(), photo: id, original, targeted_sample: None });
         Ok(())
     }
 
@@ -1514,8 +1521,6 @@ mod tests_forget_local;
 #[cfg(test)]
 mod tests_galleries;
 #[cfg(test)]
-mod tests_slideshow;
-#[cfg(test)]
 mod tests_genremove;
 #[cfg(test)]
 mod tests_import;
@@ -1565,6 +1570,8 @@ mod tests_sb_pipeline;
 mod tests_segment;
 #[cfg(test)]
 mod tests_settings_files;
+#[cfg(test)]
+mod tests_slideshow;
 #[cfg(test)]
 mod tests_spots;
 #[cfg(test)]

@@ -62,6 +62,9 @@ pub struct DustView {
 #[derive(Clone, Debug, Default)]
 pub struct DustCounts {
     done: std::collections::HashMap<PhotoId, (std::sync::Weak<DevelopSettings>, usize)>,
+    /// How noisy each photo looked in the same render (the denoise. suggestion; Bryan 2026-12-01), with the settings it
+    /// was measured for.
+    noise: std::collections::HashMap<PhotoId, (std::sync::Weak<DevelopSettings>, lightcraft_pipeline::noise::NoiseLevel)>,
     /// The search running now (photo, key), when one is.
     pending: Option<(PhotoId, std::sync::Weak<DevelopSettings>)>,
     /// How many searches finished (tests check a slider tick doesn't start one).
@@ -83,6 +86,8 @@ pub struct DustCountJob {
     develop_key: u64,
     /// The photo's crop: only specks inside the visible picture count.
     crop: CropGeometry,
+    /// The photo's long edge in pixels (the render is smaller: the noise it shows is read back up to full size).
+    full_long: usize,
     job: crate::media::RenderJob,
 }
 
@@ -92,6 +97,8 @@ pub struct DustCountDone {
     key: std::sync::Weak<DevelopSettings>,
     develop_key: u64,
     pub count: Option<usize>,
+    /// The noise the render shows (`None` when it is too small or too clipped to read one).
+    pub noise: Option<lightcraft_pipeline::noise::NoiseLevel>,
     image: Option<std::sync::Arc<lightcraft_raster::Rgba8>>,
 }
 
@@ -107,7 +114,13 @@ impl DustCountJob {
             let (w, h) = (i.width as f64, i.height as f64);
             found.iter().filter(|s| in_crop(&crop, w, h, s.x, s.y)).map(|s| s.group).collect::<std::collections::HashSet<u32>>().len()
         });
-        DustCountDone { photo, key, develop_key, count, image }
+        // the same render tells how noisy the photo looks with its edits (Exposure and Shadows lifts included)
+        let full_long = self.full_long;
+        let noise = image.as_ref().and_then(|i| {
+            let long = i.width.max(i.height).max(1) as f32;
+            lightcraft_pipeline::noise::measure(i).map(|n| n.scaled(full_long as f32 / long))
+        });
+        DustCountDone { photo, key, develop_key, count, noise, image }
     }
 }
 
@@ -262,7 +275,22 @@ impl Session {
         let job = self.render_job(id, COUNT_EDGE, COUNT_EDGE, false, false)?;
         self.dust_counts.pending = Some((id, key.clone()));
         let crop = self.develop_of(id)?.crop.geometry;
-        Some(DustCountJob { photo: id, key, develop_key, crop, job })
+        let full_long = self.oriented_size(id).map_or(0, |(w, h)| w.max(h) as usize);
+        Some(DustCountJob { photo: id, key, develop_key, crop, full_long, job })
+    }
+
+    /// How noisy photo `id` looked in the last finished background search (the picture as rendered, edits applied), and
+    /// whether that is current for its settings now. `None` before any search finished or when nothing could be read.
+    pub fn noise_level(&self, id: PhotoId) -> Option<(lightcraft_pipeline::noise::NoiseLevel, bool)> {
+        let (key, n) = self.dust_counts.noise.get(&id)?;
+        Some((*n, self.dust_settings(id).is_some_and(|now| now.ptr_eq(key))))
+    }
+
+    /// Record a noise reading for photo `id` as measured now, without rendering (a test hook).
+    pub fn noise_set(&mut self, id: PhotoId, level: lightcraft_pipeline::noise::NoiseLevel) {
+        if let Some(key) = self.dust_settings(id) {
+            self.dust_counts.noise.insert(id, (key, level));
+        }
     }
 
     /// Record `count` specks for photo `id` as found now, without searching (a test hook: a screen test that
@@ -298,6 +326,13 @@ impl Session {
         if self.dust_counts.done.len() >= COUNTS_KEPT {
             self.dust_counts.done.clear();
         }
+        if self.dust_counts.noise.len() >= COUNTS_KEPT {
+            self.dust_counts.noise.clear();
+        }
+        match done.noise {
+            Some(level) => self.dust_counts.noise.insert(done.photo, (done.key.clone(), level)),
+            None => self.dust_counts.noise.remove(&done.photo),
+        };
         self.dust_counts.done.insert(done.photo, (done.key, n));
         self.dust_counts.searches += 1;
         if let Some(img) = done.image

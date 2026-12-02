@@ -4,6 +4,12 @@
 //! OkLCh (hue × lightness × chroma) of the change it makes: hue rotation (radians), ln chroma ratio
 //! and lightness shift. A render sums its sliders' tables (interpolated between stops) into one
 //! table, which [`lookup`] reads per pixel; Camera Raw's own combinations match that sum.
+//!
+//! The chroma axis runs to 0.42 (the most vivid colours of a wide-gamut photo): beyond the measured
+//! grid's 0.26 the nodes are refitted to Camera Raw's colour chart (`tools/lr-compare/oracle/hslfix.py`),
+//! which keeps very vivid blues, yellows and greens coloured at Luminance ±100 instead of black / white.
+//! Camera Raw never changes the lightness of a neutral colour, so the Luminance tables' chroma-0
+//! nodes are zero.
 
 use std::f32::consts::TAU;
 use std::sync::OnceLock;
@@ -14,7 +20,7 @@ use lightcraft_develop::DevelopSettings;
 pub const NH: usize = 36;
 /// OkLab lightness and chroma axes (clamped at the ends).
 pub const L_AXIS: [f32; 5] = [0.2, 0.4, 0.6, 0.8, 1.0];
-pub const C_AXIS: [f32; 4] = [0.0, 0.06, 0.14, 0.26];
+pub const C_AXIS: [f32; 5] = [0.0, 0.06, 0.14, 0.26, 0.42];
 const NL: usize = L_AXIS.len();
 const NC: usize = C_AXIS.len();
 /// Floats in one table: hue × lightness × chroma × (Δhue, ln chroma ratio, Δlightness).
@@ -33,7 +39,7 @@ fn stored() -> &'static [[Vec<f32>; 4]] {
 }
 
 fn decode(b: &[u8]) -> Option<Vec<[Vec<f32>; 4]>> {
-    if b.get(..4)? != b"LCT2" || b.get(4..9)? != [NH as u8, NL as u8, NC as u8, NOPS as u8, STOPS.len() as u8] {
+    if b.get(..4)? != b"LCT3" || b.get(4..9)? != [NH as u8, NL as u8, NC as u8, NOPS as u8, STOPS.len() as u8] {
         return None;
     }
     let mut p = 9;
@@ -197,7 +203,24 @@ mod tests {
     }
 
     #[test]
+    fn luminance_leaves_neutral_colours_alone() {
+        // the Luminance sliders (ops 16..24) never change a neutral colour's lightness
+        for op in 16..24 {
+            for stop in 0..4 {
+                let t = &stored()[op][stop];
+                for l in [0.2, 0.5, 0.8, 0.97, 1.0] {
+                    for h in [0.0, 1.5, -1.8, 3.0] {
+                        let d = lookup(t, l, 0.0, h);
+                        assert!(d[2].abs() < 1e-6, "op {op} stop {stop} L {l} h {h}: {d:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn malformed_data_is_refused() {
+        assert!(decode(b"LCT3").is_none());
         assert!(decode(b"LCT2").is_none());
         assert!(decode(&RAW[..RAW.len() - 1]).is_none());
     }

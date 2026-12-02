@@ -126,3 +126,20 @@ fn sampling_follows_the_crop_and_rotation() {
     let top = moved(&r).into_iter().fold((String::new(), 0.0), |a, b| if b.1 > a.1 { b } else { a }).0;
     assert_eq!(top, "mixer.aqua.hue", "{r}");
 }
+
+#[test]
+fn a_drag_samples_the_colour_once_not_at_every_step() {
+    // a sample is a whole render: a 40-step drag must not render 40 times (Bryan 12-01: the tool
+    // froze for seconds per step on his raws)
+    let mut s = chart_session("once");
+    let (x, y) = centre(1);
+    s.execute("develop.beginInteraction", &json!({"label": "Targeted Adjustment"})).unwrap();
+    s.execute("develop.targeted", &json!({"target": "sat", "x": x, "y": y, "delta": 1, "fromStart": true})).unwrap();
+    let first = s.interaction.as_ref().and_then(|i| i.targeted_sample).expect("sample kept for the drag");
+    // poison the cached sample: later steps must use it (a fresh sample would pick orange again)
+    s.interaction.as_mut().unwrap().targeted_sample = Some((x, y, [first.2[0], first.2[1], 264f32.to_radians()]));
+    let r = s.execute("develop.targeted", &json!({"target": "sat", "x": x, "y": y, "delta": 20, "fromStart": true})).unwrap();
+    assert!(r.get("mixer.blue.sat").is_some(), "later steps reuse the press sample: {r}");
+    s.execute("develop.endInteraction", &json!({})).unwrap();
+    assert!(s.interaction.is_none());
+}

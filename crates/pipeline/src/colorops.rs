@@ -282,11 +282,11 @@ impl ColorOps {
                 lab[1] *= k;
                 lab[2] *= k;
             }
-            return self.grade(lab);
+            return self.grade(lab, None);
         }
         if let Some(m) = &self.bw_cr {
             let y = m.gray(mul3(&pp_matrices().0, rgb), lightcraft_color::luminance_2020(rgb)).min(1.0);
-            return self.grade(oklab_from_2020([y; 3]));
+            return self.grade(oklab_from_2020([y; 3]), None);
         }
         let [mut l, mut c, mut h] = lab_to_lch(lab);
         if let Some(bw) = &self.bw {
@@ -295,7 +295,7 @@ impl ColorOps {
             let w = band_weights(h);
             let mix: f32 = (0..8).map(|i| w[i] * bw[i]).sum();
             let l = (l + mix * (c / 0.2).min(1.0) * BW_GAIN).max(0.0);
-            return self.grade(lch_to_lab([l, 0.0, h]));
+            return self.grade(lch_to_lab([l, 0.0, h]), None);
         }
         if let Some(t) = &self.table {
             let d = crate::colortab::lookup(t, l, c, h);
@@ -336,12 +336,18 @@ impl ColorOps {
             c *= (1.0 + self.saturation + local_sat).max(0.0);
         }
         h += local_hue;
-        self.grade(lch_to_lab([l, c, h]))
+        // Camera Raw's HSL works in ProPhoto and clips there, so a very vivid colour stays vivid
+        // (a channel pinned at 0 or 1); the output gamut map would otherwise desaturate it towards
+        // its luminance, which is black or white for a saturated blue or yellow. HDR (input above
+        // 1) is only held at 0.
+        let clip = self.table.is_some().then(|| rgb.iter().all(|v| *v <= 1.0));
+        self.grade(lch_to_lab([l, c, h]), clip)
     }
 
-    /// Colour grading on OkLab, then back to linear Rec.2020.
+    /// Colour grading on OkLab, then back to linear Rec.2020. `clip`: `Some(sdr)` clips the result to
+    /// the ProPhoto gamut (also to its top when `sdr`).
     #[inline]
-    fn grade(&self, mut lab: [f32; 3]) -> [f32; 3] {
+    fn grade(&self, mut lab: [f32; 3], clip: Option<bool>) -> [f32; 3] {
         if let Some((wheels, blending, balance)) = &self.grading {
             let m = 0.5 - balance * 0.25;
             let width = 0.15 + blending * 0.5;
@@ -354,7 +360,12 @@ impl ColorOps {
                 lab[0] += k.lum * wt;
             }
         }
-        let rgb = oklab_to_2020(lab);
+        let mut rgb = oklab_to_2020(lab);
+        if let Some(sdr) = clip {
+            let m = pp_matrices();
+            let top = if sdr { 1.0 } else { f32::MAX };
+            rgb = mul3(&m.1, mul3(&m.0, rgb).map(|v| v.clamp(0.0, top)));
+        }
         match &self.grading_cr {
             Some(c) => {
                 let m = pp_matrices();
@@ -545,6 +556,42 @@ mod tests {
         t.mixer.blue.lum = 50.0;
         let b3 = ColorOps::new(&t).apply([0.05, 0.1, 0.5], 0.0, 0.0);
         assert!(b3.iter().zip(b2).all(|(x, y)| (x - y).abs() < 1e-6), "{b3:?} vs {b2:?}");
+    }
+
+    /// Blue Luminance −100 on a hyper-saturated blue (ProPhoto 0.19, 0.05, 0.86, beyond the measured
+    /// chroma grid) keeps it blue as Camera Raw does (it comes out ProPhoto ~0.12, 0, 0.69); the
+    /// lightness shift of a 0.26-chroma colour used to turn it pure black.
+    #[test]
+    fn vivid_blue_stays_coloured_at_blue_luminance_minus_100() {
+        let (to_pp, from_pp) = pp_matrices();
+        let mut s = DevelopSettings::default();
+        s.mixer.blue.lum = -100.0;
+        let ops = ColorOps::new(&s).with_measured(&s);
+        assert!(ops.table.is_some());
+        let vivid = mul3(from_pp, [0.19, 0.05, 0.86]);
+        let out = mul3(to_pp, ops.apply(vivid, 0.0, 0.0));
+        assert!(out.iter().all(|v| v.is_finite() && *v >= -1e-4 && *v <= 1.0001), "{out:?}");
+        assert!(out[2] > 0.35, "blue went dark: {out:?}");
+        assert!(out[2] > out[0] * 3.0 && out[2] > out[1] * 3.0, "no longer blue: {out:?}");
+        // darker than it was, like Camera Raw's
+        assert!(out[2] < 0.86, "{out:?}");
+    }
+
+    /// A near-white, slightly blue pixel (a waterfall, an overcast sky) barely changes at Blue
+    /// Luminance −100: neutral colours keep their lightness and chroma in Camera Raw.
+    #[test]
+    fn near_white_blue_cast_is_left_alone_by_blue_luminance() {
+        let mut s = DevelopSettings::default();
+        s.mixer.blue.lum = -100.0;
+        let ops = ColorOps::new(&s).with_measured(&s);
+        for px in [[0.96, 0.97, 1.0], [0.55, 0.57, 0.62], [0.3, 0.3, 0.3]] {
+            let [l0, c0, _] = lab_to_lch(oklab_from_2020(px));
+            let [l1, c1, _] = lab_to_lch(oklab_from_2020(ops.apply(px, 0.0, 0.0)));
+            assert!(l0 - l1 < 0.1, "{px:?}: lightness {l0} -> {l1}");
+            assert!(c1 < c0 + 0.025, "{px:?}: chroma {c0} -> {c1}");
+        }
+        let grey = ops.apply([0.3, 0.3, 0.3], 0.0, 0.0);
+        assert!(grey.iter().all(|v| (v - 0.3).abs() < 2e-3), "{grey:?}");
     }
 
     #[test]

@@ -25,6 +25,9 @@ pub enum ViewMode {
     Galleries,
     /// The slideshow. tab (LC-SLIDESHOW): a gallery made into a film.
     Slideshow,
+    /// The export. tab (LC-EXPORT-PAGE): the photos to export, every export option and the
+    /// albums and folders to take them from, on one page.
+    Export,
 }
 
 /// Lightroom Classic's modules: Library (grid, loupe, compare, survey; organising) and Develop
@@ -49,6 +52,7 @@ impl Module {
             | ViewMode::People
             | ViewMode::Map
             | ViewMode::Galleries
+            | ViewMode::Export
             | ViewMode::Slideshow => Some(Module::Library),
             ViewMode::Detail | ViewMode::Reference => None,
         }
@@ -437,6 +441,9 @@ pub struct AppSettings {
     /// crop.: the aspects the Crop tool's strip shows previews of, in order (ids: `original` or `WxH`,
     /// [`crate::crop_strip`]); empty = no strip (Settings ▸ crop.).
     pub crop_aspects: Vec<String>,
+    /// The selections (engine `group_id` of their photos) "merge as panorama?" was answered no. for, oldest first, at most
+    /// [`crate::pano_hint::MAX_DISMISSED`] ([`crate::pano_hint`]).
+    pub pano_hint_no: Vec<String>,
     /// Edit in External Editor: the application ("" = the system's default for TIFF files).
     pub external_editor: String,
     /// Edit In (⌘E): the copy's format, "psd" (default: PhotoCraft's ⌘S saves it back in place) or "tiff".
@@ -561,6 +568,7 @@ impl Default for AppSettings {
             gpu: true,
             preview_edge: 2560,
             crop_aspects: crate::crop_strip::DEFAULT_ASPECTS.iter().map(|a| a.to_string()).collect(),
+            pano_hint_no: Vec::new(),
             external_editor: String::new(),
             external_format: "psd".into(),
             external_hold_grain: true,
@@ -635,8 +643,10 @@ pub enum WheelMode {
     Zoom,
     /// Every scroll pans (⌘-scroll and pinch zoom).
     Pan,
-    /// A mouse-wheel notch over the photo steps to the next / previous photo; ⌘-scroll and pinch
-    /// zoom, a trackpad pans (Bryan, 2026-11-23).
+    /// Over the photo in its normal state (fit, no tool open, no side slider picked) one wheel
+    /// notch or one trackpad flick steps to the next / previous photo; zoomed in or with a tool
+    /// open the wheel zooms / pans as in [`WheelMode::Auto`]; ⌘-scroll and pinch zoom (Bryan,
+    /// 2026-11-23, 2026-12-01).
     Photos,
 }
 
@@ -954,6 +964,14 @@ pub struct UiState {
     /// The scroll being smoothed came from a notched mouse wheel (not a trackpad).
     #[serde(skip)]
     pub wheel_mouse: bool,
+    /// Photos mode's smooth scroll (trackpad, smooth-scrolling mouse): (time of its last event,
+    /// distance so far, a photo was stepped) — one burst steps one photo.
+    #[serde(skip)]
+    pub wheel_burst: (f64, f32, bool),
+    /// A ⇧-wheel run over the photo: (the photo it runs from, what was picked before it, the photo
+    /// it reached) — scrolling back shrinks the run, anything else picked ends it.
+    #[serde(skip)]
+    pub wheel_run: Option<(lightcraft_catalog::PhotoId, Vec<lightcraft_catalog::PhotoId>, lightcraft_catalog::PhotoId)>,
     /// LRC-VIEW-LOUPEOVERLAY: grid, guides, layout image, composition guides and frames on the
     /// loupe outside the crop tool.
     pub loupe_overlay: LoupeOverlay,
@@ -1223,6 +1241,9 @@ pub struct UiState {
     pub reference: Option<u64>,
     /// The Map module's view: centre and zoom (kept between sessions).
     pub map: MapUi,
+    /// The export. tab: pane widths, the source and its unchecked photos, metadata sets, options
+    /// (kept between sessions).
+    pub export_page: crate::export_page::PagePrefs,
     /// Transient toast text, expiry (seconds of app time), and optional colour-label styling.
     #[serde(skip)]
     pub toast: Option<(String, f64, Option<lightcraft_catalog::ColorLabel>)>,
@@ -1629,6 +1650,8 @@ impl Default for UiState {
             wheel: WheelMode::Auto,
             wheel_step: 25,
             wheel_mouse: false,
+            wheel_burst: (f64::NEG_INFINITY, 0.0, false),
+            wheel_run: None,
             loupe_overlay: LoupeOverlay::default(),
             zoom_anim: false,
             before_after: BeforeAfter::Off,
@@ -1742,6 +1765,7 @@ impl Default for UiState {
             compare: None,
             reference: None,
             map: MapUi::default(),
+            export_page: Default::default(),
             toast: None,
             toast_undo: None,
             delete_kept: None,
@@ -1816,7 +1840,7 @@ impl UiState {
             self.view = ViewMode::Detail;
         }
         // (the map is a module of its own: Library goes back to the grid or loupe from it)
-        if self.module == Module::Library && !matches!(self.view, ViewMode::Map | ViewMode::Galleries | ViewMode::Slideshow) {
+        if self.module == Module::Library && !matches!(self.view, ViewMode::Map | ViewMode::Galleries | ViewMode::Export | ViewMode::Slideshow) {
             self.library_view = self.view;
         }
     }
@@ -1863,12 +1887,14 @@ impl UiState {
         if !WHEEL_STEPS.contains(&self.wheel_step) {
             self.wheel_step = 25;
         }
+        self.export_page = std::mem::take(&mut self.export_page).sanitized();
         self.loupe_overlay = std::mem::take(&mut self.loupe_overlay).sanitized();
         self.settings = std::mem::take(&mut self.settings).migrated();
         if !crate::state::PREVIEW_EDGES.contains(&self.settings.preview_edge) {
             self.settings.preview_edge = AppSettings::default().preview_edge;
         }
         self.settings.crop_aspects = crate::crop_strip::clean(std::mem::take(&mut self.settings.crop_aspects));
+        self.settings.pano_hint_no = crate::pano_hint::clean(std::mem::take(&mut self.settings.pano_hint_no));
         match self.settings.startup_view {
             StartupView::Last => {}
             StartupView::Grid => self.view = ViewMode::PhotoGrid,

@@ -858,7 +858,10 @@ fn header(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     if app.galleries.open.is_some() {
         page_chips(app, &mut right);
-        if text_button(&mut right, "galleriesSlideshow", "slide.", false).on_hover_text(crate::i18n::tr("Make a slideshow film of this gallery")).clicked() {
+        if text_button(&mut right, "galleriesSlideshow", "slide.", false)
+            .on_hover_text(crate::i18n::tr("Make a slideshow film of this gallery"))
+            .clicked()
+        {
             let id = app.galleries.open.clone().unwrap_or_default();
             let r = app.run("view.slideshowEditor", json!({"id": id}));
             toast_err(app, right.ctx(), r);

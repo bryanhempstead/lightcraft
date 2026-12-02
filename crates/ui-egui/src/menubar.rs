@@ -341,10 +341,13 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
     let panel = |p: RightPanel| Some(u.right == p);
     match id {
         "develop.autoSync" => Some(app.session.auto_sync),
-        "view.library" => Some(u.module == crate::state::Module::Library && !matches!(u.view, ViewMode::Map | ViewMode::Galleries | ViewMode::Slideshow)),
+        "view.library" => Some(
+            u.module == crate::state::Module::Library
+                && !matches!(u.view, ViewMode::Map | ViewMode::Galleries | ViewMode::Export | ViewMode::Slideshow),
+        ),
         "view.map" => Some(u.view == ViewMode::Map),
         "view.galleries" => Some(u.view == ViewMode::Galleries),
-        "view.slideshowEditor" => Some(u.view == ViewMode::Slideshow),
+        "view.export" => Some(u.view == ViewMode::Export | ViewMode::Slideshow),
         "view.develop" => Some(u.module == crate::state::Module::Develop),
         "view.rightPanel" => Some(u.right_panel),
         "view.topPanel" => Some(u.top_panel),

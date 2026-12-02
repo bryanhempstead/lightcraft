@@ -292,6 +292,10 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     if app.ui.view == crate::state::ViewMode::Slideshow && crate::panels::slideshow::keys(app, ctx) {
         return;
     }
+    // the export. tab: ⌘A checks every photo, Esc brings a full screen pane back
+    if app.ui.view == crate::state::ViewMode::Export && crate::export_page::keys(app, ctx) {
+        return;
+    }
     // the merge. page: ← / → groups, ↩ / M merge., S send.back., ⌘A every group
     if crate::merge_page::keys(app, ctx) {
         return;

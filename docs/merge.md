@@ -15,6 +15,16 @@ All algorithms are our own implementations from published papers (cited in the m
   - `merge.hdr {ids?, align=true, deghost=none|low|medium|high, autoSettings=true, stack=false, preview=false, showOverlay=false, previewPath?}`
   - `merge.panorama {ids?, projection=auto|spherical|cylindrical|perspective, boundaryWarp=0..100, autoCrop=false, crop=[x0,y0,x1,y1] (normalized; replaces the auto-crop rectangle — the dialog's draggable crop frame), fillEdges=false, autoSettings=true, maxMegapixels=40, preview, previewPath?}`
   - `merge.hdrPanorama {ids?, bracket=0 (from EXIF), …both sets of options}`
+- **Panorama suggestion** (Bryan, 2026-12-01: "if I select two or more photos that are right beside each other, give
+  me an optional pop-up for merging for panoramic"): select two or more photos that sit side by side in the grid or
+  filmstrip (any order of selecting) and, when the finder's own rules see them as one panorama (an open panorama
+  group holds them all, or they are one run of one camera, lens and focal length shot together whose thumbnails
+  `merge_find::decide` calls a panorama — checked once per selection on a worker thread, `Session::pano_hint_check`
+  / `pano_hint_poll`), a small card in the bottom right of the canvas asks `merge as panorama?` with `pano.`
+  (`merge.hintPano`: opens Panorama Merge Preview for the selection) and `no.` (`merge.hintNo`: never for this set
+  of photos; remembered in `ui.json` as `settings.panoHintNo`, the newest 500). A single photo, photos apart from each
+  other, photos in a merged or skipped group or from different cameras get no card. Widgets: `panoHint`,
+  `button:panoHintPano`, `button:panoHintNo`.
 - **CLI:** `lightcraft-cli merge hdr|panorama|hdr-panorama [options] FILES…`;
   `lightcraft-cli synth-merge hdr|panorama -o DIR` writes synthetic inputs (procedural scene).
 
@@ -27,6 +37,11 @@ homography (the simplest model that explains ≥ 97 % of the matches). Exposure 
 Radiance is a weighted mean in linear light, weight `k · (1 − smoothstep(0.8·clip, 0.96·clip, max
 channel))`. Deghost: a per-pixel consistency test against the reference radiance (with a noise
 floor), dilated and feathered masks; the union is the deghost overlay. Output: 16-bit float DNG.
+
+**Panorama dialog crop aspect.** The Merge Preview's crop section shows a row of aspect chips: `free.` (no lock),
+then exactly the Crop tool's list (Settings ▸ crop., the same ticked ids, in its order: `original` = the merged
+picture's own shape, `WxH` as written, so `4x5` is portrait). Picking one (`merge.cropAspect {aspect: "free" | "original" | "WxH"}`,
+widgets `mergeAspect-<id>`) fits the largest centred frame of that shape in the current crop frame, and corner / edge drags keep it.
 
 **Panorama** (`pano/`): MOPS-style features, pairwise RANSAC homographies with Brown & Lowe's
 verification, focal from homographies (or EXIF 35 mm), rotations chained along a maximum spanning

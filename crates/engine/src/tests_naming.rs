@@ -215,6 +215,23 @@ fn export_keywords_follow_the_metadata_options() {
     assert_eq!(hier, ["Places|Portugal|Lisbon", "dawn"]);
 }
 
+/// The export. page's metadata sets: `extraKeywords` ride on every file once, round-trip through
+/// the params, and are refused when they are not strings.
+#[test]
+fn extra_keywords_are_written_once_with_the_photos_own() {
+    let mut p = sample_photo();
+    p.meta.keywords = vec!["dawn".into()];
+    let o = crate::export::ExportOptions::from_params(&json!({"extraKeywords": ["Smith Wedding", "dawn", " 2026 ", "smith wedding", ""]})).unwrap();
+    assert_eq!(o.extra_keywords, ["Smith Wedding", "dawn", "2026"], "trimmed, blanks and repeats dropped");
+    let (flat, _) = crate::export::export_keywords(&p, &o);
+    assert_eq!(flat, ["dawn", "Smith Wedding", "2026"], "the photo's own first, no keyword twice");
+    assert_eq!(crate::export::ExportOptions::from_json(&o.to_json()).extra_keywords, o.extra_keywords);
+    let m = crate::export::export_metadata(&p, &o).unwrap();
+    assert_eq!(m.keywords, flat, "embedded in the file's metadata");
+    assert!(crate::export::ExportOptions::from_params(&json!({"extraKeywords": [1, 2]})).is_err());
+    assert!(crate::export::ExportOptions::from_params(&json!({"extraKeywords": "a"})).is_err());
+}
+
 /// E09: named watermarks — saved with the library, listed, deleted; bad ones refused.
 #[test]
 fn named_watermarks() {

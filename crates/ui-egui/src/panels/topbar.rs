@@ -88,7 +88,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 sw = sw.min(2.0 * (full.center().x - menus_right)).max(200.0);
             }
             // and right of it the filter button, then the module picker (five tabs since merge.)
-            let picker_left = full.right() - picker_width(ui) - 56.0;
+            // (while something runs, its progress strip takes the room left of the picker: the search field and the
+            // filter button stay 8 px clear of it)
+            let strip = if progress_active(app) { PROGRESS_W + 8.0 } else { 0.0 };
+            let picker_left = full.right() - picker_width(ui) - 56.0 - strip;
             sw = sw.min(2.0 * (picker_left - full.center().x)).max(200.0);
             // centred on the window, or (a narrow window) moved left of the picker
             let search_cx = full.center().x.min(picker_left - sw / 2.0);
@@ -279,7 +282,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 x -= 40.0;
             }
             // an import or export in progress: Classic shows it where its identity plate is
-            progress_strip(app, ui, Rect::from_min_max(pos2(x - 260.0, full.center().y - 9.0), pos2(x, full.center().y + 9.0)));
+            progress_strip(app, ui, Rect::from_min_max(pos2(x - PROGRESS_W, full.center().y - 9.0), pos2(x, full.center().y + 9.0)));
             let _ = Align2::CENTER_CENTER;
         });
 }
@@ -289,7 +292,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 /// How wide the module picker is (its labels at their widest, the dividers, its margin).
 fn picker_width(ui: &egui::Ui) -> f32 {
     let t = Tokens::get(ui.ctx());
-    let labels = ["Slideshow", "Galleries", "Map", "Merge", "Develop", "Library"];
+    let labels = ["Slideshow", "Galleries", "Export", "Map", "Merge", "Develop", "Library"];
     let text: f32 = labels
         .iter()
         .map(|l| {
@@ -305,12 +308,14 @@ pub fn module_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect) -> 
     let map = app.ui.view == crate::state::ViewMode::Map;
     let galleries = app.ui.view == crate::state::ViewMode::Galleries;
     let slideshow = app.ui.view == crate::state::ViewMode::Slideshow;
-    let library = app.ui.module == crate::state::Module::Library && !map && !galleries && !slideshow;
+    let export = app.ui.view == crate::state::ViewMode::Export;
+    let library = app.ui.module == crate::state::Module::Library && !map && !galleries && !export && !slideshow;
     let merges = library && app.merge_tab;
-    // right to left: slideshow. | galleries. | map. | merge. | develop. | library.
+    // right to left: slideshow. | galleries. | export. | map. | merge. | develop. | library.
     let items = [
         ("slideshow", "Slideshow", slideshow, "view.slideshowEditor", "Make a gallery into a film (⌘⌥6)"),
         ("galleries", "Galleries", galleries, "view.galleries", "Client galleries, kept by Second Brain (⌘⌥4)"),
+        ("export", "Export", export, "view.export", "Export: the photos to take, every export option and the albums and folders, on one page (⌘⌥5)"),
         ("map", "Map", map, "view.map", "Map (⌘⌥3)"),
         (
             "merge",
@@ -355,6 +360,18 @@ pub fn module_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect) -> 
         }
     }
     x
+}
+
+/// How much room the progress strip takes (label, bar, pause. and ×).
+const PROGRESS_W: f32 = 260.0;
+
+/// Something the progress strip shows is running (an export, an import, a scan, culling, faces).
+fn progress_active(app: &LightcraftApp) -> bool {
+    app.export.is_some()
+        || app.import.as_ref().is_some_and(|t| !t.browse && !t.auto)
+        || app.scan.is_some()
+        || app.session.cull_job.is_some()
+        || app.session.vision.running(lightcraft_engine::vision::Kind::Faces)
 }
 
 /// A small progress bar with its label (import / export running), ending at `r.right()`.

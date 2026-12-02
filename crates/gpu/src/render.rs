@@ -39,6 +39,8 @@ struct Entry {
 #[derive(Clone, Default)]
 struct Planes {
     key: u64,
+    /// The `bridge_key` of the render `key` belongs to (`Plan::takes_planes`).
+    bridge: u64,
     log_l: Option<Arc<Buf>>,
     base: Option<(u32, Arc<Buf>)>,
     clarity: Option<(u32, Arc<Buf>)>,
@@ -57,6 +59,35 @@ struct Planes {
     /// Camera Raw's scene tone map and haze (`scene_cr`, made on the CPU from the read-back image).
     scene_map: Option<Option<Arc<lightcraft_pipeline::scene_cr::MapBase>>>,
     haze: Option<Option<Arc<lightcraft_pipeline::scene_cr::Haze>>>,
+}
+
+impl Planes {
+    /// Which planes are held, and which buffers: changes whenever `prepare` makes one.
+    fn fingerprint(&self) -> Vec<usize> {
+        fn a(x: &Option<Arc<Buf>>) -> usize {
+            x.as_ref().map_or(0, |p| Arc::as_ptr(p) as usize)
+        }
+        fn t(x: &Option<(u32, Arc<Buf>)>) -> usize {
+            x.as_ref().map_or(0, |(k, p)| Arc::as_ptr(p) as usize ^ *k as usize)
+        }
+        fn m<T>(x: &Option<Option<Arc<T>>>) -> usize {
+            x.as_ref().map_or(0, |m| 1 + m.as_ref().map_or(0, |p| Arc::as_ptr(p) as usize))
+        }
+        vec![
+            a(&self.log_l),
+            t(&self.base),
+            t(&self.clarity),
+            t(&self.texture),
+            t(&self.texture_detail),
+            self.dark.as_ref().map_or(0, |(k, p, _)| Arc::as_ptr(p) as usize ^ *k as usize),
+            t(&self.chroma),
+            t(&self.dz),
+            self.p99.is_some() as usize,
+            self.tone_stats.is_some() as usize,
+            m(&self.scene_map),
+            m(&self.haze),
+        ]
+    }
 }
 
 impl GpuStages {
@@ -591,7 +622,9 @@ pub fn render(
     lap("sample", &mut t, &mut cx);
 
     // 2. white balance, defringe, spots, noise reduction
-    let lin = match cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == plan.lin_key) {
+    let lin_cached = cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == plan.lin_key);
+    let lin_changed = lin_cached.is_none();
+    let lin = match lin_cached {
         Some((_, b)) => b,
         None => Arc::new(linear(&mut cx, &sampled, info, &plan, &mut host)),
     };
@@ -599,8 +632,8 @@ pub fn render(
 
     // 3. spatial planes
     let mut planes = match cached.map(|e| e.planes) {
-        Some(p) if p.key == plan.lin_key => p,
-        _ => Planes { key: plan.lin_key, ..Default::default() },
+        Some(p) if plan.takes_planes(p.key, p.bridge, req.quality, lin_changed) => p,
+        _ => Planes { key: plan.lin_key, bridge: plan.bridge_key, ..Default::default() },
     };
     // a region render: what depends on the whole photo comes from a whole render (`region`)
     if let Some(g) = globals {
@@ -617,7 +650,15 @@ pub fn render(
             planes.haze = Some(Some(hz.clone()));
         }
     }
+    // a draft that took planes of another white balance keeps their tag; but if it had to make
+    // some of its own (from this white balance), the set is no longer one image's: never taken
+    // as fresh by a sharp render
+    let bridged = planes.key != plan.lin_key;
+    let before = planes.fingerprint();
     let mut prep = prepare(&mut cx, &lin, &plan, req, info, &mut planes);
+    if bridged && planes.fingerprint() != before {
+        planes.key = !plan.lin_key;
+    }
     if let Some(a) = globals.and_then(|g| g.air).filter(|_| prep.dark.is_some()) {
         prep.air = a;
     }

@@ -1286,6 +1286,31 @@ fn tat_button(app: &mut LightcraftApp, ui: &mut egui::Ui, tool: &str, tip: &str)
 /// slider for that attribute) or the Color tab (one colour's Hue, Saturation and Luminance), the
 /// targeted adjustment tool; with Black & White, the B&W mix. `ui.mixer_mode` holds the HSL
 /// attribute (`hue`, `saturation`, `luminance`, `all`) or, on the Color tab, the colour.
+/// egui temp-data key: set when a targeted colour drag starts, so the HSL sliders scroll into view.
+pub(crate) const REVEAL_MIXER: &str = "reveal-mixer";
+
+/// The targeted adjustment tool's row: target icon + one toggle per attribute (`tat:<key>`).
+fn tat_choices(app: &mut LightcraftApp, ui: &mut egui::Ui, items: &[(&str, &str)]) {
+    let t = Tokens::get(ui.ctx());
+    egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 20, top: 2, bottom: 2 }).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+            paint(ui.painter(), r, Icon::Target, t.icon);
+            for (k, label) in items {
+                let tool = format!("tat:{k}");
+                let active = app.ui.tool == tool;
+                if text_button(ui, &format!("tatMixer-{k}"), label, active)
+                    .on_hover_text(crate::i18n::tr("Targeted adjustment: drag up/down on the photo to adjust the colors there"))
+                    .clicked()
+                {
+                    app.ui.tool = if active { String::new() } else { tool };
+                }
+            }
+        });
+    });
+}
+
 fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
     let t = Tokens::get(ui.ctx());
     let bands = lightcraft_develop::MIXER_BANDS;
@@ -1320,31 +1345,37 @@ fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
         if let Some(i) = pick {
             app.ui.mixer_mode = attrs[i].to_string();
         }
-        // targeted adjustment for the attribute shown
+        // targeted adjustment for the attribute shown (All: one per section, as Lightroom)
+        if app.ui.mixer_mode == "all" {
+            tat_choices(app, ui, &[("hue", "hue."), ("sat", "sat."), ("lum", "lum.")]);
+        }
         let (key, tip) = match app.ui.mixer_mode.as_str() {
             "saturation" => ("sat", "sat."),
             "luminance" => ("lum", "lum."),
             _ => ("hue", "hue."),
         };
-        egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 20, top: 4, bottom: 2 }).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let tool = format!("tat:{key}");
-                let active = app.ui.tool == tool;
-                let r = crate::widgets::icon_button(
-                    ui,
-                    &format!("tatMixer-{key}"),
-                    Icon::Target,
-                    vec2(24.0, 24.0),
-                    active,
-                    true,
-                    "Targeted adjustment: drag up/down on the photo (⌘⌥⇧H / S / L); Esc to leave",
-                );
-                if r.clicked() {
-                    app.ui.tool = if active { String::new() } else { tool };
-                }
-                ui.label(egui::RichText::new(crate::i18n::tr(tip)).font(t.font(11.5)).color(t.text_dim));
+        if app.ui.mixer_mode != "all" {
+            egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 20, top: 4, bottom: 2 }).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let tool = format!("tat:{key}");
+                    let active = app.ui.tool == tool;
+                    let r = crate::widgets::icon_button(
+                        ui,
+                        &format!("tatMixer-{key}"),
+                        Icon::Target,
+                        vec2(24.0, 24.0),
+                        active,
+                        true,
+                        "Targeted adjustment: drag up/down on the photo (⌘⌥⇧H / S / L); Esc to leave",
+                    );
+                    if r.clicked() {
+                        app.ui.tool = if active { String::new() } else { tool };
+                    }
+                    ui.label(egui::RichText::new(crate::i18n::tr(tip)).font(t.font(11.5)).color(t.text_dim));
+                });
             });
-        });
+        }
+        let rows_top = ui.cursor().min.y;
         let rows: Vec<(&str, &str)> = match app.ui.mixer_mode.as_str() {
             "all" => vec![("hue", "Hue"), ("sat", "Saturation"), ("lum", "Luminance")],
             "saturation" => vec![("sat", "")],
@@ -1363,6 +1394,11 @@ fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
                 let out = slider(ui, spec, v, true, Some(&name));
                 apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": id, "value": v})));
             }
+        }
+        // a targeted drag just started on the photo: bring the sliders it moves into view
+        if ui.ctx().data_mut(|m| m.remove_temp::<bool>(egui::Id::new(REVEAL_MIXER))).unwrap_or(false) {
+            let x = ui.max_rect().x_range();
+            ui.scroll_to_rect(egui::Rect::from_x_y_ranges(x, rows_top..=ui.cursor().min.y), None);
         }
         return;
     }
@@ -1385,24 +1421,8 @@ fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
         });
     });
     // targeted adjustment: pick the attribute, then drag on the photo
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 20, top: 2, bottom: 2 }).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-            paint(ui.painter(), r, Icon::Target, t.icon);
-            let items: &[(&str, &str)] = if bw { &[("lum", "b&w.")] } else { &[("hue", "hue."), ("sat", "sat."), ("lum", "lum.")] };
-            for (k, label) in items {
-                let tool = format!("tat:{k}");
-                let active = app.ui.tool == tool;
-                if text_button(ui, &format!("tatMixer-{k}"), label, active)
-                    .on_hover_text(crate::i18n::tr("Targeted adjustment: drag up/down on the photo to adjust the colors there"))
-                    .clicked()
-                {
-                    app.ui.tool = if active { String::new() } else { tool };
-                }
-            }
-        });
-    });
+    let items: &[(&str, &str)] = if bw { &[("lum", "b&w.")] } else { &[("hue", "hue."), ("sat", "sat."), ("lum", "lum.")] };
+    tat_choices(app, ui, items);
     if bw {
         ui.horizontal(|ui| {
             ui.add_space(12.0);

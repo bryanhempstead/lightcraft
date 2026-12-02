@@ -37,8 +37,9 @@ of it. Full standard: `../craftrules/standards/never-crash.md`
   fallback (`unwrap_or…`) only where it can't silently corrupt a document. An unfinished feature returns an
   "unsupported" error or is disabled. Sole exception: a provably infallible literal, as `#[allow(clippy::expect_used)]`
   + `.expect("why it can't fail")`.
-- **`unsafe` lives only in `crates/sysmem`** (one FFI call, `malloc_zone_pressure_relief`, that returns freed
-  allocator pages to macOS after raw decodes), **`crates/dng-sdk-sys`** (the C ABI shim over Adobe's DNG SDK; see
+- **`unsafe` lives only in `crates/sysmem`** (two FFI calls: `malloc_zone_pressure_relief`, that returns freed
+  allocator pages to macOS after raw decodes, and `pthread_set_qos_class_self_np`, that runs the photo on
+  screen ahead of background work), **`crates/dng-sdk-sys`** (the C ABI shim over Adobe's DNG SDK; see
   *Fork rules*) **and `crates/libraw-sys`** (the C ABI shim over LibRaw, the fallback raw decoder: open + unpack only,
   every exception caught, everything it reports bounds-checked in safe Rust). Every other production crate root has `#![forbid(unsafe_code)]`. A new
   unsafe need goes in an isolated, well-tested helper crate like it: `// SAFETY:` on every block, a safe API, a safe
@@ -128,6 +129,9 @@ Several Claude sessions work on LightCraft at the same time. So that none undoes
 - **Look before you start.** Read `.agent/PROGRESS.md`, `git worktree list` and `git log main -20` for work on the same
   feature or files; if another session owns it, message that session instead of starting a second copy.
 - **Never revert, stash or reformat someone else's uncommitted changes** on main; commit only your own files.
+- **The installed app always serves 7980:** `~/Applications/LightCraft.app/Contents/Info.plist` has `LSEnvironment
+  LIGHTCRAFT_CONTROL_PORT=7980` (added 12-01: Bryan reopens it from the Dock, and without the port the Monogram
+  console and agents' checks can't reach it). Replacing only the binary keeps it; re-sign after editing the plist.
 - **Builds:** one cargo build at a time per session; with several sessions the Mac hit load 200 and every check took
   an hour. Delete your target dir when your branch is merged (disk is shared).
 
@@ -151,6 +155,7 @@ Several Claude sessions work on LightCraft at the same time. So that none undoes
 - Library backup over the control channel is a command: `engine.execute {"command": "library.backup"}` (there is no
   `library.backup` method). Run it before every restart.
 - Parallel agents: separate git worktrees and `CARGO_TARGET_DIR=target/agent-<name>`; each agent uses its **own control port** (pick one in 18000–19999, never the default 7980) and its own scratch subfolder (`<scratch>/<agent-name>/`) — never `rm -rf` shared paths; delete your target dir when done (disk is shared); keep every `Cargo.toml` valid at all times (the `crates/*` glob means one broken manifest breaks everyone).
+- Disk: `tools/clean-target.sh` runs daily at 5:00 (Bryan's crontab) and deletes target/ files no build has read in 3 days. Dev builds use `debug = "line-tables-only"` (deps: none) — target/debug had reached 100+ GB and filled the disk (2026-11-30). Don't turn full debug info back on in the shared profile; use `--config profile.dev.debug=true` in your own target dir if you need a debugger.
 - Test corpora: `cargo xtask corpus --download` into `corpus/` (gitignored, CC0 only). Never commit media.
 - Shared real-file test corpora (Photoshop-authored PSDs, etc.) live in [`storytold/photocraft-corpus`](https://github.com/storytold/photocraft-corpus), explained in [craftrules `standards/test-corpora.md`](https://github.com/storytold/craftrules/blob/main/standards/test-corpora.md). Never commit large binary fixtures to this repo; fetch them pinned by commit and sha256-verified, as PhotoCraft does with `cargo xtask corpus`.
 

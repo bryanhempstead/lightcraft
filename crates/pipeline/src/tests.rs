@@ -206,6 +206,17 @@ fn stage_cache_matches_uncached_render_through_a_slider_session() {
         for req in [&full, &draft] {
             let a = render_cached(&src, &info, &s, req, &cache).image;
             let b = render(&src, &info, &s, req).image;
+            if i == 7 && req.quality == Quality::Draft {
+                // a white balance drag's draft takes the planes of the image before (see
+                // `tests_wb_bridge`): near a fresh one, not equal (this step jumps from the default
+                // 0 K "as shot" to 4000 K on a scene with a blazing sun, the worst case: a drag's
+                // steps are 100 K apart)
+                let sum: u64 = a.data.iter().zip(&b.data).map(|(p, q)| (0..3).map(|c| p[c].abs_diff(q[c]) as u64).sum::<u64>()).sum();
+                let mean = sum as f64 / (a.data.len() * 3) as f64;
+                eprintln!("step {i} draft: max |Δ| {}, mean {mean:.3}", max_diff(&a, &b));
+                assert!(mean < 12.0, "step {i} draft: mean |Δ| {mean}");
+                continue;
+            }
             assert_eq!(a, b, "step {i} {:?}", req.quality);
         }
     }
