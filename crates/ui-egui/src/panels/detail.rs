@@ -273,16 +273,20 @@ pub(crate) fn photo_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
     if !normal || !resp.hovered() {
         return false;
     }
-    let (now, touch, wheel) = ui.input(|i| {
+    let (now, touch, shift, wheel) = ui.input(|i| {
+        let shift = i.modifiers.shift || i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { modifiers, .. } if modifiers.shift));
         let wheel: Vec<(egui::MouseWheelUnit, f32)> = i
             .events
             .iter()
             .filter_map(|e| match e {
-                egui::Event::MouseWheel { unit, delta, modifiers, .. } if !modifiers.command => Some((*unit, delta.y)),
+                // ⇧-wheel: macOS turns a mouse's ⇧-wheel into a sideways scroll, so either axis counts
+                egui::Event::MouseWheel { unit, delta, modifiers, .. } if !modifiers.command => {
+                    Some((*unit, if modifiers.shift { delta.y + delta.x } else { delta.y }))
+                }
                 _ => None,
             })
             .collect();
-        (i.time, i.multi_touch().is_some(), wheel)
+        (i.time, i.multi_touch().is_some(), shift, wheel)
     });
     if touch || wheel.is_empty() {
         return false;
@@ -315,11 +319,49 @@ pub(crate) fn photo_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
             steps += if dy < 0.0 { 1 } else { -1 };
         }
     }
+    if shift {
+        for _ in 0..steps.unsigned_abs().min(4) {
+            shift_wheel_step(app, steps.signum());
+        }
+        return true;
+    }
     let cmd = if steps > 0 { "library.next" } else { "library.previous" };
     for _ in 0..steps.unsigned_abs().min(4) {
         let _ = app.run(cmd, json!({}));
     }
     true
+}
+
+/// ⇧-wheel over the photo: step one photo (`dir` ±1) and pick the run from where it started to
+/// here, on top of what was picked before; scrolling back shrinks the run (Bryan 12-01: "if i hit
+/// shift and scroll i want to be able to mass select them like that too").
+fn shift_wheel_step(app: &mut LightcraftApp, dir: i32) {
+    let vis = app.session.visible_cloned();
+    let Some(active) = app.session.selection.active else { return };
+    let Some(pos) = vis.iter().position(|x| *x == active) else { return };
+    let Some(&target) = (if dir > 0 { vis.get(pos + 1) } else { pos.checked_sub(1).and_then(|p| vis.get(p)) }) else { return };
+    // the run goes on while nothing else changed the pick since its last step
+    let (anchor, base) = match app.ui.wheel_run.take() {
+        // (a plain click on the photo it reached re-anchors the pick on that photo)
+        Some((anchor, base, reached)) if reached == active && app.session.pick_anchor == Some((anchor, Some(active))) && vis.contains(&anchor) => {
+            (anchor, base)
+        }
+        // a new run starts where a ⇧-click would: the photo clicked last, else the current one
+        _ => {
+            let held = app.session.pick_anchor.filter(|(a, act)| *act == Some(active) && vis.contains(a)).map(|(a, _)| a);
+            (held.unwrap_or(active), app.session.selection.ids.clone())
+        }
+    };
+    let (Some(a), Some(b)) = (vis.iter().position(|x| *x == anchor), vis.iter().position(|x| *x == target)) else { return };
+    let run = vis.get(a.min(b)..=a.max(b)).unwrap_or_default();
+    // the anchor first: the next ⇧-click runs from it too
+    let mut ids = vec![anchor];
+    ids.extend(base.iter().chain(run).filter(|x| **x != anchor).copied());
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|x| seen.insert(*x));
+    if app.run("library.select", json!({"ids": ids.iter().map(|x| x.0).collect::<Vec<_>>(), "active": target.0})).is_ok() {
+        app.ui.wheel_run = Some((anchor, base, target));
+    }
 }
 
 /// Native pinch (also ⌘-wheel zoom), the plain scroll wheel (zooms or pans as View ▸ Zoom ▸

@@ -103,3 +103,78 @@ fn zoomed_in_or_with_a_tool_open_the_wheel_does_not_step() {
     scroll(&mut h, json!({"dy": -1.0, "unit": "line"}));
     assert_ne!(h.app.session.active(), Some(first), "normal state: a notch steps");
 }
+
+/// What is picked, in the visible order.
+fn picked(h: &mut Headless) -> Vec<lightcraft_catalog::PhotoId> {
+    let order = h.app.session.visible_cloned();
+    order.into_iter().filter(|p| h.app.session.selection.contains(*p)).collect()
+}
+
+/// ⇧-wheel over the photo picks the run as it steps, like ⇧-click / ⇧-arrow, and scrolling back
+/// shrinks it (Bryan, 12-01: "if i hit shift and scroll i want to be able to mass select them like
+/// that too"). `sideways`: macOS turns a mouse's ⇧-wheel into a horizontal scroll.
+fn shift_wheel_run(sideways: bool) {
+    let mut h = demo();
+    over_photo(&mut h);
+    let order = h.app.session.visible_cloned();
+    assert!(order.len() >= 6, "demo library has enough photos");
+    h.app.run("library.select", json!({"ids": [order[0].0]})).unwrap();
+    h.step();
+    over_photo(&mut h);
+    let notch =
+        |dir: f32| if sideways { json!({"dx": dir, "unit": "line", "shift": true}) } else { json!({"dy": dir, "unit": "line", "shift": true}) };
+    for _ in 0..3 {
+        scroll(&mut h, notch(-1.0));
+    }
+    assert_eq!(picked(&mut h), order[0..4].to_vec(), "⇧-wheel ×3 from photo 1 picks 1–4");
+    assert_eq!(h.app.session.active(), Some(order[3]));
+    scroll(&mut h, notch(1.0));
+    assert_eq!(picked(&mut h), order[0..3].to_vec(), "⇧-wheel back ×1 leaves 1–3");
+    assert_eq!(h.app.session.active(), Some(order[2]));
+    // a smooth-scrolling mouse / trackpad burst with ⇧ steps once too
+    h.advance_time(0.5);
+    for _ in 0..10 {
+        h.advance_time(0.016);
+        let p = if sideways { json!({"dx": -6.0, "shift": true}) } else { json!({"dy": -6.0, "shift": true}) };
+        scroll(&mut h, p);
+    }
+    assert_eq!(picked(&mut h), order[0..4].to_vec(), "a ⇧ burst = one more photo in the run");
+    // the plain wheel still only steps: the pick follows the photo
+    h.advance_time(0.5);
+    scroll(&mut h, json!({"dy": -1.0, "unit": "line"}));
+    assert_eq!(picked(&mut h), vec![order[4]], "plain wheel: just the next photo");
+    // and the next ⇧-wheel starts a new run from there
+    scroll(&mut h, notch(-1.0));
+    assert_eq!(picked(&mut h), order[4..6].to_vec(), "a new ⇧ run from the photo stepped to");
+}
+
+#[test]
+fn shift_wheel_picks_the_run_and_scrolling_back_shrinks_it() {
+    shift_wheel_run(false);
+}
+
+#[test]
+fn shift_wheel_sideways_as_macos_sends_it_picks_the_run_too() {
+    shift_wheel_run(true);
+}
+
+#[test]
+fn shift_wheel_zoomed_in_or_with_crop_open_picks_nothing() {
+    let mut h = demo();
+    over_photo(&mut h);
+    let first = h.app.session.active().unwrap();
+    h.app.ui.zoom = crate::state::Zoom::Percent(100.0);
+    h.step();
+    over_photo(&mut h);
+    scroll(&mut h, json!({"dy": -1.0, "unit": "line", "shift": true}));
+    scroll(&mut h, json!({"dx": -1.0, "unit": "line", "shift": true}));
+    assert_eq!(h.app.session.active(), Some(first), "zoomed in: no step");
+    assert_eq!(h.app.session.selection.ids.len(), 1, "zoomed in: no run");
+    h.app.ui.zoom = crate::state::Zoom::Fit;
+    h.request("ui.set", json!({"right": "crop"}), T);
+    h.step();
+    over_photo(&mut h);
+    scroll(&mut h, json!({"dy": -1.0, "unit": "line", "shift": true}));
+    assert_eq!(h.app.session.active(), Some(first), "Crop open: no step");
+    assert_eq!(h.app.session.selection.ids.len(), 1, "Crop open: no run");
+}
