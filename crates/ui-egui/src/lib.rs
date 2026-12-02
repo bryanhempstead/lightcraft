@@ -64,6 +64,8 @@ pub mod widgets;
 #[cfg(test)]
 mod tests_alt_preview;
 #[cfg(test)]
+mod tests_as_shot_wb;
+#[cfg(test)]
 mod tests_backup_delete;
 #[cfg(test)]
 mod tests_brush_next_only;
