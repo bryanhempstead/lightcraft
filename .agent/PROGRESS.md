@@ -1,5 +1,13 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-01 — disk full: smaller dev builds + daily target trim (Claude, storage session)
+- Disk was 100% full; target/debug alone ~100 GB (deps 86 GB, incremental 30 GB, many agents' feature sets). Trimmed
+  stale incremental sessions + 51 clean agent worktrees (8 dirty/busy kept).
+- Cargo.toml: `[profile.dev] debug = "line-tables-only"`, `[profile.dev.package."*"] debug = false` → lightcraft-color
+  test build 223 MB → 108 MB. One-time full recompile for every session on next build.
+- `tools/clean-target.sh` + crontab `0 5 * * *`: deletes target files not read in 3 days (atime) and incremental
+  sessions untouched 3 days. Old full-debug artifacts age out within ~3 days.
+
 ## 12-01 18:20 — main session: two restarts, everything handed over is live
 - Live (17:15 + 18:16 starts, main b33089f6a): missing photos (! badge, sweep, remove.missing., sync remove-missing; drive-off
   never removed — live check: 164 BONUSBOY M262 files really deleted outside LightCraft, 100 on unmounted
