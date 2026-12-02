@@ -1,10 +1,11 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
-## 12-02 — main session: multiple exposure on main, NOT live
+## 12-02 06:00 — main session: multiple exposure LIVE (main f06dad355, catalog format 14)
 - [x] LC-MERGE-MULTI-EXPOSURE merged (editor = a mode of the Merge box, opened from merges. / selection bar / kind row;
   DNG only; reopenable recipe). Reviewed, all findings fixed, full UI + engine + catalog + merge suites green, wasm ok.
-- **Catalog format 14.** Build app AND `lightcraft-cli` together at the next restart (Second Brain runs
-  target/release/lightcraft-cli): don't build release before that. Restart needs Bryan's OK.
+- **Catalog format 14** live since 12-02 05:58 (app + target/release/lightcraft-cli; old ones in target/prev-release, catalog
+  in `catalog.snap.v13.bak` + Backups/2026-12-02 115834). Real merge of two wedding raw copies looked right.
+- Check next: the 512 px tile of photo 6912 (thumbPaths) looks paler than the loupe (Adobe Color): stale or different profile?
 - Open: loader cancel check unproven; no TIFF; not tried in his real library; origin/claude/asshot must renumber to 15.
 - Merge-page tests waited 60 s for the finder and failed in full runs under load: now 240 s.
 
