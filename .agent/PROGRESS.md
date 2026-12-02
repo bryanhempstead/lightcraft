@@ -1,5 +1,17 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-01 18:20 — main session: two restarts, everything handed over is live
+- Live (17:15 + 18:16 starts, main b33089f6a): missing photos (! badge, sweep, remove.missing., sync remove-missing; drive-off
+  never removed — live check: 164 BONUSBOY M262 files really deleted outside LightCraft, 100 on unmounted
+  hempstead.studio), merge finder 2 (LR panos 3/25 → 12/25), highlight reconstruction (no pink ring), A key, HSL fix +
+  denoise card, step-grab (wheel/next photo/grab; Bryan confirmed the wheel), pano pop-up, Monogram dial lag,
+  galleries-solo (12 galleries imported on start), rating pill margins + flag hover names.
+- Installed app: Info.plist LSEnvironment LIGHTCRAFT_CONTROL_PORT=7980 (Dock launches serve the control port).
+- Red: tests_enhance::in_place_denoise… with --features enhance (worker on claude/enhance-test-1201). Known pre-existing:
+  xtask wasm (cull.rs vision expression).
+- Queue (side sessions resume 8 pm): ⇧-scroll pick run (step-grab session), spots card (HSL session, claude/spots-card),
+  left off per folder (Monogram session), export page + slideshow (galleries session).
+
 ## 12-01 — galleries run on their own + two-way sync with Second Brain (Claude, galleries side session, branch claude/galleries-solo)
 - [x] Own store `~/Library/Application Support/LightCraft/galleries/galleries.json` (Second Brain's shape, imported once), own
   client-page server (port 8798+, Second Brain's page template), `folder.` → gallery, no offline/read-only state.
