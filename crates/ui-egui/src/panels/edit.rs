@@ -198,6 +198,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                         control(app, ui, d, c, true);
                     }
                     denoise_row(app, ui, d, id);
+                    spots_row(app, ui, id);
                 }
                 ui.add_space(6.0);
             }),
@@ -299,6 +300,37 @@ fn denoise_row(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings, 
     if in_place.denoise > 0.0 {
         control(app, ui, d, "enhance.denoise", true);
     }
+}
+
+/// Detail ▸ Noise Reduction ▸ `spots. N` under denoise. (Bryan, 2026-12-01: "with the noise area also have the spot
+/// removal thing be there as well"): the count the background dust search found (`…` while it runs, a quiet `0` when
+/// none), and spots. opens them in Remove for review (`remove.dust`, the corner card's review.).
+fn spots_row(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let t = Tokens::get(ui.ctx());
+    let count = if app.session.dust_count_pending(id) { None } else { app.session.dust_count(id).map(|(n, _)| n) };
+    // the panel stacks rows 6 pt apart: 10 between the two button rows (DESIGN §15, wrapped lines)
+    ui.add_space(4.0);
+    padded_row(ui, |ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
+        if text_button(ui, "detailSpots", "spots.", false)
+            .on_hover_text(crate::i18n::tr("Find dust, sensor spots and lens marks and review them in Remove"))
+            .clicked()
+        {
+            let _ = app.run("library.select", json!({"ids": [id.0]}));
+            if let Err(e) = app.run("remove.dust", json!({})) {
+                app.toast(ui.ctx(), e.to_string());
+            }
+        }
+        // no count without the background search (Settings ▸ General ▸ dust: off, or hidden for this photo)
+        let searching = app.ui.settings.dust_hint && !app.dust_hidden.contains(&id);
+        let (text, quiet) = match count {
+            None if !searching => return,
+            None => ("…".to_string(), true),
+            Some(n) => (n.to_string(), n == 0),
+        };
+        let r = ui.label(egui::RichText::new(text).color(if quiet { t.text_dim } else { t.text }).size(12.0));
+        crate::widgets::register(ui.ctx(), "label:detailSpotsCount", r.rect);
+    });
 }
 
 /// A row inside a panel with Classic's margins.

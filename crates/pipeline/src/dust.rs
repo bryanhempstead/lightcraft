@@ -28,8 +28,9 @@ const FORGET: f32 = 0.008;
 /// How many times quieter than the blob the texture in the ring around it must be (rms).
 const RING_RATIO: f32 = 8.0;
 
-/// The most dimming (natural log of the brightness ratio, inside / around) a speck of dust can have.
-const MAX_DIMMING: f32 = -0.35;
+/// The most dimming (natural log of the brightness ratio, inside / around) a speck of dust can have: about a third darker (a
+/// sharp speck at a small aperture on a bright sky reaches 30%, measured at one pixel against a ring around it).
+const MAX_DIMMING: f32 = -0.40;
 /// The sharpest edge a speck of dust can have ([`Blob::sharp`]), for blobs clearly darker than the noise.
 const MAX_SHARP: f32 = 3.5;
 
@@ -129,6 +130,13 @@ pub fn detect(img: &Rgba8, sensitivity: f32) -> Vec<DustSpot> {
     let mut rejected: Vec<Blob> = Vec::new();
     for b in blobs {
         if kept.iter().any(|k| k.covers(b.cx, b.cy, 1.2)) || rejected.iter().any(|k| k.covers(b.cx, b.cy, 1.2)) {
+            continue;
+        }
+        // a big blob centred on (or past) the border is the lens's vignetting or the surroundings' estimate running out
+        // there, not dust: a speck that large is whole inside the frame (small specks may sit right on the edge)
+        let edge = b.cx.min(w as f32 - 1.0 - b.cx).min(b.cy).min(h as f32 - 1.0 - b.cy);
+        if b.a > 8.0 && edge < 0.7 * b.a {
+            rejected.push(b);
             continue;
         }
         if let Some((dim, shift)) = neutral(img, &b) {
@@ -667,6 +675,64 @@ mod tests {
                 let near = |sp: &DustSpot| (sp.x * w as f64 - cx as f64).abs() < 6.0 && (sp.y * h as f64 - cy as f64).abs() < 6.0;
                 assert!(found.iter().any(near), "sens {s}: speck {cx},{cy} lost: {found:?}");
             }
+        }
+    }
+
+    /// A 1600 px bright, lightly noisy sky with soft dimming discs `(x, y, sigma, depth)` and hard specks `(x, y, radius, depth)`.
+    fn bright_sky(soft: &[(f32, f32, f32, f32)], specks: &[(f32, f32, f32, f32)]) -> Rgba8 {
+        let (w, h) = (1600usize, 1067usize);
+        let mut rng = Rng(0xD1B54A32D192ED03);
+        let data = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f32, (i / w) as f32);
+                let mut k = 1.0f32;
+                for (cx, cy, sigma, depth) in soft {
+                    k -= depth * (-((x - cx).powi(2) + (y - cy).powi(2)) / (2.0 * sigma * sigma)).exp();
+                }
+                for (cx, cy, r, depth) in specks {
+                    k -= depth * (1.0 - (((x - cx).hypot(y - cy) - r + 0.5) / 1.5).clamp(0.0, 1.0));
+                }
+                let v = (0.93 - 0.12 * y / h as f32 + 0.004 * (rng.next() - 0.5)) * k;
+                let b = (v * 255.0).round().clamp(0.0, 255.0) as u8;
+                [b, b, (b as f32 * 1.03).min(255.0) as u8, 255]
+            })
+            .collect();
+        Rgba8 { width: w, height: h, data }
+    }
+
+    /// Sensor dust at a small aperture on a bright sky is sharp and up to 30% darker (Bryan's GR III shoots), and a lens
+    /// smudge is a soft blob tens of pixels across that dims the sky a few percent: the finder reports both.
+    #[test]
+    fn sharp_dark_specks_and_lens_smudges_on_a_bright_sky_are_found() {
+        let specks = [(300.0, 200.0, 2.0, 0.32), (700.0, 260.0, 3.0, 0.30), (1100.0, 150.0, 5.0, 0.32), (1400.0, 500.0, 4.0, 0.12)];
+        // sigma = radius / 2: smudges of radius 15, 25, 40 and 60 px, 5% darker
+        let smudges = [(250.0, 600.0, 7.5, 0.05), (600.0, 700.0, 12.5, 0.05), (1000.0, 650.0, 20.0, 0.05), (1350.0, 800.0, 30.0, 0.05)];
+        let img = bright_sky(&smudges, &specks);
+        let found = detect(&img, 50.0);
+        let (w, h) = (img.width as f64, img.height as f64);
+        for (cx, cy, r, _) in specks {
+            assert!(
+                found.iter().any(|s| (s.x * w - cx as f64).hypot(s.y * h - cy as f64) <= r as f64 + 3.0),
+                "speck {cx},{cy} r{r} missed: {found:?}"
+            );
+        }
+        for (cx, cy, sigma, _) in smudges {
+            assert!(
+                found.iter().any(|s| (s.x * w - cx as f64).hypot(s.y * h - cy as f64) <= sigma as f64 + 6.0 && s.radius * w >= sigma as f64 * 1.2),
+                "smudge {cx},{cy} sigma {sigma} missed: {found:?}"
+            );
+        }
+        assert!(found.len() <= specks.len() + smudges.len() + 1, "{} found: {found:?}", found.len());
+        assert!(detect(&bright_sky(&[], &[]), 50.0).is_empty());
+    }
+
+    /// A lens's vignetting darkens a corner in a soft wide blob: that is not dust (the finder used to offer it).
+    #[test]
+    fn a_vignetted_corner_is_not_dust() {
+        for (cx, cy) in [(8.0, 12.0), (1590.0, 10.0), (800.0, 3.0), (4.0, 540.0)] {
+            let img = bright_sky(&[(cx, cy, 22.0, 0.06)], &[]);
+            let found = detect(&img, 50.0);
+            assert!(found.is_empty(), "corner blob at {cx},{cy} taken for dust: {found:?}");
         }
     }
 

@@ -8,6 +8,10 @@
 //! its edits (a low ISO pushed in Exposure / Shadows, or a file with no ISO): the dust search's render is also read by
 //! `lightcraft_pipeline::noise::measure` (`remove.dustCount` ▸ `noise`), so a noisy photo gets `noisy · denoise. · hide.`.
 //!
+//! Beside the denoise. card the spots card always shows (Bryan, 2026-12-01): `… spots` until the search has counted, a
+//! quiet `0 spots` when it found none; on its own it only shows for one spot or more. Detail ▸ Noise Reduction carries
+//! the same as `spots. N` under denoise. (`panels::edit::spots_row`).
+//!
 //! Both stay after any edit: only `hide.` (for that photo), the Settings switch, an Enhanced copy (denoise.) or the
 //! dust being healed (the search runs again and finds none) takes one away.
 //!
@@ -38,6 +42,8 @@ pub struct Wants {
     pub noisy: bool,
     /// How many dust specks were found.
     pub dust: Option<usize>,
+    /// The dust card is there (beside denoise.) before the search has counted: it reads `… spots`.
+    pub dust_wait: bool,
 }
 
 impl Wants {
@@ -64,12 +70,18 @@ pub fn wants(app: &LightcraftApp, id: PhotoId) -> Wants {
         && photo.develops_raw()
         && !photo.file_name.contains("-Enhanced-")
         && !app.denoise_hidden.contains(&id);
-    let dust = (s.dust_hint && photo.kind != lightcraft_catalog::MediaKind::Video && !app.dust_hidden.contains(&id))
-        .then(|| app.session.dust_count(id))
-        .flatten()
-        .map(|(n, _)| n)
-        .filter(|n| *n >= 1);
-    Wants { iso: denoise.then_some(iso), noisy: denoise && !by_iso, dust }
+    let dust_on = s.dust_hint && photo.kind != lightcraft_catalog::MediaKind::Video && !app.dust_hidden.contains(&id);
+    let count = if dust_on { app.session.dust_count(id).map(|(n, _)| n) } else { None };
+    // beside the denoise. card the spots card always shows (Bryan, 2026-12-01: "with the noise area also have the spot
+    // removal thing be there as well"): `… spots` while the search runs, a quiet `0 spots` when it found none; on its
+    // own it shows only when there are spots
+    let paired = denoise && dust_on;
+    let dust = match count {
+        Some(n) if n >= 1 || paired => Some(n),
+        None if paired => Some(0),
+        _ => None,
+    };
+    Wants { iso: denoise.then_some(iso), noisy: denoise && !by_iso, dust, dust_wait: paired && count.is_none() }
 }
 
 /// Is a measured noise `score` (8-bit sRGB steps, [`lightcraft_pipeline::noise::NoiseLevel::score`]) enough to offer Denoise?
@@ -104,6 +116,12 @@ enum Act {
 
 fn spots_text(n: usize) -> String {
     format!("{n} spot{}", if n == 1 { "" } else { "s" })
+}
+
+/// The spots card's line and whether it is quiet (none found yet, or none at all).
+fn dust_line(w: &Wants) -> Option<(String, bool)> {
+    let n = w.dust?;
+    Some(if w.dust_wait { ("… spots".to_string(), true) } else { (spots_text(n), n == 0) })
 }
 
 fn run(app: &mut LightcraftApp, id: PhotoId, act: Act) {
@@ -157,9 +175,9 @@ pub fn corner(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, img: Rec
         ui.with_layout(layout, |ui| {
             ui.spacing_mut().item_spacing.y = CARD_GAP;
             for is_denoise in order {
-                let line = match (is_denoise, denoise_line(&w), w.dust) {
-                    (true, Some(line), _) => line,
-                    (false, _, Some(n)) => spots_text(n),
+                let (line, quiet) = match (is_denoise, denoise_line(&w), dust_line(&w)) {
+                    (true, Some(line), _) => (line, false),
+                    (false, _, Some(d)) => d,
                     _ => continue,
                 };
                 let r = egui::Frame::new().fill(Color32::from_black_alpha(185)).corner_radius(8.0).inner_margin(egui::Margin::symmetric(12, 8)).show(
@@ -176,7 +194,11 @@ pub fn corner(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, img: Rec
                             for part in parts {
                                 match (part, is_denoise) {
                                     (0, _) => {
-                                        ui.label(egui::RichText::new(line.clone()).color(Color32::WHITE).font(t.font(12.0)));
+                                        ui.label(
+                                            egui::RichText::new(line.clone())
+                                                .color(if quiet { t.text_dim } else { Color32::WHITE })
+                                                .font(t.font(12.0)),
+                                        );
                                     }
                                     (1, true) => {
                                         if text_button(ui, "denoiseHint", "denoise.", true).on_hover_text(crate::i18n::tr(TIP_DENOISE)).clicked() {
@@ -227,9 +249,9 @@ pub fn show_in_strip(app: &mut LightcraftApp, ui: &mut egui::Ui, inner: Rect, id
     let mut y = inner.bottom() - h;
     let mut act: Option<Act> = None;
     for is_denoise in [true, false] {
-        let line = match (is_denoise, denoise_line(w), w.dust) {
-            (true, Some(line), _) => line,
-            (false, _, Some(n)) => spots_text(n),
+        let (line, quiet) = match (is_denoise, denoise_line(w), dust_line(w)) {
+            (true, Some(line), _) => (line, false),
+            (false, _, Some(d)) => d,
             _ => continue,
         };
         let card = Rect::from_min_size(pos2(inner.left(), y), vec2(width, NARROW_H));
@@ -238,7 +260,7 @@ pub fn show_in_strip(app: &mut LightcraftApp, ui: &mut egui::Ui, inner: Rect, id
         let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(card).layout(Layout::top_down(Align::Min)));
         cui.spacing_mut().item_spacing = vec2(0.0, 10.0);
         let (lr, _) = cui.allocate_exact_size(vec2(width, 16.0), egui::Sense::hover());
-        cui.painter().text(lr.center(), egui::Align2::CENTER_CENTER, line, t.font(12.0), t.text);
+        cui.painter().text(lr.center(), egui::Align2::CENTER_CENTER, line, t.font(12.0), if quiet { t.text_dim } else { t.text });
         if is_denoise {
             if text_button_min(&mut cui, "denoiseHint", "denoise.", true, width).on_hover_text(crate::i18n::tr(TIP_DENOISE)).clicked() {
                 act = Some(Act::Denoise);
