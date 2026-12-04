@@ -173,6 +173,18 @@ fn the_preview_names_the_sliders_a_drag_would_move_and_changes_nothing() {
 }
 
 #[test]
+fn a_black_and_white_profile_gets_the_bw_mix_like_the_treatment_does() {
+    // a lc.bw.* look renders black & white without the B&W treatment: the preview must name the B&W mix, as the UI does
+    let mut s = chart_session("bw-profile");
+    s.execute("develop.profile", &json!({"id": "lc.bw.sepia"})).unwrap();
+    let d = s.develop_of(s.active().unwrap()).unwrap();
+    assert!(d.is_bw() && d.treatment != lightcraft_develop::Treatment::Bw, "the look alone makes it B&W");
+    let (x, y) = centre(5);
+    let pre = s.execute("develop.targetedPreview", &json!({"target": "lum", "x": x, "y": y})).unwrap();
+    assert!(!previewed(&pre).is_empty() && previewed(&pre).iter().all(|c| c.starts_with("bw.")), "{pre}");
+}
+
+#[test]
 fn arrow_steps_move_the_main_band_one_step_and_a_run_is_one_undo_step() {
     let mut s = chart_session("arrows");
     let red = s.execute("develop.targetedPreview", &json!({"target": "sat", "x": centre(0).0, "y": centre(0).1})).unwrap();

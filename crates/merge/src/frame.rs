@@ -129,6 +129,17 @@ pub fn detect_clip(img: &Rgb32f) -> f32 {
 /// Decode a photo (raw or standard format) into a frame no larger than `max_edge` (when given).
 /// `orient` applies the EXIF orientation to the pixels.
 pub fn load_frame(bytes: &[u8], max_edge: Option<usize>, orient: bool) -> Result<Frame> {
+    load_frame_with(bytes, max_edge, orient, &|_| Ok(None))
+}
+
+/// How a raw becomes camera RGB in place of the plain demosaic ([`load_frame_with`]): `Ok(Some(image))` is the picture
+/// (camera RGB exactly where `RawImage::develop` gives it: normalised, demosaiced, default crop applied),
+/// `Ok(None)` leaves the raw to the plain demosaic, `Err` fails the load.
+pub type RawDevelop<'a> = dyn Fn(&lightcraft_raw::RawImage) -> std::result::Result<Option<Rgb32f>, String> + 'a;
+
+/// [`load_frame`] with `develop` given the first say on a raw's pixels (Denoise on the mosaic before it is
+/// demosaiced and merged, which can't be done after the merge). Photos that aren't raw files ignore it.
+pub fn load_frame_with(bytes: &[u8], max_edge: Option<usize>, orient: bool, develop: &RawDevelop) -> Result<Frame> {
     let metadata = lightcraft_meta::extract(bytes);
     let exposure = exif_exposure(&metadata);
     if lightcraft_raw::probe(bytes).is_some() {
@@ -137,7 +148,12 @@ pub fn load_frame(bytes: &[u8], max_edge: Option<usize>, orient: bool) -> Result
         raw.opcodes.list3.retain(|op| !op.is_lens_correction());
         let small = max_edge.is_some_and(|m| m <= 1200);
         let method = if small { lightcraft_raw::Method::Bilinear } else { lightcraft_raw::Method::Ahd };
-        let mut image = raw.develop(method).map_err(|e| MergeError::Decode(e.to_string()))?;
+        let mut image = match develop(&raw) {
+            Ok(Some(image)) => image,
+            Ok(None) => raw.develop(method).map_err(|e| MergeError::Decode(e.to_string()))?,
+            Err(e) if e == "cancelled" => return Err(MergeError::Cancelled),
+            Err(e) => return Err(MergeError::Decode(e)),
+        };
         for p in image.data.iter_mut() {
             *p = p.map(|v| v.max(0.0));
         }

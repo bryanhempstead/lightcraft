@@ -15,6 +15,13 @@ All algorithms are our own implementations from published papers (cited in the m
   - `merge.hdr {ids?, align=true, deghost=none|low|medium|high, autoSettings=true, stack=false, preview=false, showOverlay=false, previewPath?}`
   - `merge.panorama {ids?, projection=auto|spherical|cylindrical|perspective, boundaryWarp=0..100, autoCrop=false, crop=[x0,y0,x1,y1] (normalized; replaces the auto-crop rectangle — the dialog's draggable crop frame), fillEdges=false, autoSettings=true, maxMegapixels=40, preview, previewPath?}`
   - `merge.hdrPanorama {ids?, bracket=0 (from EXIF), …both sets of options}`
+  - every `merge.*` command (not a multiple exposure) also takes `denoise` (0..100, or `true` for 50; default off): the raw
+    frames are denoised (Enhance's Denoise: RawNIND when installed, else the built-in denoiser) **before** they are merged,
+    because Denoise works on the Bayer mosaic and a merged picture is no longer one (`lightcraft_merge::load_frame_with`,
+    `enhance::denoised_camera_rgb`). One frame at a time, so it is slow on big raws. A frame with no mosaic (X-Trans, a
+    linear or merged DNG, a JPEG) or one that fails to denoise is merged as it is; the result's `denoise` says
+    `{amount, denoised, skipped: [why]}`. Previews never denoise. Settings ▸ merge. ▸ each kind has `denoise: on. / off.`
+    (default off), the Merge box a `denoise.` tick, and Merge Again keeps it.
 - **Panorama suggestion** (Bryan, 2026-12-01: "if I select two or more photos that are right beside each other, give
   me an optional pop-up for merging for panoramic"): select two or more photos that sit side by side in the grid or
   filmstrip (any order of selecting) and, when the finder's own rules see them as one panorama (an open panorama
@@ -363,7 +370,11 @@ Removing a merged photo (remove., Delete Photo ▸ Remove / Trash, Delete Perman
 — every route through `delete_photos_permanently_ops`) shows its frames again (`merge.into` cleared, the rest
 of their mark kept) and its group goes back to open, as merge.unmerge does, in the same undo step: undo
 brings the merged photo back and hides the frames again. Frames removed in the same call stay removed. A merged
-photo in Recently Deleted (soft delete) leaves its frames hidden until it is restored or the list is emptied.
+photo in Recently Deleted (soft delete: `photo.delete`) shows its frames again too (`merge.into` cleared; the group
+record stays, and a merged group whose photo is deleted is not shown as merged), and `photo.restore` (or an import that
+restores it) folds them again, each in the same undo step as the delete / restore
+(`Catalog::soft_delete_merge_ops`, no new catalog field: the group record remembers the frames). A frame the user
+deleted too stays deleted; a frame folded into another merge meanwhile is left alone by the restore.
 A library that an older version left with frames hidden for a merged photo that no longer exists is repaired
 when it opens (`Session::heal_merge_marks`, saved like any change; a target that exists, even in Recently
 Deleted, is left alone).

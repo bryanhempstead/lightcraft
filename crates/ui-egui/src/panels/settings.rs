@@ -1424,6 +1424,10 @@ fn merge_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         row(ui, t, "auto.settings:", |ui| {
             choices(ui, &format!("{pre}-autoSettings"), &[(true, "on."), (false, "off.")], &mut p.auto_settings);
         });
+        row(ui, t, "denoise:", |ui| {
+            choices(ui, &format!("{pre}-denoise"), &[(true, "on."), (false, "off.")], &mut p.denoise);
+        });
+        hint(ui, t, "denoise.: the raw frames are denoised before they are merged (slow; a frame with no Bayer mosaic is merged as it is).");
         if matches!(k, lightcraft_catalog::MergeType::Pano | lightcraft_catalog::MergeType::HdrPano) {
             row(ui, t, "auto.crop:", |ui| {
                 choices(ui, &format!("{pre}-autoCrop"), &[(true, "on."), (false, "off.")], &mut p.auto_crop);

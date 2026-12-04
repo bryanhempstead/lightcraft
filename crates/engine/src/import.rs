@@ -966,6 +966,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                     Some(id) if opts.on_deleted == OnDeleted::Restore => {
                         if !report.restored.contains(&id.0) {
                             ops.push(Op::SetDeleted { id, deleted: false });
+                            ops.extend(s.catalog.soft_delete_merge_ops(&[id], false));
                             report.restored.push(id.0);
                         }
                     }

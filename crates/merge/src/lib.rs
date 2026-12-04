@@ -30,7 +30,7 @@ pub mod synth;
 pub mod take;
 
 pub use focus::{FocusOptions, FocusResult, merge_focus};
-pub use frame::{Frame, FrameColor, camera_color, load_frame};
+pub use frame::{Frame, FrameColor, RawDevelop, camera_color, load_frame, load_frame_with};
 pub use hdr::{Deghost, HdrOptions, HdrResult, merge_hdr};
 pub use multi::{Blend, Layer, Mask, MaskShape, MultiOptions, MultiResult};
 pub use output::{DngSamples, write_linear_dng};

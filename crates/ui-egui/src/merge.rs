@@ -29,6 +29,8 @@ pub struct MergeDialog {
     pub deghost: String,
     pub show_overlay: bool,
     pub auto_settings: bool,
+    /// Denoise the raw frames before they are merged (the engine's `denoise`: Enhance's Denoise at its default amount).
+    pub denoise: bool,
     pub stack: bool,
     /// auto | spherical | cylindrical | perspective
     pub projection: String,
@@ -89,6 +91,7 @@ impl Default for MergeDialog {
             deghost: "none".into(),
             show_overlay: false,
             auto_settings: false,
+            denoise: false,
             stack: false,
             projection: "auto".into(),
             boundary_warp: 0.0,
@@ -106,8 +109,8 @@ impl Default for MergeDialog {
 
 /// Do two sets of options render the same preview? (The crop frame is drawn over it by the dialog.)
 pub fn same_render(a: &MergeDialog, b: &MergeDialog) -> bool {
-    // (neither the crop frame nor which sources are stacked changes the picture)
-    MergeDialog { crop: b.crop, keep: b.keep.clone(), stack: b.stack, ..a.clone() } == *b
+    // (neither the crop frame, nor which sources are stacked, nor Denoise, which only a full merge does, changes the preview)
+    MergeDialog { crop: b.crop, keep: b.keep.clone(), stack: b.stack, denoise: b.denoise, ..a.clone() } == *b
 }
 
 impl MergeDialog {
@@ -122,6 +125,7 @@ impl MergeDialog {
             let p = prefs.kind(k);
             d.stack = p.stack;
             d.auto_settings = p.auto_settings;
+            d.denoise = p.denoise;
             d.auto_crop = p.auto_crop;
             if lightcraft_engine::merge_prefs::PROJECTIONS.contains(&p.projection.as_str()) {
                 d.projection = p.projection.clone();
@@ -1428,7 +1432,13 @@ pub fn options(ui: &mut egui::Ui, opts: &mut MergeDialog, pre: &str) -> bool {
         }
         ui.add_space(4.0);
     }
-    check(ui, "autoSettings", &mut opts.auto_settings, "auto.settings.");
+    // (auto.settings. and denoise. share a row: the HDR panorama's box is already as tall as a 900 pt screen allows)
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
+        check(ui, "autoSettings", &mut opts.auto_settings, "auto.settings.");
+        check(ui, "denoise", &mut opts.denoise, "denoise.")
+            .on_hover_text(crate::i18n::tr("Denoise the raw frames before they are merged (slow; not shown in the preview)"));
+    });
     check(ui, "stack", &mut opts.stack, "stack.").on_hover_text(crate::i18n::tr("Stack the merged photo on top of the photos it was made from"));
     *opts != before
 }

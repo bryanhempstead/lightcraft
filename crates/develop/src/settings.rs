@@ -88,6 +88,14 @@ impl Default for DevelopSettings {
     }
 }
 
+impl DevelopSettings {
+    /// Whether the photo renders black & white: the B&W treatment, the Monochrome profile or a `lc.bw.*`
+    /// look. The one test the pipeline, the engine's controls and the UI share.
+    pub fn is_bw(&self) -> bool {
+        self.treatment == Treatment::Bw || self.profile.id == "lc.mono" || self.profile.id.starts_with("lc.bw.")
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Treatment {

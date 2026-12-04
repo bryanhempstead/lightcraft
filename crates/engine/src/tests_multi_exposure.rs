@@ -577,3 +577,37 @@ fn a_cancel_during_reading_ends_a_multiple_exposure_merge() {
     assert!(r.is_err_and(|e| e.contains("ancel")), "cancelled");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The editor's loader (a preview, frames kept between previews): a cancel after a photo was read stops the load there
+/// (the other photos are never read), leaves no frame kept for any photo and no photo marked as being decoded, and the
+/// next run of the same job is not poisoned by it.
+#[test]
+fn a_cancel_while_the_editor_loads_stops_the_load_and_leaves_no_stale_result() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (s, dir, ids) = photos("cancel-load");
+    let (kind, finish) = crate::merge::parse("merge.multiExposure", &json!({})).unwrap();
+    let mut job = s.plan_merge(kind, finish, &ids, true).unwrap();
+    let edge = job.preview.expect("a preview job");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let real = job.read.clone();
+    let counted = reads.clone();
+    job.read = Arc::new(move |path: &str| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        real(path)
+    });
+    let keys: Vec<crate::merge::PreviewKey> = job.sources.iter().map(|(_, p)| crate::merge::preview_key(p, edge).expect("the file exists")).collect();
+    // cancel as soon as the first photo's bytes are in
+    let r = job.run(&|_, _| reads.load(Ordering::SeqCst) == 0);
+    assert!(r.is_err_and(|e| e.contains("ancel")), "cancelled");
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "the load went on after the cancel");
+    for k in &keys {
+        assert!(crate::merge::preview_cached(k).is_none(), "a cancelled load kept a frame: {}", k.0);
+    }
+    assert!(crate::merge::PREVIEW_INFLIGHT.lock().unwrap().iter().all(|k| !keys.contains(k)), "a photo is still marked as being decoded");
+    // the next preview of the same layers is a whole result, every photo read
+    let ok = job.run(&|_, _| true).unwrap();
+    assert!(ok.preview.is_some() && !ok.dng.is_empty());
+    assert_eq!(reads.load(Ordering::SeqCst), 1 + keys.len());
+    let _ = std::fs::remove_dir_all(&dir);
+}

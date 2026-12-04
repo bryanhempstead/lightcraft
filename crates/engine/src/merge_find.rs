@@ -778,7 +778,7 @@ fn shot_any(p: &Photo) -> Option<Shot> {
         shutter: shutter_secs(&m.shutter),
         bias: m.exposure_bias.filter(|b| b.is_finite()),
         dist: m.focus_distance.filter(|d| d.is_finite() && *d > 0.0),
-        bw: p.develop.treatment == lightcraft_develop::Treatment::Bw,
+        bw: p.develop.is_bw(),
         orientation: p.develop.orientation,
     })
 }

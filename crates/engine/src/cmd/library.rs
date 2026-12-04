@@ -178,6 +178,18 @@ fn for_targets(s: &mut Session, p: &Value, label: &str, f: impl Fn(PhotoId) -> O
     Ok(json!({"changed": n}))
 }
 
+/// `SetDeleted { deleted }` on the targets, with the merge marks that go with it ([`Catalog::soft_delete_merge_ops`]): one undo step.
+fn set_deleted(s: &mut Session, p: &Value, label: &str, deleted: bool) -> Result<Value> {
+    let targets = s.targets(p);
+    let mut ops: Vec<Op> = targets.iter().map(|id| Op::SetDeleted { id: *id, deleted }).collect();
+    let n = ops.len();
+    ops.extend(s.catalog.soft_delete_merge_ops(&targets, deleted));
+    if n > 0 {
+        s.commit(label, Op::Batch { ops })?;
+    }
+    Ok(json!({"changed": n}))
+}
+
 fn advance_if(s: &mut Session, p: &Value) {
     if bool_or(p, "advance", false) {
         let _ = step(s, 1);
@@ -1015,16 +1027,29 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         // ---- delete / restore
-        cmd!("photo.delete", "Delete Photo", ["Photo"], Some("Delete"), "{ids?} — moves to Recently Deleted", has_selection, |s, p| {
-            let (before, gone, active) = (s.visible_cloned(), s.targets(p), s.active());
-            let v = for_targets(s, p, "Delete", |id| Some(Op::SetDeleted { id, deleted: true }))?;
-            s.selection = crate::view::next_after_removal(&before, &gone, active).map(Selection::single).unwrap_or_default();
-            Ok(v)
-        }),
-        cmd!("photo.restore", "Restore", ["Photo"], None, "{ids?}", has_selection, |s, p| for_targets(s, p, "Restore", |id| Some(Op::SetDeleted {
-            id,
-            deleted: false
-        }))),
+        cmd!(
+            "photo.delete",
+            "Delete Photo",
+            ["Photo"],
+            Some("Delete"),
+            "{ids?} — moves to Recently Deleted (a merged photo's frames show again)",
+            has_selection,
+            |s, p| {
+                let (before, gone, active) = (s.visible_cloned(), s.targets(p), s.active());
+                let v = set_deleted(s, p, "Delete", true)?;
+                s.selection = crate::view::next_after_removal(&before, &gone, active).map(Selection::single).unwrap_or_default();
+                Ok(v)
+            }
+        ),
+        cmd!(
+            "photo.restore",
+            "Restore",
+            ["Photo"],
+            None,
+            "{ids?} — out of Recently Deleted (a merged photo folds its frames again)",
+            has_selection,
+            |s, p| set_deleted(s, p, "Restore", false)
+        ),
         cmd!(
             "library.emptyRecentlyDeleted",
             "Empty Recently Deleted",

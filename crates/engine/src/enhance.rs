@@ -396,6 +396,45 @@ fn output_names(first: &str, suffix: &str) -> impl Iterator<Item = PathBuf> {
     (1u64..).map(move |k| dir.join(if k == 1 { format!("{stem}-{suffix}.dng") } else { format!("{stem}-{suffix}-{k}.dng") }))
 }
 
+/// `raw`'s camera RGB after Denoise at `amount` (1..100: RawNIND when its model is installed, else the built-in
+/// denoiser), exactly where `RawImage::develop` gives it. A merge denoises each frame like this before it merges
+/// them: Denoise works on the Bayer mosaic, which a merged picture no longer is. `Ok(None)`: this raw has no Bayer
+/// mosaic to denoise (X-Trans, a linear DNG, a merged DNG): the plain demosaic is its answer. `progress` returns
+/// false to cancel (`Err("cancelled")`). `models_root`: where the RawNIND model would be installed.
+pub fn denoised_camera_rgb(
+    raw: &lightcraft_raw::RawImage,
+    amount: f32,
+    models_root: &Path,
+    progress: &ProgressFn,
+) -> std::result::Result<Option<Rgb32f>, String> {
+    #[cfg(not(feature = "enhance"))]
+    {
+        let _ = (raw, amount, models_root, progress);
+        Err("Denoise is not available in this build".into())
+    }
+    #[cfg(feature = "enhance")]
+    {
+        if !lightcraft_enhance::job::bayer(raw) {
+            return Ok(None);
+        }
+        let options = Options { denoise: if amount.is_finite() { amount.clamp(1.0, 100.0) } else { 50.0 }, raw_details: false, super_resolution: false };
+        let models = lightcraft_enhance::job::Models { denoise: loaded::denoise(models_root)?, super_resolution: None };
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let watch = |f: f32, s: &str| {
+            let go = progress(f, s);
+            if !go {
+                stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            go
+        };
+        match lightcraft_enhance::job::run(raw, &options, &models, &watch) {
+            Ok(out) => Ok(Some(out.image)),
+            Err(_) if stopped.load(std::sync::atomic::Ordering::Relaxed) => Err("cancelled".into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
 /// Parse `photo.enhance` / `enhance.preview` parameters.
 pub fn parse_options(cmd: &str, p: &Value) -> Result<Options> {
     let bad = |m: &str| EngineError::BadParams { cmd: cmd.into(), msg: m.into() };

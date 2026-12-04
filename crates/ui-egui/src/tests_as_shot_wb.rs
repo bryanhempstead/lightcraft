@@ -19,6 +19,10 @@ const T: Duration = Duration::from_secs(30);
 /// A demo session plus one raw `format` file (id 100) whose import stored `stored` as its as-shot white,
 /// open in Develop's Edit panel.
 fn raw_app(format: &str, stored: (f64, f64)) -> Headless {
+    raw_app_sized(format, stored, [1400.0, 1000.0])
+}
+
+fn raw_app_sized(format: &str, stored: (f64, f64), size: [f32; 2]) -> Headless {
     let mut s = lightcraft_engine::Session::with_demo();
     let id = PhotoId(100);
     let name = format!("shot.{}", format.to_lowercase());
@@ -29,7 +33,7 @@ fn raw_app(format: &str, stored: (f64, f64)) -> Headless {
     s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     s.execute("library.select", &json!({"ids": [100], "active": 100})).unwrap();
     let app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
+    let mut h = Headless::new(app, size, 1.0);
     h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
     h.settle(T);
     h
@@ -125,4 +129,58 @@ fn a_relative_raf_still_shows_6500_and_zero() {
     assert_eq!(value_text(&h, "wb.tempRel").as_deref(), Some("0"));
     assert_eq!(h.app.session.shown_wb(PhotoId(100), &h.app.session.develop_of(PhotoId(100)).unwrap()).temp, 6500.0);
     assert_eq!(wb(&h).0, "asShot");
+}
+
+/// Quick Develop's Temperature step on a raw the grid has not decoded yet: the file is decoded on a worker (the window
+/// keeps drawing while it does, and nothing changes until it is done), then the step starts at the decoder's white.
+#[test]
+fn a_quick_develop_white_step_waits_for_the_decode_on_a_worker_not_the_window() {
+    use std::sync::{Mutex, mpsc};
+    let mut h = raw_app_sized("DNG", (4106.0, -7.0), [1400.0, 1600.0]);
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let decoded_on = Arc::new(Mutex::new(Vec::new()));
+    let log = decoded_on.clone();
+    h.app.session.media.file_loader = Some(Arc::new(move |_, _| {
+        log.lock().unwrap().push(std::thread::current().id());
+        // (held until the sender is dropped, for the decode of the task and for any render of this photo alike)
+        let _ = gate.lock().unwrap().recv();
+        Ok((Rgb32f::new(8, 8), SourceInfo { raw: true, as_shot_temp: 4170.0, as_shot_tint: 1.0, relative_wb: false, ..Default::default() }))
+    }));
+    h.app.run("view.library", json!({"view": "photoGrid"})).unwrap();
+    h.app.run("library.select", json!({"ids": [100], "active": 100})).unwrap();
+    h.step();
+    let r = h.request("ui.clickWidget", json!({"id": "button:quick-wb.temp-r"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    // the decode is out on a worker that waits for the gate: the window answers, the photo is untouched
+    assert!(h.app.tasks.is_running(crate::panels::library_right::WB_DECODE), "{:?}", h.app.tasks.labels());
+    for _ in 0..5 {
+        h.step();
+    }
+    assert_eq!(wb(&h).0, "asShot", "nothing was stepped from the stored white while the file is read");
+    assert!(h.app.tasks.is_running(crate::panels::library_right::WB_DECODE));
+    drop(release);
+    assert!(h.settle(T));
+    // (the photo's own thumbnail renders decode the file too, on the render pool: none of it on the window's thread)
+    assert!(!decoded_on.lock().unwrap().is_empty());
+    assert!(decoded_on.lock().unwrap().iter().all(|t| *t != std::thread::current().id()), "the window's thread did not read the file");
+    let (mode, temp, tint) = wb(&h);
+    assert_eq!((mode.as_str(), temp, tint), ("custom", 4270.0, 1.0), "the step starts at the decoder's white (4170), not the stored 4106");
+}
+
+/// The same step on a raw whose drive is gone: no error, no refusal, the white stored at import is the start.
+#[test]
+fn a_quick_develop_white_step_on_an_offline_raw_goes_from_the_stored_white() {
+    let mut h = raw_app_sized("DNG", (4106.0, -7.0), [1400.0, 1600.0]);
+    h.app.session.media.file_loader = Some(Arc::new(|path, _| Err(format!("{path}: the drive is not mounted"))));
+    h.app.run("view.library", json!({"view": "photoGrid"})).unwrap();
+    h.app.run("library.select", json!({"ids": [100], "active": 100})).unwrap();
+    h.step();
+    let r = h.request("ui.clickWidget", json!({"id": "button:quick-wb.temp-r"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.settle(T));
+    assert!(h.app.last_run_error.is_none(), "{:?}", h.app.last_run_error);
+    let (mode, temp, tint) = wb(&h);
+    assert_eq!((mode.as_str(), temp, tint), ("custom", 4206.0, -7.0));
 }

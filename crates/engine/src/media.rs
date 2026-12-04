@@ -283,6 +283,34 @@ impl SourceRef {
     }
 }
 
+/// A raw's decode for its decoder facts (as-shot white), detached from the session so it can run on a worker
+/// ([`crate::Session::facts_jobs`]).
+#[derive(Clone)]
+pub struct FactsJob {
+    photo: PhotoId,
+    source: SourceRef,
+    source_key: Hash128,
+}
+
+/// What a [`FactsJob`] decoded, for [`crate::Session::accept_facts`].
+pub struct FactsResult {
+    photo: PhotoId,
+    source_key: Hash128,
+    /// The decoded thumbnail-level source, or why the file could not be decoded (offline, damaged).
+    pub loaded: Result<DecodedSource, String>,
+}
+
+impl FactsJob {
+    pub fn photo(&self) -> PhotoId {
+        self.photo
+    }
+
+    /// Decode the file (slow: a drive may be asleep or gone).
+    pub fn run(self) -> FactsResult {
+        FactsResult { photo: self.photo, source_key: self.source_key, loaded: self.source.load_source() }
+    }
+}
+
 pub struct MediaCache {
     settings_hashes: SettingsHashes,
     /// Decoded thumbnail-level sources (LRU by bytes).
@@ -445,6 +473,16 @@ impl MediaCache {
                 e.1.clone()
             }),
         }
+    }
+
+    /// The decoder's facts for `id` are cached (a header-only stand-in is not).
+    fn has_decoder_facts(&self, id: PhotoId) -> bool {
+        self.thumbs
+            .peek(&id)
+            .into_iter()
+            .chain(self.previews.iter().filter(|e| e.0 == id).map(|e| &e.1))
+            .chain(self.full.iter().filter(|e| e.0 == id).map(|e| &e.1))
+            .any(|s| s.info.is_some())
     }
 
     /// The facts of photo `id`'s cached sources: the decoder's when one has them, else `header`
@@ -1572,6 +1610,51 @@ impl crate::Session {
         ShownWb { temp, tint, absolute }
     }
 
+    /// Whether `id`'s as-shot white is still only the catalog's stand-in: a raw developed from its sensor data
+    /// whose decoder has not been read yet (the header numbers differ from the decoder's, so a white balance step
+    /// taken from them jumps when the decode arrives).
+    pub fn needs_decoder_facts(&self, id: PhotoId) -> bool {
+        self.catalog.photo(id).is_some_and(|p| p.develops_raw() && matches!(p.source, Source::File { .. })) && !self.media.has_decoder_facts(id)
+    }
+
+    /// The decodes that give the photos among `ids` their decoder's facts ([`Self::needs_decoder_facts`]), to run
+    /// anywhere ([`FactsJob::run`]: a worker, not the thread that draws the window) and hand back to
+    /// [`Self::accept_facts`]. Thumbnail-level, so each is the cheapest decode of the file.
+    pub fn facts_jobs(&mut self, ids: &[PhotoId]) -> Vec<FactsJob> {
+        let mut jobs = Vec::new();
+        for id in ids {
+            if !self.needs_decoder_facts(*id) || jobs.iter().any(|j: &FactsJob| j.photo == *id) {
+                continue;
+            }
+            let Some(p) = self.catalog.photo(*id).cloned() else { continue };
+            let source = self.media.source_ref(&p, SourceLevel::Thumb);
+            jobs.push(FactsJob { photo: *id, source, source_key: Hasher128::new().str(&content_key(&p)).finish() });
+        }
+        jobs
+    }
+
+    /// Keep what a [`FactsJob`] decoded (nothing if the photo changed meanwhile, or the file could not be decoded).
+    pub fn accept_facts(&mut self, r: FactsResult) {
+        let FactsResult { photo, source_key, loaded } = r;
+        if let Ok(src) = loaded
+            && self.catalog.photo(photo).is_some_and(|p| Hasher128::new().str(&content_key(p)).finish() == source_key)
+        {
+            self.media.insert_source(photo, SourceLevel::Thumb, src);
+        }
+    }
+
+    /// [`Self::source_info`] with the decoder's facts, and whether they are the decoder's: a raw developed from its
+    /// sensor data is decoded first (here, on this thread: for the CLI, MCP and tests; the app runs
+    /// [`Self::facts_jobs`] on a worker and passes `decode: false`) when they are not known yet, since the
+    /// catalog's header numbers are only a stand-in for its as-shot white. A file that can't be decoded (an offline
+    /// drive, a damaged file) is not an error: its stand-in numbers are the answer, flagged `false`.
+    pub fn decoded_source_info(&mut self, id: PhotoId, decode: bool) -> (SourceInfo, bool) {
+        if decode && self.needs_decoder_facts(id) {
+            let _ = self.source_now(id, SourceLevel::Thumb);
+        }
+        (self.source_info(id), !self.needs_decoder_facts(id))
+    }
+
     /// The source proxy for pixel-statistics commands (auto tone/WB), loading synchronously.
     pub fn source_now(&mut self, id: PhotoId, level: SourceLevel) -> Result<Arc<Rgb32f>, String> {
         let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
@@ -1986,6 +2069,89 @@ mod tests {
         let list = s.execute("develop.controls", &serde_json::json!({})).unwrap();
         let value = |c: &str| list.as_array().unwrap().iter().find(|v| v["id"] == c).map(|v| v["value"].as_f64().unwrap()).unwrap();
         assert_eq!((value("wb.temp"), value("wb.tint")), (4170.0, 1.0));
+    }
+
+    /// Quick Develop in the grid on a raw nobody has decoded yet: the catalog's stand-in white (4106 K here, the
+    /// decoder reads 4170 K) is not the number the step may start from, or the white jumps when the decode arrives.
+    /// The decode runs on a worker ([`crate::Session::facts_jobs`]), never on the thread that asks for the step, which
+    /// then goes from the real white; an exposure step needs no white at all.
+    #[test]
+    fn quick_develop_white_balance_decodes_off_the_calling_thread_and_steps_from_the_decoders_white() {
+        use lightcraft_develop::WbMode;
+        let (mut s, id) = raw_session("DNG", (4106.0, -7.0));
+        let asked_on = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked_on.clone();
+        s.media.file_loader = Some(Arc::new(move |_, _| {
+            log.lock().unwrap().push(std::thread::current().id());
+            Ok((Rgb32f::new(8, 8), SourceInfo { raw: true, as_shot_temp: 4170.0, as_shot_tint: 1.0, relative_wb: false, ..Default::default() }))
+        }));
+        let q = |s: &mut crate::Session, p: serde_json::Value| s.execute("develop.quickAdjust", &p).unwrap();
+        let step = serde_json::json!({"control": "wb.temp", "delta": 100.0, "decode": false});
+        assert!(s.needs_decoder_facts(id));
+        // an exposure step needs no white: it goes ahead, and decodes nothing
+        let e = q(&mut s, serde_json::json!({"control": "light.exposure", "delta": 0.5, "decode": false}));
+        assert_eq!(e["changed"], 1);
+        assert!(asked_on.lock().unwrap().is_empty());
+        // the decode is a job for a worker; the session decodes nothing itself
+        let jobs = s.facts_jobs(&[id, id]);
+        assert_eq!(jobs.len(), 1, "one decode per photo");
+        assert_eq!(jobs[0].photo(), id);
+        let result = std::thread::spawn(move || jobs.into_iter().next().unwrap().run()).join().unwrap();
+        assert_eq!(asked_on.lock().unwrap().len(), 1);
+        assert_ne!(asked_on.lock().unwrap()[0], std::thread::current().id(), "decoded on the worker");
+        s.accept_facts(result);
+        assert!(!s.needs_decoder_facts(id));
+        assert!(s.facts_jobs(&[id]).is_empty(), "nothing left to decode");
+        // the step starts at the decoder's white, and decodes nothing here
+        let r = q(&mut s, step);
+        assert_eq!((r["changed"].as_u64(), r["standIn"].clone()), (Some(1), serde_json::json!([])), "{r}");
+        let d = s.develop_of(id).unwrap();
+        assert_eq!((d.wb.mode, d.wb.temp, d.wb.tint), (WbMode::Custom, 4270.0, 1.0));
+        assert_eq!(asked_on.lock().unwrap().len(), 1, "the step itself decoded nothing");
+    }
+
+    /// A raw whose file can't be read (an offline drive): no error and no refusal, the step goes from the white stored
+    /// in the catalog and the answer names the photo; a `decode: false` step does not even try the file.
+    #[test]
+    fn quick_develop_white_balance_on_an_offline_raw_steps_from_the_stored_white() {
+        use lightcraft_develop::WbMode;
+        let (mut s, id) = raw_session("DNG", (4106.0, -7.0));
+        let tried = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = tried.clone();
+        s.media.file_loader = Some(Arc::new(move |path, _| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(format!("{path}: No such file or directory (the drive is not mounted)"))
+        }));
+        let q = |s: &mut crate::Session, p: serde_json::Value| s.execute("develop.quickAdjust", &p).unwrap();
+        let r = q(&mut s, serde_json::json!({"control": "wb.temp", "delta": 100.0, "decode": false}));
+        assert_eq!((r["changed"].as_u64(), r["standIn"].clone()), (Some(1), serde_json::json!([1])), "{r}");
+        assert_eq!(tried.load(std::sync::atomic::Ordering::Relaxed), 0, "decode: false never reads the file");
+        let d = s.develop_of(id).unwrap();
+        assert_eq!((d.wb.mode, d.wb.temp, d.wb.tint), (WbMode::Custom, 4206.0, -7.0));
+        // the worker's decode of an offline file fails; accepting that changes nothing and the next step is the stored white too
+        let (mut s, id) = raw_session("DNG", (4106.0, -7.0));
+        let count = tried.clone();
+        s.media.file_loader = Some(Arc::new(move |path, _| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(format!("{path}: offline"))
+        }));
+        let job = s.facts_jobs(&[id]).remove(0);
+        let result = job.run();
+        assert!(result.loaded.is_err());
+        s.accept_facts(result);
+        assert!(s.needs_decoder_facts(id), "nothing was learned from an offline file");
+        let r = q(&mut s, serde_json::json!({"control": "wb.temp", "delta": 100.0}));
+        assert_eq!((r["changed"].as_u64(), r["standIn"].clone()), (Some(1), serde_json::json!([1])), "{r}");
+        let d = s.develop_of(id).unwrap();
+        assert_eq!((d.wb.temp, d.wb.tint), (4206.0, -7.0));
+        // a headless step with decode on decodes here (CLI / MCP) when the file is there
+        let (mut s, id) = raw_session("DNG", (4106.0, -7.0));
+        s.media.file_loader = Some(Arc::new(|_, _| {
+            Ok((Rgb32f::new(8, 8), SourceInfo { raw: true, as_shot_temp: 4170.0, as_shot_tint: 1.0, relative_wb: false, ..Default::default() }))
+        }));
+        let r = q(&mut s, serde_json::json!({"control": "wb.temp", "delta": 100.0}));
+        assert_eq!(r["standIn"], serde_json::json!([]), "{r}");
+        assert_eq!(s.develop_of(id).unwrap().wb.temp, 4270.0);
     }
 
     /// A RAF / CR3 / ARW the DNG SDK decodes with an Adobe profile has an absolute as-shot white

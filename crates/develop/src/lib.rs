@@ -162,6 +162,27 @@ mod tests {
         assert!(back.crop.framing.is_none(), "the memory is never saved or copied through JSON");
     }
 
+    /// One B&W test for the pipeline, the engine's controls and the UI: the treatment, the Monochrome
+    /// profile and every `lc.bw.*` look count; colour does not.
+    #[test]
+    fn black_and_white_means_the_same_everywhere() {
+        let with = |id: &str, bw: bool| {
+            let mut s = DevelopSettings::default();
+            s.profile.id = id.into();
+            if bw {
+                s.treatment = Treatment::Bw;
+            }
+            s
+        };
+        assert!(!DevelopSettings::default().is_bw());
+        assert!(!with("lc.vivid", false).is_bw());
+        assert!(with("lc.color", true).is_bw());
+        assert!(with("lc.mono", false).is_bw());
+        for id in ["lc.bw.mono-rich", "lc.bw.red-filter", "lc.bw.soft", "lc.bw.sepia"] {
+            assert!(with(id, false).is_bw(), "{id}");
+        }
+    }
+
     #[test]
     fn serde_roundtrip_default_and_edited() {
         let mut s = DevelopSettings::default();

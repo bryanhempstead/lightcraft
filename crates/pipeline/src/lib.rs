@@ -66,7 +66,7 @@ pub use output::{DeepImage, DeepSamples, OutputDepth, OutputSpace, OutputTrc, Pr
 pub use region::{Globals, Region, RegionPx};
 pub use visualize::{MaskView, Overlay};
 
-use lightcraft_develop::{DevelopSettings, Treatment};
+use lightcraft_develop::DevelopSettings;
 use std::any::Any;
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
@@ -951,7 +951,7 @@ pub fn cpu_only(_s: &DevelopSettings) -> bool {
 }
 
 pub(crate) fn is_bw(s: &DevelopSettings) -> bool {
-    s.treatment == Treatment::Bw || s.profile.id == "lc.mono" || s.profile.id.starts_with("lc.bw.")
+    s.is_bw()
 }
 
 /// `LIGHTCRAFT_PROFILE` is set: print per-stage timings to stderr.

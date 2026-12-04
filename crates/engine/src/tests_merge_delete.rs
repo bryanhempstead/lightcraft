@@ -109,16 +109,43 @@ fn frames_that_leave_with_the_merged_photo_are_not_brought_back() {
 }
 
 #[test]
-fn a_soft_deleted_merged_photo_leaves_its_frames_hidden_until_it_goes_for_good() {
+fn a_soft_deleted_merged_photo_shows_its_frames_and_a_restore_hides_them_again() {
     let dir = temp_dir("soft");
     let (mut s, frames, r) = merged(&dir);
-    s.execute("photo.delete", &json!({"ids": [r.0]})).unwrap();
-    assert!(frames.iter().all(|f| hidden(&s, *f)), "in Recently Deleted: frames still folded into it");
-    s.commit("restore", Op::SetDeleted { id: r, deleted: false }).unwrap();
-    assert!(frames.iter().all(|f| hidden(&s, *f)));
-    s.commit("delete", Op::SetDeleted { id: r, deleted: true }).unwrap();
+    // (the commands act on the selection)
+    let cmd = |s: &mut Session, name: &str, id: PhotoId| {
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        s.execute(name, &json!({"ids": [id.0]})).unwrap();
+    };
+    // a frame the user deleted too stays in Recently Deleted
+    cmd(&mut s, "photo.delete", frames[0]);
+    cmd(&mut s, "photo.delete", r);
+    assert!(s.catalog.photo(r).unwrap().deleted);
+    assert!(frames[1..].iter().all(|f| !hidden(&s, *f)), "in Recently Deleted: the originals are back");
+    assert!(s.catalog.photo(frames[0]).unwrap().deleted, "the frame deleted by hand stays gone");
+    // undo: one step brings the merged photo back and folds the frames again
+    s.undo_step().unwrap();
+    assert!(!s.catalog.photo(r).unwrap().deleted && frames[1..].iter().all(|f| hidden(&s, *f)), "undo of the delete");
+    s.redo_step().unwrap();
+    assert!(frames[1..].iter().all(|f| !hidden(&s, *f)), "redo");
+    // restore: folded again (not the frame deleted by hand), one undo step back
+    cmd(&mut s, "photo.restore", r);
+    assert!(!s.catalog.photo(r).unwrap().deleted);
+    assert!(frames[1..].iter().all(|f| hidden(&s, *f)), "restored: the originals are folded into it again");
+    assert!(s.catalog.photo(frames[0]).unwrap().deleted && !hidden(&s, frames[0]), "still deleted, not folded");
+    let g = groups(&s.catalog).remove(0);
+    assert_eq!((g.state, g.result), (GroupState::Merged, Some(r)));
+    s.undo_step().unwrap();
+    assert!(s.catalog.photo(r).unwrap().deleted && frames[1..].iter().all(|f| !hidden(&s, *f)), "undo of the restore");
+    // a frame folded into another merge meanwhile is not taken over by the restore
+    let other = frames[1];
+    s.commit("other", Op::SetMerge { id: other, merge: Some(MergeMark { into: Some(frames[2]), ..Default::default() }) }).unwrap();
+    cmd(&mut s, "photo.restore", r);
+    assert_eq!(s.catalog.photo(other).unwrap().merge.and_then(|m| m.into), Some(frames[2]));
+    // emptied for good: the frames stay shown
+    cmd(&mut s, "photo.delete", r);
     s.execute("library.emptyRecentlyDeleted", &json!({})).unwrap();
-    assert!(frames.iter().all(|f| !hidden(&s, *f)), "emptied: frames show again");
+    assert!(frames[2..].iter().all(|f| !hidden(&s, *f)), "emptied: frames show");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -112,6 +112,11 @@ pub struct MergeFinish {
     pub show_overlay: bool,
     /// The merged photo's crop (normalized `[x0, y0, x1, y1]`), replacing the auto-crop one.
     pub crop: Option<[f64; 4]>,
+    /// Denoise the raw frames before they are merged (Enhance's Denoise at this amount, 1..100; 0: off). It has to be
+    /// the frames: Denoise works on a Bayer mosaic, and a merged picture is not one. A frame that has none (X-Trans,
+    /// a linear DNG) is merged as it is, and `denoise` in the result says which. Not in previews (they are 1024 px
+    /// frames, made at every change: nothing there to denoise at that size) and not in a multiple exposure.
+    pub denoise: f32,
 }
 
 /// Reads a source photo's bytes (by catalog path).
@@ -129,6 +134,8 @@ pub struct MergeJob {
     /// Something the merge changed from what was asked, said in the result (`notice`): a multiple exposure that
     /// uses fewer photos than it was given.
     pub notice: Option<String>,
+    /// Where Enhance's models live (the RawNIND model Denoise uses when it is installed, [`MergeFinish::denoise`]).
+    pub models_root: std::path::PathBuf,
 }
 
 /// What a merge produced.
@@ -149,32 +156,72 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// What denoising the frames did ([`MergeFinish::denoise`]): how many, and why the others were merged as they are.
+#[derive(Default)]
+struct DenoiseNotes {
+    denoised: std::sync::atomic::AtomicUsize,
+    skipped: std::sync::Mutex<Vec<String>>,
+}
+
+impl DenoiseNotes {
+    fn skip(&self, why: String) {
+        self.skipped.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(why);
+    }
+}
+
 impl MergeJob {
-    fn load(&self, orient: bool, progress: &ProgressFn, span: (f32, f32)) -> std::result::Result<Vec<Frame>, String> {
+    fn load(&self, orient: bool, progress: &ProgressFn, span: (f32, f32), notes: &DenoiseNotes) -> std::result::Result<Vec<Frame>, String> {
         use rayon::prelude::*;
         let done = std::sync::atomic::AtomicUsize::new(0);
         let n = self.sources.len();
-        let frames: std::result::Result<Vec<Frame>, String> = self
-            .sources
-            .par_iter()
-            .map(|(_, path)| {
-                let bytes = (self.read)(path)?;
-                let f = lightcraft_merge::load_frame(&bytes, self.preview, orient).map_err(|e| format!("{path}: {e}")).map(|mut f| {
-                    // a vendor raw's Adobe render has an exposure offset a DNG would lose (see `vendor_raw_exposure`),
-                    // read from the file's own header the way its render reads it. A merge takes the reference frame's
-                    // tags, so in a set of vendor raws and DNGs the result follows the reference frame (each frame
-                    // carries what makes it render as it does, so they render alike).
-                    if let Ok(info) = lightcraft_raw::probe_info(&bytes) {
-                        f.baseline_exposure += crate::adobe::vendor_raw_exposure(&info);
+        // (a preview is made again at every change, from 1024 px frames: it never denoises)
+        let denoise = if self.preview.is_none() { self.finish.denoise } else { 0.0 };
+        let one = |i: usize, path: &str| -> std::result::Result<Frame, String> {
+            let bytes = (self.read)(path)?;
+            let develop = |raw: &lightcraft_raw::RawImage| -> std::result::Result<Option<lightcraft_raster::Rgb32f>, String> {
+                if denoise <= 0.0 {
+                    return Ok(None);
+                }
+                // this frame's share of the span, after the ones before it (denoising is one frame at a time)
+                let (a, b) = (span.0 + (span.1 - span.0) * i as f32 / n as f32, span.0 + (span.1 - span.0) * (i + 1) as f32 / n as f32);
+                let name = std::path::Path::new(path).file_name().and_then(|f| f.to_str()).unwrap_or(path);
+                match crate::enhance::denoised_camera_rgb(raw, denoise, &self.models_root, &|f, _| progress(a + (b - a) * f, "Denoising")) {
+                    Ok(Some(image)) => {
+                        notes.denoised.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        Ok(Some(image))
                     }
-                    f
-                });
-                let k = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                progress(span.0 + (span.1 - span.0) * k as f32 / n as f32, "Reading photos");
+                    Ok(None) => {
+                        notes.skip(format!("{name}: no Bayer mosaic to denoise, merged as it is"));
+                        Ok(None)
+                    }
+                    Err(e) if e == "cancelled" => Err(e),
+                    // a frame that can't be denoised is merged as it is, and the result says so
+                    Err(e) => {
+                        notes.skip(format!("{name}: {e}, merged as it is"));
+                        Ok(None)
+                    }
+                }
+            };
+            let f = lightcraft_merge::load_frame_with(&bytes, self.preview, orient, &develop).map_err(|e| format!("{path}: {e}")).map(|mut f| {
+                // a vendor raw's Adobe render has an exposure offset a DNG would lose (see `vendor_raw_exposure`),
+                // read from the file's own header the way its render reads it. A merge takes the reference frame's
+                // tags, so in a set of vendor raws and DNGs the result follows the reference frame (each frame
+                // carries what makes it render as it does, so they render alike).
+                if let Ok(info) = lightcraft_raw::probe_info(&bytes) {
+                    f.baseline_exposure += crate::adobe::vendor_raw_exposure(&info);
+                }
                 f
-            })
-            .collect();
-        frames
+            });
+            let k = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            progress(span.0 + (span.1 - span.0) * k as f32 / n as f32, "Reading photos");
+            f
+        };
+        if denoise > 0.0 {
+            // one frame at a time: a denoise is itself spread over every core, and holds a frame's float mosaic
+            self.sources.iter().enumerate().map(|(i, (_, path))| one(i, path)).collect()
+        } else {
+            self.sources.par_iter().enumerate().map(|(i, (_, path))| one(i, path)).collect()
+        }
     }
 
     /// Run the merge. `progress(fraction, stage)` returns false to cancel.
@@ -186,9 +233,10 @@ impl MergeJob {
             return Err("cancelled".into());
         }
         let sub = |a: f32, b: f32| move |f: f32, s: &str| progress(a + (b - a) * f, s);
+        let notes = DenoiseNotes::default();
         let (image, color, orientation, metadata, baseline, samples, crop, mut info, ghost) = match &self.kind {
             MergeKind::Hdr { hdr } => {
-                let frames = self.load(false, progress, (0.0, 0.3))?;
+                let frames = self.load(false, progress, (0.0, 0.3), &notes)?;
                 let p = sub(0.3, 0.9);
                 let r = lightcraft_merge::merge_hdr(frames, hdr, &p).map_err(err)?;
                 let info = json!({
@@ -200,7 +248,7 @@ impl MergeJob {
                 (r.radiance, r.color, r.orientation, r.metadata, r.baseline_exposure, lightcraft_merge::DngSamples::Half, None, info, ghost)
             }
             MergeKind::Panorama { pano } => {
-                let frames = self.load(true, progress, (0.0, 0.25))?;
+                let frames = self.load(true, progress, (0.0, 0.25), &notes)?;
                 let p = sub(0.25, 0.9);
                 let r = lightcraft_merge::stitch(frames, pano, &p).map_err(err)?;
                 let info = pano_info(&r, &self.sources);
@@ -217,7 +265,7 @@ impl MergeJob {
                 )
             }
             MergeKind::HdrPanorama { hdr, pano, bracket } => {
-                let frames = self.load(false, progress, (0.0, 0.2))?;
+                let frames = self.load(false, progress, (0.0, 0.2), &notes)?;
                 let b =
                     if *bracket >= 2 { *bracket } else { detect_bracket(&frames).ok_or("could not detect the bracket size from EXIF; set it")? };
                 if !frames.len().is_multiple_of(b) || frames.len() / b < 2 {
@@ -260,7 +308,7 @@ impl MergeJob {
                 )
             }
             MergeKind::Focus { focus } => {
-                let frames = self.load(false, progress, (0.0, 0.3))?;
+                let frames = self.load(false, progress, (0.0, 0.3), &notes)?;
                 let p = sub(0.3, 0.9);
                 let r = lightcraft_merge::merge_focus(frames, focus, &p).map_err(err)?;
                 let info = json!({
@@ -325,13 +373,21 @@ impl MergeJob {
                 )
             }
             MergeKind::Take { take } => {
-                let frames = self.load(false, progress, (0.0, 0.4))?;
+                let frames = self.load(false, progress, (0.0, 0.4), &notes)?;
                 let p = sub(0.4, 0.9);
                 let r = lightcraft_merge::best_take(frames, take, &p).map_err(err)?;
                 let info = json!({"base": self.sources.get(take.base).map(|s| s.0.0), "swaps": take.swaps.len(), "shiftsPx": r.shifts});
                 (r.image, r.color, r.orientation, r.metadata, r.baseline_exposure, lightcraft_merge::DngSamples::U16, None, info, None)
             }
         };
+        if self.finish.denoise > 0.0 && self.preview.is_none() && !matches!(self.kind, MergeKind::MultiExposure { .. }) {
+            let skipped = notes.skipped.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            info["denoise"] = json!({
+                "amount": self.finish.denoise,
+                "denoised": notes.denoised.load(std::sync::atomic::Ordering::Relaxed),
+                "skipped": skipped,
+            });
+        }
         if !progress(0.9, "Writing DNG") {
             return Err("cancelled".into());
         }
@@ -357,7 +413,7 @@ impl MergeJob {
 /// A preview's decoded photo: where it came from (path, size and date of the file) and the preview edge.
 pub(crate) type PreviewKey = (String, usize, u64, Option<std::time::SystemTime>);
 
-fn preview_key(path: &str, edge: usize) -> Option<PreviewKey> {
+pub(crate) fn preview_key(path: &str, edge: usize) -> Option<PreviewKey> {
     let m = std::fs::metadata(path).ok()?;
     Some((path.to_string(), edge, m.len(), m.modified().ok()))
 }
@@ -366,13 +422,13 @@ fn preview_key(path: &str, edge: usize) -> Option<PreviewKey> {
 static PREVIEW_FRAMES: std::sync::Mutex<Vec<(PreviewKey, Frame)>> = std::sync::Mutex::new(Vec::new());
 const PREVIEW_KEPT: usize = 12;
 
-fn preview_cached(key: &PreviewKey) -> Option<Frame> {
+pub(crate) fn preview_cached(key: &PreviewKey) -> Option<Frame> {
     let g = PREVIEW_FRAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     g.iter().find(|(k, _)| k == key).map(|(_, f)| f.clone())
 }
 
 /// The previews being decoded right now, and the signal that one of them is done.
-static PREVIEW_INFLIGHT: std::sync::Mutex<Vec<PreviewKey>> = std::sync::Mutex::new(Vec::new());
+pub(crate) static PREVIEW_INFLIGHT: std::sync::Mutex<Vec<PreviewKey>> = std::sync::Mutex::new(Vec::new());
 static PREVIEW_DONE: std::sync::Condvar = std::sync::Condvar::new();
 
 struct Decoding(PreviewKey);
@@ -540,8 +596,19 @@ pub fn parse(id: &str, p: &Value) -> Result<(MergeKind, MergeFinish)> {
         keep: p.get("keep").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default(),
         show_overlay: p.get("showOverlay").and_then(Value::as_bool).unwrap_or(false),
         crop: parse_crop(p.get("crop")).map_err(|m| bad(format!("crop: {m}")))?,
+        denoise: parse_denoise(p.get("denoise")).map_err(|m| bad(format!("denoise: {m}")))?,
     };
     Ok((kind, finish))
+}
+
+/// `denoise`: a number 0..100 (Enhance's Denoise amount; 0 = off), `true` (50, Lightroom's default amount) or `false`.
+/// Missing / `null`: off.
+fn parse_denoise(v: Option<&Value>) -> std::result::Result<f32, String> {
+    match v {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(0.0),
+        Some(Value::Bool(true)) => Ok(50.0),
+        Some(v) => v.as_f64().filter(|n| n.is_finite()).map(|n| n.clamp(0.0, 100.0) as f32).ok_or_else(|| "is a number 0..100 (or true for 50)".to_string()),
+    }
 }
 
 /// `crop: [x0, y0, x1, y1]` (normalized): four finite numbers, kept inside the picture, at least
@@ -621,7 +688,7 @@ impl Session {
             Some(r) => r.clone(),
             None => Arc::new(|path: &str| std::fs::read(path).map_err(|e| format!("{path}: {e}"))),
         };
-        Ok(MergeJob { kind, finish, sources, preview: preview.then_some(PREVIEW_EDGE), read, notice })
+        Ok(MergeJob { kind, finish, sources, preview: preview.then_some(PREVIEW_EDGE), read, notice, models_root: self.enhancer.models_root.clone() })
     }
 
     /// Write a finished (non-preview) merge next to its first source, import it, select it and
