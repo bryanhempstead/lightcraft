@@ -324,3 +324,43 @@ fn a_raws_grid_tile_is_developed_from_a_larger_source_and_keyed_apart() {
     assert_eq!((raws, others), (1, 1));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A raw's grid tile (developed from the larger source, keyed apart from the tile of the 512 px source) is
+/// cached across launches: the new key only means each existing tile is rendered once more, not at every launch.
+/// The second session has no file to read, so a tile served at all was served from the disk cache.
+#[test]
+fn a_raws_larger_source_tile_is_rendered_once_and_then_served_from_the_cache_at_every_launch() {
+    let dir = temp_dir("rawonce");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/b.dng"), crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("lib"), false).unwrap();
+    s.execute("library.import", &json!({"paths": [dir.join("src").to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let p = (**s.catalog.photo(id).unwrap()).clone();
+    assert!(crate::media::thumb_raw_source(&p));
+    let old_key = crate::media::thumb_disk_key(&crate::media::content_key(&p), crate::media::MediaCache::grid_hash_uncached(&p), 512);
+    let job = s.thumb_job(id, 512).unwrap();
+    let (cache, key) = job.cache.clone().unwrap();
+    assert_ne!(key, old_key, "the tile of the old 512 px source is not this one: it is rendered again");
+    assert!(cache.get_at(job.cache_generation, old_key).is_none());
+    let first = job.run();
+    s.accept(&first);
+    let tile = first.rendered.unwrap().image;
+    drop(cache);
+    drop(s);
+    // another launch, the file gone: the tile comes from the cache under the same key, not rendered again
+    std::fs::remove_file(dir.join("src/b.dng")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("lib"), false).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let job = s.thumb_job(id, 512).unwrap();
+    assert_eq!(job.cache.as_ref().map(|c| c.1), Some(key), "the key does not change from launch to launch");
+    let again = job.run().rendered.expect("served from the disk cache, not rendered from a file that is gone");
+    assert_eq!((again.image.width, again.image.height), (tile.width, tile.height));
+    // (the disk cache keeps JPEGs: the same picture to within the codec)
+    let off: f64 = again.image.data.iter().zip(&tile.data).map(|(a, b)| (0..3).map(|c| (f64::from(a[c]) - f64::from(b[c])).abs()).sum::<f64>() / 3.0).sum::<f64>()
+        / tile.data.len().max(1) as f64;
+    assert!(off < 4.0, "the same tile, {off} levels off on average");
+    let _ = std::fs::remove_dir_all(&dir);
+}
