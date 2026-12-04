@@ -15,6 +15,13 @@ All algorithms are our own implementations from published papers (cited in the m
   - `merge.hdr {ids?, align=true, deghost=none|low|medium|high, autoSettings=true, stack=false, preview=false, showOverlay=false, previewPath?}`
   - `merge.panorama {ids?, projection=auto|spherical|cylindrical|perspective, boundaryWarp=0..100, autoCrop=false, crop=[x0,y0,x1,y1] (normalized; replaces the auto-crop rectangle — the dialog's draggable crop frame), fillEdges=false, autoSettings=true, maxMegapixels=40, preview, previewPath?}`
   - `merge.hdrPanorama {ids?, bracket=0 (from EXIF), …both sets of options}`
+  - every `merge.*` command (not a multiple exposure) also takes `denoise` (0..100, or `true` for 50; default off): the raw
+    frames are denoised (Enhance's Denoise: RawNIND when installed, else the built-in denoiser) **before** they are merged,
+    because Denoise works on the Bayer mosaic and a merged picture is no longer one (`lightcraft_merge::load_frame_with`,
+    `enhance::denoised_camera_rgb`). One frame at a time, so it is slow on big raws. A frame with no mosaic (X-Trans, a
+    linear or merged DNG, a JPEG) or one that fails to denoise is merged as it is; the result's `denoise` says
+    `{amount, denoised, skipped: [why]}`. Previews never denoise. Settings ▸ merge. ▸ each kind has `denoise: on. / off.`
+    (default off), the Merge box a `denoise.` tick, and Merge Again keeps it.
 - **Panorama suggestion** (Bryan, 2026-12-01: "if I select two or more photos that are right beside each other, give
   me an optional pop-up for merging for panoramic"): select two or more photos that sit side by side in the grid or
   filmstrip (any order of selecting) and, when the finder's own rules see them as one panorama (an open panorama

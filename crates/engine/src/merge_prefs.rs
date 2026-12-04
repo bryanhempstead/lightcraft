@@ -33,6 +33,9 @@ pub struct KindPrefs {
     /// Hide the frames after merging (they stay in the library, files untouched); off: they stay
     /// visible next to the merged photo.
     pub hide_originals: bool,
+    /// Denoise the raw frames before merging them (Enhance's Denoise at its default amount, [`DENOISE_AMOUNT`]).
+    /// Slow (minutes a frame on a big raw), so off unless asked; a frame with no Bayer mosaic is merged as it is.
+    pub denoise: bool,
     /// The automatic finder (and find. / recheck.merges.) looks for this kind (Settings ▸ merge. ▸
     /// find: on / off). Off: nothing of this kind is found or stored.
     pub find: bool,
@@ -50,6 +53,7 @@ impl Default for KindPrefs {
             projection: "auto".into(),
             deghost: "none".into(),
             hide_originals: true,
+            denoise: false,
             find: true,
             show_from: Confidence::Maybe,
         }
@@ -104,6 +108,9 @@ impl Default for PlayPrefs {
     }
 }
 
+/// The Denoise amount a merge's `denoise.` setting asks for (Lightroom Classic's default).
+pub const DENOISE_AMOUNT: f64 = 50.0;
+
 /// The projections a panorama can take, as the settings and the Merge dialog name them.
 pub const PROJECTIONS: [&str; 4] = ["auto", "spherical", "cylindrical", "perspective"];
 /// The deghost amounts.
@@ -142,11 +149,11 @@ impl MergePrefs {
         }
     }
     /// A kind's defaults as `merge.*` parameters (`autoSettings`, `stack`, `autoCrop`,
-    /// `projection`, `deghost`); a value the engine doesn't know falls back to its default.
+    /// `projection`, `deghost`, `denoise`); a value the engine doesn't know falls back to its default.
     pub fn params(&self, k: MergeType) -> Value {
         // (a multi.exposure. has no defaults to take from a kind: no Auto Settings, no stack)
         if k == MergeType::MultiExposure {
-            return json!({"autoSettings": false, "stack": false});
+            return json!({"autoSettings": false, "stack": false, "denoise": 0});
         }
         let p = self.kind(k);
         let projection = if PROJECTIONS.contains(&p.projection.as_str()) { p.projection.as_str() } else { "auto" };
@@ -157,6 +164,7 @@ impl MergePrefs {
             "autoCrop": p.auto_crop,
             "projection": projection,
             "deghost": deghost,
+            "denoise": if p.denoise { DENOISE_AMOUNT } else { 0.0 },
         })
     }
     /// These prefs with `patch` (a partial [`MergePrefs`] in JSON: `{panorama: {stack: false}}`)

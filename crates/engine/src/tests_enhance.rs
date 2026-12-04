@@ -16,9 +16,14 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
 
 /// A noisy Bayer DNG of a soft gradient with a few bars (written by our own DNG writer).
 fn noisy_dng(w: usize, h: usize) -> Vec<u8> {
+    noisy_dng_seeded(w, h, 0x2545_f491_4f6c_dd1d)
+}
+
+/// [`noisy_dng`] with a noise of its own.
+fn noisy_dng_seeded(w: usize, h: usize, seed: u64) -> Vec<u8> {
     use lightcraft_raw::*;
     let cfa = Cfa::bayer("RGGB").unwrap();
-    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut seed = seed;
     let mut noise = move || {
         seed ^= seed << 13;
         seed ^= seed >> 7;
@@ -295,5 +300,78 @@ fn a_merged_dng_is_not_a_mosaic_so_denoise_cannot_run_on_it() {
     let id = r["imported"][0].as_u64().unwrap();
     let r = s.execute("photo.enhance", &json!({"ids": [id], "denoise": 30}));
     assert!(r.map(|v| v["photos"][0]["ok"] != true).unwrap_or(true), "Denoise on a linear DNG must be refused");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Neighbour-to-neighbour spread of green over a smooth patch of a linear DNG's pixels (its noise).
+fn dng_noise(dng: &[u8]) -> f32 {
+    let (img, _) = crate::files::load_bytes(dng, 4096).unwrap();
+    let (w, h) = (img.width, img.height);
+    let v: Vec<f32> =
+        (h / 10..h / 4).flat_map(|y| (w / 10..w / 3).map(move |x| (x, y))).map(|(x, y)| img.data[y * w + x + 1][1] - img.data[y * w + x][1]).collect();
+    (v.iter().map(|d| d * d).sum::<f32>() / v.len() as f32).sqrt()
+}
+
+/// "Denoise merged raws" (Settings ▸ merge. ▸ denoise.): Denoise works on the Bayer mosaic, which a merged picture is
+/// not, so the frames are denoised first and then merged. Off: nothing changes. A frame without a mosaic (a linear
+/// DNG) is merged as it is and the result says so; a preview never denoises.
+#[test]
+fn a_merge_denoises_its_raw_frames_before_merging_them() {
+    if !crate::enhance::AVAILABLE {
+        return;
+    }
+    let dir = temp_dir("merge-nr");
+    for (i, seed) in [0x2545_f491_4f6c_dd1du64, 0x9e37_79b9_7f4a_7c15].into_iter().enumerate() {
+        std::fs::write(dir.join(format!("IMG_{i}.dng")), noisy_dng_seeded(192, 128, seed)).unwrap();
+    }
+    let mut s = Session::new().with_fs();
+    // no model installed: the built-in denoiser
+    s.enhancer.models_root = dir.join("no-models");
+    let r = s.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    let ids: Vec<lightcraft_catalog::PhotoId> = r["imported"].as_array().unwrap().iter().map(|v| lightcraft_catalog::PhotoId(v.as_u64().unwrap())).collect();
+    assert_eq!(ids.len(), 2);
+    let run = |s: &mut Session, params: serde_json::Value, preview: bool| {
+        let (kind, finish) = crate::merge::parse("merge.focus", &params).unwrap();
+        s.plan_merge(kind, finish, &ids, preview).unwrap().run(&|_, _| true).unwrap()
+    };
+    let plain = run(&mut s, json!({}), false);
+    assert!(plain.info.get("denoise").is_none(), "off: nothing about it in the result");
+    let nr = run(&mut s, json!({"denoise": 80}), false);
+    assert_eq!((nr.info["denoise"]["amount"].as_f64(), nr.info["denoise"]["denoised"].as_u64()), (Some(80.0), Some(2)), "{}", nr.info);
+    assert_eq!(nr.info["denoise"]["skipped"], json!([]));
+    let (before, after) = (dng_noise(&plain.dng), dng_noise(&nr.dng));
+    assert!(after < before * 0.8, "the merge of denoised frames is quieter: {before} -> {after}");
+    // `true` is Lightroom's default amount; a bad amount is refused
+    assert_eq!(crate::merge::parse("merge.focus", &json!({"denoise": true})).unwrap().1.denoise, 50.0);
+    assert!(crate::merge::parse("merge.focus", &json!({"denoise": "lots"})).is_err());
+    // a preview never denoises (1024 px frames, made again at every change)
+    let pv = run(&mut s, json!({"denoise": 80}), true);
+    assert!(pv.info.get("denoise").is_none(), "{}", pv.info);
+    // the recipe a merged photo keeps (Merge Again) says it was denoised
+    let (kind, finish) = crate::merge::parse("merge.focus", &json!({"denoise": 80})).unwrap();
+    assert_eq!(crate::merge_redo::params_of(&kind, &finish)["denoise"], json!(80.0));
+    let (kind, finish) = crate::merge::parse("merge.focus", &json!({})).unwrap();
+    assert!(crate::merge_redo::params_of(&kind, &finish).get("denoise").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Frames that have no Bayer mosaic (linear DNGs) are merged as they are, and the result names them.
+#[test]
+fn a_merge_with_denoise_leaves_frames_without_a_mosaic_as_they_are() {
+    if !crate::enhance::AVAILABLE {
+        return;
+    }
+    let dir = temp_dir("merge-nr-linear");
+    for (i, d) in lightcraft_merge::synth::bracket_dngs(64, 48, &[0.0, 1.0]).unwrap().into_iter().enumerate() {
+        std::fs::write(dir.join(format!("LIN_{i}.dng")), d).unwrap();
+    }
+    let mut s = Session::new().with_fs();
+    s.enhancer.models_root = dir.join("no-models");
+    let r = s.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    let ids: Vec<lightcraft_catalog::PhotoId> = r["imported"].as_array().unwrap().iter().map(|v| lightcraft_catalog::PhotoId(v.as_u64().unwrap())).collect();
+    let (kind, finish) = crate::merge::parse("merge.hdr", &json!({"denoise": 50})).unwrap();
+    let out = s.plan_merge(kind, finish, &ids, false).unwrap().run(&|_, _| true).unwrap();
+    assert_eq!(out.info["denoise"]["denoised"], 0, "{}", out.info);
+    assert_eq!(out.info["denoise"]["skipped"].as_array().map(Vec::len), Some(2), "{}", out.info);
     let _ = std::fs::remove_dir_all(&dir);
 }

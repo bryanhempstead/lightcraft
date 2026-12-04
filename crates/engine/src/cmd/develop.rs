@@ -1385,7 +1385,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Quick Develop",
             [],
             None,
-            "{control: develop control id, delta, ids?} — add `delta` to the control on every target photo (each from its own value; Quick Develop) in one undo step; a white balance step on a raw that can't be decoded is skipped → {changed, skipped}",
+            "{control: develop control id, delta, ids?, decode?: true} — add `delta` to the control on every target photo (each from its own value; Quick Develop) in one undo step; a white balance step from As Shot on a raw starts at the decoder's white, which is read first when not known (`decode: false`: not here, the caller read it already, see `Session::facts_jobs`), and at the catalog's stored white when the file can't be decoded (offline) → {changed, standIn: [ids stepped from the stored white]}",
             has_selection,
             |s, p| {
                 let c = "develop.quickAdjust";
@@ -1394,16 +1394,18 @@ pub fn specs() -> Vec<CommandSpec> {
                 let delta = f64_req(p, "delta", c)?;
                 let label = format!("Quick Develop: {}", spec.label);
                 // a step from As Shot starts at the decoder's white (a raw not decoded yet is decoded now, not
-                // stepped from the catalog's stand-in numbers, which would jump when the decode arrives)
-                let (mut skipped, mut ops) = (Vec::new(), Vec::new());
+                // stepped from the catalog's stand-in numbers, which would jump when the decode arrives); a file
+                // that can't be decoded (offline) steps from the stored white, and is named in the answer
+                let decode = p.get("decode").and_then(Value::as_bool).unwrap_or(true);
+                let (mut stand_in, mut ops) = (Vec::new(), Vec::new());
                 for id in s.targets(p) {
                     let Some(d) = s.develop_of(id) else { continue };
                     let mut nd = (*d).clone();
                     if nd.wb.mode == WbMode::AsShot && (ctl == "wb.temp" || ctl == "wb.tint") {
-                        let Some(info) = s.decoded_source_info(id) else {
-                            skipped.push(id.0);
-                            continue;
-                        };
+                        let (info, from_decoder) = s.decoded_source_info(id, decode);
+                        if !from_decoder {
+                            stand_in.push(id.0);
+                        }
                         nd.wb.temp = info.as_shot_temp;
                         nd.wb.tint = info.as_shot_tint;
                     }
@@ -1418,7 +1420,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 if n > 0 {
                     s.commit(&label, Op::Batch { ops })?;
                 }
-                Ok(json!({"changed": n, "skipped": skipped}))
+                Ok(json!({"changed": n, "standIn": stand_in}))
             }
         ),
         cmd!(

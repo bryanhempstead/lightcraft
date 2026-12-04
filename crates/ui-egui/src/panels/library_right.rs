@@ -233,7 +233,7 @@ fn quick_develop(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 let tip =
                     crate::i18n::tr_format!("{label} {d:+} on every selected photo", d = (d * 100.0).round() / 100.0, label = crate::i18n::tr(label));
                 if resp.on_hover_text(tip).clicked() {
-                    let _ = app.run("develop.quickAdjust", json!({"control": ctl, "delta": d}));
+                    quick_adjust(app, ctl, d);
                 }
             }
         });
@@ -246,6 +246,65 @@ fn quick_develop(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
         });
     });
+}
+
+/// A Quick Develop step on the selection. A Temperature / Tint step starts at the decoder's as-shot white, which a raw
+/// the grid has not decoded yet does not have: its file is decoded on a worker (never on this thread: the drive may be
+/// asleep or gone), then the step is taken from it. A file that can't be decoded steps from the white stored in the
+/// catalog, and the window never waits for it.
+fn quick_adjust(app: &mut LightcraftApp, ctl: &str, delta: f64) {
+    let ids: Vec<PhotoId> = app.session.targets(&json!({}));
+    let params = move |ids: &[PhotoId], ctl: &str| {
+        json!({"control": ctl, "delta": delta, "decode": false, "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})
+    };
+    if matches!(ctl, "wb.temp" | "wb.tint") {
+        let jobs = app.session.facts_jobs(&ids);
+        if !jobs.is_empty() {
+            let work = move || decode_facts(jobs);
+            let (ctl_owned, run_ids) = (ctl.to_string(), ids.clone());
+            let done = move |app: &mut LightcraftApp, _ctx: &egui::Context, results: Vec<lightcraft_engine::media::FactsResult>| {
+                for r in results {
+                    app.session.accept_facts(r);
+                }
+                let _ = app.run("develop.quickAdjust", params(&run_ids, &ctl_owned));
+            };
+            // (a task that can't start leaves the step to the stored white below)
+            if crate::tasks::spawn(app, WB_DECODE, work, done).is_ok() {
+                return;
+            }
+        }
+    }
+    let _ = app.run("develop.quickAdjust", params(&ids, ctl));
+}
+
+/// The task label of a Quick Develop white balance step waiting for its decodes (`ui.inspect` → `tasks`).
+pub const WB_DECODE: &str = "wb-decode";
+
+/// Run the decodes of `jobs`, a few at a time.
+fn decode_facts(jobs: Vec<lightcraft_engine::media::FactsJob>) -> Vec<lightcraft_engine::media::FactsResult> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let lanes = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
+        let queue = std::sync::Mutex::new(jobs);
+        let done = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..lanes {
+                s.spawn(|| {
+                    loop {
+                        let job = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop();
+                        let Some(job) = job else { break };
+                        let r = job.run();
+                        done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(r);
+                    }
+                });
+            }
+        });
+        done.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        jobs.into_iter().map(lightcraft_engine::media::FactsJob::run).collect()
+    }
 }
 
 /// Keyword List: every keyword (nested), its photo count, and a checkbox showing whether the
