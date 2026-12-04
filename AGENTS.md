@@ -155,6 +155,7 @@ Several Claude sessions work on LightCraft at the same time. So that none undoes
   `trash::test_run()`; probe a suspect test under `sandbox-exec` with writes to /Volumes and /Users denied.
 - Format gotcha (2026-11-30): format only the files you changed (`rustfmt --edition 2024 <files>`), never `cargo fmt`
   / `cargo fmt -p <crate>` on main — dozens of files there are unformatted and a crate-wide fmt rewrites them all.
+- Render-fix gotchas (2026-12-04, from the render-fixes chat, all merged): Ricoh GR III warm flicker = custom WB must be keyed to the photo's own as-shot (LR-EDIT-COLOR-WB-PRESET); fabric/suit rainbow moiré = false-colour median after full-size Bayer demosaic (later also an edge-aware chroma guided filter, MOIRE_STRENGTH 0.4; local Moiré brush clears it fully); grain at base ISO = noise-aware + per-camera sharpening (docs/lr-match.md Rounds 18/19); crop flash on closing Crop was fixed by main's crop rework, `tests_crop_flash` kept as a guard. Known misses: R6 flats, Amount 105-150 edges, Colour NR 25/50 (Round 19).
 - Library backup over the control channel is a command: `engine.execute {"command": "library.backup"}` (there is no
   `library.backup` method). Run it before every restart.
 - Parallel agents: separate git worktrees and `CARGO_TARGET_DIR=target/agent-<name>`; each agent uses its **own control port** (pick one in 18000–19999, never the default 7980) and its own scratch subfolder (`<scratch>/<agent-name>/`) — never `rm -rf` shared paths; delete your target dir when done (disk is shared); keep every `Cargo.toml` valid at all times (the `crates/*` glob means one broken manifest breaks everyone).
@@ -205,3 +206,4 @@ in CI: it may lag behind the workspace; see README → Quick start.
 Orchestrator (Opus) plans + checks; workers do it: `scout` find · `builder` small exact change · `engineer` hard/multi-file · `reviewer` diff vs brief.
 Every brief: goal · files to read · **Done when:** one of this file's Toolbox commands (test / live check / screenshot). Re-run it before accepting.
 Memory: `.agent/PROGRESS.md` (where we are) · `.agent/DECISIONS.md` (settled, dated, why) · Gotchas above (known issues). Read first, write last.
+- (2026-12-04) Crop cycle knob flips between ratios although keymap.json has one → the running app still holds an old cycle list; restart LightCraft (no code bug). The far-right Monogram slider `lc_cycle_cropAspect` has its own list (devices.) and can still be the older five ratios.
