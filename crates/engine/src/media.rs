@@ -94,6 +94,28 @@ pub fn thumb_bucket(long_edge: usize) -> usize {
     THUMB_SIZES.iter().copied().find(|s| *s >= long_edge).unwrap_or(512)
 }
 
+/// Long edge (px) a raw photo's grid tile is developed from (the 512 px source every other thumbnail
+/// consumer uses stays as it is). A 512 px source is averaged down before the profile's saturation
+/// map and the tone curve run, so small saturated details (a sign, a bouquet beside a bright wall) came
+/// out 10-20 % paler than in the loupe, whose source is 2560 px and whose render is averaged down
+/// afterwards; from 1536 px the tile matches the full-size render to within 1 ΔE.
+pub const THUMB_RAW_EDGE: usize = 1536;
+
+/// Whether `p`'s grid tile is developed from the larger [`THUMB_RAW_EDGE`] source: a raw read from
+/// its sensor data, in a file, that the decoder can bin (a DNG with lens opcodes can't: its source
+/// is a full demosaic, so it keeps the 512 px source and its tile stays as it was).
+pub fn thumb_raw_source(p: &Photo) -> bool {
+    p.develops_raw() && p.embedded_lens.is_none() && matches!(p.source, Source::File { .. })
+}
+
+/// [`content_key`] as grid tiles are keyed: a tile of a photo that [`thumb_raw_source`] says is now
+/// developed from a larger source is another picture than the one cached from the 512 px source
+/// (those tiles are rendered again when asked for), every other photo's key is untouched.
+pub fn thumb_content_key(p: &Photo) -> String {
+    let key = content_key(p);
+    if thumb_raw_source(p) { format!("{key}|raw{THUMB_RAW_EDGE}") } else { key }
+}
+
 /// Memory budgets.
 const THUMB_SOURCE_BYTES: usize = 384 << 20;
 const RENDERED_MEM_BYTES: usize = 128 << 20;
@@ -495,16 +517,23 @@ impl MediaCache {
     /// [`Self::source_ref`] for `p` rendered on profile `profile` (a hover preview or a profile
     /// browser variant on another profile than its own).
     pub fn source_ref_as(&mut self, p: &Photo, level: SourceLevel, profile: &str) -> SourceRef {
+        self.source_ref_sized(p, level, profile, None)
+    }
+
+    /// [`Self::source_ref_as`] decoded to at most `edge` pixels instead of the level's size. Such a
+    /// source is never the cached one (the cache holds each level at its own size).
+    pub fn source_ref_sized(&mut self, p: &Photo, level: SourceLevel, profile: &str, edge: Option<usize>) -> SourceRef {
         let own = own_profile_source_as(p, profile);
         let base = base_profile_source(p, profile);
         let enh = crate::enhance::enhanced_source(p);
-        if let Some(a) = self
-            .get_source(p.id, level)
-            .filter(|a| (a.own_profile == own && a.base == base && a.enhanced == enh) || !matches!(p.source, Source::File { .. }))
+        if edge.is_none()
+            && let Some(a) = self
+                .get_source(p.id, level)
+                .filter(|a| (a.own_profile == own && a.base == base && a.enhanced == enh) || !matches!(p.source, Source::File { .. }))
         {
             return SourceRef::Loaded(Box::new(a));
         }
-        let mut r = self.source_ref_uncached(p, level);
+        let mut r = self.source_ref_uncached(p, level, edge);
         if let SourceRef::File { own_profile, base: b, enhanced, .. } = &mut r {
             *own_profile = own;
             *b = base;
@@ -513,9 +542,9 @@ impl MediaCache {
         r
     }
 
-    fn source_ref_uncached(&mut self, p: &Photo, level: SourceLevel) -> SourceRef {
+    fn source_ref_uncached(&mut self, p: &Photo, level: SourceLevel, edge: Option<usize>) -> SourceRef {
         // Procedural scenes have a nominal size: "full" is that size, not unbounded.
-        let max_edge = level.max_edge().min(match (&p.source, level) {
+        let max_edge = edge.unwrap_or(level.max_edge()).min(match (&p.source, level) {
             (Source::Demo { .. }, SourceLevel::Full) => p.width.max(p.height).max(1) as usize,
             _ => usize::MAX,
         });
@@ -783,6 +812,8 @@ impl RenderJob {
         match self.source.load_source() {
             Ok(source) => {
                 let src = &source.image;
+                // a raw tile's larger source ([`THUMB_RAW_EDGE`]) is not the Thumb source other work reads
+                let oversize = self.level == SourceLevel::Thumb && src.width.max(src.height) > SourceLevel::Thumb.max_edge();
                 let mut info = source.info_or(self.info);
                 if let Some(lens) = self.lens_facts.and_then(|f| f.chosen(&self.settings)) {
                     info.lens = Some(lens);
@@ -810,7 +841,7 @@ impl RenderJob {
                                 level: self.level,
                                 key: self.key,
                                 rendered: Err(e),
-                                loaded: (!was_loaded).then_some(source),
+                                loaded: (!was_loaded && !oversize).then_some(source),
                                 quick: None,
                             };
                         }
@@ -832,7 +863,7 @@ impl RenderJob {
                     level: self.level,
                     key: self.key,
                     rendered: Ok(rendered),
-                    loaded: (!was_loaded).then_some(source),
+                    loaded: (!was_loaded && !oversize).then_some(source),
                     quick: None,
                 }
             }
@@ -1119,7 +1150,13 @@ impl crate::Session {
         // a video's poster shows what playback and export apply (Classic's video settings)
         let settings = if p.kind == MediaKind::Video { Arc::new(crate::video::video_settings(&settings)) } else { settings };
         let level = SourceLevel::for_size(source_edge_needed(&p, &settings, max_w.max(max_h), apply_crop));
-        let source = self.media.source_ref(&p, level);
+        // a raw's grid tile is developed from a larger source than the 512 px one ([`THUMB_RAW_EDGE`])
+        let source = match thumb_bucket {
+            Some(_) if level == SourceLevel::Thumb && thumb_raw_source(&p) => {
+                self.media.source_ref_sized(&p, level, &p.develop.profile.id, Some(THUMB_RAW_EDGE))
+            }
+            _ => self.media.source_ref(&p, level),
+        };
         let request = RenderRequest { apply_crop, ..RenderRequest::fit(max_w, max_h) };
         // the photo id is part of the key: two photos with the same settings and size must not
         // share a result (a view slot showing photo A would otherwise look current for photo B)
@@ -1147,7 +1184,7 @@ impl crate::Session {
             ^ id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ content.rotate_left(17);
         let cache = thumb_bucket.map(|b| {
-            let k = thumb_disk_key(&content_key, settings_hash, b);
+            let k = thumb_disk_key(&thumb_content_key(&p), settings_hash, b);
             (self.media.rendered.clone(), k)
         });
         Some(RenderJob {

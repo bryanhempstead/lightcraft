@@ -248,7 +248,9 @@ fn develop_source(raw: &lightcraft_raw::RawImage, max_edge: usize, wb: [f32; 3],
             Ok(img)
         }
         None => {
-            let method = if max_edge <= 600 { lightcraft_raw::Method::Bilinear } else { lightcraft_raw::Method::Ahd };
+            // (a raw grid tile's source, `THUMB_RAW_EDGE`, is a thumbnail too: no full AHD demosaic for it)
+            let thumbnail = max_edge <= 600 || max_edge == crate::media::THUMB_RAW_EDGE;
+            let method = if thumbnail { lightcraft_raw::Method::Bilinear } else { lightcraft_raw::Method::Ahd };
             let mut img = raw.develop(method).map_err(|e| e.to_string())?;
             // A full-size Bayer demosaic speckles fine cloth and foliage with false colour (AHD flips its
             // interpolation direction near the Nyquist limit); a colour-difference median removes it, and the

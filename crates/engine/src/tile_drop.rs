@@ -14,11 +14,11 @@ use lightcraft_catalog::Photo;
 use lightcraft_preview::Hash128;
 
 use crate::Session;
-use crate::media::{MediaCache, THUMB_SIZES, content_key, thumb_disk_key};
+use crate::media::{MediaCache, THUMB_SIZES, content_key, thumb_content_key, thumb_disk_key};
 
 /// Every disk-cache key `p` has a grid or view tile under for its current edits.
 fn tile_keys(p: &Photo) -> Vec<Hash128> {
-    let (ck, hash) = (content_key(p), MediaCache::grid_hash_uncached(p));
+    let (ck, hash) = (thumb_content_key(p), MediaCache::grid_hash_uncached(p));
     let mut keys: Vec<Hash128> = THUMB_SIZES.iter().map(|b| thumb_disk_key(&ck, hash, *b)).collect();
     keys.extend([true, false].map(|crop| Session::view_key(p, crop)));
     keys
