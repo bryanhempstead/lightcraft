@@ -517,6 +517,9 @@ pub struct Detail {
     pub nr_color: f64,
     pub nr_color_detail: f64,
     pub nr_color_smoothness: f64,
+    /// `mono.`: gray noise. The colour of the grain is taken out (full-strength colour noise reduction, whatever the Color
+    /// slider says) and the grain's lightness is kept. Off = Camera Raw's behaviour (and every photo edited before it existed).
+    pub nr_color_mono: bool,
 }
 
 impl Default for Detail {
@@ -534,6 +537,7 @@ impl Default for Detail {
             nr_color: 0.0,
             nr_color_detail: 50.0,
             nr_color_smoothness: 50.0,
+            nr_color_mono: false,
         }
     }
 }

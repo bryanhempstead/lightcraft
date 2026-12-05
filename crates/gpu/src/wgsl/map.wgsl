@@ -156,19 +156,158 @@ fn chroma_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups
     put_rgb(i, vec3<f32>(c0.x / y, c0.y / y, c0.z / y));
 }
 
-// Colour NR: blend chromaticity towards its blur and re-apply luminance (a: image, b: chroma,
-// c: blurred chroma). P[1] = t.
+// Colour NR (`local::denoise`). The dark band's share of a pixel of luminance y (`local::dark_member`); P[lo], P[hi].
+fn dark_member(y: f32, lo: f32, hi: f32) -> f32 {
+    let x = clamp((y - lo) / (hi - lo), 0.0, 1.0);
+    return 1.0 - x * x * (3.0 - 2.0 * x);
+}
+
+// The dark band's share m of each pixel (a: image). P[1] = lo, P[2] = hi.
 @compute @workgroup_size(256)
-fn nr_col(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+fn nrc_m(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
     let i = lin_index(g, nw);
     if (i >= pu(0u)) {
         return;
     }
-    let yl = lum2020(rgb_a(i));
-    let t = pf(1u);
-    let c0 = vec3<f32>(b[3u * i], b[3u * i + 1u], b[3u * i + 2u]);
-    let cb = vec3<f32>(c[3u * i], c[3u * i + 1u], c[3u * i + 2u]);
-    put_rgb(i, max((c0 + (cb - c0) * t) * yl, vec3<f32>(0.0)));
+    dst[i] = dark_member(max(lum2020(rgb_a(i)), 0.0), pf(1u), pf(2u));
+}
+
+// min(Y, hi): the luminance weight of the noise measure (a: image). P[1] = hi.
+@compute @workgroup_size(256)
+fn nrc_wq(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = lin_index(g, nw);
+    if (i >= pu(0u)) {
+        return;
+    }
+    dst[i] = min(max(lum2020(rgb_a(i)), 0.0), pf(1u));
+}
+
+// (rgb·m, Y·m) of the image in 4 channels (a: image). P[1] = lo, P[2] = hi.
+@compute @workgroup_size(256)
+fn nrc_pack_d(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = lin_index(g, nw);
+    if (i >= pu(0u)) {
+        return;
+    }
+    let c = rgb_a(i);
+    let y = max(lum2020(c), 0.0);
+    let m = dark_member(y, pf(1u), pf(2u));
+    dst[4u * i] = c.x * m;
+    dst[4u * i + 1u] = c.y * m;
+    dst[4u * i + 2u] = c.z * m;
+    dst[4u * i + 3u] = y * m;
+}
+
+// ((1−m)·rgb/Y, 1−m) of the image in 4 channels (a: image). P[1] = lo, P[2] = hi, P[3] = Y floor.
+@compute @workgroup_size(256)
+fn nrc_pack_l(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = lin_index(g, nw);
+    if (i >= pu(0u)) {
+        return;
+    }
+    let c = rgb_a(i);
+    let y = max(lum2020(c), 0.0);
+    let w = 1.0 - dark_member(y, pf(1u), pf(2u));
+    let k = w / max(y, pf(3u));
+    dst[4u * i] = c.x * k;
+    dst[4u * i + 1u] = c.y * k;
+    dst[4u * i + 2u] = c.z * k;
+    dst[4u * i + 3u] = w;
+}
+
+// Band-by-band blurred chromaticity (`local::chroma_blur`). a: blurred (rgb·m, Y·m), b: blurred ((1−m)·rgb/Y, 1−m),
+// c: each pixel's own dark share. P[1] = Y floor, P[2] = band floor.
+@compute @workgroup_size(256)
+fn nrc_cb(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = lin_index(g, nw);
+    if (i >= pu(0u)) {
+        return;
+    }
+    let cd = vec3<f32>(a[4u * i], a[4u * i + 1u], a[4u * i + 2u]);
+    let dd = a[4u * i + 3u];
+    let cl = vec3<f32>(b[4u * i], b[4u * i + 1u], b[4u * i + 2u]);
+    let dl = b[4u * i + 3u];
+    let k = c[i];
+    var wd = 0.0;
+    if (dd > pf(1u)) {
+        wd = k;
+    }
+    var wl = 0.0;
+    if (dl > pf(2u)) {
+        wl = 1.0 - k;
+    }
+    let norm = max(wd + wl, 1e-6);
+    put_rgb(i, cd * (wd / norm / max(dd, pf(1u))) + cl * (wl / norm / max(dl, pf(2u))));
+}
+
+// min(Y, hi) · |rgb/Y − cb|² (a: image, b: cb). P[1] = Y floor, P[2] = hi.
+@compute @workgroup_size(256)
+fn nrc_q(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = lin_index(g, nw);
+    if (i >= pu(0u)) {
+        return;
+    }
+    let c = rgb_a(i);
+    let yl = max(lum2020(c), 0.0);
+    let cb = vec3<f32>(b[3u * i], b[3u * i + 1u], b[3u * i + 2u]);
+    let d = c / max(yl, pf(1u)) - cb;
+    dst[i] = min(yl, pf(2u)) * dot(d, d);
+}
+
+// Spread of the chromaticity: sqrt(G(q) / G(min(Y, hi))) (a: blurred q, b: blurred weights). P[1] = Y floor.
+@compute @workgroup_size(256)
+fn nrc_nu(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = lin_index(g, nw);
+    if (i >= pu(0u)) {
+        return;
+    }
+    dst[i] = sqrt(max(a[i] / max(b[i], pf(1u)), 0.0));
+}
+
+// cb (rgb) and nu in one 4-channel buffer (a: cb, b: nu).
+@compute @workgroup_size(256)
+fn nrc_pack(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = lin_index(g, nw);
+    if (i >= pu(0u)) {
+        return;
+    }
+    dst[4u * i] = a[3u * i];
+    dst[4u * i + 1u] = a[3u * i + 1u];
+    dst[4u * i + 2u] = a[3u * i + 2u];
+    dst[4u * i + 3u] = b[i];
+}
+
+// Colour NR with one blur: p + (cb·Y − p)·t (a: image, b: cb). P[1] = t.
+@compute @workgroup_size(256)
+fn nrc_apply0(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = lin_index(g, nw);
+    if (i >= pu(0u)) {
+        return;
+    }
+    let p = rgb_a(i);
+    let yl = max(lum2020(p), 0.0);
+    let cb = vec3<f32>(b[3u * i], b[3u * i + 1u], b[3u * i + 2u]);
+    put_rgb(i, max(p + (cb * yl - p) * pf(1u), vec3<f32>(0.0)));
+}
+
+// Colour NR with the wide blur where the chromaticity is noisy (a: image, b: cb and nu packed, c: the wide cb).
+// P[1] = t, P[2] = lo, P[3] = hi (`NrColor::weight`).
+@compute @workgroup_size(256)
+fn nrc_apply(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = lin_index(g, nw);
+    if (i >= pu(0u)) {
+        return;
+    }
+    let p = rgb_a(i);
+    let yl = max(lum2020(p), 0.0);
+    let c1 = vec3<f32>(b[4u * i], b[4u * i + 1u], b[4u * i + 2u]);
+    let nu = b[4u * i + 3u];
+    let c2 = vec3<f32>(c[3u * i], c[3u * i + 1u], c[3u * i + 2u]);
+    let x = clamp((nu - pf(2u)) / max(pf(3u) - pf(2u), 1e-6), 0.0, 1.0);
+    let k = x * x * (3.0 - 2.0 * x);
+    let cb = c1 + (c2 - c1) * k;
+    let t = pf(1u) + (1.0 - pf(1u)) * k;
+    put_rgb(i, max(p + (cb * yl - p) * t, vec3<f32>(0.0)));
 }
 
 // Every P[1]-th value of `a` (airlight sampling). P[0] = output count.

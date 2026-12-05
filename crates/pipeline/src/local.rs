@@ -156,11 +156,26 @@ pub struct NrLum {
     pub k: f32,
 }
 
-/// Colour noise reduction: chromaticity blurred by `sigma` px, mixed in by `t`.
+/// Colour noise reduction: the chromaticity (Y-weighted, so the luminance is kept) blurred by `sigma` px, mixed in by
+/// `t`. Where the chromaticity itself is noisy (measured: its spread around the blur, in the window of `sigma`) the
+/// wider blur of `wide` px takes over and `t` rises to 1: `lo` / `hi` are the spreads at which that starts / is whole,
+/// (`mono.` starts earlier).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NrColor {
     pub sigma: f32,
     pub t: f32,
+    pub wide: f32,
+    pub lo: f32,
+    pub hi: f32,
+}
+
+impl NrColor {
+    /// How much of the wide blur a pixel whose chromaticity spreads by `nu` takes.
+    #[inline]
+    pub fn weight(&self, nu: f32) -> f32 {
+        let x = ((nu - self.lo) / (self.hi - self.lo).max(1e-6)).clamp(0.0, 1.0);
+        x * x * (3.0 - 2.0 * x)
+    }
 }
 
 /// Colour noise reduction: how fast the mix towards the blurred chromaticity rises with Color. (Camera Raw
@@ -170,6 +185,17 @@ pub struct NrColor {
 pub const NR_COLOR_MIX: f32 = 4.0;
 /// …and how much of the fine chromaticity Color Detail 100 keeps.
 pub const NR_COLOR_KEEP: f32 = 0.05;
+/// Where the chromaticity is noisy (it spreads by `NR_NOISE_LO`…`NR_NOISE_HI` around its Y-weighted blur: deep shadows
+/// of a high-ISO photo, where Camera Raw's one blur leaves red / blue / purple speckle once Exposure lifts them), the blur
+/// grows by `NR_WIDE_GROW` and its whole strength is used. A clean photo never reaches `NR_NOISE_LO`: it renders as before.
+pub const NR_NOISE_LO: f32 = 0.08;
+pub const NR_NOISE_HI: f32 = 0.30;
+pub const NR_WIDE_GROW: f32 = 2.5;
+/// `mono.` (gray noise) takes the wide blur from a much quieter noise on (it grays the grain of an ISO 800 photo too, but
+/// a clean one keeps its colours: the weight is still the measured noise), and works at least as hard as Color this high (of 1), at full strength, whatever the slider says.
+pub const NR_MONO_LO: f32 = 0.02;
+pub const NR_MONO_HI: f32 = 0.10;
+pub const NR_MONO_COLOR: f32 = 0.5;
 /// …and the blur's growth (px) per unit of Color/100.
 pub const NR_COLOR_SIGMA: f32 = 14.0;
 /// Luminance noise reduction: radius growth, edge threshold (EV²) and blend per unit of
@@ -196,10 +222,18 @@ pub fn nr_params(s: &DevelopSettings, src_long: usize, out_long: usize) -> (Opti
             k: mix(lum.sqrt(), (NR_LUM_K * lum).min(1.0)),
         }
     });
+    let mono = s.detail.nr_color_mono;
+    let col = if mono { col.max(NR_MONO_COLOR) } else { col };
     let c = (col > 0.0).then(|| {
         let sigma = (1.5 + mix(6.0, NR_COLOR_SIGMA) * col) * scale.max(0.35) * (1.0 + (s.detail.nr_color_smoothness / 100.0) as f32);
-        let keep = (s.detail.nr_color_detail / 100.0) as f32 * mix(0.5, NR_COLOR_KEEP);
-        NrColor { sigma, t: (NR_COLOR_MIX * col).min(1.0) * (1.0 - keep) }
+        let keep = if mono { 0.0 } else { (s.detail.nr_color_detail / 100.0) as f32 * mix(0.5, NR_COLOR_KEEP) };
+        NrColor {
+            sigma,
+            t: (NR_COLOR_MIX * col).min(1.0) * (1.0 - keep),
+            wide: sigma * NR_WIDE_GROW,
+            lo: if mono { NR_MONO_LO } else { NR_NOISE_LO },
+            hi: if mono { NR_MONO_HI } else { NR_NOISE_HI },
+        }
     });
     (l, c)
 }
@@ -228,18 +262,36 @@ pub fn denoise(img: &mut Rgb32f, s: &DevelopSettings, src_long: usize, out_long:
     }
     if let Some(nr) = col {
         let _t = crate::profiling().then(std::time::Instant::now);
-        let chroma = img.map(|c| {
-            let y = luminance_2020(c).max(1e-6);
-            [c[0] / y, c[1] / y, c[2] / y]
+        let bands = Bands::of(img);
+        let y = img.map(|c| luminance_2020(c).max(0.0));
+        let cb1 = chroma_blur(&bands, nr.sigma);
+        let wide = nr.wide > nr.sigma * 1.01;
+        // how noisy the chromaticity is around here: the spread of rgb/Y around its own fine blur (a real colour edge is no
+        // spread to that, a noise pixel is all of it), weighted by min(Y, NR_DARK_HI), over the window of `sigma`
+        let nu = wide.then(|| {
+            let cbs = chroma_blur(&bands, NR_NU_SIGMA);
+            let q = img.zip_map(&cbs, |c, b| {
+                let yl = luminance_2020(c).max(0.0);
+                let k = 1.0 / yl.max(NR_Y_FLOOR);
+                let d: f32 = (0..3).map(|j| (c[j] * k - b[j]).powi(2)).sum();
+                yl.min(NR_DARK_HI) * d
+            });
+            let (gq, gw) = par_join(|| gaussian(&q, nr.sigma), || gaussian(&bands.w_noise, nr.sigma));
+            gq.zip_map(&gw, |q, g| (q / g.max(NR_Y_FLOOR)).max(0.0).sqrt())
         });
-        let b = gaussian(&chroma, nr.sigma);
-        for_rows(&mut img.data, w, |y, row| {
+        let cb2 = wide.then(|| chroma_blur(&bands, nr.wide));
+        for_rows(&mut img.data, w, |yy, row| {
             for (x, p) in row.iter_mut().enumerate() {
-                let i = y * w + x;
-                let yl = luminance_2020(*p);
-                let c0 = chroma.data[i];
-                let cb = b.data[i];
-                *p = [0, 1, 2].map(|k| ((c0[k] + (cb[k] - c0[k]) * nr.t) * yl).max(0.0));
+                let i = yy * w + x;
+                let yl = y.data[i];
+                let (mut cb, mut t) = (cb1.data[i], nr.t);
+                if let (Some(nu), Some(cb2)) = (&nu, &cb2) {
+                    let k = nr.weight(nu.data[i]);
+                    let c2 = cb2.data[i];
+                    cb = [0, 1, 2].map(|j| cb[j] + (c2[j] - cb[j]) * k);
+                    t += (1.0 - t) * k;
+                }
+                *p = [0, 1, 2].map(|k| (p[k] + (cb[k] * yl - p[k]) * t).max(0.0));
             }
         });
         if let Some(t) = _t {
@@ -247,6 +299,82 @@ pub fn denoise(img: &mut Rgb32f, s: &DevelopSettings, src_long: usize, out_long:
         }
     }
 }
+
+/// Smallest luminance a chromaticity (`rgb / Y`) is taken at.
+pub const NR_Y_FLOOR: f32 = 1e-7;
+/// The fine blur (px) the chromaticity's noise is measured against.
+pub const NR_NU_SIGMA: f32 = 1.5;
+
+/// Colour NR averages the dark pixels of a window with each other and the rest with each other, never a dark pixel with a
+/// bright one next to it: a string light's colour would otherwise tint the black around it. A pixel of luminance `y`
+/// belongs to the dark band by `dark_member` (1 under `NR_DARK_LO`, 0 over `NR_DARK_HI`, linear working light: Camera
+/// Raw's mid grey is 0.18). Dark pixels count by their luminance (a near-black pixel's `rgb / Y` is wild: it hardly counts);
+/// the rest count alike, so a bright light is one pixel among the others, not the whole average.
+pub const NR_DARK_LO: f32 = 0.01;
+pub const NR_DARK_HI: f32 = 0.06;
+/// A pixel's own dark share is its neighbourhood's of this blur (px).
+pub const NR_DARK_SIGMA: f32 = 2.0;
+
+#[inline]
+pub fn dark_member(y: f32) -> f32 {
+    let x = ((y - NR_DARK_LO) / (NR_DARK_HI - NR_DARK_LO)).clamp(0.0, 1.0);
+    1.0 - x * x * (3.0 - 2.0 * x)
+}
+
+/// The planes [`chroma_blur`] averages: `rgb · m` and `Y · m` (the dark band, `m` = [`dark_member`] of `Y`), `(1 − m) · rgb / Y`
+/// and `1 − m` (the rest), the luminance weight of the noise measure (`min(Y, NR_DARK_HI)`), and each pixel's own dark share.
+struct Bands {
+    rgb_dark: Rgb32f,
+    y_dark: Plane,
+    chroma_light: Rgb32f,
+    w_light: Plane,
+    w_noise: Plane,
+    h: Plane,
+}
+
+impl Bands {
+    fn of(img: &Rgb32f) -> Bands {
+        let y = img.map(|c| luminance_2020(c).max(0.0));
+        let m = y.map(dark_member);
+        let rgb_dark = img.zip_map(&m, |c, m| [c[0] * m, c[1] * m, c[2] * m]);
+        let y_dark = y.zip_map(&m, |y, m| y * m);
+        let chroma_light = img.zip_map(&y, |c, y| {
+            let k = (1.0 - dark_member(y)) / y.max(NR_Y_FLOOR);
+            [c[0] * k, c[1] * k, c[2] * k]
+        });
+        let w_light = m.map(|m| 1.0 - m);
+        let w_noise = y.map(|y| y.min(NR_DARK_HI));
+        let h = gaussian(&m, NR_DARK_SIGMA);
+        Bands { rgb_dark, y_dark, chroma_light, w_light, w_noise, h }
+    }
+}
+
+/// The chromaticity (`rgb / Y`, luminance 1) of `img` blurred by `sigma` px, band by band: for a pixel the dark band's
+/// `G(rgb·m) / G(Y·m)` and the rest's `G((1−m)·rgb/Y) / G(1−m)`, mixed by the pixel's own dark share `h`; a band with
+/// nothing in the window counts for nothing.
+fn chroma_blur(b: &Bands, sigma: f32) -> Rgb32f {
+    let ((nd, dd), (nl, dl)) = par_join(
+        || par_join(|| gaussian(&b.rgb_dark, sigma), || gaussian(&b.y_dark, sigma)),
+        || par_join(|| gaussian(&b.chroma_light, sigma), || gaussian(&b.w_light, sigma)),
+    );
+    let mut cb = Rgb32f::new(nd.width, nd.height);
+    let w = nd.width;
+    for_rows(&mut cb.data, w, |yy, row| {
+        for (x, p) in row.iter_mut().enumerate() {
+            let i = yy * w + x;
+            let k = b.h.data[i];
+            let (wd, wl) = (if dd.data[i] > NR_Y_FLOOR { k } else { 0.0 }, if dl.data[i] > NR_BAND_FLOOR { 1.0 - k } else { 0.0 });
+            let norm = (wd + wl).max(1e-6);
+            let (cd, cl) = (nd.data[i], nl.data[i]);
+            let (kd, kl) = (wd / norm / dd.data[i].max(NR_Y_FLOOR), wl / norm / dl.data[i].max(NR_BAND_FLOOR));
+            *p = [0, 1, 2].map(|j| cd[j] * kd + cl[j] * kl);
+        }
+    });
+    cb
+}
+
+/// Least `G(1 − m)` (pixels of the light band in a window) a window's light chromaticity is taken from.
+pub const NR_BAND_FLOOR: f32 = 1e-4;
 
 pub fn log_lum(c: [f32; 3]) -> f32 {
     (luminance_2020(c).max(1e-7) / crate::tone::GREY).log2()
@@ -708,5 +836,111 @@ mod nr_tests {
         let (v1, m1) = var(&img);
         assert!(v1 < v0 * 0.5, "{v0} -> {v1}");
         assert!((m1 - m0).abs() < 0.01);
+    }
+
+    /// A dark, high-ISO-like patch (signal 0.004, noise as large as the signal, the channels independent) with a bright
+    /// red patch and a bright blue-green patch to one side.
+    fn noisy_scene(seed: u32) -> Rgb32f {
+        let rnd = |x: usize, y: usize, k: u32| {
+            let mut h =
+                (x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663) ^ k.wrapping_mul(83492791) ^ seed.wrapping_mul(2654435761);
+            h ^= h >> 15;
+            h = h.wrapping_mul(0x2c1b3c6d);
+            h ^= h >> 12;
+            h = h.wrapping_mul(0x297a2d39);
+            h ^= h >> 15;
+            (h >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+        };
+        Rgb32f::from_fn(420, 128, |x, y| {
+            if (230..290).contains(&x) {
+                [0.30, 0.04, 0.03]
+            } else if (340..410).contains(&x) {
+                [0.02, 0.20, 0.17]
+            } else {
+                [(0.004 + 0.012 * rnd(x, y, 0)).max(0.0), (0.004 + 0.012 * rnd(x, y, 1)).max(0.0), (0.004 + 0.012 * rnd(x, y, 2)).max(0.0)]
+            }
+        })
+    }
+
+    /// RMS spread of rgb/Y over the dark part (columns 8..170, clear of the bright patches), and the mean colour of a patch.
+    fn chroma_spread(img: &Rgb32f) -> f32 {
+        let mut acc = (0.0f32, 0usize);
+        for y in 8..120 {
+            for x in 8..170 {
+                let p = img.get(x, y);
+                let l = luminance_2020(p).max(1e-6);
+                let c = [p[0] / l, p[1] / l, p[2] / l];
+                acc.0 += (c[0] - 1.0).powi(2) + (c[1] - 1.0).powi(2) + (c[2] - 1.0).powi(2);
+                acc.1 += 1;
+            }
+        }
+        (acc.0 / acc.1 as f32).sqrt()
+    }
+
+    fn patch_mean(img: &Rgb32f, x0: usize, x1: usize) -> [f32; 3] {
+        let mut m = [0.0f32; 3];
+        for y in 20..110 {
+            for x in x0..x1 {
+                let p = img.get(x, y);
+                (0..3).for_each(|k| m[k] += p[k] / (90 * (x1 - x0)) as f32);
+            }
+        }
+        m
+    }
+
+    fn colour_nr(s: &DevelopSettings, img: &Rgb32f) -> Rgb32f {
+        let mut out = img.clone();
+        denoise(&mut out, s, 1000, 1000);
+        out
+    }
+
+    /// Dark high-ISO noise: the chromaticity spread after Color 25 falls far below what one plain blur leaves, the
+    /// luminance grain stays, and the real colours beside it do not move.
+    #[test]
+    fn color_noise_in_the_dark_is_cleaned_and_real_colours_stay() {
+        let img = noisy_scene(1);
+        let mut s = DevelopSettings::default();
+        s.detail.nr_color = 25.0;
+        let out = colour_nr(&s, &img);
+        let (before, after) = (chroma_spread(&img), chroma_spread(&out));
+        assert!(after < before * 0.15, "chromaticity spread {before} -> {after}");
+        // the grain's lightness is kept (colour NR leaves luminance alone)
+        let lum_sd = |im: &Rgb32f| {
+            let v: Vec<f32> = (8..120).flat_map(|y| (8..170).map(move |x| (x, y))).map(|(x, y)| luminance_2020(im.get(x, y))).collect();
+            let m = v.iter().sum::<f32>() / v.len() as f32;
+            (v.iter().map(|a| (a - m).powi(2)).sum::<f32>() / v.len() as f32).sqrt()
+        };
+        let (l0, l1) = (lum_sd(&img), lum_sd(&out));
+        assert!((l1 / l0 - 1.0).abs() < 0.1, "luminance grain {l0} -> {l1}");
+        for (x0, x1) in [(250, 270), (360, 385)] {
+            let (a, b) = (patch_mean(&img, x0, x1), patch_mean(&out, x0, x1));
+            assert!((0..3).all(|k| (a[k] - b[k]).abs() < 0.02 * a[k].max(0.05)), "patch centre {x0}: {a:?} -> {b:?}");
+        }
+    }
+
+    /// `mono.` takes the colour out of the grain whatever Color says (also at 0), keeps real colours, is off by default,
+    /// and a clean image does not change.
+    #[test]
+    fn mono_grays_the_noise_and_keeps_real_colour() {
+        let img = noisy_scene(2);
+        let off = DevelopSettings::default();
+        assert!(!off.detail.nr_color_mono);
+        assert_eq!(colour_nr(&off, &img), img, "no Color, no mono: nothing happens");
+        let mut s = DevelopSettings::default();
+        s.detail.nr_color_mono = true;
+        let out = colour_nr(&s, &img);
+        assert!(chroma_spread(&out) < chroma_spread(&img) * 0.1, "{} -> {}", chroma_spread(&img), chroma_spread(&out));
+        for (x0, x1) in [(250, 270), (360, 385)] {
+            let (a, b) = (patch_mean(&img, x0, x1), patch_mean(&out, x0, x1));
+            assert!((0..3).all(|k| (a[k] - b[k]).abs() < 0.03 * a[k].max(0.05)), "patch centre {x0}: {a:?} -> {b:?}");
+        }
+        // a smooth, clean ramp is left alone by the default Color 25 (the noise measure stays below its threshold)
+        let clean = Rgb32f::from_fn(96, 64, |x, y| [0.2 + 0.002 * x as f32, 0.15 + 0.001 * y as f32, 0.1]);
+        let mut c = DevelopSettings::default();
+        c.detail.nr_color = 25.0;
+        let out = colour_nr(&c, &clean);
+        let mean = clean.data.iter().zip(&out.data).map(|(a, b)| (0..3).map(|k| (a[k] - b[k]).abs() / a[k]).sum::<f32>() / 3.0).sum::<f32>()
+            / clean.len() as f32;
+        assert!(mean < 0.005, "clean ramp moved by {mean} on average");
     }
 }

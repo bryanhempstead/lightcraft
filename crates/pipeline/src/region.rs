@@ -111,7 +111,7 @@ pub fn reach(s: &DevelopSettings, px_per_long: f64, q: Quality, src_long: usize,
         r = r.max(6.0 * n.sigma as f64);
     }
     if let Some(n) = col {
-        r = r.max(gauss(n.sigma));
+        r = r.max(gauss(n.sigma.max(n.wide)));
     }
     if local::texture_level(s, px_per_long, 0.0).is_some() || s.effects.texture != 0.0 {
         // Camera Raw's Texture: a 6-level pyramid of 5-tap filters

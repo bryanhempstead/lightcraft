@@ -525,6 +525,20 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(())
             })
         }),
+        cmd!(
+            "develop.noiseMono",
+            "Gray Color Noise",
+            [],
+            None,
+            "{on?: bool} (toggles when omitted): Detail > Noise Reduction > mono., the grain keeps its lightness and loses its color",
+            has_active,
+            |s, p| {
+                edit(s, "develop.noiseMono", "Gray Noise", |d| {
+                    d.detail.nr_color_mono = p.get("on").and_then(Value::as_bool).unwrap_or(!d.detail.nr_color_mono);
+                    Ok(())
+                })
+            }
+        ),
         cmd!("develop.profile", "Set Profile", [], None, "{id: profile id (see profiles.list), amount?: 0..200}", has_active, |s, p| {
             let id = str_param(p, "id").ok_or_else(|| bad("develop.profile", "missing id"))?.to_string();
             if !s.is_profile(&id) {

@@ -839,11 +839,44 @@ fn denoise(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Buf {
         img = out;
     }
     if let Some(nr) = col {
-        let chroma = cx.gpu.buffer(n * 3);
-        map(cx, "chroma_k", n, &[], [Some(&img), None, None], &chroma);
-        let b = gaussian(cx, &chroma, w, h, 3, nr.sigma);
+        let floor = local::NR_Y_FLOOR.to_bits();
+        let (lo, hi) = (local::NR_DARK_LO.to_bits(), local::NR_DARK_HI.to_bits());
+        let wide = nr.wide > nr.sigma * 1.01;
+        // the planes `local::Bands` averages, and each pixel's own dark share
+        let m = cx.gpu.buffer(n);
+        map(cx, "nrc_m", n, &[lo, hi], [Some(&img), None, None], &m);
+        let share = gaussian(cx, &m, w, h, 1, local::NR_DARK_SIGMA);
+        let (pd, pl) = (cx.gpu.buffer(n * 4), cx.gpu.buffer(n * 4));
+        map(cx, "nrc_pack_d", n, &[lo, hi], [Some(&img), None, None], &pd);
+        map(cx, "nrc_pack_l", n, &[lo, hi, floor], [Some(&img), None, None], &pl);
+        // `local::chroma_blur`
+        let blur = |cx: &mut Cx<'_>, sigma: f32| {
+            let gd = gaussian(cx, &pd, w, h, 4, sigma);
+            let gl = gaussian(cx, &pl, w, h, 4, sigma);
+            let cb = cx.gpu.buffer(n * 3);
+            map(cx, "nrc_cb", n, &[floor, local::NR_BAND_FLOOR.to_bits()], [Some(&gd), Some(&gl), Some(&share)], &cb);
+            cb
+        };
+        let cb1 = blur(cx, nr.sigma);
         let out = cx.gpu.buffer(n * 3);
-        map(cx, "nr_col", n, &[nr.t.to_bits()], [Some(&img), Some(&chroma), Some(&b)], &out);
+        if wide {
+            let cbs = blur(cx, local::NR_NU_SIGMA);
+            let q = cx.gpu.buffer(n);
+            map(cx, "nrc_q", n, &[floor, hi], [Some(&img), Some(&cbs), None], &q);
+            let gq = gaussian(cx, &q, w, h, 1, nr.sigma);
+            let wq = cx.gpu.buffer(n);
+            map(cx, "nrc_wq", n, &[hi], [Some(&img), None, None], &wq);
+            let gw = gaussian(cx, &wq, w, h, 1, nr.sigma);
+            let nu = cx.gpu.buffer(n);
+            map(cx, "nrc_nu", n, &[floor], [Some(&gq), Some(&gw), None], &nu);
+            let packed = cx.gpu.buffer(n * 4);
+            map(cx, "nrc_pack", n, &[], [Some(&cb1), Some(&nu), None], &packed);
+            let cb2 = blur(cx, nr.wide);
+            let p = [nr.t.to_bits(), nr.lo.to_bits(), nr.hi.to_bits()];
+            map(cx, "nrc_apply", n, &p, [Some(&img), Some(&packed), Some(&cb2)], &out);
+        } else {
+            map(cx, "nrc_apply0", n, &[nr.t.to_bits()], [Some(&img), Some(&cb1), None], &out);
+        }
         img = out;
     }
     img

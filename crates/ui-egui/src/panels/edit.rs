@@ -199,6 +199,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                     ] {
                         control(app, ui, d, c, true);
                     }
+                    mono_row(app, ui, d);
                     denoise_row(app, ui, d, id);
                     spots_row(app, ui, id);
                 }
@@ -271,6 +272,21 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
 }
 
 /// Detail ▸ Denoise: Lightroom's "Denoise…" (the Enhance dialog), and the in-place amount once applied in place.
+/// Detail ▸ Noise Reduction ▸ `mono.` (Bryan, 2026-12-02): gray noise. The grain keeps its lightness and loses its color
+/// (`develop.noiseMono`); off by default.
+fn mono_row(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
+    padded_row(ui, |ui| {
+        let mut on = d.detail.nr_color_mono;
+        let r = ui.checkbox(&mut on, crate::i18n::tr("mono.")).on_hover_text(crate::i18n::tr(
+            "Gray noise: keep the grain, take the color out of it (Color Noise Reduction at full strength; real colors stay)",
+        ));
+        register(ui.ctx(), "check:detailNoiseMono", r.rect);
+        if r.changed() {
+            let _ = app.run("develop.noiseMono", json!({"on": on}));
+        }
+    });
+}
+
 fn denoise_row(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings, id: PhotoId) {
     let t = Tokens::get(ui.ctx());
     let in_place = lightcraft_engine::enhance::options_of(d);

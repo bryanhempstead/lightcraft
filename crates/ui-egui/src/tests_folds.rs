@@ -102,3 +102,33 @@ fn folded_sections_hide_their_contents() {
     assert!(shown.contains(&json!({"id": "develop.detail.sharpening", "open": false})), "{r}");
     shot(&mut h, "folds-develop.png");
 }
+
+/// Detail ▸ Noise Reduction ▸ `mono.` (gray noise, Bryan 2026-12-02): a checkbox under the Color sliders that is the
+/// `detail.nr_color_mono` setting (one undo step per click, `develop.noiseMono`), with the panel laid out cleanly.
+#[test]
+fn noise_reduction_has_a_mono_checkbox() {
+    let mut h = headless(lightcraft_engine::Session::with_demo());
+    request(&mut h, "engine.execute", json!({"command": "view.develop"}));
+    h.app.ui.open_sections = vec!["detail".into()];
+    settle(&mut h);
+    assert!(has(&h, "check:detailNoiseMono") && has(&h, "slider:detail.nrColorSmoothness"));
+    let mono = |h: &Headless| h.app.session.develop_of(h.app.session.active().unwrap()).unwrap().detail.nr_color_mono;
+    assert!(!mono(&h), "off by default");
+    click(&mut h, "check:detailNoiseMono");
+    assert!(mono(&h), "a click turns it on");
+    request(&mut h, "engine.execute", json!({"command": "edit.undo"}));
+    settle(&mut h);
+    assert!(!mono(&h), "one undo step");
+    request(&mut h, "engine.execute", json!({"command": "develop.noiseMono"}));
+    assert!(mono(&h), "no params toggles");
+    request(&mut h, "engine.execute", json!({"command": "develop.noiseMono", "params": {"on": false}}));
+    assert!(!mono(&h));
+    // DESIGN.md §15: clear of the slider above and the buttons below, same left edge as the sliders' padding
+    let rect = |h: &Headless, id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap();
+    let (slider, check) = (rect(&h, "slider:detail.nrColorSmoothness"), rect(&h, "check:detailNoiseMono"));
+    assert!(check.top() - slider.bottom() >= 8.0, "{slider:?} / {check:?}");
+    if let Some((_, denoise)) = h.app.widgets.iter().find(|(w, _)| w == "button:detailDenoise") {
+        assert!(denoise.top() - check.bottom() >= 8.0, "{check:?} / {denoise:?}");
+    }
+    shot(&mut h, "noise-reduction-mono.png");
+}
