@@ -88,6 +88,8 @@ mod tests_crop_drag;
 #[cfg(test)]
 mod tests_crop_flash;
 #[cfg(test)]
+mod tests_crop_margin;
+#[cfg(test)]
 mod tests_curve;
 #[cfg(test)]
 mod tests_device_cmds;
@@ -435,6 +437,9 @@ pub struct LightcraftApp {
     /// The cropped photo growing out of the frame it had in the Crop tool: (frame on screen, when the
     /// tool closed).
     pub crop_exit: Option<(egui::Rect, f64)>,
+    /// The view's zoom and pan from before the Crop tool opened (opening it shows the whole photo at Fit,
+    /// as Lightroom does); put back when the tool closes.
+    pub crop_zoom_saved: Option<(state::Zoom, (f32, f32))>,
     /// What the loupe drew last frame: photo and source ("render", "cached", "embedded", "small",
     /// "thumb", "none").
     pub loupe_shown: Option<(lightcraft_catalog::PhotoId, &'static str)>,
@@ -621,6 +626,7 @@ impl LightcraftApp {
             crop_strip_rect: None,
             crop_strip_pick: None,
             crop_exit: None,
+            crop_zoom_saved: None,
             crop_wheel: None,
             crop_was_open: false,
             reframe_key: None,
@@ -1165,6 +1171,28 @@ impl LightcraftApp {
         self.perf.logic_ms = now_ms() - t0;
     }
 
+    /// Opening the Crop tool (any way in: R, the panel, the button, a command) shows the whole photo at Fit with
+    /// room round it, whatever zoom the view was at (Bryan, 2026-12-05: at 35.6 % the frame ran off the canvas);
+    /// closing it puts the old zoom and position back. Zooming inside the tool is the user's and is kept.
+    fn crop_view_reset(&mut self) {
+        let open = self.ui.right == state::RightPanel::Crop;
+        match (open, self.crop_zoom_saved) {
+            (true, None) => {
+                self.crop_zoom_saved = Some((self.ui.zoom, self.ui.pan));
+                self.ui.zoom = state::Zoom::Fit;
+                self.ui.pan = (0.5, 0.5);
+                self.ui.zoom_anim = false;
+            }
+            (false, Some((zoom, pan))) => {
+                self.crop_zoom_saved = None;
+                self.ui.zoom = zoom;
+                self.ui.pan = pan;
+                self.ui.zoom_anim = false;
+            }
+            _ => {}
+        }
+    }
+
     fn logic_inner(&mut self, ctx: &egui::Context) {
         if !self.styled {
             self.style(ctx);
@@ -1187,6 +1215,7 @@ impl LightcraftApp {
         }
         self.last_time = now;
         self.drain_control(ctx);
+        self.crop_view_reset();
         device_cmds::frame(self, ctx);
         self.apply_settings(ctx);
         if !self.synthetic.is_empty() {

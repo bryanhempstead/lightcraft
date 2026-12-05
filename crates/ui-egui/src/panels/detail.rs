@@ -462,10 +462,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let area = canvas.shrink(if fullscreen {
         0.0
     } else if crop_tool {
-        48.0
+        CROP_MARGIN
     } else {
         24.0
     });
+    // the Crop tool shows the whole photo with room round it: Fill, which crops the photo to the view, is Fit
+    // here (the photo comes back to Fill when the tool closes: `app.ui.zoom` is left alone)
+    let view_zoom = if crop_tool && app.ui.zoom == Zoom::Fill { Zoom::Fit } else { app.ui.zoom };
     // the Crop tool's aspect strip takes a column at the photo area's right edge; the photo keeps clear of it
     let strip = crop_tool && crate::crop_strip::wanted(app, fullscreen);
     let area = if strip { crate::crop_strip::photo_area(area, canvas) } else { area };
@@ -516,7 +519,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // tool's overlays need the frame's own geometry.
     let display_aspect = visible_texture_aspect.filter(|a| !crop_tool && (a / aspect - 1.0).abs() > 0.02).unwrap_or(aspect);
     let resp = ui.interact(canvas, egui::Id::new("loupe"), Sense::click_and_drag());
-    let mut target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
+    let mut target_rect = fit_rect(main_area, display_aspect, view_zoom, native, ppp, app.ui.pan);
     let mut img_rect = animated_rect(ui.ctx(), &mut app.ui.zoom_anim, target_rect);
     // the Crop tool's scroll moves the photo under the frame, ⇧ punches (before the loupe's wheel zoom sees it)
     crop_wheel(app, ui, &resp, crop_tool, img_rect);
@@ -530,13 +533,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let view_img = img_rect.translate(view_area.min - main_area.min);
         if navigate_gesture(app, ui, &resp, view_area, view_img, native) {
             navigating = true;
-            target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
+            target_rect = fit_rect(main_area, display_aspect, view_zoom, native, ppp, app.ui.pan);
             img_rect = target_rect;
             break;
         }
     }
     // the Crop tool fits the whole photo as it is turned (its corners swing out as the angle grows)
-    if crop_tool && !navigating && app.ui.zoom == Zoom::Fit {
+    if crop_tool && !navigating && view_zoom == Zoom::Fit {
         img_rect = crop_fit_turned(img_rect, main_area, d.crop.geometry.angle);
     }
     // leaving the Crop tool: the cropped photo grows out of the frame it had
@@ -1537,6 +1540,12 @@ const PREFETCH_PRIORITY: u32 = 4;
 const DRAFT_SCALE: f32 = 0.6;
 /// … and while a console dial moves the crop (every draft re-renders the whole pipeline).
 const DRAFT_SCALE_REFRAME: f32 = 0.35;
+
+/// The room the Crop tool leaves between the canvas edge and the photo, on every side: the frame, its corner and
+/// mid-edge handles and their grab zones (36 pt corners, 16 pt edges) all stay whole and grabbable, as in
+/// Lightroom. (Bryan, 2026-12-05: a portrait photo filling the canvas height had its top and bottom edges and
+/// corner handles clipped by the canvas.)
+pub(crate) const CROP_MARGIN: f32 = 48.0;
 
 /// How long the photo takes to glide back to its place after a hand drag in the Crop tool.
 const CROP_VIEW_GLIDE: f32 = 0.22;
