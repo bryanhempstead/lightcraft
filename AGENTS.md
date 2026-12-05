@@ -207,3 +207,8 @@ Orchestrator (Opus) plans + checks; workers do it: `scout` find · `builder` sma
 Every brief: goal · files to read · **Done when:** one of this file's Toolbox commands (test / live check / screenshot). Re-run it before accepting.
 Memory: `.agent/PROGRESS.md` (where we are) · `.agent/DECISIONS.md` (settled, dated, why) · Gotchas above (known issues). Read first, write last.
 - (2026-12-04) Crop cycle knob flips between ratios although keymap.json has one → the running app still holds an old cycle list; restart LightCraft (no code bug). The far-right Monogram slider `lc_cycle_cropAspect` has its own list (devices.) and can still be the older five ratios.
+
+### Gotchas from overnight chat review (2026-12-04)
+- **MX Master / Logi shortcuts "not working"**: Logi Options+ app profiles match by app *path* (`~/Applications/LightCraft.app`). A LightCraft run from `target/release/` or an agent worktree gets no mouse/gesture shortcuts — don't debug `keymap.rs` (MouseBack/MouseForward → library.previous/next are fine). Run the Applications copy, or add the path in Logi (quit Logi first; it can overwrite its settings.db).
+- **⇧+wheel**: a synthetic scroll event carries its own ⇧ but the frame-level ⇧ isn't set, so read ⇧ from the wheel events themselves. macOS sends a mouse's ⇧+wheel as a *horizontal* scroll — count either axis while ⇧ is held.
+- **Timing tests under load**: several ui-egui timing tests time out with many cargo jobs running; rerun them alone before calling them regressions.

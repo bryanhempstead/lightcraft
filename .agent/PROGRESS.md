@@ -1242,3 +1242,11 @@ files committed. Commit on `main` and push to origin. Upstream (storytold) chang
 - LC-CNR (claude/colour-1202): colour NR rewritten — signal-weighted dark band + flat light band, strength by noise level ν (0.08–0.30); mono. checkbox (Detail.nr_color_mono, develop.noiseMono, G::ColorNoise). LIGHTCRAFT_AIR hook removed (Round 21 in docs/lr-match.md). NR 0 renders byte-identical; ISO ≤1600 ΔE76 ≤0.11. Speckle rms X100F 12800 16.5→10.4. OPEN: Bryan's R0004243 not rendered (BONUSBOY unmounted) → needs.you test.; ν thresholds tuned on X100F; red tail lights slightly muted at high ISO; colour bank tool not re-run.
 - Second Brain merges. page (agent-mergepage) merged to SB main 8b59759, SB restarted, page verified.
 - Dehaze/airlight: no lead left that beats the bank — closed, not pursued further.
+
+## 2026-12-04 — overnight chat review: five 12-02 chats checked against main
+Checked in git (all ancestors of main): Monogram Temp/Tint dial lag fix 81ab9e757; next-photo delay + no-grab clicks + wheel steps photos 8a1ed1060; ⇧+wheel run pick 514c4e17f (merged a74785fe3); left-off per folder 10f40fae9 (merged 563be002d); suggestions corner (dust 6654b88f6, denoise follows noise 925ccbdb8); crop wheel `crop_wheel` in panels/detail.rs; multiple exposure f06dad355.
+- So these older headers above are stale and are in fact MERGED: "12-01 — ⇧+wheel picks a run" (branch claude/shift-wheel), "12-01 evening — left off per folder" (claude/leftoff-folder), the 12-01 Monogram dial entry, and 11-27 run-sheet item 8 (multiple exposure).
+- MX Master "shortcuts not working" (12-02): not a bug — test build path vs Logi profile (see AGENTS gotcha). Nothing left.
+- Still open from the 11-27 Omega run sheet (umbrella chat "Lightcraft project debugging"): 9a merged DNG tint +7 vs frames −7; 9c merge. drop-down at top of Develop (Merge Again exists — check if that's it); 9d Edit In → PhotoCraft → back keeps settings (verify only); Second Brain merge page (branch agent-mergepage, ~/second-brain-mergepage) needs layout/aspect/per-row + merge with one SB restart.
+- Worktree .claude/worktrees/pensive-elbakyan-691c1a is clean and fully merged; can be removed.
+- Hand tests: dials 309, left off 318, wheel 307, plus a new ⇧+wheel test on needs.you.

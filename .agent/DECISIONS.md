@@ -31,3 +31,6 @@ another session ran the repair on 2026-11-23 after Bryan's "oka fix it now" (PRO
 
 ## 2026-12-04 — Crop knob "flips between ratios": restart first, don't touch code
 (overnight chat review of "Crop mode setting bug") A Monogram press that cycles crop ratios sends one "crop to <ratio>" per list item; a long-running LightCraft keeps the cycle list it loaded at start. If the knob flips with a one-item list, the app is stale: quit and reopen before changing code. Verified by sending the exact knob-press line to the running app twice (photo stayed 4x5).
+
+## 2026-12-04 — MX Master shortcuts: run the Applications copy, don't hand-edit Logi
+(overnight chat review of "MX Master shortcuts for Lightcraft", 12-02) Mouse shortcuts failed only because a test build from `target/release` was running and Logi's LightCraft profile matches `~/Applications/LightCraft.app`. Bryan chose to use the Applications copy (both copies share one library and keymap) instead of registering the dev build path; Logi's settings.db was not edited.
