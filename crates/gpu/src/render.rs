@@ -872,8 +872,29 @@ fn denoise(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Buf {
             let packed = cx.gpu.buffer(n * 4);
             map(cx, "nrc_pack", n, &[], [Some(&cb1), Some(&nu), None], &packed);
             let cb2 = blur(cx, nr.wide);
-            let p = [nr.t.to_bits(), nr.lo.to_bits(), nr.hi.to_bits()];
-            map(cx, "nrc_apply", n, &p, [Some(&img), Some(&packed), Some(&cb2)], &out);
+            // `mono.`: the mean luminance round each pixel (greys a quiet, noisy neighbourhood); packed with the wide cb
+            let ys = if nr.gray > 0.0 {
+                let y = cx.gpu.buffer(n);
+                map(cx, "nrc_wq", n, &[f32::MAX.to_bits()], [Some(&img), None, None], &y);
+                gaussian(cx, &y, w, h, 1, nr.sigma)
+            } else {
+                cx.gpu.buffer(n)
+            };
+            let packed2 = cx.gpu.buffer(n * 4);
+            map(cx, "nrc_pack", n, &[], [Some(&cb2), Some(&ys), None], &packed2);
+            let p = [
+                nr.t.to_bits(),
+                nr.lo.to_bits(),
+                nr.hi.to_bits(),
+                nr.gray.to_bits(),
+                local::NR_GRAY_LO.to_bits(),
+                local::NR_GRAY_HI.to_bits(),
+                local::NR_BRIGHT_LO.to_bits(),
+                local::NR_BRIGHT_HI.to_bits(),
+                local::NR_GRAY_NU_LO.to_bits(),
+                local::NR_GRAY_NU_HI.to_bits(),
+            ];
+            map(cx, "nrc_apply", n, &p, [Some(&img), Some(&packed), Some(&packed2)], &out);
         } else {
             map(cx, "nrc_apply0", n, &[nr.t.to_bits()], [Some(&img), Some(&cb1), None], &out);
         }

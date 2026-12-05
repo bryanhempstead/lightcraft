@@ -290,8 +290,10 @@ fn nrc_apply0(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgrou
     put_rgb(i, max(p + (cb * yl - p) * pf(1u), vec3<f32>(0.0)));
 }
 
-// Colour NR with the wide blur where the chromaticity is noisy (a: image, b: cb and nu packed, c: the wide cb).
-// P[1] = t, P[2] = lo, P[3] = hi (`NrColor::weight`).
+// Colour NR with the wide blur where the chromaticity is noisy (a: image, b: cb and nu packed, c: the wide cb and
+// the mean luminance round the pixel packed, 4 channels). P[1] = t, P[2] = lo, P[3] = hi (`NrColor::weight`),
+// P[4] = gray, P[5] = NR_GRAY_LO, P[6] = NR_GRAY_HI, P[7] = NR_BRIGHT_LO, P[8] = NR_BRIGHT_HI, P[9] = NR_GRAY_NU_LO,
+// P[10] = NR_GRAY_NU_HI.
 @compute @workgroup_size(256)
 fn nrc_apply(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
     let i = lin_index(g, nw);
@@ -302,11 +304,20 @@ fn nrc_apply(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroup
     let yl = max(lum2020(p), 0.0);
     let c1 = vec3<f32>(b[4u * i], b[4u * i + 1u], b[4u * i + 2u]);
     let nu = b[4u * i + 3u];
-    let c2 = vec3<f32>(c[3u * i], c[3u * i + 1u], c[3u * i + 2u]);
+    let c2 = vec3<f32>(c[4u * i], c[4u * i + 1u], c[4u * i + 2u]);
     let x = clamp((nu - pf(2u)) / max(pf(3u) - pf(2u), 1e-6), 0.0, 1.0);
-    let k = x * x * (3.0 - 2.0 * x);
-    let cb = c1 + (c2 - c1) * k;
-    let t = pf(1u) + (1.0 - pf(1u)) * k;
+    // in a noisy window a bright pixel is left alone
+    let r = x * x * (3.0 - 2.0 * x);
+    let dim = dark_member(yl, pf(7u), pf(8u));
+    let k = r * dim;
+    var cb = c1 + (c2 - c1) * k;
+    if (pf(4u) > 0.0) {
+        // `mono.`: a quiet, noisy neighbourhood (mean luminance c.w) is pulled to neutral grey
+        let gr = pf(4u) * k * (1.0 - dark_member(nu, pf(9u), pf(10u))) * dark_member(c[4u * i + 3u], pf(5u), pf(6u));
+        cb = cb + (vec3<f32>(1.0) - cb) * gr;
+    }
+    let t0 = pf(1u) * (1.0 - r * (1.0 - dim));
+    let t = t0 + (1.0 - t0) * k;
     put_rgb(i, max(p + (cb * yl - p) * t, vec3<f32>(0.0)));
 }
 

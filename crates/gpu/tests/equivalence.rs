@@ -469,7 +469,19 @@ fn color_noise_reduction_dark_and_mono_match_cpu() {
         Arc::new(img)
     };
     let raw = SourceInfo { raw: true, ..Default::default() };
-    for (name, src) in [("dark noisy", noisy(0.02, 0.02)), ("clean", noisy(1.0, 0.0))] {
+    // dark and noisy with a bright saturated band down the middle (the bright pixels in a noisy window are left alone)
+    let lights = {
+        let mut img = (*noisy(0.02, 0.02)).clone();
+        let bright = scene(4, 480, 320);
+        for y in 0..img.height {
+            for x in 200..260 {
+                let p = bright.get(x, y);
+                img.set(x, y, [p[0].max(0.6), p[1] * 0.2, p[2] * 0.15]);
+            }
+        }
+        Arc::new(img)
+    };
+    for (name, src) in [("dark noisy", noisy(0.02, 0.02)), ("dark with lights", lights), ("clean", noisy(1.0, 0.0))] {
         let edits: [(&str, Edit); 3] = [
             ("color 25", |s| s.detail.nr_color = 25.0),
             ("mono", |s| {

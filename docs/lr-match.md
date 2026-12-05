@@ -1861,3 +1861,23 @@ Not done / to remember: the GR III ISO 5000 photo itself (BONUSBOY drive not mou
 stands in; red tail lights come out slightly muted; Camera Raw's own Color NR at high ISO was not re-measured.
 Airlight notes from the earlier WIP hook (removed): p99.5 rejected on the bank (M262 held-out 8.57 → 8.62, X-T2
 6.66 → 7.26), Shadows + knobs already at the bank optimum, no Contrast gap, only a small mixed lead at q 0.98.
+
+### Round 21b (2026-12-04 night): checked on Bryan's own photo (GR III R0004243, ISO 5000, +2.02 EV), `mono.` made neutral, bright points left alone
+His develop settings were read from a copy of the catalog (photo 8583); renders on a copy of the raw, CPU and GPU (mean 0.0000, max 1 of 255).
+- Raw floor: the black sky / trees / shirt sit at Y 0.001–0.002 (linear, before Exposure), ν 0.42–0.56. Shipped build at Color 25: coloured
+  blotches 20–60 px (red / green / blue) and a darkened, greener floor (the plain mean of rgb/Y is biased), mean sRGB of the sky 4/3/7 against
+  8/4/12 with Color 0. New default: floor colour as at Color 0 (8/4/12, the colour of the average, not of the noise), no blotches, fine violet
+  grain left (it is luminance grain times the floor's violet).
+- That violet floor is the base render's: Camera Raw's own black floor (R0004244, same shoot and ISO, Color NR 0) is less magenta (Lab a/b of L<12
+  pixels +3.0 / +0.7, ours +5.2 / −1.9). Not a Color NR matter, not chased here.
+- `mono.` kept that violet (the first version only gave the grain the average's colour). Now also `NrColor::gray`: where the window's mean luminance
+  is under Y 0.002 … 0.005 and ν over 0.25 … 0.40 the chromaticity goes to neutral (`NR_GRAY_*`), times the noise weight. Sky / shirt / trees:
+  Lab a,b grain 0.0 (neutral grey grain, luminance grain untouched); R0004243 darks and a GR III ISO 6400 photo's dark red roses (Y 0.005, ν 0.25–0.29)
+  keep their colour (C 40.7 → 40.3), string lights, planter, leaves, skin, the teal bottle stay visible.
+- Bright points: in a noisy window (the noise weight) a pixel of its own Y 0.08 … 0.25 gets no Colour NR (`NR_BRIGHT_*`; before, a small saturated light
+  was averaged with the glow round it). A clean window is not touched. Unit tests `small_bright_saturated_light_in_noise_keeps_its_colour`,
+  `mono_makes_the_black_floor_neutral`; GPU twin in `nrc_apply`, `equivalence.rs` has a dark scene with a bright band.
+- Camera Raw reference bank (71 readable photos, steps base / Exposure +2 / Shadows +100, 1536 px, `compare/2026-12-04-noise/bank_nr.py`): Colour NR 0
+  byte-identical on all; Colour NR 25 against the parent build ΔE2000: base step mean 0.074, all steps mean 0.17 over photos (median 0.02), ISO ≤ 1600
+  photos 0.05 (base step ≤ 0.11); high ISO moves on purpose (X100F 12800 3.0, A7S III 12800 1.1, GR III 5000 / 6400 0.7–0.8). ISO ≤ 1600 outliers
+  only on the pushed steps in near-black frames (R6 deep shadow ISO 100 Shadows +100 1.7, nothing visible in it).

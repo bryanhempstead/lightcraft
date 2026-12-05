@@ -167,6 +167,8 @@ pub struct NrColor {
     pub wide: f32,
     pub lo: f32,
     pub hi: f32,
+    /// How far `mono.` pulls the chromaticity of a quiet, noisy pixel to neutral grey (0 = not at all, 1 = whole).
+    pub gray: f32,
 }
 
 impl NrColor {
@@ -196,7 +198,21 @@ pub const NR_WIDE_GROW: f32 = 2.5;
 pub const NR_MONO_LO: f32 = 0.02;
 pub const NR_MONO_HI: f32 = 0.10;
 pub const NR_MONO_COLOR: f32 = 0.5;
-/// …and the blur's growth (px) per unit of Color/100.
+/// `mono.` also greys the colour of a very dark, very noisy neighbourhood: its mean luminance over the blur under `NR_GRAY_LO` (whole)
+/// … `NR_GRAY_HI` (not at all), and its noise level `ν` over `NR_GRAY_NU_LO` … `NR_GRAY_NU_HI` (linear working light before
+/// Exposure; a black sky at ISO 5000 sits near Y 0.001 and ν 0.47, a dark red rose at ISO 6400 near 0.005 and 0.25, a dim teal bottle
+/// near 0.006 and 0.31). The mean colour there is mostly the black floor's own cast (white balance gain on clipped noise), not a scene
+/// colour, and would leave a violet tint on the grain; a real dark colour is brighter or quieter and keeps its hue.
+pub const NR_GRAY_LO: f32 = 0.002;
+pub const NR_GRAY_HI: f32 = 0.005;
+pub const NR_GRAY_NU_LO: f32 = 0.25;
+pub const NR_GRAY_NU_HI: f32 = 0.40;
+/// In a noisy window (`NrColor::weight` of its noise level) the noise upgrade (wide blur, full strength, `mono.` grey) fades out for a
+/// pixel of its own luminance `NR_BRIGHT_LO`…`NR_BRIGHT_HI` (linear, before Exposure; Camera Raw's mid grey is 0.18), and so does Colour
+/// NR itself: a bright saturated point (a red tail light) keeps its colour. A clean window (no noise weight) is untouched by this.
+pub const NR_BRIGHT_LO: f32 = 0.08;
+pub const NR_BRIGHT_HI: f32 = 0.25;
+/// The blur's growth (px) per unit of Color/100.
 pub const NR_COLOR_SIGMA: f32 = 14.0;
 /// Luminance noise reduction: radius growth, edge threshold (EV²) and blend per unit of
 /// Luminance/100 (Camera Raw on Bryan's ISO 6400 R6 raws, `docs/lr-match.md` → Round 8).
@@ -233,6 +249,7 @@ pub fn nr_params(s: &DevelopSettings, src_long: usize, out_long: usize) -> (Opti
             wide: sigma * NR_WIDE_GROW,
             lo: if mono { NR_MONO_LO } else { NR_NOISE_LO },
             hi: if mono { NR_MONO_HI } else { NR_NOISE_HI },
+            gray: if mono { 1.0 } else { 0.0 },
         }
     });
     (l, c)
@@ -280,15 +297,27 @@ pub fn denoise(img: &mut Rgb32f, s: &DevelopSettings, src_long: usize, out_long:
             gq.zip_map(&gw, |q, g| (q / g.max(NR_Y_FLOOR)).max(0.0).sqrt())
         });
         let cb2 = wide.then(|| chroma_blur(&bands, nr.wide));
+        // mono.: the mean luminance round a pixel decides how much of its colour is greyed
+        let ys = (nr.gray > 0.0).then(|| gaussian(&y, nr.sigma));
         for_rows(&mut img.data, w, |yy, row| {
             for (x, p) in row.iter_mut().enumerate() {
                 let i = yy * w + x;
                 let yl = y.data[i];
                 let (mut cb, mut t) = (cb1.data[i], nr.t);
                 if let (Some(nu), Some(cb2)) = (&nu, &cb2) {
-                    let k = nr.weight(nu.data[i]);
+                    // in a noisy window a bright pixel is left alone: its own chroma noise is small next to its signal, and a
+                    // small saturated light (a red tail light) would be averaged with the glow around it
+                    let r = nr.weight(nu.data[i]);
+                    let dim = band_member(yl, NR_BRIGHT_LO, NR_BRIGHT_HI);
+                    let k = r * dim;
+                    t *= 1.0 - r * (1.0 - dim);
                     let c2 = cb2.data[i];
                     cb = [0, 1, 2].map(|j| cb[j] + (c2[j] - cb[j]) * k);
+                    if let Some(ys) = &ys {
+                        let noisy = 1.0 - band_member(nu.data[i], NR_GRAY_NU_LO, NR_GRAY_NU_HI);
+                        let g = nr.gray * k * noisy * band_member(ys.data[i], NR_GRAY_LO, NR_GRAY_HI);
+                        cb = cb.map(|v| v + (1.0 - v) * g);
+                    }
                     t += (1.0 - t) * k;
                 }
                 *p = [0, 1, 2].map(|k| (p[k] + (cb[k] * yl - p[k]) * t).max(0.0));
@@ -317,7 +346,13 @@ pub const NR_DARK_SIGMA: f32 = 2.0;
 
 #[inline]
 pub fn dark_member(y: f32) -> f32 {
-    let x = ((y - NR_DARK_LO) / (NR_DARK_HI - NR_DARK_LO)).clamp(0.0, 1.0);
+    band_member(y, NR_DARK_LO, NR_DARK_HI)
+}
+
+/// 1 under `lo`, 0 over `hi`, smoothstep between.
+#[inline]
+pub fn band_member(y: f32, lo: f32, hi: f32) -> f32 {
+    let x = ((y - lo) / (hi - lo)).clamp(0.0, 1.0);
     1.0 - x * x * (3.0 - 2.0 * x)
 }
 
@@ -942,5 +977,60 @@ mod nr_tests {
         let mean = clean.data.iter().zip(&out.data).map(|(a, b)| (0..3).map(|k| (a[k] - b[k]).abs() / a[k]).sum::<f32>() / 3.0).sum::<f32>()
             / clean.len() as f32;
         assert!(mean < 0.005, "clean ramp moved by {mean} on average");
+    }
+
+    /// `mono.` leaves the black floor neutral: the grain of a dark, noisy patch comes out with equal r, g and b on average
+    /// (the mean colour of such a patch is mostly the floor's cast, not a scene colour). Real colours stay: the test above.
+    #[test]
+    fn mono_makes_the_black_floor_neutral() {
+        let mut img = noisy_scene(4);
+        for y in 0..img.height {
+            for x in 0..170 {
+                // a cast on the floor: more blue and red than green, as white balance leaves a clipped black
+                let p = img.get(x, y);
+                img.set(x, y, [p[0] * 0.5, p[1] * 0.25, p[2] * 0.8]);
+            }
+        }
+        let mut s = DevelopSettings::default();
+        s.detail.nr_color_mono = true;
+        let out = colour_nr(&s, &img);
+        let m = |im: &Rgb32f| {
+            let mut a = [0.0f32; 3];
+            for y in 20..110 {
+                for x in 20..150 {
+                    let p = im.get(x, y);
+                    (0..3).for_each(|k| a[k] += p[k]);
+                }
+            }
+            a
+        };
+        let (a, b) = (m(&img), m(&out));
+        let spread = |v: [f32; 3]| (v[0].max(v[1]).max(v[2]) - v[0].min(v[1]).min(v[2])) / (v[0] + v[1] + v[2]);
+        assert!(spread(a) > 0.3, "the floor has a cast to start with: {a:?}");
+        assert!(spread(b) < 0.03, "mono floor is neutral: {b:?}");
+    }
+
+    /// A small, bright, saturated light inside a noisy dark window keeps its colour (it is not averaged with the dark around
+    /// it nor with a glow): default Color NR and `mono.`.
+    #[test]
+    fn small_bright_saturated_light_in_noise_keeps_its_colour() {
+        let mut img = noisy_scene(3);
+        for y in 60..64 {
+            for x in 100..104 {
+                img.set(x, y, [0.9, 0.05, 0.04]);
+            }
+        }
+        for mono in [false, true] {
+            let mut s = DevelopSettings::default();
+            s.detail.nr_color = 25.0;
+            s.detail.nr_color_mono = mono;
+            let out = colour_nr(&s, &img);
+            for y in 60..64 {
+                for x in 100..104 {
+                    let (a, b) = (img.get(x, y), out.get(x, y));
+                    assert!((0..3).all(|k| (a[k] - b[k]).abs() < 0.03 * a[0]), "mono {mono}: ({x},{y}) {a:?} -> {b:?}");
+                }
+            }
+        }
     }
 }
