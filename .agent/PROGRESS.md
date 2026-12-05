@@ -1,5 +1,10 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-05 15:45 — main session: crop opens at Fit with room round it (main ebd485cec, installed in ~/Applications/LightCraft.app)
+- Bryan: crop frame cut off top/bottom; punched-in crop wouldn't slide to cut-off edges until he zoomed. Cause: crop tool kept the loupe's zoom (he was at 35.6%), so the photo overran the canvas and trackpad scroll panned the loupe instead of the crop.
+- Fix: opening Crop (any way in) saves zoom+pan, switches to Fit with CROP_MARGIN 48px; closing restores. Fill inside the tool lays out as Fit. tests_crop_margin.rs (3 tests). Mouse-drag-at-Fit "won't move" never reproduced — if he still sees it, ask whether it's trackpad or mouse and at what zoom.
+- Gate: crop tests + clippy clean; tests_keys crop_zoom_turn_* fail only under load (passed alone). LC was closed — binary copied + re-signed (identity F142…, team 2KR9UH9BK9), no restart. lc-crop worktree removed.
+
 ## 12-02 08:35 — main session: PAUSED (Bryan: pause by 10am, continue tonight). Nothing below is merged or live
 No builds or workers running. **Disk filled at ~08:05** (colour worker wrote 86 GB of raw float renders + 32 GB agent target);
 Bryan OK'd deleting our renders/targets; 130 GB free after, catalog untouched (last write 05:58). Next time: cap worker disk use.
