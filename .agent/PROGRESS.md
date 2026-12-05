@@ -1250,3 +1250,10 @@ Checked in git (all ancestors of main): Monogram Temp/Tint dial lag fix 81ab9e75
 - Still open from the 11-27 Omega run sheet (umbrella chat "Lightcraft project debugging"): 9a merged DNG tint +7 vs frames −7; 9c merge. drop-down at top of Develop (Merge Again exists — check if that's it); 9d Edit In → PhotoCraft → back keeps settings (verify only); Second Brain merge page (branch agent-mergepage, ~/second-brain-mergepage) needs layout/aspect/per-row + merge with one SB restart.
 - Worktree .claude/worktrees/pensive-elbakyan-691c1a is clean and fully merged; can be removed.
 - Hand tests: dials 309, left off 318, wheel 307, plus a new ⇧+wheel test on needs.you.
+
+## 12-04 late — colour NR proven on Bryan's real photo (R0004243, BONUSBOY)
+- Merged claude/colour-1202 (9eee2abd8): mono. now greys the near-black floor (gated by local mean Y + ν so dark red roses keep colour); bright points (own Y ≥0.08–0.25) skip colour NR. GPU twin + equivalence scene. Round 21b in docs/lr-match.md.
+- R0004243 at full size: shipped build left ~25 px RGB blotches; new default removes them, floor mean = Color NR 0 render; mono. a,b grain 0.0–0.1. Compare PNGs: ~/Library/Application Support/LightCraft/compare/2026-12-04-noise/R0004243-*.png.
+- Bank (71 photos, 1536 px, vs c100d66c5): NR 0 byte-identical 71/71; NR 25 base step ΔE mean 0.074. Pushed steps exceed 0.2 on high-ISO (intended) and on R6 BHM_5763 (near-black, no visible diff), BHM_9402 ISO 400 (1.03 on Shadows +100, NOT looked at), DSC00498.
+- OPEN (needs.you): default render of black night sky is now a touch lighter/indigo vs the earlier tonight build (that build darkened+greened the floor). Camera Raw NR-0 floor on R0004244 is less magenta (+3.0/+0.7 vs our +5.2/-1.9) → base-render cast, not NR. Bryan to compare against Lightroom; mono. gives neutral black.
+- Thumbnail pre-build (library.buildPreviews thumbs, all ids) was running during the restart; restarted after.
