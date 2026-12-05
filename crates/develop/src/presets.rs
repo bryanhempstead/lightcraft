@@ -282,7 +282,7 @@ impl SettingsGroup {
             G::ColorGrading => &["grading"],
             G::Sharpening => &["detail.sharpen_amount", "detail.sharpen_radius", "detail.sharpen_detail", "detail.sharpen_masking"],
             G::LuminanceNoise => &["detail.nr_luminance", "detail.nr_detail", "detail.nr_contrast"],
-            G::ColorNoise => &["detail.nr_color", "detail.nr_color_detail", "detail.nr_color_smoothness"],
+            G::ColorNoise => &["detail.nr_color", "detail.nr_color_detail", "detail.nr_color_smoothness", "detail.nr_color_mono"],
             G::Enhance => &["enhance"],
             G::LensProfile => &["optics.lens_profile", "optics.lens_profile_ref", "optics.profile_distortion", "optics.profile_vignetting"],
             G::ChromaticAberration => &[

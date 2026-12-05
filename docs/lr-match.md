@@ -1822,3 +1822,42 @@ is rendered with Sharpness 0 / Colour NR 0 and gives mean ΔE2000 identical to b
 f32); the oracle ignores Detail-panel sharpening at its 1536 px size (Sharpness 40 renders identical to 0 on both
 builds), so that bank cannot test it: the sharpening numbers above come from the full-size renders.
 The Lightroom-previews acceptance set (`tools/lr-compare`) could not be run: the previews it reads are gone.
+
+## Round 21 (2026-12-04): colour noise in the dark at high ISO, and the `mono.` checkbox (LR-EDIT-DETAIL-CNR, LR-EDIT-DETAIL-CNR-MONO)
+
+Ask: a GR III ISO 5000 photo pushed +2.1 EV shows red / blue / purple speckle in the shadows that Color NR did not remove.
+Cause (measured on an X100F ISO 12800 stand-in, the same speckle at +2.1 EV): the old colour estimate blurs the plain
+mean of rgb / Y (chromaticity). Near-black pixels have wild rgb / Y (blue up to 17), so the mean is dominated by the
+pixels with the least signal: a blue / purple cast and blotches, and chroma speckle (Lab a,b high-pass rms in the dark
+crop) with Color 25 was 16.4, worse than Color 0 (13.1). Colour NR runs after white balance in linear working space and
+before exposure, and the linear cache key has no exposure in it, so the fix cannot depend on exposure; it reads the
+signal level (Y) instead, which is also what the noise depends on.
+Design (`local.rs`: `Bands`, `chroma_blur`, `NrColor`, the colour block of `denoise`; GPU twin in `map.wgsl` `nrc_*`,
+`render.rs` `denoise`):
+- Estimator: the chroma is blurred band by band. Dark band (`dark_member`: 1 under Y 0.01, 0 over 0.06, smoothstep):
+  ratio of means G(rgb·m) / G(Y·m), i.e. weighted by signal. Light band: G((1−m)·rgb/Y) / G(1−m), a flat mean, so
+  bright lights do not tint the darks around them (a Y-weighted light band left blue halos round string lights). The two
+  are mixed by each pixel's own dark share (G of m, sigma 2).
+- Noise level ν = signal-weighted rms spread of rgb / Y round its own fine blur (sigma 1.5), over the Color NR window.
+  Measured: clean low ISO p50 0.005–0.04, p90 ≤ 0.07; X100F ISO 4000 p50 0.07, 6400 p50 0.25, 12800 p50 1.2.
+  Weight w = smoothstep(0.08, 0.30, ν). Where w > 0 the chroma comes from a window 2.5× wider and the strength rises to
+  1. Luminance is kept (output = p + (cb·Y − p)·t), so grain stays grain.
+- `mono.` (`detail.nr_color_mono`, command `develop.noiseMono`, group ColorNoise so copy / paste / presets carry it):
+  Color is lifted to at least 0.5, no Color Detail keep, full strength, thresholds 0.02 / 0.10, works at Color 0. The
+  grain stays and loses its colour.
+Numbers (ΔE76, an upper bound of ΔE2000; shipped build vs this one, Color 25 default):
+- ISO ≤ 1600 at 0 EV, mean ΔE: R6 100 0.018, R6 400 0.018, GR III 125 0.035, X100F 400 0.085, iPhone 40 0.004, iPhone 1600
+  0.015. At +2 EV: R6 100 0.037, GR III 125 0.114. High ISO pushed (a legitimate change): R6 4000 +2 EV 0.37 (dark L<20
+  1.5), iPhone 4000 0.13, X100F 4000 0.19.
+- mono vs the shipped smooth colour (sigma 4): ≤ 0.7 in every L band on clean photos; saturated area (C>30, L>25) 0.2–0.5.
+- X100F 12800 dark crop at +2.1 EV: chroma speckle 16.4 → 10.7, the blue-purple cast gone, what is left is grey
+  luminance grain. mono at that ISO is about the same as the default.
+- CPU vs GPU, 24 MP render: mean 0.0025 LSB, max 7 of 255; unit scenes mean ≤ 0.0001, max 1
+  (`equivalence.rs color_noise_reduction_dark_and_mono_match_cpu`).
+Checks: the Camera Raw bank renders with Colour NR 0, and the new code is gated on Color > 0 or mono, so it is
+byte-identical there by construction. `exposure_after_spatial_filters_equals_exposing_the_source` now sets Color NR to 0
+(colour NR reads absolute darkness by design).
+Not done / to remember: the GR III ISO 5000 photo itself (BONUSBOY drive not mounted) was not rendered, an X100F raw
+stands in; red tail lights come out slightly muted; Camera Raw's own Color NR at high ISO was not re-measured.
+Airlight notes from the earlier WIP hook (removed): p99.5 rejected on the bank (M262 held-out 8.57 → 8.62, X-T2
+6.66 → 7.26), Shadows + knobs already at the bank optimum, no Contrast gap, only a small mixed lead at q 0.98.

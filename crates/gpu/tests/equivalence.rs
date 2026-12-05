@@ -449,6 +449,46 @@ fn negative_source_noise_matches_cpu() {
     check("negative source +3", &src, &raw, &s, &RenderRequest::fit(300, 300));
 }
 
+/// Colour noise reduction on a dark, high-ISO-like raw (the channels' noise as large as the signal, some of it under the
+/// black level): the default Color 25 with its noise-adaptive wide blur, a clean photo (one blur), and `mono.` (also at
+/// Color 0) agree on both renderers, at full size (where Camera Raw's strength applies) and as a preview.
+#[test]
+fn color_noise_reduction_dark_and_mono_match_cpu() {
+    if !gpu() {
+        return;
+    }
+    let noisy = |gain: f32, noise: f32| {
+        let mut img = (*scene(4, 480, 320)).clone();
+        let mut x = 987654321u32;
+        for p in img.data.iter_mut() {
+            for v in p.iter_mut() {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                *v = *v * gain + ((x >> 8) as f32 / 16_777_216.0 - 0.5) * noise;
+            }
+        }
+        Arc::new(img)
+    };
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    for (name, src) in [("dark noisy", noisy(0.02, 0.02)), ("clean", noisy(1.0, 0.0))] {
+        let edits: [(&str, Edit); 3] = [
+            ("color 25", |s| s.detail.nr_color = 25.0),
+            ("mono", |s| {
+                s.detail.nr_color = 25.0;
+                s.detail.nr_color_mono = true;
+            }),
+            ("mono, color 0", |s| s.detail.nr_color_mono = true),
+        ];
+        for (label, edit) in edits {
+            for (size, exp) in [(480, 2.0), (200, 0.0)] {
+                let mut s = DevelopSettings::default();
+                s.light.exposure = exp;
+                edit(&mut s);
+                check(&format!("{name} / {label} / {size}"), &src, &raw, &s, &RenderRequest::fit(size, size));
+            }
+        }
+    }
+}
+
 #[test]
 fn gpu_matches_cpu() {
     if !gpu() {
