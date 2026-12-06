@@ -207,6 +207,8 @@ mod tests_spacing_galleries;
 #[cfg(test)]
 mod tests_suggest;
 #[cfg(test)]
+mod tests_sync_source;
+#[cfg(test)]
 mod tests_switch_library;
 #[cfg(test)]
 mod tests_targeted_drag;
