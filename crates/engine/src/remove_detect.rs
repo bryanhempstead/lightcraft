@@ -69,6 +69,25 @@ pub struct DustCounts {
     pending: Option<(PhotoId, std::sync::Weak<DevelopSettings>)>,
     /// How many searches finished (tests check a slider tick doesn't start one).
     pub searches: usize,
+    /// The shoot check's per-frame candidates (loose finder, upright sensor coordinates), with the settings they were
+    /// found for (`crate::dust_shoot`).
+    pub(crate) loose: std::collections::HashMap<PhotoId, (std::sync::Weak<DevelopSettings>, Vec<lightcraft_pipeline::dust::DustSpot>)>,
+    /// The specks the strict search found in each counted photo's visible picture (as the card counts them), so the
+    /// shoot's confirmed spots that the photo already has aren't counted twice.
+    pub(crate) found: std::collections::HashMap<PhotoId, Vec<lightcraft_pipeline::dust::DustSpot>>,
+    /// The spots each photo of a shoot shares with the rest of it (upright sensor coordinates).
+    pub(crate) shoot: std::collections::HashMap<PhotoId, Vec<lightcraft_pipeline::dust_shoot::ShootSpot>>,
+    /// The shoot search running now (for this photo), when one is.
+    pub(crate) shoot_pending: Option<PhotoId>,
+    /// How many shoot searches finished.
+    pub shoot_searches: usize,
+}
+
+impl DustCounts {
+    /// The specks the strict search found in photo `id`'s visible picture (empty before one finished).
+    pub(crate) fn found_of(&self, id: PhotoId) -> Vec<lightcraft_pipeline::dust::DustSpot> {
+        self.found.get(&id).cloned().unwrap_or_default()
+    }
 }
 
 /// Sensitivity of the background search (the Remove panel's default).
@@ -88,6 +107,10 @@ pub struct DustCountJob {
     crop: CropGeometry,
     /// The photo's long edge in pixels (the render is smaller: the noise it shows is read back up to full size).
     full_long: usize,
+    /// The photo's rotation / flip on top of the camera's (the shoot check's positions are upright sensor ones).
+    orientation: lightcraft_geom::Orientation,
+    /// Also collect the shoot check's loose candidates from this render (the photo has frames to compare with).
+    shoot: bool,
     job: crate::media::RenderJob,
 }
 
@@ -100,6 +123,10 @@ pub struct DustCountDone {
     /// The noise the render shows (`None` when it is too small or too clipped to read one).
     pub noise: Option<lightcraft_pipeline::noise::NoiseLevel>,
     image: Option<std::sync::Arc<lightcraft_raster::Rgba8>>,
+    /// The specks counted (in the visible picture), as the photo shows them.
+    found: Vec<lightcraft_pipeline::dust::DustSpot>,
+    /// The loose candidates for the shoot check, at upright sensor coordinates (`None`: not asked for).
+    loose: Option<Vec<lightcraft_pipeline::dust::DustSpot>>,
 }
 
 impl DustCountJob {
@@ -109,18 +136,28 @@ impl DustCountJob {
         let image = self.job.run().rendered.ok().map(|r| std::sync::Arc::new(r.image));
         // (blobs, not circles: a smear is one speck however many circles heal it)
         let crop = self.crop;
+        let mut inside = Vec::new();
         let count = image.as_ref().map(|i| {
-            let found = lightcraft_pipeline::dust::detect(i, COUNT_SENSITIVITY);
+            let mut found = lightcraft_pipeline::dust::detect(i, COUNT_SENSITIVITY);
             let (w, h) = (i.width as f64, i.height as f64);
-            found.iter().filter(|s| in_crop(&crop, w, h, s.x, s.y)).map(|s| s.group).collect::<std::collections::HashSet<u32>>().len()
+            found.retain(|s| in_crop(&crop, w, h, s.x, s.y));
+            let n = found.iter().map(|s| s.group).collect::<std::collections::HashSet<u32>>().len();
+            inside = found;
+            n
         });
+        // the same render, searched with the looser rules for the shoot check
+        let loose = if self.shoot {
+            image.as_ref().map(|i| crate::dust_shoot::to_upright(self.orientation, lightcraft_pipeline::dust_shoot::candidates(i)))
+        } else {
+            None
+        };
         // the same render tells how noisy the photo looks with its edits (Exposure and Shadows lifts included)
         let full_long = self.full_long;
         let noise = image.as_ref().and_then(|i| {
             let long = i.width.max(i.height).max(1) as f32;
             lightcraft_pipeline::noise::measure(i).map(|n| n.scaled(full_long as f32 / long))
         });
-        DustCountDone { photo, key, develop_key, count, noise, image }
+        DustCountDone { photo, key, develop_key, count, noise, image, found: inside, loose }
     }
 }
 
@@ -167,7 +204,7 @@ impl Session {
     }
 
     /// Photo `id`'s size as shown (width, height after its orientation), when known.
-    fn oriented_size(&self, id: PhotoId) -> Option<(u32, u32)> {
+    pub(crate) fn oriented_size(&self, id: PhotoId) -> Option<(u32, u32)> {
         let (p, d) = (self.catalog.photo(id)?, self.develop_of(id)?);
         Some(if d.orientation.swaps_axes() { (p.height, p.width) } else { (p.width, p.height) })
     }
@@ -242,6 +279,10 @@ impl Session {
         let (w, h) = (image.width as f64, image.height as f64);
         let mut found = lightcraft_pipeline::dust::detect(&image, sensitivity);
         found.retain(|d| in_crop(&crop, w, h, d.x, d.y));
+        // the spots its shoot shares (same place in the other frames: faint smudges no single photo can tell from cloud)
+        let first = found.iter().map(|d| d.group + 1).max().unwrap_or(0);
+        let extras = self.shoot_extras(id, &found);
+        found.extend(extras.into_iter().zip(first..).map(|(d, group)| lightcraft_pipeline::dust::DustSpot { group, ..d }));
         Ok(found)
     }
 
@@ -255,7 +296,9 @@ impl Session {
     /// settings now. `None` before any search finished.
     pub fn dust_count(&self, id: PhotoId) -> Option<(usize, bool)> {
         let (key, n) = self.dust_counts.done.get(&id)?;
-        Some((*n, self.dust_settings(id).is_some_and(|now| now.ptr_eq(key))))
+        // the spots its shoot shares that this photo's own search didn't find count too
+        let extra = self.shoot_extras(id, self.dust_counts.found.get(&id).map_or(&[][..], Vec::as_slice)).len();
+        Some((*n + extra, self.dust_settings(id).is_some_and(|now| now.ptr_eq(key))))
     }
 
     /// A background search for photo `id`'s dust, unless its count is current or a search is already running.
@@ -276,7 +319,9 @@ impl Session {
         self.dust_counts.pending = Some((id, key.clone()));
         let crop = self.develop_of(id)?.crop.geometry;
         let full_long = self.oriented_size(id).map_or(0, |(w, h)| w.max(h) as usize);
-        Some(DustCountJob { photo: id, key, develop_key, crop, full_long, job })
+        let orientation = self.develop_of(id)?.orientation;
+        let shoot = self.shoot_peers(id).len() >= lightcraft_pipeline::dust_shoot::MIN_FRAMES;
+        Some(DustCountJob { photo: id, key, develop_key, crop, full_long, orientation, shoot, job })
     }
 
     /// How noisy photo `id` looked in the last finished background search (the picture as rendered, edits applied), and
@@ -329,12 +374,20 @@ impl Session {
         if self.dust_counts.noise.len() >= COUNTS_KEPT {
             self.dust_counts.noise.clear();
         }
+        if self.dust_counts.found.len() >= COUNTS_KEPT {
+            self.dust_counts.found.clear();
+        }
+        self.dust_counts.found.insert(done.photo, done.found);
+        if let Some(loose) = done.loose {
+            self.shoot_loose_set(done.photo, done.key.clone(), loose);
+        }
         match done.noise {
             Some(level) => self.dust_counts.noise.insert(done.photo, (done.key.clone(), level)),
             None => self.dust_counts.noise.remove(&done.photo),
         };
         self.dust_counts.done.insert(done.photo, (done.key, n));
         self.dust_counts.searches += 1;
+        self.shoot_refresh(done.photo);
         if let Some(img) = done.image
             && self.develop_of(done.photo).is_some_and(|d| d.hash64() == done.develop_key)
             && (self.dust_view.photo != Some(done.photo) || self.dust_view.key != done.develop_key || self.dust_view.image.is_none())

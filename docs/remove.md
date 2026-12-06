@@ -149,10 +149,32 @@ clearly stronger than the texture in a ring around it, so busy areas give few fa
 photo hid the sky dust of Bryan's Lightroom panos). Specks closer than about two background radii to busy texture,
 or fainter than ~5× the sky's own grain, can still be missed.
 
+**The same spot across a shoot** (Bryan, 2026-12-06). Sensor dust sits at the same sensor position in every frame, so a
+faint smudge (40–60 px wide, 3–8 % darker) on mottled cloud, which no single photo can tell from the sky, shows itself by
+recurring. For a photo that has a shoot (`crates/engine/src/dust_shoot.rs`: same camera body and serial, same folder,
+same upright size, captured within 12 h, f/5.6 or narrower and within two stops of each other; at most 24 frames,
+nearest in time first, a raw and its JPEG count once, copies and merges never) the background search also runs the
+finder on each frame with looser texture rules (`Tuning::LOOSE`: a seed 2.5× its block's grain instead of 5×, a ring 2×
+quieter than the blob instead of 8×; round single blobs only, the strongest 150), puts every candidate at the upright
+sensor position (the photo's rotation undone; the render is the uncropped photo, so a crop doesn't move it) and keeps those
+that recur: centres within 0.2 radii + 0.2 % of the long edge, sizes within 1.7×, in at least a quarter of the frames and
+three at least (`crates/pipeline/src/dust_shoot.rs`). Those spots count in the dust. card and `remove.dustCount` for every
+photo of the shoot and `remove.detect` / `spot.findDust` list them (extra candidates, same heal), unless the photo's own
+search already found them or a heal spot of its own covers them. The photo's own results are untouched when the shoot
+finds nothing. Frames are searched a few at a time in the background after the photo's own count (never on the UI
+thread), once per frame and version of its settings.
+Limits: the camera's EXIF rotation isn't in the catalog, so only frames with the same upright size are compared (portraits
+held the other way round don't match); a tripod shoot of a static scene recurs too (a dark rock in the same place every
+frame is a "spot"; the looser rules still reject sharp edges, coloured blobs and anything beside strong edges); the
+frames need a smooth enough sky to show the smudge to the looser finder at all (on the synthetic cloud set at least half
+do, which is enough).
+
 Commands: `remove.detect {people?, wires?, dust?, sensitivity?}` → candidates (a dust-only search keeps the people and
 wires already found), `remove.candidates`, `remove.apply {indices | all, generative?, sync?}`, `remove.clearCandidates`;
-`remove.dustCount {id?, compute?}` → `{count, ready, current, pending}` (the count the Develop view's dust. card shows: a background search
-of the photo shown, once per photo and spot list; its render is kept, so review. doesn't render again);
+`remove.dustCount {id?, compute?}` → `{count, ready, current, pending, noise, shoot: {frames, spots, ready, pending}}` (the count the Develop view's dust. card shows: a background search
+of the photo shown, once per photo and spot list; its render is kept, so review. doesn't render again; `count` includes the
+shoot's spots); `remove.dustShoot {id?, compute?}` → `{frames, spots, ready, pending, extra}` (the same-spot-across-the-shoot
+check above: the frames compared, the recurring spots at upright sensor coordinates, and the ones this photo adds);
 `remove.detect {add: true}` keeps the old behaviour (every object at once); `spot.findDust` still heals everything found
 in one step (agents).
 

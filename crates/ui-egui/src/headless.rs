@@ -263,6 +263,7 @@ impl Headless {
             || self.app.session.genremove.busy() > 0
             // the dust. suggestion's search
             || self.app.dust_task.is_some()
+            || self.app.dust_shoot_task.is_some()
             // the "merge as panorama?" suggestion looking at the selection's frames
             || self.app.session.pano_hint_running()
     }

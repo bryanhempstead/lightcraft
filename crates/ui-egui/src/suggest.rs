@@ -17,7 +17,9 @@
 //!
 //! The dust search ([`dust_tick`]) renders the photo and searches it on a worker thread once the photo has been shown
 //! for a moment, once per photo and per version of its settings (an edit searches again once it has been quiet for `dust_delay`); its count is the engine's
-//! `remove.dustCount`. Widgets: `notice:denoiseHint`, `notice:dustHint`, `button:denoiseHint` / `denoiseHintHide` /
+//! `remove.dustCount`. Once the photo's own count is current the same tick searches the other frames of its shoot a
+//! few at a time (`remove.dustShoot`, same camera / folder / time / aperture), and the spots that recur at one sensor
+//! position count for every photo of the shoot. Widgets: `notice:denoiseHint`, `notice:dustHint`, `button:denoiseHint` / `denoiseHintHide` /
 //! `dustHint` / `dustHintHide`.
 
 use egui::{Align, Color32, Layout, Rect, pos2, vec2};
@@ -305,6 +307,25 @@ pub fn dust_tick(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) {
             }
         }
     }
+    // a batch of the shoot's other frames (same spot across the shoot, `lightcraft_engine::dust_shoot`)
+    if let Some(rx) = &app.dust_shoot_task {
+        match rx.try_recv() {
+            Ok(done) => {
+                app.dust_shoot_task = None;
+                app.session.shoot_done(done);
+                collected = true;
+            }
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                return;
+            }
+            Err(TryRecvError::Disconnected) => {
+                app.dust_shoot_task = None;
+                app.session.shoot_failed();
+                collected = true;
+            }
+        }
+    }
     if collected {
         ctx.request_repaint();
     }
@@ -333,7 +354,21 @@ pub fn dust_tick(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
         return;
     }
-    let Some(job) = app.session.dust_count_job(id) else { return };
+    let Some(job) = app.session.dust_count_job(id) else {
+        // this photo's count is current: look at the other frames of its shoot, a few at a time, one batch after another
+        if dust_wanted && let Some(job) = app.session.shoot_job(id) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let work = move || {
+                let _ = tx.send(lightcraft_engine::background::run(|| job.run()));
+            };
+            match std::thread::Builder::new().name("dust-shoot".into()).spawn(work) {
+                Ok(_) => app.dust_shoot_task = Some(rx),
+                Err(_) => app.session.shoot_failed(),
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        return;
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     let work = move || {
         // on the background pool: the search's decode and render don't take the interactive renders' threads
