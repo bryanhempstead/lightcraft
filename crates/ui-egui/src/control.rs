@@ -521,21 +521,24 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
         crate::export_task::start(app, items, opts, to)?
     } else {
         let w = app.services.write.as_mut().ok_or("no writer")?;
-        let mut items = lightcraft_engine::export::prepare_batch(&mut app.session, &ids, &opts)?;
-        lightcraft_engine::export::apply_resolutions(&mut items, resolve);
-        let files = lightcraft_engine::export::run_batch(
-            items,
+        // like the background export and the CLI: a photo that can't be exported gets its own error entry and the
+        // rest are written (an error only when nothing could be)
+        let files = lightcraft_engine::export::export_batch_resolved(
+            &mut app.session,
+            &ids,
             &opts,
             &to,
             &mut |path, bytes| w(path, bytes),
             &|path| std::path::Path::new(path).exists(),
-            true,
-            &mut |_, _| true,
+            resolve,
         )?;
         let after = lightcraft_engine::export::post_process(&opts, &files);
         app.session.record_exports(&files);
         let added = lightcraft_engine::export::add_to_catalog(&mut app.session, &opts, &files);
-        json!({"files": files, "postProcessing": after, "addedToCatalog": added})
+        let mut out = lightcraft_engine::export::batch_report(&files, ids.len());
+        out["postProcessing"] = json!(after);
+        out["addedToCatalog"] = json!(added);
+        out
     };
     // remember for Export with Previous (and to prefill the dialog)
     let mut last = p.clone();

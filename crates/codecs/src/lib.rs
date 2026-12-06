@@ -37,7 +37,7 @@ mod webp;
 
 pub use encode::{
     ChromaSubsampling, EncodeImage, EncodeMeta, HDR_REFERENCE_WHITE_NITS, HLG_REFERENCE_PEAK_NITS, HdrTransfer, Samples, TiffCompression,
-    encode_avif, encode_avif_hdr, encode_avif_pq, encode_jpeg, encode_png, encode_png_hdr, encode_tiff, encode_webp_lossless, hlg_signal,
+    encode_avif, encode_avif_depth, encode_avif_hdr, encode_avif_pq, encode_jpeg, encode_png, encode_png_hdr, encode_tiff, encode_webp_lossless, hlg_signal,
 };
 pub use sniff::{Format, sniff};
 pub use space::{NamedSpace, SourceSpace, SpaceOrigin, Trc};

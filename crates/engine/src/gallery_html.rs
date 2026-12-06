@@ -71,7 +71,8 @@ pub fn enc_css(v: &str) -> String {
 }
 
 /// The cards iMessage / WhatsApp / Slack / Gmail draw when the link is pasted. The picture is the
-/// unauthenticated `/og/<id>.jpg` route: the cover shot only.
+/// `/og/<id>.jpg` route (it needs the link key, which rides in the picture's address, and a gallery
+/// with a password or on hold has no picture there at all).
 fn meta_tags(g: &Value, base: &str) -> String {
     let clean = |v: &str| v.replace(['<', '"'], "");
     let name = if s(g, "name").is_empty() { "Gallery" } else { s(g, "name") };
@@ -83,12 +84,12 @@ fn meta_tags(g: &Value, base: &str) -> String {
         if who.is_empty() { String::new() } else { format!("Photos for {who}. ") },
         if count > 0 { format!("{count} photos ready to view and download.") } else { "Your gallery is ready.".to_string() }
     );
-    let img = if base.is_empty() {
+    let img = if base.is_empty() || !s(g, "password").is_empty() {
         String::new()
     } else {
         // a rename or a new cover is a new preview picture
         let key = format!("{}|{}|{}|{}", s(g, "name"), s(g, "cover"), s(g, "clientName"), count);
-        format!("{base}/og/{}.jpg?v={:08x}", s(g, "id"), crc32fast::hash(key.as_bytes()))
+        format!("{base}/og/{}.jpg?v={:08x}&k={}", s(g, "id"), crc32fast::hash(key.as_bytes()), enc_css(s(g, "token")))
     };
     let mut o = String::new();
     o.push_str("<meta property=\"og:type\" content=\"website\">\n<meta property=\"og:site_name\" content=\"Hempstead Studio\">\n");
@@ -196,7 +197,14 @@ pub fn gallery_page(g: &Value, c: &str, base: &str) -> String {
 /// The page of a gallery that is on hold.
 pub fn hold_page(g: &Value) -> String {
     let hold_msg = g.get("hold").and_then(|h| h.get("msg")).and_then(Value::as_str).filter(|m| !m.is_empty()).unwrap_or(HOLD_MSG);
-    let t = esc_attr(if s(g, "name").is_empty() { "This album" } else { s(g, "name") });
+    // a password-protected gallery says nothing about itself before the password, held or not (as the login page)
+    let t = esc_attr(if !s(g, "password").is_empty() {
+        "Private gallery"
+    } else if s(g, "name").is_empty() {
+        "This album"
+    } else {
+        s(g, "name")
+    });
     format!(
         "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>{t}</title><meta http-equiv=\"refresh\" content=\"120\">\
 <body style=\"margin:0;background:#f4f1ea;color:#1c1a17;font-family:'Space Mono',ui-monospace,monospace;display:flex;align-items:center;justify-content:center;min-height:100vh;text-align:center;padding:24px;box-sizing:border-box\">\
@@ -207,18 +215,26 @@ pub fn hold_page(g: &Value) -> String {
     )
 }
 
-/// The password page (`err`: the last try was wrong).
-pub fn login_page(g: &Value, err: bool, base: &str) -> String {
+/// The password page (`err`: the last try was wrong). Before the password it says nothing about the
+/// gallery (no name, client or photo count, no preview picture): whoever holds only the link key
+/// learns nothing from it. `c` (the recipient id) and `preview` ride along as hidden fields, so the
+/// view is still logged as the right person (or not at all) once the password is in.
+pub fn login_page(g: &Value, err: bool, c: &str, preview: bool) -> String {
+    let hidden = |name: &str, v: &str| format!("<input type=\"hidden\" name=\"{name}\" value=\"{}\">\n  ", esc_attr(v));
+    let mut fields = hidden("k", s(g, "token"));
+    if !c.is_empty() {
+        fields.push_str(&hidden("c", c));
+    }
+    if preview {
+        fields.push_str(&hidden("preview", "1"));
+    }
     format!(
-        "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>{}</title>\n{}\n\
+        "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>Private gallery</title>\n\
+<meta property=\"og:title\" content=\"Private gallery\"><meta name=\"robots\" content=\"noindex\">\n\
 <body style=\"margin:0;background:#faf8f5;color:#1c1a17;font-family:'EB Garamond',Georgia,serif;display:flex;align-items:center;justify-content:center;height:100vh\">\n\
-<form method=\"GET\" style=\"text-align:center;width:300px\">\n  <h1 style=\"font-weight:500\">{}</h1>\n  <p style=\"color:#8a8278\">This gallery is password protected.</p>\n  \
-<input type=\"hidden\" name=\"k\" value=\"{}\">\n  <input name=\"pw\" type=\"password\" placeholder=\"password\" autofocus style=\"width:100%;padding:11px;border:1px solid #e8e2d9;border-radius:8px;font-family:inherit;font-size:16px\">\n  {}\n  \
+<form method=\"GET\" style=\"text-align:center;width:300px\">\n  <h1 style=\"font-weight:500\">Private gallery</h1>\n  <p style=\"color:#8a8278\">This gallery is password protected.</p>\n  \
+{fields}<input name=\"pw\" type=\"password\" placeholder=\"password\" autofocus style=\"width:100%;padding:11px;border:1px solid #e8e2d9;border-radius:8px;font-family:inherit;font-size:16px\">\n  {}\n  \
 <button class=\"b\" style=\"margin-top:12px;width:100%;padding:11px;border:0;border-radius:8px;background:#1c1a17;color:#fff;font-family:inherit;font-size:15px;cursor:pointer\">enter →</button>\n</form></body>",
-        esc_attr(s(g, "name")),
-        meta_tags(g, base),
-        esc_attr(if s(g, "name").is_empty() { "Gallery" } else { s(g, "name") }),
-        esc_attr(s(g, "token")),
         if err { "<p style=\"color:#c0392b;font-size:14px\">wrong password</p>" } else { "" }
     )
 }
@@ -244,7 +260,9 @@ mod tests {
         assert!(html.contains("const ALLOW_DL=true;"));
         assert!(html.contains("id=\"dlAll\"") && html.contains("id=\"dlSel\"") && html.contains("id=\"lbdl\""));
         assert!(html.contains("/view/abc/x%20y.jpg?k=tok123&pw=p%27w"), "the hero is the cover, with the key and password");
-        assert!(html.contains("http://h:1/og/abc.jpg?v="));
+        assert!(!html.contains("/og/"), "a password gallery has no link-preview picture");
+        let plain = gallery_page(&json!({"id": "abc", "token": "tok123", "name": "N", "clientName": "Ann", "count": 3}), "", "http://h:1");
+        assert!(plain.contains("http://h:1/og/abc.jpg?v=") && plain.contains("&k=tok123\""), "the picture's address carries the key");
         // a name that would close the script tag can't
         let evil = gallery_page(&json!({"id": "i", "token": "t", "selected": ["</script><script>alert(1)</script>"]}), "", "");
         assert!(!evil.contains("</script><script>alert"));
@@ -257,10 +275,19 @@ mod tests {
     fn hold_login_and_expired_pages() {
         let g = json!({"name": "Q<Z", "token": "k1", "hold": {"on": true}});
         assert!(hold_page(&g).contains("Q&lt;Z") && hold_page(&g).contains("Hold on"));
-        let l = login_page(&g, true, "");
+        let l = login_page(&g, true, "", false);
         assert!(l.contains("wrong password") && l.contains("value=\"k1\""));
-        assert!(!login_page(&g, false, "").contains("wrong password"));
+        assert!(!login_page(&g, false, "", false).contains("wrong password"));
+        // the login page tells a key-holder nothing about the gallery, and carries recipient + preview on
+        let g2 = json!({"id": "i", "name": "Wedding of Ann", "clientName": "Ann Lee", "count": 41, "token": "k1", "password": "pw"});
+        let l = login_page(&g2, false, "r_1", true);
+        assert!(!l.contains("Wedding") && !l.contains("Ann") && !l.contains("41") && !l.contains("og:image"), "{l}");
+        assert!(l.contains("name=\"c\" value=\"r_1\"") && l.contains("name=\"preview\" value=\"1\""));
+        assert!(!login_page(&g2, false, "", false).contains("name=\"c\""));
         assert!(expired_page().contains("expired"));
+        // the hold page of a password gallery is as neutral as its login page
+        let h = hold_page(&json!({"id": "i", "name": "Wedding of Ann", "token": "k1", "password": "pw", "hold": {"on": true}}));
+        assert!(!h.contains("Wedding") && !h.contains("Ann") && h.contains("Private gallery") && h.contains("Hold on"), "{h}");
         assert_eq!(encode_uri_component("a b/ç'"), "a%20b%2F%C3%A7'");
         assert_eq!(enc_css("a'b"), "a%27b");
     }

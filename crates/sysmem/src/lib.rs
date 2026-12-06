@@ -11,7 +11,7 @@
 //! "utility", so neither a busy machine (other apps, compilers) nor LightCraft's own background
 //! work starves the photo being looked at.
 //!
-//! One of LightCraft's few crates allowed `unsafe` (two FFI calls, in `macos`). Its API is safe,
+//! One of LightCraft's few crates allowed `unsafe` (three FFI calls: two in `macos`, `localtime_r` in `tz`). Its API is safe,
 //! and on failure or on other platforms it does nothing.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -25,6 +25,21 @@ pub fn release_free_memory() -> usize {
     }
     #[cfg(not(target_os = "macos"))]
     {
+        0
+    }
+}
+
+/// Seconds the local time zone is ahead of UTC at the Unix time `unix` (negative west of Greenwich;
+/// daylight saving included). 0 where the system can't say (and on platforms without `localtime_r`).
+/// Safe to call from any thread.
+pub fn local_utc_offset_secs(unix: i64) -> i64 {
+    #[cfg(unix)]
+    {
+        tz::offset(unix)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = unix;
         0
     }
 }
@@ -50,6 +65,57 @@ pub fn set_thread_urgency(urgency: Urgency) -> bool {
     {
         let _ = urgency;
         false
+    }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+mod tz {
+    use std::ffi::{c_char, c_int, c_long, c_longlong};
+
+    /// `struct tm` as macOS and glibc lay it out.
+    #[repr(C)]
+    struct Tm {
+        tm_sec: c_int,
+        tm_min: c_int,
+        tm_hour: c_int,
+        tm_mday: c_int,
+        tm_mon: c_int,
+        tm_year: c_int,
+        tm_wday: c_int,
+        tm_yday: c_int,
+        tm_isdst: c_int,
+        tm_gmtoff: c_long,
+        tm_zone: *const c_char,
+    }
+
+    unsafe extern "C" {
+        /// libc: break `time` down in the local zone into `out` (thread-safe, unlike `localtime`).
+        fn localtime_r(time: *const c_longlong, out: *mut Tm) -> *mut Tm;
+    }
+
+    pub fn offset(unix: i64) -> i64 {
+        let t: c_longlong = unix;
+        let mut tm = Tm {
+            tm_sec: 0,
+            tm_min: 0,
+            tm_hour: 0,
+            tm_mday: 0,
+            tm_mon: 0,
+            tm_year: 0,
+            tm_wday: 0,
+            tm_yday: 0,
+            tm_isdst: 0,
+            tm_gmtoff: 0,
+            tm_zone: std::ptr::null(),
+        };
+        // SAFETY: `localtime_r` (POSIX) reads one `time_t` through `&t` and writes one `struct tm` through
+        // `&mut tm`; both pointers are valid, aligned and live for the whole call, and `Tm` has the
+        // field order and sizes of the platform's `struct tm` (nine ints, `tm_gmtoff`, `tm_zone`). It is
+        // thread-safe and keeps no pointer to either argument (`tm_zone` points at libc's own zone name
+        // and is never read here). On failure it returns null and leaves `tm` alone, which reads as 0.
+        let ok = unsafe { !localtime_r(&t, &mut tm).is_null() };
+        if ok { tm.tm_gmtoff as i64 } else { 0 }
     }
 }
 
@@ -127,6 +193,21 @@ mod tests {
         })
         .join();
         assert_eq!(ok.ok(), Some((cfg!(target_os = "macos"), cfg!(target_os = "macos"))));
+    }
+
+    #[test]
+    fn the_local_offset_is_what_date_says() {
+        use super::local_utc_offset_secs;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let off = local_utc_offset_secs(now);
+        assert!(off.abs() <= 14 * 3600 && off % 900 == 0, "{off}");
+        let Ok(out) = std::process::Command::new("date").arg("+%z").output() else { return };
+        let z = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if z.len() != 5 {
+            return;
+        }
+        let (sign, hh, mm) = (if z.starts_with('-') { -1 } else { 1 }, z[1..3].parse::<i64>().unwrap_or(0), z[3..5].parse::<i64>().unwrap_or(0));
+        assert_eq!(off, sign * (hh * 3600 + mm * 60), "date says {z}");
     }
 
     #[test]

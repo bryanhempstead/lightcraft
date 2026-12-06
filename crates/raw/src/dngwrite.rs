@@ -130,6 +130,24 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
     ifd.set(t::SOFTWARE, Value::Ascii("LightCraft".into()));
     let xmp = opts.xmp.clone().unwrap_or_else(|| lightcraft_meta::write_xmp(&raw.metadata, None));
     ifd.set(t::XMP, Value::Byte(xmp.into_bytes()));
+    // the capture data (ISO, shutter, aperture, focal length, lens, time, position) as the camera
+    // wrote it: the ExifIFD (and GPS IFD) that readers other than the XMP-aware ones look at
+    let m = &raw.metadata;
+    let has_capture = m.capture_time.is_some()
+        || m.exposure_time.is_some()
+        || m.f_number.is_some()
+        || m.focal_length.is_some()
+        || m.iso.is_some()
+        || m.lens_model.as_deref().is_some_and(|l| !l.is_empty())
+        || m.lens_make.as_deref().is_some_and(|l| !l.is_empty())
+        || m.exposure_bias.is_some();
+    if has_capture || m.gps.is_some() {
+        let (exif, gps) = lightcraft_meta::exif_ifds(m, None);
+        ifd.set_child(t::EXIF_IFD, exif);
+        if let Some(gps) = gps {
+            ifd.set_child(t::GPS_IFD, gps);
+        }
+    }
 
     if let Some(cfa) = &raw.cfa {
         ifd.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![cfa.height as u16, cfa.width as u16]));

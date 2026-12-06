@@ -8,13 +8,15 @@
 //! | `GET /api/g/<id>`, `POST …/select {selected}`, `POST …/arrange {order}`, `GET …/live`, `POST …/look {motion}` | what the page talks to |
 //! | `GET /thumb/<id>/<name>` (500 px), `/prev/…` (1400), `/view/…` (1800) | resized JPEGs, cached |
 //! | `GET /dl/<id>/<name>`, `GET /zip/<id>?which=all\|selected` | originals (need `allowDownload`) |
-//! | `GET /vid/<id>/<name>`, `GET /og/<id>.jpg` | films (ranged), the link-preview picture |
-//! | `/vthumb /vprev /pthumb /p /pf /proofs`, `POST …/order` | not served here: a clean 404 / 501 |
+//! | `GET /vid/<id>/<name>`, `GET /og/<id>.jpg?k=` | films (ranged; refused without a `Range` when downloads are off), the link-preview picture |
+//! | `GET /vthumb/<id>/<name>`, `/vprev/…` | a film's poster frame (JPEG, made with ffmpeg and cached) |
+//! | `/pthumb /p /pf /proofs`, `POST …/order` | not served here: a clean 404 / 501 |
 //!
 //! Auth as before: the link key `?k=` (constant-time compare), the optional password `?pw=` (ten
 //! wrong tries from one visitor and the gallery waits out ten minutes), an expired link answers
-//! 410 / the expired page, `hold` shows the hold page. `preview=1` (the owner looking) is never
-//! logged as a view. Everything that arrives from the network is hostile: the head is capped, a
+//! 410 / the expired page, `hold` shows the hold page and nothing else (every route, the picture
+//! routes too). `preview=1` (the owner looking, honoured only from this Mac and never through a
+//! proxy or tunnel) is never logged as a view and still sees a held gallery. Everything that arrives from the network is hostile: the head is capped, a
 //! body is capped at 1 MB, a name is only ever a file directly in the gallery's folder (no path,
 //! no dot files), the number of connections is bounded, and nothing here can panic a request into
 //! the app.
@@ -41,6 +43,12 @@ const MAX_BODY: usize = 1 << 20;
 const MAX_HEAD: usize = 32 << 10;
 /// Connections served at once.
 const MAX_CONNECTIONS: usize = 96;
+/// Connections one other machine may hold at once (a browser opens about six; this Mac and the
+/// tunnel's proxy, which all clients share one address behind, are not counted).
+const MAX_PER_PEER: usize = 24;
+/// A request's head must arrive within this, or the connection is let go (a connection that sends
+/// nothing must not hold one of the slots).
+const HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 const PW_TRIES: u32 = 10;
 const PW_WINDOW: Duration = Duration::from_secs(10 * 60);
 /// The same visitor opening the same gallery again within this is one visit.
@@ -48,6 +56,8 @@ const SAME_VISIT: Duration = Duration::from_secs(30 * 60);
 const MOTIONS: [&str; 5] = ["turn", "offset", "mirror", "sway", "still"];
 /// Words the first path segment can be that are routes, not a gallery's name.
 const RESERVED: [&str; 14] = ["api", "dl", "g", "og", "p", "pf", "prev", "proofs", "thumb", "vid", "view", "vthumb", "vprev", "zip"];
+/// How long a browser may keep a thumbnail or picture before asking again (it asks with its `ETag`).
+const PIC_MAX_AGE: u32 = 600;
 /// What a client page can open in its own viewer (served inline, not counted as a download).
 const VIEW_EXT: [&str; 25] = [
     "pdf", "glb", "gltf", "stl", "obj", "3mf", "ply", "fbx", "dae", "mp3", "wav", "m4a", "aac", "flac", "ogg", "oga", "opus", "txt", "md", "csv",
@@ -76,7 +86,40 @@ struct Shared {
     /// `gallery|who|visitor` → last view.
     seen: Mutex<HashMap<String, Instant>>,
     active: AtomicUsize,
+    /// Open connections per other machine.
+    peers: Mutex<HashMap<IpAddr, usize>>,
     stop: AtomicBool,
+}
+
+/// One served connection's place: frees its slot (and its machine's) when it ends, however it ends.
+struct Slot {
+    sh: Arc<Shared>,
+    peer: Option<IpAddr>,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.sh.active.fetch_sub(1, Ordering::Relaxed);
+        if let Some(ip) = self.peer {
+            let mut m = self.sh.peers.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(n) = m.get_mut(&ip) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    m.remove(&ip);
+                }
+            }
+        }
+    }
+}
+
+/// Count one more connection from `ip` unless it holds `cap` already.
+fn admit_peer(m: &mut HashMap<IpAddr, usize>, ip: IpAddr, cap: usize) -> bool {
+    let n = m.entry(ip).or_insert(0);
+    if *n >= cap {
+        return false;
+    }
+    *n += 1;
+    true
 }
 
 struct Handle {
@@ -115,6 +158,7 @@ pub fn ensure(store: &Store, cfg: &ServerConfig) -> Result<u16, String> {
         fails: Mutex::new(HashMap::new()),
         seen: Mutex::new(HashMap::new()),
         active: AtomicUsize::new(0),
+        peers: Mutex::new(HashMap::new()),
         stop: AtomicBool::new(false),
     });
     let sh = shared.clone();
@@ -162,14 +206,24 @@ fn accept_loop(listener: TcpListener, sh: Arc<Shared>) {
             drop(stream);
             continue;
         }
-        let shared = sh.clone();
-        let spawned = std::thread::Builder::new().name("gallery-conn".into()).spawn(move || {
-            serve(stream, &shared);
-            shared.active.fetch_sub(1, Ordering::Relaxed);
-        });
-        if spawned.is_err() {
+        // one machine can't take every slot: another machine's connections are counted (this Mac and
+        // a proxy on it are many people at once, so they aren't)
+        let peer = stream.peer_addr().ok().map(|a| a.ip());
+        let mine = stream.local_addr().ok().map(|a| a.ip());
+        let counted = peer.filter(|ip| !ip.is_loopback() && Some(*ip) != mine);
+        if let Some(ip) = counted
+            && !admit_peer(&mut sh.peers.lock().unwrap_or_else(PoisonError::into_inner), ip, MAX_PER_PEER)
+        {
             sh.active.fetch_sub(1, Ordering::Relaxed);
+            drop(stream);
+            continue;
         }
+        let slot = Slot { sh: sh.clone(), peer: counted };
+        // a failed spawn drops the closure and with it the slot, which gives its counts back
+        let _ = std::thread::Builder::new().name("gallery-conn".into()).spawn(move || {
+            let slot = slot;
+            serve(stream, &slot.sh);
+        });
     }
 }
 
@@ -182,6 +236,8 @@ struct Req {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     peer: String,
+    /// The request came from this Mac itself, not through a proxy or tunnel (the owner looking).
+    local: bool,
 }
 
 impl Req {
@@ -226,7 +282,8 @@ fn pct_decode(s: &str, plus: bool) -> Option<String> {
 
 /// Read one request: `Err((status, why))` for what can't be answered normally.
 fn read_request(stream: &mut TcpStream) -> Result<Req, (u16, &'static str)> {
-    let peer = stream.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "?".into());
+    let peer_ip = stream.peer_addr().map(|a| a.ip()).ok();
+    let peer = peer_ip.map_or_else(|| "?".into(), |ip| ip.to_string());
     let started = Instant::now();
     let mut buf: Vec<u8> = Vec::with_capacity(2048);
     let mut chunk = [0u8; 8192];
@@ -237,14 +294,20 @@ fn read_request(stream: &mut TcpStream) -> Result<Req, (u16, &'static str)> {
         if buf.len() > MAX_HEAD {
             return Err((431, "request head too large"));
         }
-        if started.elapsed() > Duration::from_secs(20) {
+        // the whole head within HEAD_TIMEOUT, however slowly it trickles in
+        let left = HEAD_TIMEOUT.saturating_sub(started.elapsed());
+        if left.is_zero() {
             return Err((408, "too slow"));
         }
+        let _ = stream.set_read_timeout(Some(left));
         match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return Err((400, "no request")),
+            Ok(0) => return Err((400, "no request")),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Err((408, "too slow")),
+            Err(_) => return Err((400, "no request")),
             Ok(n) => buf.extend_from_slice(chunk.get(..n).unwrap_or(&[])),
         }
     };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let head = String::from_utf8_lossy(buf.get(..head_end).unwrap_or(&[])).to_string();
     let mut lines = head.split("\r\n");
     let first = lines.next().unwrap_or("");
@@ -285,13 +348,46 @@ fn read_request(stream: &mut TcpStream) -> Result<Req, (u16, &'static str)> {
             q.push((k, v));
         }
     }
-    Ok(Req { method: method.to_string(), parts, query: q, headers, body, peer })
+    // the owner is on this Mac (loopback, or its own address on the network), not behind a proxy, and
+    // reached it by one of its own names: a tunnel on this Mac connects from loopback too, but carries the
+    // public hostname the client typed
+    let mine = stream.local_addr().ok().map(|a| a.ip());
+    let proxied = headers.iter().any(|(k, _)| {
+        matches!(
+            k.as_str(),
+            "x-forwarded-for"
+                | "forwarded"
+                | "x-real-ip"
+                | "cf-connecting-ip"
+                | "true-client-ip"
+                | "cf-ray"
+                | "x-forwarded-host"
+                | "x-forwarded-proto"
+                | "cdn-loop"
+                | "cf-visitor"
+        )
+    });
+    let host = headers.iter().find(|(k, _)| k == "host").map(|(_, v)| v.as_str()).unwrap_or("");
+    let local = !proxied && own_host(host, mine) && peer_ip.is_some_and(|ip| ip.is_loopback() || Some(ip) == mine);
+    Ok(Req { method: method.to_string(), parts, query: q, headers, body, peer, local })
+}
+
+/// Whether a `Host` header names this Mac: `localhost`, `127.0.0.1`, `[::1]` or the address the connection
+/// came in on (its LAN address), with or without a port. No `Host` at all is not the owner.
+fn own_host(host: &str, mine: Option<IpAddr>) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    let name = match h.strip_prefix('[') {
+        Some(rest) => rest.split_once(']').map_or(rest, |(a, _)| a).to_string(),
+        None => h.split(':').next().unwrap_or("").to_string(),
+    };
+    matches!(name.as_str(), "localhost" | "127.0.0.1" | "::1") || name.parse::<IpAddr>().is_ok_and(|ip| Some(ip) == mine)
 }
 
 fn status_text(c: u16) -> &'static str {
     match c {
         200 => "OK",
         206 => "Partial Content",
+        304 => "Not Modified",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
@@ -308,7 +404,6 @@ fn status_text(c: u16) -> &'static str {
 }
 
 fn serve(mut stream: TcpStream, sh: &Shared) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
     let _ = stream.set_nodelay(true);
     match read_request(&mut stream) {
@@ -388,7 +483,7 @@ pub fn slugify(s: &str) -> String {
 }
 
 /// A letter without its accent (the common Latin ones), else itself.
-fn fold(c: char) -> String {
+pub(crate) fn fold(c: char) -> String {
     let t = match c {
         'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' => "a",
         'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Ā' => "A",
@@ -463,8 +558,27 @@ impl Conn<'_> {
         self.out.write_all(h.as_bytes())
     }
 
+    /// A HEAD request is answered like the GET (same head, same length) without the body.
+    fn head_only(&self) -> bool {
+        self.req.method == "HEAD"
+    }
+
+    /// The owner looking at their own gallery (`preview=1` from this Mac, not through a proxy).
+    fn owner_preview(&self) -> bool {
+        self.req.local && self.req.q("preview") == Some("1")
+    }
+
+    /// Whether this request is a client's: it is logged (a view, a download), the owner's look and a
+    /// HEAD aren't.
+    fn counts(&self) -> bool {
+        !self.head_only() && !self.owner_preview()
+    }
+
     fn send(&mut self, code: u16, ctype: &str, body: &[u8], extra: &[(&str, String)]) -> std::io::Result<()> {
         self.head(code, ctype, body.len() as u64, extra)?;
+        if self.head_only() {
+            return Ok(());
+        }
         self.out.write_all(body)
     }
 
@@ -483,13 +597,33 @@ impl Conn<'_> {
 
     /// A file, whole or the range asked for (a film is streamed in pieces).
     fn file(&mut self, path: &Path, ctype: Option<&str>, attach: Option<&str>) -> std::io::Result<()> {
+        self.file_ex(path, ctype, attach, false)
+    }
+
+    /// [`Self::file`]; `cache`: a picture the browser may keep for a while and re-ask for by its `ETag`.
+    fn file_ex(&mut self, path: &Path, ctype: Option<&str>, attach: Option<&str>, cache: bool) -> std::io::Result<()> {
         let Ok((mut f, len)) = media::open_len(path) else { return self.text(404, "not found") };
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let ctype = ctype.unwrap_or_else(|| media::mime_of(&name));
         let mut extra: Vec<(&str, String)> = Vec::new();
         if let Some(a) = attach {
-            let ascii: String = a.chars().map(|c| if c.is_ascii() && !c.is_control() && c != '"' && c != '\\' { c } else { '_' }).collect();
-            extra.push(("Content-Disposition", format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{}", html::encode_uri_component(a))));
+            extra.push(("Content-Disposition", media::attachment_header(a)));
+        }
+        // an SVG can carry script: shown from this address it runs in a sandbox, with no access to the page's origin
+        if ctype.starts_with("image/svg") {
+            extra.push(("Content-Security-Policy", "sandbox".into()));
+        }
+        if cache {
+            let stamp = f.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            extra.push(("Cache-Control", format!("private, max-age={PIC_MAX_AGE}")));
+            if let Some(d) = stamp {
+                let etag = format!("\"{len:x}-{:x}\"", d.as_millis());
+                extra.push(("ETag", etag.clone()));
+                let same = self.req.h("if-none-match").is_some_and(|v| v.split(',').any(|t| t.trim() == etag || t.trim() == "*"));
+                if same && self.req.h("range").is_none() {
+                    return self.head(304, ctype, 0, &extra);
+                }
+            }
         }
         extra.push(("Accept-Ranges", "bytes".into()));
         let range = self.req.h("range").and_then(|r| r.strip_prefix("bytes=")).map(str::to_string);
@@ -519,6 +653,9 @@ impl Conn<'_> {
         };
         let n = if len == 0 { 0 } else { end - start + 1 };
         self.head(code, ctype, n, &extra)?;
+        if self.head_only() {
+            return Ok(());
+        }
         std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(start))?;
         let mut left = n;
         let mut chunk = vec![0u8; 64 * 1024];
@@ -595,6 +732,9 @@ impl Conn<'_> {
     }
 
     fn log_view(&self, g: &Value, who: &str) {
+        if self.head_only() {
+            return;
+        }
         let key = format!("{}|{who}|{}", s(g, "id"), self.req.peer);
         {
             let mut seen = self.sh.seen.lock().unwrap_or_else(PoisonError::into_inner);
@@ -620,7 +760,7 @@ impl Conn<'_> {
     // ----- routing
 
     fn route(&mut self) -> std::io::Result<()> {
-        if self.req.method != "GET" && self.req.method != "POST" {
+        if !matches!(self.req.method.as_str(), "GET" | "HEAD" | "POST") {
             return self.text(405, "method not allowed");
         }
         let first = self.req.part(0).to_string();
@@ -634,7 +774,9 @@ impl Conn<'_> {
                         || g.get("hostAliases").and_then(Value::as_array).is_some_and(|a| a.iter().any(|x| x.as_str() == Some(want.as_str())))
                 })
             });
-            if let Some(g) = found {
+            // only with the right key: a name with a wrong or missing key answers exactly as a name that
+            // isn't a gallery does (the 403 below), so a slug can't be used to learn a gallery exists
+            if let Some(g) = found.filter(|g| self.req.q("k").is_some_and(|k| const_eq(k, s(g, "token")))) {
                 parts = vec!["g".into(), s(&g, "id").to_string()];
             }
         }
@@ -642,19 +784,24 @@ impl Conn<'_> {
         let k = self.req.q("k");
         let pw = self.req.q("pw");
         match p(0) {
-            "og" => return self.og(p(1).trim_end_matches(".jpg")),
+            "og" => return self.og(p(1).trim_end_matches(".jpg"), k),
             "g" => return self.gallery_page(p(1), k, pw),
             "api" if p(1) == "g" => return self.api(p(2), p(3), k, pw),
             "api" => return self.text(404, "not found"),
             _ => {}
         }
-        // every other route: /<route>/<id>/<name…>
+        // every other route: /<route>/<id>/<name…>. A gallery that isn't there and a key that doesn't
+        // fit answer the same, so a link key is the only way to learn a gallery exists.
         let id = p(1);
-        let Some(g) = self.gallery(id) else { return self.text(403, "forbidden") };
+        let Some(g) = self.gallery(id).filter(|g| k.is_some_and(|k| const_eq(k, s(g, "token")))) else { return self.text(403, "forbidden") };
         if expired(&g) {
             return self.text(410, "gallery expired");
         }
-        if !k.is_some_and(|k| const_eq(k, s(&g, "token"))) || !matches!(self.pw_check(&g, pw), Pw::Ok) {
+        // hold: only the hold page is served, not one picture of the album (the owner's own look excepted)
+        if held(&g) && !self.owner_preview() {
+            return self.text(403, "this gallery is on hold");
+        }
+        if !matches!(self.pw_check(&g, pw), Pw::Ok) {
             return self.text(403, "forbidden");
         }
         let folder = s(&g, "folder").to_string();
@@ -662,8 +809,10 @@ impl Conn<'_> {
         match p(0) {
             "thumb" | "prev" | "view" => {
                 let name = p(2);
-                if is_hidden(&g, name) || media::safe_photo(&folder, name).is_none() {
-                    return self.text(404, "not found");
+                let Some(orig) = media::safe_photo(&folder, name).filter(|_| !is_hidden(&g, name)) else { return self.text(404, "not found") };
+                // a GIF is sent as it is, so it plays: viewing it is not a download and needs no download rights
+                if p(0) == "view" && media::ext_of(name) == "gif" {
+                    return self.file_ex(&orig, None, None, true);
                 }
                 let px = match p(0) {
                     "thumb" => 500,
@@ -671,23 +820,43 @@ impl Conn<'_> {
                     _ => 1800,
                 };
                 match media::cached_jpeg(&cache, &folder, name, px) {
-                    Ok(f) => self.file(&f, Some("image/jpeg"), None),
+                    Ok(f) => self.file_ex(&f, Some("image/jpeg"), None, true),
                     Err(e) => {
                         log::debug!("galleries: no resize of {name}: {e}");
-                        // a format the browser opens itself is sent as it is; others (HEIC…) have no picture
-                        match media::safe_photo(&folder, name)
-                            .filter(|_| matches!(media::ext_of(name).as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif" | "avif"))
-                        {
-                            Some(orig) => self.file(&orig, None, None),
-                            None => self.text(404, "not found"),
+                        // a picture we can't decode and the browser can (AVIF) is sent as it is; anything else
+                        // that won't decode (damaged, empty, HEIC without macOS) has no picture: the page draws its placeholder
+                        if media::ext_of(name) == "avif" && media::looks_like_avif(&orig) {
+                            self.file_ex(&orig, None, None, true)
+                        } else {
+                            self.text(404, "not found")
                         }
+                    }
+                }
+            }
+            "vthumb" | "vprev" => {
+                let name = p(2);
+                if is_hidden(&g, name) {
+                    return self.text(404, "not found");
+                }
+                match media::cached_poster(&cache, &folder, name, if p(0) == "vthumb" { 500 } else { 1000 }) {
+                    Ok(f) => self.file_ex(&f, Some("image/jpeg"), None, true),
+                    Err(e) => {
+                        log::debug!("galleries: no poster of {name}: {e}");
+                        self.text(404, "not available")
                     }
                 }
             }
             "vid" => {
                 let name = p(2);
                 match media::safe_any(&folder, name) {
-                    Some(f) if media::is_video(name) && !is_hidden(&g, name) => self.file(&f, None, None),
+                    Some(f) if media::is_video(name) && !is_hidden(&g, name) => {
+                        // streaming to watch is always fine; a plain whole-file request (no `Range`: what a
+                        // download link or a script sends, where every video element asks in ranges) is a download
+                        if g.get("allowDownload").and_then(Value::as_bool) != Some(true) && self.req.h("range").is_none() {
+                            return self.text(403, "downloads disabled");
+                        }
+                        self.file(&f, None, None)
+                    }
                     _ => self.text(404, "not found"),
                 }
             }
@@ -704,21 +873,27 @@ impl Conn<'_> {
                 if g.get("allowDownload").and_then(Value::as_bool) != Some(true) {
                     return self.text(403, "downloads disabled");
                 }
-                if self.req.q("preview") != Some("1") {
+                if self.counts() {
                     let who = Self::who_is(&g, self.req.q("c"));
                     self.sh.store.log_event(id, json!({"kind": "download", "who": who, "what": name, "count": 1}));
                 }
                 self.file(&f, None, Some(name))
             }
             "zip" => self.zip(&g, id),
-            "vthumb" | "vprev" | "pthumb" | "pf" | "p" | "proofs" => self.text(404, "not available here"),
+            "pthumb" | "pf" | "p" | "proofs" => self.text(404, "not available here"),
             _ => self.text(404, "not found"),
         }
     }
 
-    /// The link-preview picture: the cover, else the first photo, resized (no key: crawlers have none).
-    fn og(&mut self, id: &str) -> std::io::Result<()> {
-        let Some(g) = self.gallery(id).filter(|g| !expired(g)) else { return self.text(404, "no preview") };
+    /// The link-preview picture: the cover, else the first photo, resized. It needs the link key (the
+    /// page's own tags carry it) and a gallery that is public: one with a password, on hold or expired
+    /// has no picture here.
+    fn og(&mut self, id: &str, k: Option<&str>) -> std::io::Result<()> {
+        let Some(g) =
+            self.gallery(id).filter(|g| k.is_some_and(|k| const_eq(k, s(g, "token"))) && !expired(g) && !held(g) && s(g, "password").is_empty())
+        else {
+            return self.text(404, "no preview");
+        };
         let folder = s(&g, "folder").to_string();
         let mut name = s(&g, "cover").to_string();
         if name.is_empty() || is_hidden(&g, &name) || media::safe_photo(&folder, &name).is_none() {
@@ -728,34 +903,20 @@ impl Conn<'_> {
             return self.text(404, "no preview");
         }
         match media::cached_jpeg(&self.sh.store.cache_dir(id), &folder, &name, 1200) {
-            Ok(f) => self.file(&f, Some("image/jpeg"), None),
+            Ok(f) => self.file_ex(&f, Some("image/jpeg"), None, true),
             Err(_) => self.text(404, "no preview"),
         }
     }
 
     fn gallery_page(&mut self, id: &str, k: Option<&str>, pw: Option<&str>) -> std::io::Result<()> {
-        let Some(g) = self.gallery(id) else { return self.text(404, "gallery not found") };
-        if !k.is_some_and(|k| const_eq(k, s(&g, "token"))) {
-            return self.text(403, "bad or missing link key");
-        }
+        // no such gallery and a wrong key look the same
+        let Some(g) = self.gallery(id).filter(|g| k.is_some_and(|k| const_eq(k, s(g, "token")))) else { return self.text(404, "gallery not found") };
         if expired(&g) {
             return self.page(200, html::expired_page(), false);
         }
-        let preview = self.req.q("preview") == Some("1");
-        // hold: the link stays, the album doesn't show (his own preview still sees it)
-        if held(&g) && !preview {
+        // hold: the link stays, the album doesn't show (his own preview, from this Mac, still sees it)
+        if held(&g) && !self.owner_preview() {
             return self.page(200, &html::hold_page(&g), true);
-        }
-        if !s(&g, "password").is_empty() {
-            match self.pw_check(&g, pw) {
-                Pw::Locked => return self.text(429, "too many wrong passwords - try again in a few minutes"),
-                Pw::Bad => return self.page(200, &html::login_page(&g, self.req.has("pw"), &self.base()), false),
-                Pw::Ok => {}
-            }
-        }
-        if !preview {
-            let who = Self::who_is(&g, self.req.q("c"));
-            self.log_view(&g, &who);
         }
         // a recipient id, nothing else
         let c = self
@@ -763,27 +924,45 @@ impl Conn<'_> {
             .q("c")
             .filter(|c| !c.is_empty() && c.len() <= 32 && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'))
             .unwrap_or("");
+        if !s(&g, "password").is_empty() {
+            match self.pw_check(&g, pw) {
+                Pw::Locked => return self.text(429, "too many wrong passwords - try again in a few minutes"),
+                Pw::Bad => return self.page(200, &html::login_page(&g, self.req.has("pw"), c, self.req.q("preview") == Some("1")), false),
+                Pw::Ok => {}
+            }
+        }
+        if self.counts() {
+            let who = Self::who_is(&g, self.req.q("c"));
+            self.log_view(&g, &who);
+        }
         self.page(200, &html::gallery_page(&g, c, &self.base()), false)
     }
 
     /// `/api/g/<id>[/select|arrange|look|live|order]`.
     fn api(&mut self, id: &str, what: &str, k: Option<&str>, pw: Option<&str>) -> std::io::Result<()> {
-        let Some(g) = self.gallery(id) else { return self.text(403, "forbidden") };
-        if !k.is_some_and(|k| const_eq(k, s(&g, "token"))) || !matches!(self.pw_check(&g, pw), Pw::Ok) {
-            return self.text(403, "forbidden");
-        }
+        let Some(g) = self.gallery(id).filter(|g| k.is_some_and(|k| const_eq(k, s(g, "token")))) else { return self.text(403, "forbidden") };
         if expired(&g) {
             return self.text(410, "gallery expired");
+        }
+        if held(&g) && !self.owner_preview() {
+            return self.text(403, "this gallery is on hold");
+        }
+        if !matches!(self.pw_check(&g, pw), Pw::Ok) {
+            return self.text(403, "forbidden");
         }
         let folder = s(&g, "folder").to_string();
         let post = self.req.method == "POST";
         let ok = json!({"ok": true});
         match what {
             "select" if post => {
+                // a body that isn't a pick list changes nothing (it must not read as "no hearts")
                 let j: Value = serde_json::from_slice(&self.req.body).unwrap_or(Value::Null);
-                // these names are written back into every later page, so only the names of real photos
-                // in this gallery are kept, never client text
-                let real: HashSet<String> = media::scan_photos(&folder).into_iter().collect();
+                if !j.get("selected").is_some_and(Value::is_array) {
+                    return self.json(400, &json!({"ok": false, "error": "expected {\"selected\": [names]}"}));
+                }
+                // these names are written back into every later page, so only the names of real, shown photos
+                // in this gallery are kept, never client text (a hidden photo can't be hearted)
+                let real: HashSet<String> = media::scan_photos(&folder).into_iter().filter(|n| !is_hidden(&g, n)).collect();
                 let mut seen = HashSet::new();
                 let picks: Vec<String> = names_of(j.get("selected")).into_iter().filter(|n| real.contains(n) && seen.insert(n.clone())).collect();
                 // an unreadable folder must not wipe their hearts
@@ -859,18 +1038,18 @@ impl Conn<'_> {
             Ok(p) => p,
             Err(e) => return self.text(if e.starts_with("nothing") { 404 } else { 413 }, &e),
         };
-        if self.req.q("preview") != Some("1") {
+        if self.counts() {
             let who = Self::who_is(g, self.req.q("c"));
             self.sh.store.log_event(
                 id,
-                json!({"kind": "download", "who": who, "what": if selected { "favorites" } else { "whole gallery" }, "count": names.len(), "names": names.iter().take(300).collect::<Vec<_>>()}),
+                json!({"kind": "download", "who": who, "what": if selected { "favorites" } else { "whole gallery" }, "count": names.len(), "names": names.iter().take(20).collect::<Vec<_>>()}),
             );
         }
-        let base: String = {
-            let n: String = s(g, "name").chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-            if n.trim_matches('-').is_empty() { "gallery".into() } else { n }
-        };
-        self.head(200, "application/zip", plan.total_len(), &[("Content-Disposition", format!("attachment; filename=\"{base}.zip\""))])?;
+        let base = if s(g, "name").trim().is_empty() { "gallery" } else { s(g, "name").trim() };
+        self.head(200, "application/zip", plan.total_len(), &[("Content-Disposition", media::attachment_header(&format!("{base}.zip")))])?;
+        if self.head_only() {
+            return Ok(());
+        }
         plan.write_to(self.out)
     }
 }
@@ -885,6 +1064,27 @@ mod tests {
         assert_eq!(slugify("  Zoë  Wu "), "zoe-wu");
         assert_eq!(slugify("***"), "");
         assert_eq!(slugify(&"a".repeat(80)).len(), 48);
+    }
+
+    #[test]
+    fn one_machine_is_held_to_its_share_of_the_connections() {
+        let mut m = HashMap::new();
+        let (a, b): (IpAddr, IpAddr) = ("192.168.1.5".parse().unwrap(), "192.168.1.6".parse().unwrap());
+        assert!((0..MAX_PER_PEER).all(|_| admit_peer(&mut m, a, MAX_PER_PEER)));
+        assert!(!admit_peer(&mut m, a, MAX_PER_PEER), "the next one from the same machine is refused");
+        assert!(admit_peer(&mut m, b, MAX_PER_PEER), "another machine is not");
+    }
+
+    #[test]
+    fn only_this_macs_own_names_are_the_owners() {
+        let lan: Option<IpAddr> = "192.168.1.5".parse().ok();
+        for h in ["localhost", "localhost:8898", "LOCALHOST", "127.0.0.1", "127.0.0.1:8898", "[::1]", "[::1]:8898", "192.168.1.5:8898", "192.168.1.5"] {
+            assert!(own_host(h, lan), "{h}");
+        }
+        for h in ["", "brain.example.com", "brain.example.com:443", "192.168.1.6", "localhost.evil.com", "127.0.0.1.evil.com", "evil.com:127.0.0.1"] {
+            assert!(!own_host(h, lan), "{h}");
+        }
+        assert!(!own_host("192.168.1.5", None));
     }
 
     #[test]

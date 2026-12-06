@@ -325,13 +325,21 @@ pub fn encode_webp_lossless(img: &EncodeImage, meta: &EncodeMeta) -> Result<Vec<
 /// (the file is tagged sRGB via `nclx`). Returns [`Error::Encode`] for float samples, on wasm32 or
 /// when built without the `avif` feature.
 pub fn encode_avif(img: &EncodeImage, quality: u8, speed: u8, meta: &EncodeMeta) -> Result<Vec<u8>> {
+    encode_avif_depth(img, quality, speed, None, meta)
+}
+
+/// [`encode_avif`] with the AV1 sample depth chosen for 8-bit samples: `Some(8)` writes a true
+/// 8-bit AV1 stream (smaller, and what an 8-bit export asks for), anything else the 10-bit one
+/// ([`encode_avif`]'s). 16-bit samples are always 10-bit.
+pub fn encode_avif_depth(img: &EncodeImage, quality: u8, speed: u8, depth: Option<u8>, meta: &EncodeMeta) -> Result<Vec<u8>> {
     img.validate()?;
     #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
     {
         let mut enc = ravif::Encoder::new()
             .with_quality(quality.clamp(1, 100) as f32)
             .with_alpha_quality(quality.clamp(1, 100) as f32)
-            .with_speed(speed.clamp(1, 10));
+            .with_speed(speed.clamp(1, 10))
+            .with_bit_depth(if depth == Some(8) { ravif::BitDepth::Eight } else { ravif::BitDepth::Auto });
         if let Some(exif) = meta.exif {
             enc = enc.with_exif(exif.to_vec());
         }
@@ -358,7 +366,7 @@ pub fn encode_avif(img: &EncodeImage, quality: u8, speed: u8, meta: &EncodeMeta)
     }
     #[cfg(not(all(feature = "avif", not(target_arch = "wasm32"))))]
     {
-        let _ = (quality, speed, meta, img.has_alpha());
+        let _ = (quality, speed, depth, meta, img.has_alpha());
         Err(Error::Encode("AVIF encoding is not available in this build".into()))
     }
 }

@@ -31,7 +31,7 @@ impl Drop for Headless {
 
 impl Default for Headless {
     fn default() -> Self {
-        Self::new(Session::new().with_fs())
+        Self::new(Session::new().with_fs().with_system_clock())
     }
 }
 
@@ -42,7 +42,7 @@ impl Headless {
 
     /// A headless session with the procedurally generated demo library.
     pub fn demo() -> Self {
-        Self::new(Session::with_demo().with_fs())
+        Self::new(Session::with_demo().with_fs().with_system_clock())
     }
 
     fn photo_or_active(&self, p: &Value) -> Result<PhotoId, String> {
@@ -60,17 +60,37 @@ impl Headless {
     /// (see `lightcraft_engine::export::ExportOptions::from_json`, plus `ids`, `dir`, `path`).
     /// With `path` and no `format`, the format follows the path's extension.
     fn export(&mut self, p: &Value) -> Result<Value, String> {
-        use lightcraft_engine::export::{Destination, ExportFormat, ExportOptions, Resize, export_batch};
+        use lightcraft_engine::export::{Destination, ExportFormat, ExportOptions, ExportTo, Resize, export_batch};
         let p = &self.session.export_params(p)?;
         let mut opts = ExportOptions::from_params(p).map_err(|e| e.to_string())?;
         if !ExportOptions::has_size_param(p) {
             opts.resize = Some(Resize::long_edge(3000));
         }
-        let exact = p.get("path").and_then(Value::as_str);
-        if let (Some(path), None) = (exact, p.get("format")) {
+        let exact = p.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+        if let Some(path) = exact {
+            // the file's extension and its format agree: the format follows the extension when none
+            // is given, and a mismatch is an error (a PNG inside `photo.jpg` opens as neither)
             let ext = Path::new(path).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
-            opts.format = ExportFormat::parse(&ext).unwrap_or(ExportFormat::Png);
+            let given = p.get("format").is_some_and(|f| !f.is_null());
+            match (given, ExportFormat::parse(&ext)) {
+                (false, Some(f)) => opts.format = f,
+                (false, None) if ext.is_empty() => opts.format = ExportFormat::Png,
+                (false, None) => {
+                    return Err(format!(
+                        "`path` ends in .{ext}, which is not an export format: use .jpg, .png, .tif, .webp, .avif, .jxl, .psd or .dng, or pass `format`"
+                    ));
+                }
+                (true, Some(f)) if f != opts.format && opts.format != ExportFormat::Original => {
+                    return Err(format!(
+                        "`path` ends in .{ext} but `format` is {}: use the matching extension (.{}) or drop `format`",
+                        format!("{:?}", opts.format).to_lowercase(),
+                        opts.format.extension()
+                    ));
+                }
+                _ => {}
+            }
         }
+        opts.check_combination()?;
         let ids: Vec<_> = match p.get("ids").and_then(Value::as_array) {
             Some(a) => a.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect(),
             // like the desktop app: the selection (in grid order), else the given / active photo
@@ -80,7 +100,20 @@ impl Headless {
             }
             None => vec![self.photo_or_active(p)?],
         };
-        let dir = p.get("dir").and_then(Value::as_str).unwrap_or("");
+        if ids.is_empty() {
+            return Err("no photos to export: `ids` is empty".into());
+        }
+        // a folder to write into (or one exact file): never the process's working directory
+        let given = p.get("dir").and_then(Value::as_str).map(str::trim).filter(|d| !d.is_empty());
+        let dir = match (opts.export_to, given) {
+            (t @ (ExportTo::Home | ExportTo::Documents | ExportTo::Pictures | ExportTo::Desktop), _) => t.resolve(""),
+            (_, Some(d)) => d.to_string(),
+            _ => String::new(),
+        };
+        if dir.is_empty() && exact.is_none() && opts.export_to != ExportTo::SameFolder {
+            return Err("no destination: pass `dir` (the folder to export into) or `path` (one output file)".into());
+        }
+        let dir = dir.as_str();
         if opts.package.is_some() {
             // an album package: <dir>/<name>/jpg, raw, catalog, then the ticked ones to galleries
             let plan = lightcraft_engine::export_package::plan(&mut self.session, &ids, &opts, dir)?;
@@ -105,9 +138,9 @@ impl Headless {
             export_batch(&mut self.session, &ids, &opts, &Destination { dir: dir.to_string(), exact: exact.map(str::to_string) }, write, &|path| {
                 Path::new(path).exists()
             })?;
-        // Single-photo exports also report path/width/height at the top level (back-compat).
-        let mut out = files.first().cloned().unwrap_or_else(|| json!({}));
-        out["files"] = json!(files);
+        // Single-photo exports also report path/width/height at the top level (back-compat), and
+        // every batch the tally: total, exported, failed (+ failures [{id, file, error}]), skipped.
+        let mut out = lightcraft_engine::export::batch_report(&files, ids.len());
         self.session.record_exports(&files);
         if let Some(added) = lightcraft_engine::export::add_to_catalog(&mut self.session, &opts, &files) {
             out["addedToCatalog"] = added;
@@ -252,6 +285,90 @@ mod tests {
         let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         names.sort();
         assert_eq!(names, ["Harbour_4star_05.png", "Hills_4star_06.png"], "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn files_under(dir: &Path) -> Vec<String> {
+        fn walk(d: &Path, base: &Path, out: &mut Vec<String>) {
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, base, out);
+                } else {
+                    out.push(p.strip_prefix(base).unwrap_or(&p).to_string_lossy().to_string());
+                }
+            }
+        }
+        let mut v = Vec::new();
+        walk(dir, dir, &mut v);
+        v.sort();
+        v
+    }
+
+    /// 2026-12-05 tester: a batch with an unknown id wrote nothing and was `ok: false`; now every
+    /// photo is tried and the reply says `total`, `exported`, `failed` and `failures [{id, file,
+    /// error}]`. Every photo failing, or none asked for, is an error.
+    #[test]
+    fn export_carries_on_and_reports_failures() {
+        let dir = std::env::temp_dir().join(format!("lc-mcp-export-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut h = Headless::demo();
+        let ids: Vec<u64> = h.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+        let p = |ids: &[u64]| json!({"ids": ids, "dir": dir.to_string_lossy(), "longEdge": 32, "format": "png"});
+        let r = h.call("app.export", p(&[987_654, ids[0], ids[1]])).unwrap();
+        assert_eq!((r["total"].as_u64(), r["exported"].as_u64(), r["failed"].as_u64()), (Some(3), Some(2), Some(1)), "{r}");
+        assert_eq!(r["failures"][0]["id"], 987_654, "{r}");
+        assert!(r["failures"][0]["error"].as_str().is_some_and(|e| e.contains("987654")) && r["failures"][0]["file"].is_string(), "{r}");
+        assert_eq!(files_under(&dir).len(), 2, "the good photos are written");
+        assert!(r["path"].is_string() && r.get("error").is_none(), "the first exported file at the top level: {r}");
+        // all bad: an error; none asked for: an error
+        let e = h.call("app.export", p(&[987_654, 987_655])).unwrap_err();
+        assert!(e.contains("none of the 2 photos"), "{e}");
+        let e = h.call("app.export", p(&[])).unwrap_err();
+        assert!(e.contains("no photos to export"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-12-05 tester: no `dir` wrote into the process's working directory; a `subfolder` could
+    /// leave `dir`; a `path` whose extension disagreed with `format` wrote the wrong bytes.
+    #[test]
+    fn export_destination_is_checked() {
+        let dir = std::env::temp_dir().join(format!("lc-mcp-export-dest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut h = Headless::demo();
+        let id = h.session.visible_cloned()[0].0;
+        let e = h.call("app.export", json!({"ids": [id], "longEdge": 32, "format": "png"})).unwrap_err();
+        assert!(e.contains("no destination") && e.contains("`dir`"), "{e}");
+        let e = h.call("app.export", json!({"ids": [id], "dir": "  ", "longEdge": 32, "format": "png"})).unwrap_err();
+        assert!(e.contains("no destination"), "{e}");
+        // ../esc stays under dir
+        let inside = dir.join("inside");
+        let r = h
+            .call("app.export", json!({"ids": [id], "dir": inside.to_string_lossy(), "subfolder": "../esc", "longEdge": 32, "format": "png"}))
+            .unwrap();
+        let path = r["path"].as_str().unwrap();
+        assert!(Path::new(path).starts_with(&inside) && Path::new(path).exists(), "{path}");
+        assert_eq!(files_under(&dir).len(), 1, "nothing beside `inside`: {:?}", files_under(&dir));
+        // path: the extension picks the format, and may not contradict it
+        let jpg = dir.join("one.jpg");
+        h.call("app.export", json!({"ids": [id], "path": jpg.to_string_lossy(), "longEdge": 32})).unwrap();
+        assert!(std::fs::read(&jpg).unwrap().starts_with(b"\xFF\xD8"), "a JPEG in .jpg");
+        let e =
+            h.call("app.export", json!({"ids": [id], "path": dir.join("two.png").to_string_lossy(), "format": "jpeg", "longEdge": 32})).unwrap_err();
+        assert!(e.contains("two.png") || e.contains(".png"), "{e}");
+        assert!(e.contains("format") && e.contains(".jpg"), "{e}");
+        assert!(!dir.join("two.png").exists());
+        let e = h.call("app.export", json!({"ids": [id], "path": dir.join("three.bin").to_string_lossy(), "longEdge": 32})).unwrap_err();
+        assert!(e.contains(".bin") && e.contains("export format"), "{e}");
+        // a matching spelling (jpeg / JPG) is fine
+        h.call("app.export", json!({"ids": [id], "path": dir.join("four.JPG").to_string_lossy(), "format": "jpeg", "longEdge": 32})).unwrap();
+        // bit depths the format can't write
+        let e =
+            h.call("app.export", json!({"ids": [id], "dir": dir.to_string_lossy(), "format": "jpg", "bitDepth": 16, "longEdge": 32})).unwrap_err();
+        assert!(e.contains("`bitDepth` 16") && e.contains("jpeg"), "{e}");
+        let e =
+            h.call("app.export", json!({"ids": [id], "dir": dir.to_string_lossy(), "format": "tiff", "bitDepth": 10, "longEdge": 32})).unwrap_err();
+        assert!(e.contains("`bitDepth` 10"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

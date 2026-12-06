@@ -24,6 +24,7 @@ lightcraft-raw = { workspace = true }
 lightcraft-tiff = { workspace = true }
 lightcraft-meta = { workspace = true }
 lightcraft-dng-sdk-sys = { workspace = true }
+lightcraft-sysmem = { workspace = true }
 miniz_oxide = { workspace = true }
 crc32fast = { workspace = true }
 lightcraft-merge = { workspace = true }
@@ -35,6 +36,8 @@ log = { workspace = true }
 ab_glyph = { workspace = true }
 # Apply the font’s vertical substitutions and origins to Japanese watermarks.
 harfrust = { version = "0.12", default-features = false, features = ["std"] }
+# The system's colour emoji font (bitmaps) in slideshow titles; the crate ab_glyph already uses.
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 lightcraft-segment = { workspace = true, optional = true }
 # Enhance: options, catalog and in-place results always; the models with the `enhance` feature
 lightcraft-enhance = { workspace = true }

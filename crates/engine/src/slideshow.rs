@@ -323,9 +323,36 @@ pub fn slides(show: &Value) -> Vec<&Value> {
     show.get("slides").and_then(Value::as_array).map(|a| a.iter().filter(|s| !entries(s).is_empty()).collect()).unwrap_or_default()
 }
 
-/// How long a slide holds (a slide with no hold takes 4 s; never under 0.6 s).
+/// The holds a show may name, in seconds: below the low end a slide is shown for [`MIN_HOLD`] anyway.
+pub const HOLD_RANGE: (f64, f64) = (0.1, 600.0);
+
+/// The shortest a slide is held (a hold of less is shown this long).
+pub const MIN_HOLD: f64 = 0.6;
+
+/// How long a slide holds (a slide with no hold takes 4 s; never under 0.6 s, never over 10 minutes).
 pub fn hold(slide: &Value) -> f64 {
-    num(slide.get("dur")).filter(|d| *d > 0.0).unwrap_or(4.0).max(0.6)
+    num(slide.get("dur")).filter(|d| *d > 0.0).unwrap_or(4.0).clamp(MIN_HOLD, HOLD_RANGE.1)
+}
+
+/// A hold written in a show must be a number of seconds in [`HOLD_RANGE`] (`dur` of a slide, of the
+/// title card); a missing one is fine, it takes the default.
+fn check_hold(who: &str, v: Option<&Value>) -> Result<(), String> {
+    match v {
+        None | Some(Value::Null) => Ok(()),
+        Some(d) => match num(Some(d)) {
+            Some(x) if (HOLD_RANGE.0..=HOLD_RANGE.1).contains(&x) => Ok(()),
+            _ => Err(format!("{who}: `dur` is a number of seconds from {} to {}, not {d}", HOLD_RANGE.0, HOLD_RANGE.1)),
+        },
+    }
+}
+
+/// Every hold of a show is a sane number of seconds (what a render checks before it draws a frame).
+pub fn check_durations(show: &Value) -> Result<(), String> {
+    check_hold("the title card", show.pointer("/title/dur"))?;
+    for (i, s) in show.get("slides").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        check_hold(&format!("slide {}", i + 1), s.get("dur"))?;
+    }
+    Ok(())
 }
 
 /// Where a slide's photos sit: the cells, the padding, and the border round each photo.
@@ -378,7 +405,7 @@ pub fn frames(show: &Value) -> Vec<Frame> {
     let mut v = Vec::new();
     let sl = slides(show);
     if has_title(show) && !sl.is_empty() {
-        let d = num(show.pointer("/title/dur")).filter(|d| *d > 0.0).unwrap_or(5.0);
+        let d = num(show.pointer("/title/dur")).filter(|d| *d > 0.0).unwrap_or(5.0).clamp(MIN_HOLD, HOLD_RANGE.1);
         v.push(Frame { kind: FrameKind::Title, dur: d });
     }
     for (i, s) in sl.iter().enumerate() {
@@ -390,13 +417,57 @@ pub fn frames(show: &Value) -> Vec<Frame> {
     v
 }
 
-/// How long the film runs: every hold, less the overlap of each cut.
+/// The film's frame rate: every length in a film is a whole number of frames, so what is planned is
+/// exactly what is encoded.
+pub const FPS: f64 = 30.0;
+
+/// The least a frame is alone on screen, in frames (0.1 s).
+const MIN_SOLO: i64 = 3;
+
+/// A frame's hold in whole frames.
+fn hold_frames(f: &Frame) -> i64 {
+    ((f.dur * FPS).round() as i64).max(1)
+}
+
+/// How many cuts touch frame `i` (the first and last have one, the rest two).
+fn cuts_at(n: usize, i: usize) -> i64 {
+    i64::from(i > 0) + i64::from(i + 1 < n)
+}
+
+/// The cut length in whole frames: `xfd` seconds, but never more than the shortest hold has room for
+/// (a frame keeps at least 0.1 s of its own between the cuts on its two sides). A cut longer than that
+/// used to make the planned length negative while the render clamped each frame at 0.1 s.
+pub fn cut_frames(frames: &[Frame], xfd: f64) -> i64 {
+    let n = frames.len();
+    if n < 2 {
+        return 0;
+    }
+    let want = (xfd.max(0.0) * FPS).round() as i64;
+    let room = frames.iter().enumerate().map(|(i, f)| (hold_frames(f) - MIN_SOLO).div_euclid(cuts_at(n, i).max(1))).min().unwrap_or(0);
+    want.min(room).max(0)
+}
+
+/// The cut length in seconds that a film made of `frames` really has (see [`cut_frames`]).
+pub fn cut_secs(frames: &[Frame], xfd: f64) -> f64 {
+    cut_frames(frames, xfd) as f64 / FPS
+}
+
+/// Frame `i`'s own time, in frames, with a cut of `cut` frames on each side taken out.
+pub fn solo_frames(frames: &[Frame], i: usize, cut: i64) -> i64 {
+    let hold = frames.get(i).map_or(0, hold_frames);
+    (hold - cut * cuts_at(frames.len(), i)).max(1)
+}
+
+/// How long the film runs: every frame's own time plus one cut per join. Exactly what the render
+/// encodes: whole frames at [`FPS`].
 pub fn length(frames: &[Frame], xfd: f64) -> f64 {
     let n = frames.len();
     if n == 0 {
         return 0.0;
     }
-    frames.iter().map(|f| f.dur).sum::<f64>() - (n - 1) as f64 * xfd
+    let cut = cut_frames(frames, xfd);
+    let solo: i64 = (0..n).map(|i| solo_frames(frames, i, cut)).sum();
+    (solo + (n as i64 - 1) * cut) as f64 / FPS
 }
 
 /// The length of a show as it stands.
@@ -405,11 +476,10 @@ pub fn show_length(show: &Value) -> f64 {
 }
 
 /// A frame's own time on the film's clock with the cuts taken out: the part of its hold it is alone
-/// on screen (the cuts overlap by `xfd` on each side).
+/// on screen (the cuts overlap by [`cut_secs`] on each side; at least 0.1 s, which [`cut_frames`]
+/// makes sure of).
 pub fn solo(frames: &[Frame], i: usize, xfd: f64) -> f64 {
-    let n = frames.len();
-    let d = frames.get(i).map_or(0.0, |f| f.dur);
-    (d - xfd * (f64::from(u8::from(i > 0)) + f64::from(u8::from(i + 1 < n)))).max(0.1)
+    solo_frames(frames, i, cut_frames(frames, xfd)) as f64 / FPS
 }
 
 // ---------- a new show, regrouping
@@ -417,6 +487,13 @@ pub fn solo(frames: &[Frame], i: usize, xfd: f64) -> f64 {
 /// What a gallery's slideshow starts as (not saved until it is): Second Brain's `freshShow` with
 /// the slides grouped the editorial way.
 pub fn fresh_show(gallery: &Value, photos: &[String], shape: &dyn Fn(&str) -> Option<bool>) -> Value {
+    fresh_with(gallery, photos, shape, None)
+}
+
+/// [`fresh_show`] under the settings a show saved before it had any slide (`ratio`, `songs`, the
+/// title's text…): they win over the fresh ones key by key (`title` and `paceRand` merge), and only
+/// the slides are composed from the photos — the saved pace and composition decide how.
+fn fresh_with(gallery: &Value, photos: &[String], shape: &dyn Fn(&str) -> Option<bool>, saved: Option<&Value>) -> Value {
     let name = str_of(gallery, "name");
     let cover = match str_of(gallery, "cover") {
         "" => photos.first().cloned().unwrap_or_default(),
@@ -435,7 +512,28 @@ pub fn fresh_show(gallery: &Value, photos: &[String], shape: &dyn Fn(&str) -> Op
         "slides": photos.iter().map(|p| json!({"photos": [{"n": p}], "dur": 4.5})).collect::<Vec<_>>(),
         "songs": [],
     });
-    regroup(&mut show, "mix", shape);
+    let mut group = "mix";
+    if let (Some(Value::Object(kept)), Some(sm)) = (saved, show.as_object_mut()) {
+        for (k, v) in kept {
+            if k == "slides" || v.is_null() {
+                continue;
+            }
+            if matches!(k.as_str(), "title" | "paceRand")
+                && let (Some(add), Some(Value::Object(cur))) = (v.as_object(), sm.get_mut(k))
+            {
+                cur.extend(add.iter().filter(|(_, x)| !x.is_null()).map(|(a, b)| (a.clone(), b.clone())));
+                continue;
+            }
+            sm.insert(k.clone(), v.clone());
+        }
+        group = match kept.get("comp").and_then(Value::as_str) {
+            Some("single" | "fullbleed") => "1",
+            Some("pairs") => "2",
+            Some("grid") => "4",
+            _ => "mix",
+        };
+    }
+    regroup(&mut show, group, shape);
     show
 }
 
@@ -627,6 +725,7 @@ fn check_key(k: &str, v: &Value) -> Result<(), String> {
             _ => Err(format!("`{k}` is text")),
         },
         "title" | "paceRand" => match v {
+            Value::Object(_) if k == "title" => check_hold("the title card", v.get("dur")),
             Value::Object(_) => Ok(()),
             _ => Err(format!("`{k}` is an object")),
         },
@@ -649,6 +748,7 @@ fn check_key(k: &str, v: &Value) -> Result<(), String> {
                 {
                     return Err(format!("a slide holds up to {MAX_PER_SLIDE} photos"));
                 }
+                check_hold("a slide", s.get("dur"))?;
             }
             Ok(())
         }
@@ -760,6 +860,8 @@ pub fn resolve(gallery: &Value, names: &[String], shape: &dyn Fn(&str) -> Option
             prune(&mut s, names);
             (s, true)
         }
+        // settings saved before any slide existed (ratio, songs, title…): kept, and the slides composed fresh
+        Some(s) if s.as_object().is_some_and(|o| !o.is_empty()) => (fresh_with(gallery, names, shape, Some(s)), true),
         _ => (fresh_show(gallery, names, shape), false),
     }
 }
@@ -985,6 +1087,82 @@ mod tests {
         let (again, saved) = resolve(&json!({"name": "x", "show": show.clone()}), &names, &|_| None);
         assert!(saved);
         assert_eq!(again, show);
+    }
+
+    fn plain(holds: &[f64], xfd: f64) -> Value {
+        json!({
+            "xfd": xfd, "endCard": "off", "title": {"on": false},
+            "slides": holds.iter().enumerate().map(|(i, d)| json!({"photos": [format!("{i}.jpg")], "dur": d})).collect::<Vec<_>>()
+        })
+    }
+
+    #[test]
+    fn a_cut_never_outgrows_the_holds_so_the_length_is_what_the_render_makes() {
+        // xfd 5 on 4.5 s holds: the planned length used to be negative (-2, -19 …)
+        let show = plain(&[4.5, 4.5, 4.5], 5.0);
+        let f = frames(&show);
+        let cut = cut_frames(&f, 5.0);
+        assert_eq!(cut, 66, "a middle frame (135 frames) keeps 3 of its own between two cuts");
+        let len = show_length(&show);
+        assert!((len - (13.5 - 2.0 * 66.0 / FPS)).abs() < 1e-9, "{len}");
+        // holds shorter than the cut: the shortened cut, and every frame still has its own 0.1 s
+        let short = plain(&[0.6, 0.6, 0.6], 1.0);
+        let f = frames(&short);
+        assert_eq!(cut_frames(&f, 1.0), 7);
+        assert!((show_length(&short) - 40.0 / FPS).abs() < 1e-9, "{}", show_length(&short));
+        for i in 0..f.len() {
+            assert!(solo(&f, i, 1.0) >= 0.1 - 1e-9, "frame {i}");
+        }
+        // what the render lays down — every frame's own time, a cut per join — adds up to the planned length
+        for (holds, xfd) in [(vec![0.6, 3.0, 0.6, 9.0], 2.0), (vec![1.5], 0.9), (vec![2.0, 2.0], 5.0), (vec![0.7; 12], 0.3)] {
+            let sh = plain(&holds, xfd);
+            let f = frames(&sh);
+            let cut = cut_frames(&f, xfd);
+            let laid: i64 = (0..f.len()).map(|i| solo_frames(&f, i, cut)).sum::<i64>() + (f.len() as i64 - 1) * cut;
+            assert!((show_length(&sh) - laid as f64 / FPS).abs() < 1e-9, "{holds:?} @ {xfd}");
+            assert!(show_length(&sh) > 0.0);
+        }
+        // a short cut is left alone, and one slide has no cut at all
+        assert_eq!(cut_frames(&frames(&plain(&[4.0, 4.0], 0.9)), 0.9), 27);
+        assert_eq!(cut_frames(&frames(&plain(&[4.0], 0.9)), 0.9), 0);
+        assert!((show_length(&plain(&[1.5], 0.9)) - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_hold_is_a_sane_number_of_seconds_when_saved_and_when_rendered() {
+        for bad in [json!(0), json!(0.05), json!(601), json!("abc"), json!(-3), json!(1e9)] {
+            let mut show = json!({});
+            assert!(patch(&mut show, &json!({"slides": [{"photos": ["a"], "dur": bad}]})).is_err(), "{bad}");
+            assert!(patch(&mut show, &json!({"title": {"dur": bad}})).is_err(), "title {bad}");
+            assert!(check_durations(&json!({"slides": [{"photos": ["a"], "dur": bad}]})).is_err());
+        }
+        for good in [json!(0.1), json!(4), json!("4.5"), json!(600), Value::Null] {
+            let mut show = json!({});
+            patch(&mut show, &json!({"slides": [{"photos": ["a"], "dur": good}], "title": {"dur": good}})).unwrap();
+        }
+        check_durations(&json!({"title": {"dur": 5}, "slides": [{"photos": ["a"]}, {"photos": ["b"], "dur": 2}]})).unwrap();
+        // even a show that got past both is never held for more than ten minutes
+        assert_eq!(hold(&json!({"dur": 1e12})), 600.0);
+    }
+
+    #[test]
+    fn settings_saved_before_any_slide_are_kept_and_only_the_slides_are_composed() {
+        let g = json!({"name": "Ann", "cover": "c.jpg", "show": {"ratio": "1:1", "songs": ["/m/a.wav"], "pace": 7, "title": {"text": "Mine", "sub": "May"}, "slides": []}});
+        let names: Vec<String> = ["a.jpg", "b.jpg", "c.jpg"].iter().map(|s| s.to_string()).collect();
+        let (show, saved) = resolve(&g, &names, &|_| None);
+        assert!(saved);
+        assert_eq!(show["ratio"], "1:1");
+        assert_eq!(show["songs"], json!(["/m/a.wav"]));
+        assert_eq!((show["title"]["text"].as_str(), show["title"]["sub"].as_str(), show["title"]["image"].as_str()), (Some("Mine"), Some("May"), Some("c.jpg")));
+        assert_eq!(photo_names(&show).len(), 3);
+        assert_eq!(slides(&show).first().map(|s| hold(s)), Some(7.0));
+        // a saved composition decides the grouping
+        let g = json!({"name": "Ann", "show": {"comp": "pairs"}});
+        let (show, _) = resolve(&g, &names, &|_| None);
+        assert_eq!(slides(&show).len(), 2, "three photos by twos");
+        // an empty record is no settings at all
+        let (_, saved) = resolve(&json!({"name": "x", "show": {}}), &names, &|_| None);
+        assert!(!saved);
     }
 
     #[test]
