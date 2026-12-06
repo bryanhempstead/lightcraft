@@ -755,7 +755,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Dust Spot Count",
             [],
             None,
-            "{id?: photo (the active one), compute?: bool (false)} — how many dust specks the background search found in the photo (the dust. suggestion the Develop view shows): {count, ready, current, pending, noise: {luma, chroma, score} | null (how noisy the rendered photo looks, 8-bit steps: the denoise. suggestion's measure), shoot: {frames, spots, ready, pending}}. `ready` = a search has finished for it; `current` = that count still holds (the photo's spots haven't changed since); `count` includes the `shoot.spots` the photo shares with the rest of its shoot (same camera body, folder and close in time, f/5.6 or narrower: a faint smudge that recurs at one sensor position in enough frames; see remove.dustShoot); with `compute` a missing or stale count is searched now, the shoot's other frames too (renders the photos: slow) → same",
+            "{id?: photo (the active one), compute?: bool (false)} — how many dust specks the background search found in the photo (the dust. suggestion the Develop view shows): {count, ready, current, pending, noise: {luma, chroma, score} | null (how noisy the rendered photo looks, 8-bit steps: the denoise. suggestion's measure), shoot: {frames, spots, ready, pending}}. `ready` = a search has finished for it; `current` = that count still holds (the photo's spots haven't changed since); `count` includes the `shoot.spots` the photo shares with the rest of its shoot (same camera body, folder and close in time, f/5.6 or narrower: a faint smudge that recurs at one sensor position in enough frames; see remove.dustShoot); with `compute` a missing or stale count is searched now (renders the photo: slow; never the shoot's other frames) → same",
             has_active,
             |s, p| {
                 let c = "remove.dustCount";
@@ -766,12 +766,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 if s.catalog.photo(id).is_none() {
                     return Err(bad(c, "no such photo"));
                 }
-                if bool_or(p, "compute", false) {
-                    if let Some(job) = s.dust_count_job(id) {
-                        let done = job.run();
-                        s.dust_count_done(done);
-                    }
-                    s.shoot_compute(id);
+                if bool_or(p, "compute", false)
+                    && let Some(job) = s.dust_count_job(id)
+                {
+                    // (only this photo: the shoot's other frames are searched by `remove.dustShoot {compute}` or the app's background)
+                    let done = job.run();
+                    s.dust_count_done(done);
                 }
                 let found = s.dust_count(id);
                 let noise = s.noise_level(id).map(|(n, _)| json!({"luma": n.luma, "chroma": n.chroma, "score": n.score()}));

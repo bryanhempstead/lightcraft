@@ -63,7 +63,7 @@ fn the_dust_card_counts_the_spot_the_shoot_shares_in_the_background() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("src")).unwrap();
     for i in 0..6 {
-        std::fs::write(dir.join("src").join(format!("f{i}.png")), cloud(i + 1)).unwrap();
+        std::fs::write(dir.join("src").join(format!("f{i}.png")), cloud(i + 2)).unwrap();
     }
     let mut s = lightcraft_engine::Session::new().with_fs();
     s.open_library(dir.join("lib"), false).unwrap();
@@ -96,16 +96,35 @@ fn the_dust_card_counts_the_spot_the_shoot_shares_in_the_background() {
     let id = ids[0];
     // the photo's own count first, then the other frames in batches, then the spot is the shoot's
     assert!(
-        h.step_until(Duration::from_secs(120), |h| h.app.session.shoot_ready(id) && h.app.dust_task.is_none() && h.app.dust_shoot_task.is_none()),
+        h.step_until(Duration::from_secs(120), |h| !h.app.session.shoot_spots(id).is_empty()
+            && h.app.dust_task.is_none()
+            && h.app.dust_shoot_task.is_none()),
         "the shoot was searched in the background"
     );
     assert!(h.app.session.dust_counts.shoot_searches >= 1);
     let spots = h.app.session.shoot_spots(id).to_vec();
     assert!(spots.iter().any(|d| (d.x - 780.5 / W as f64).hypot(d.y - 310.5 / H as f64) < 0.01), "the smudge recurs: {spots:?}");
+    // idle Develop frames (the tick asks for the shoot's next batch every frame) don't scan the catalog again
+    let scans = h.app.session.dust_counts.peer_scans;
+    for _ in 0..40 {
+        h.step();
+    }
+    assert_eq!(h.app.session.dust_counts.peer_scans, scans, "idle ticks rescanned the catalog");
+    // the card's number is what the photo found alone plus what the shoot adds where its own picture shows the smudge (a
+    // photo whose clouds hide it lists nothing more: so the active photo needn't have one, but some photo of the six does)
     let (n, current) = h.app.session.dust_count(id).unwrap();
-    assert!(current && n >= 1, "the card counts it: {n}");
+    assert!(current, "the count is current: {n}");
+    let extra_of = |h: &mut Headless, id: PhotoId| {
+        h.app.session.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+        h.app.session.execute("remove.dustShoot", &json!({})).unwrap()["extra"].as_array().map_or(0, Vec::len)
+    };
+    let extra = extra_of(&mut h, id);
+    assert!(n >= extra, "the card counts the extras too: {n} vs {extra}");
+    let with: usize = ids.iter().map(|i| usize::from(extra_of(&mut h, *i) >= 1)).sum();
+    assert!(with >= 1, "photos whose own picture shows the smudge list it: {with} of 6");
+    h.app.session.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
     h.settle(T);
-    assert!(h.app.widgets.iter().any(|(w, _)| w == "notice:dustHint"), "the card is showing");
+    assert_eq!(h.app.widgets.iter().any(|(w, _)| w == "notice:dustHint"), n >= 1, "the card shows when there is something to review");
     let r = h.request("engine.execute", json!({"command": "remove.dustCount", "params": {}}), T);
     assert_eq!(r["result"]["shoot"]["ready"], json!(true), "{r}");
     assert_eq!(r["result"]["count"].as_u64(), Some(n as u64), "{r}");

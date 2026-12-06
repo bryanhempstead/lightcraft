@@ -69,9 +69,16 @@ pub struct DustCounts {
     pending: Option<(PhotoId, std::sync::Weak<DevelopSettings>)>,
     /// How many searches finished (tests check a slider tick doesn't start one).
     pub searches: usize,
-    /// The shoot check's per-frame candidates (loose finder, upright sensor coordinates), with the settings they were
-    /// found for (`crate::dust_shoot`).
-    pub(crate) loose: std::collections::HashMap<PhotoId, (std::sync::Weak<DevelopSettings>, Vec<lightcraft_pipeline::dust::DustSpot>)>,
+    /// What the shoot check kept of each frame's render (loose candidates at sensor coordinates, a small grey map, the
+    /// camera's rotation), with the settings they were found for (`crate::dust_shoot`).
+    pub(crate) loose: std::collections::HashMap<PhotoId, (std::sync::Weak<DevelopSettings>, crate::dust_shoot::Looked)>,
+    /// Each photo's shoot frames (`Session::shoot_peers`), kept while the catalog's photos and metadata are what they were.
+    pub(crate) peers: std::collections::HashMap<PhotoId, Vec<PhotoId>>,
+    pub(crate) peers_rev: u64,
+    /// How many times the whole catalog was scanned for a photo's shoot (tests check an idle Develop view doesn't).
+    pub peer_scans: usize,
+    /// The photo and catalog revision for which the shoot search last found nothing left to do.
+    pub(crate) shoot_idle: Option<(PhotoId, u64)>,
     /// The specks the strict search found in each counted photo's visible picture (as the card counts them), so the
     /// shoot's confirmed spots that the photo already has aren't counted twice.
     pub(crate) found: std::collections::HashMap<PhotoId, Vec<lightcraft_pipeline::dust::DustSpot>>,
@@ -107,10 +114,12 @@ pub struct DustCountJob {
     crop: CropGeometry,
     /// The photo's long edge in pixels (the render is smaller: the noise it shows is read back up to full size).
     full_long: usize,
-    /// The photo's rotation / flip on top of the camera's (the shoot check's positions are upright sensor ones).
+    /// The photo's rotation / flip on top of the camera's (the shoot check's positions are sensor ones).
     orientation: lightcraft_geom::Orientation,
     /// Also collect the shoot check's loose candidates from this render (the photo has frames to compare with).
     shoot: bool,
+    /// The file (the camera's rotation is read from it).
+    path: Option<String>,
     job: crate::media::RenderJob,
 }
 
@@ -125,8 +134,8 @@ pub struct DustCountDone {
     image: Option<std::sync::Arc<lightcraft_raster::Rgba8>>,
     /// The specks counted (in the visible picture), as the photo shows them.
     found: Vec<lightcraft_pipeline::dust::DustSpot>,
-    /// The loose candidates for the shoot check, at upright sensor coordinates (`None`: not asked for).
-    loose: Option<Vec<lightcraft_pipeline::dust::DustSpot>>,
+    /// What the shoot check keeps of this render (`None`: not asked for).
+    loose: Option<crate::dust_shoot::Looked>,
 }
 
 impl DustCountJob {
@@ -146,11 +155,7 @@ impl DustCountJob {
             n
         });
         // the same render, searched with the looser rules for the shoot check
-        let loose = if self.shoot {
-            image.as_ref().map(|i| crate::dust_shoot::to_upright(self.orientation, lightcraft_pipeline::dust_shoot::candidates(i)))
-        } else {
-            None
-        };
+        let loose = if self.shoot { image.as_ref().map(|i| crate::dust_shoot::Looked::of(i, self.orientation, self.path.as_deref())) } else { None };
         // the same render tells how noisy the photo looks with its edits (Exposure and Shadows lifts included)
         let full_long = self.full_long;
         let noise = image.as_ref().and_then(|i| {
@@ -320,8 +325,13 @@ impl Session {
         let crop = self.develop_of(id)?.crop.geometry;
         let full_long = self.oriented_size(id).map_or(0, |(w, h)| w.max(h) as usize);
         let orientation = self.develop_of(id)?.orientation;
-        let shoot = self.shoot_peers(id).len() >= lightcraft_pipeline::dust_shoot::MIN_FRAMES;
-        Some(DustCountJob { photo: id, key, develop_key, crop, full_long, orientation, shoot, job })
+        let shoot = self.shoot_peers(id).len() >= lightcraft_pipeline::dust_shoot::MIN_FRAMES
+            && crate::dust_shoot::geometry_untouched(&*self.develop_of(id)?);
+        let path = match &self.catalog.photo(id)?.source {
+            lightcraft_catalog::Source::File { path } => Some(path.clone()),
+            lightcraft_catalog::Source::Demo { .. } => None,
+        };
+        Some(DustCountJob { photo: id, key, develop_key, crop, full_long, orientation, shoot, path, job })
     }
 
     /// How noisy photo `id` looked in the last finished background search (the picture as rendered, edits applied), and
