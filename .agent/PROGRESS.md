@@ -1,5 +1,22 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-06 11:55 — main session: sync fix, merge faces./patch fill/pano first, shoot dust — LIVE (restarted with Bryan's "install it when they're done")
+- **Sync Settings after a ⇧-wheel run** (2a594ebb7): library.select replace set sync_from = active (photo stepped to) → Sync copied
+  the last-scrolled photo onto his reference. Now sync_from = first id of a replaced selection. tests_sync_source.rs (6 routes ×
+  Library/Develop × dialog/⌥⌘S). Tooltips still say "active photo" (behaviour is first-picked, his 11-23 rule).
+- **Merge faces. row** (c4b7d6c1c): stack groups (merge page) + focus/take Merge box list each person in ≥2 frames, click = that
+  frame's take (take::apply_swaps), kept in the recipe (Merge Again). Not on HDR/pano/multi (judgment). Page: faces. sits below
+  frames. (scroll) — move it up if he asks. Real Apple Vision faces not exercised headless.
+- **Fill Edges = patch completion** (lightcraft_inpaint complete_with, sharp_finish), diffusion only as fallback. He said the old fill
+  was "smeared / colour blocks". Synthetic only; 6000×2500 ~15 % empty 5.6 s.
+- **Panorama first** in Merge box chips, menus, left panel, filter bar, catalog order.
+- **Dust across the shoot** (d008af2ee + f3226495f, reviewed, 6 findings fixed): recurring loose-finder spots at one sensor position;
+  shoot = body+serial, folder, ≤12 h, f/5.6+, ≤24 frames, untouched geometry; photo lists a spot only if its own search saw it or
+  it is ≥10 % darker than its ring (0.1 % clean false passes on synthetic cloud). Not tried on real shoots.
+- Checks on merged main: engine lib 1059 ok, merge crate ok, pipeline dust ok, ui merge/suggest/sync/wheel/standard 108 ok, clippy
+  (7 crates) clean, parity ok. Headless `ui.screenshot` of the live app shows grid/navigator thumbs white (pixels not kept for the
+  grid by design) — a windowed screenshot shows them fine.
+
 ## 12-06 09:10 — main session: Fit standard previews + showcase fixes INSTALLED (main c18978096, ~/Applications/LightCraft.app)
 - The two 12-06 08:2x merges (loupe Fit standard preview c7ce75d2a, showcase 915faf21e) were on main but not installed or on this board.
 - Checked: engine tests_standard/export_fixes/galleries/gallery_server/slideshow/thumb_delete + fit_screen_source green;
