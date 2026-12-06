@@ -17,14 +17,30 @@ pub mod hash;
 pub mod lru;
 pub mod pool;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
-pub use disk::{DiskCache, decode_jpeg, encode_jpeg};
+pub use disk::{DiskCache, decode_jpeg, encode_jpeg, encode_jpeg_hq};
 pub use hash::{Hash128, Hasher128, hash_bytes};
 use lightcraft_raster::Rgba8;
 pub use lru::{Lru, next_tick};
 pub use pool::JobPool;
+
+/// The newest replacement asked for per (cache, key group): older ones are not written ([`PreviewCache::put_deferred_replacing_group_at`]).
+static REPLACING: std::sync::LazyLock<Mutex<HashMap<(u64, u64), u64>>> = std::sync::LazyLock::new(Default::default);
+/// One replacement is written at a time.
+static REPLACE_WRITE: Mutex<()> = Mutex::new(());
+
+/// A replacement that will not be written gives up its place in [`REPLACING`], unless a newer one took it.
+fn forget_turn(turn: Option<u64>, key: Hash128, disk_id: Option<u64>) {
+    let (Some(turn), Some(id)) = (turn, disk_id) else { return };
+    let mut latest = REPLACING.lock().unwrap_or_else(|e| e.into_inner());
+    let group = ((key.0 >> 64) as u64, id);
+    if latest.get(&group) == Some(&turn) {
+        latest.remove(&group);
+    }
+}
 
 /// Rendered-thumbnail cache: memory LRU over an optional disk cache.
 pub struct PreviewCache {
@@ -43,6 +59,20 @@ impl PreviewCache {
     /// Memory LRU + disk cache in `dir` (at most `disk_bytes`).
     pub fn with_disk(mem_bytes: usize, dir: &Path, disk_bytes: u64) -> PreviewCache {
         PreviewCache { generation: RwLock::new(Some(0)), mem: Mutex::new(Lru::new(mem_bytes)), disk: Some(DiskCache::new(dir, disk_bytes)) }
+    }
+
+    /// Like [`Self::with_disk`], for pictures that are shown as they are: the files are high-quality JPEGs, one folder
+    /// per key group ([`DiskCache::new_grouped`]; [`Self::remove_group`]).
+    pub fn with_disk_hq(mem_bytes: usize, dir: &Path, disk_bytes: u64) -> PreviewCache {
+        PreviewCache { generation: RwLock::new(Some(0)), mem: Mutex::new(Lru::new(mem_bytes)), disk: Some(DiskCache::new_grouped(dir, disk_bytes)) }
+    }
+
+    /// Forget every picture of key group `group` (the top 64 bits of the keys) but `keep`'s, in memory and on disk.
+    pub fn remove_group(&self, group: u64, keep: Option<Hash128>) {
+        self.mem.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| (k.0 >> 64) as u64 != group || Some(*k) == keep);
+        if let Some(d) = &self.disk {
+            d.remove_group(group, keep);
+        }
     }
 
     pub fn disk(&self) -> Option<&DiskCache> {
@@ -108,12 +138,37 @@ impl PreviewCache {
     }
 
     pub fn put_deferred_at(self: &Arc<Self>, generation: u64, key: Hash128, img: Arc<Rgba8>) {
+        self.put_deferred_inner(generation, key, img, false);
+    }
+
+    /// [`Self::put_deferred_at`] for a picture that replaces the others of its key group (a photo's new standard preview
+    /// takes its older ones with it, once its own file is written).
+    pub fn put_deferred_replacing_group_at(self: &Arc<Self>, generation: u64, key: Hash128, img: Arc<Rgba8>) {
+        self.put_deferred_inner(generation, key, img, true);
+    }
+
+    fn put_deferred_inner(self: &Arc<Self>, generation: u64, key: Hash128, img: Arc<Rgba8>, replace_group: bool) {
         let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if *current != Some(generation) {
             return;
         }
         let c = cost(&img);
-        self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, img.clone(), c);
+        // (replacements of one group are written one at a time, the newest only: two sizes of one photo written at once
+        // must not each delete the other's file)
+        // (only a cache with a disk writes anything, and so only it has a turn to keep)
+        let disk_id = self.disk.as_ref().map(|d| d.id());
+        let turn = disk_id.filter(|_| replace_group).map(|id| {
+            let turn = next_tick();
+            REPLACING.lock().unwrap_or_else(|e| e.into_inner()).insert(((key.0 >> 64) as u64, id), turn);
+            turn
+        });
+        {
+            let mut mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+            if replace_group {
+                mem.retain(|k| (k.0 >> 64) != (key.0 >> 64) || *k == key);
+            }
+            mem.insert(key, img.clone(), c);
+        }
         drop(current);
         if self.disk.is_none() {
             return;
@@ -122,15 +177,32 @@ impl PreviewCache {
         let write = move || {
             let current = me.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
             if *current != Some(generation) {
+                // (cleared meanwhile: nothing is written, and the turn is not left behind)
+                forget_turn(turn, key, disk_id);
                 return;
             }
             if let Some(d) = &me.disk {
+                let Some(turn) = turn else {
+                    d.put(key, &img);
+                    return;
+                };
+                let group = ((key.0 >> 64) as u64, d.id());
+                let _one_at_a_time = REPLACE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+                let mut latest = REPLACING.lock().unwrap_or_else(|e| e.into_inner());
+                // (a newer replacement of this group was asked for meanwhile: it is the picture, this one is not written)
+                if latest.get(&group) != Some(&turn) {
+                    return;
+                }
+                latest.remove(&group);
+                drop(latest);
                 d.put(key, &img);
+                d.remove_group(group.0, Some(key));
             }
         };
         #[cfg(not(target_arch = "wasm32"))]
         if std::thread::Builder::new().name("lc-preview-write".into()).spawn(write).is_err() {
             log::warn!("preview cache: could not start a writer thread");
+            forget_turn(turn, key, disk_id);
         }
         #[cfg(target_arch = "wasm32")]
         write();

@@ -76,6 +76,7 @@ pub mod presets;
 pub mod publish;
 pub mod remove_detect;
 pub mod rename;
+pub mod render_inputs;
 pub mod sb_api;
 pub mod sb_pipeline;
 pub mod segment;
@@ -348,6 +349,8 @@ pub struct Session {
     /// Disk-cache tiles that leave with the photos `photo.deleteFromDisk` just trashed: deleted at
     /// the end of that top-level command if its removal was saved, dropped if not ([`tile_drop`]).
     pub(crate) tile_drops: Vec<lightcraft_preview::Hash128>,
+    /// Standard-preview folders ([`Session::std_group`]) that leave with those tiles.
+    pub(crate) standard_drops: Vec<u64>,
     /// Files the last undo couldn't bring back from the Trash (emptied, or their path taken):
     /// `edit.undo` reports them.
     pub not_back: Vec<String>,
@@ -523,6 +526,8 @@ impl Drop for Profiled<'_> {
 
 impl Session {
     pub fn new() -> Session {
+        // (the profile folders are read in the background now, so the first loupe frame finds the render inputs' key ready)
+        crate::render_inputs::kick();
         Session {
             step_skip: Default::default(),
             auto_sync: false,
@@ -577,6 +582,7 @@ impl Session {
             gallery_nas: None,
             last_delete: None,
             tile_drops: Vec::new(),
+            standard_drops: Vec::new(),
             not_back: Vec::new(),
             file_notes: Vec::new(),
             serials: Default::default(),
@@ -1624,6 +1630,8 @@ mod tests_settings_files;
 mod tests_slideshow;
 #[cfg(test)]
 mod tests_spots;
+#[cfg(test)]
+mod tests_standard;
 #[cfg(test)]
 mod tests_step_persist;
 #[cfg(test)]

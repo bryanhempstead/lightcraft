@@ -528,3 +528,99 @@ fn letting_go_of_the_reserve_gives_background_jobs_every_worker_again() {
     }
     assert_eq!(n, 3);
 }
+
+/// A grouped cache keeps `<16 hex>/<32 hex>.jpg`: a group goes at once (but for a file to keep), the byte count follows,
+/// an overwritten file is counted once, and only its own file names are ever touched.
+#[test]
+fn a_grouped_disk_cache_removes_a_group_and_counts_overwrites_once() {
+    let dir = std::env::temp_dir().join(format!("lc-grouped-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cache = DiskCache::new_grouped(&dir, 1 << 30);
+    let img = |v: u8| Rgba8 { width: 32, height: 32, data: vec![[v, v, v, 255]; 32 * 32] };
+    let key = |g: u64, n: u64| Hash128((u128::from(g) << 64) | u128::from(n));
+    let (a1, a2, b1) = (key(1, 1), key(1, 2), key(2, 1));
+    cache.put(a1, &img(10));
+    cache.put(a2, &img(20));
+    cache.put(b1, &img(30));
+    assert!(cache.path_of(a1).starts_with(dir.join("0000000000000001")));
+    let total = cache.size();
+    assert!(total > 0);
+    // writing a file over itself does not count it twice
+    cache.put(a1, &img(10));
+    assert_eq!(cache.size(), total);
+    // someone else's file in the group's folder stays
+    let stranger = dir.join("0000000000000001").join("notes.txt");
+    std::fs::write(&stranger, b"mine").unwrap();
+    let freed = cache.remove_group(1, Some(a2));
+    assert!(freed > 0);
+    assert!(cache.file_of(a1).is_none() && cache.file_of(a2).is_some() && cache.file_of(b1).is_some());
+    assert!(stranger.exists());
+    assert_eq!(cache.size(), total - freed);
+    let on_disk: u64 = [a2, b1].iter().map(|k| std::fs::metadata(cache.path_of(*k)).unwrap().len()).sum();
+    assert_eq!(cache.size(), on_disk);
+    // the whole group, and its folder when nothing else is in it
+    std::fs::remove_file(&stranger).unwrap();
+    cache.remove_group(1, None);
+    assert!(!dir.join("0000000000000001").exists());
+    assert!(cache.file_of(b1).is_some());
+    // an ungrouped cache has no groups
+    let plain = DiskCache::new(&dir.join("plain"), 1 << 30);
+    plain.put(a1, &img(1));
+    assert_eq!(plain.remove_group(1, None), 0);
+    assert!(plain.file_of(a1).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A picture that replaces its group (a photo's new standard preview) takes the others out of memory and off disk.
+#[test]
+fn a_replacing_put_takes_the_groups_other_pictures() {
+    use std::sync::Arc;
+    let dir = std::env::temp_dir().join(format!("lc-replacing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cache = Arc::new(PreviewCache::with_disk_hq(1 << 24, &dir, 1 << 30));
+    let img = |v: u8| Arc::new(Rgba8 { width: 16, height: 16, data: vec![[v, v, v, 255]; 16 * 16] });
+    let key = |g: u64, n: u64| Hash128((u128::from(g) << 64) | u128::from(n));
+    let (old, new, other) = (key(7, 1), key(7, 2), key(8, 1));
+    cache.put(old, img(1));
+    cache.put(other, img(2));
+    cache.put_deferred_replacing_group_at(cache.generation(), new, img(3));
+    for _ in 0..250 {
+        if cache.disk().is_some_and(|d| d.file_of(new).is_some() && d.file_of(old).is_none()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!cache.contains(old), "the older one left memory and disk");
+    assert!(cache.contains(new) && cache.contains(other));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two replacements of one group asked for at once (the loupe's picture at two sizes of one photo) leave the newest one
+/// on disk, never neither: each used to delete the file the other had just written.
+#[test]
+fn two_replacements_at_once_leave_the_newest_not_neither() {
+    use std::sync::Arc;
+    let dir = std::env::temp_dir().join(format!("lc-replacing-two-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cache = Arc::new(PreviewCache::with_disk_hq(1 << 24, &dir, 1 << 30));
+    let img = |v: u8| Arc::new(Rgba8 { width: 16, height: 16, data: vec![[v, v, v, 255]; 16 * 16] });
+    let key = |g: u64, n: u64| Hash128((u128::from(g) << 64) | u128::from(n));
+    for round in 0..20u64 {
+        let (a, b) = (key(100 + round, 1), key(100 + round, 2));
+        cache.put_deferred_replacing_group_at(cache.generation(), a, img(1));
+        cache.put_deferred_replacing_group_at(cache.generation(), b, img(2));
+        let mut ok = false;
+        for _ in 0..250 {
+            if cache.disk().is_some_and(|d| d.file_of(b).is_some()) {
+                ok = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(ok, "round {round}: the newest was written");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(cache.disk().is_some_and(|d| d.file_of(b).is_some()), "round {round}: and stays");
+        assert!(cache.disk().is_some_and(|d| d.file_of(a).is_none()), "round {round}: the older one is not kept beside it");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

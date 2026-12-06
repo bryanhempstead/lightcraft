@@ -737,6 +737,7 @@ fn performance_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         });
         let used = app.session.media.rendered.disk().map(|d| d.size());
+        let standard = app.session.media.standard.disk().map(|d| d.size());
         row(ui, t, crate::i18n::tr("In use"), |ui| {
             ui.label(RichText::new(used.map(|b| format!("{:.1} MB", b as f64 / 1048576.0)).unwrap_or_else(|| "memory only".into())).color(t.text));
             let r = ui.button(crate::i18n::tr("Clear Cache"));
@@ -744,6 +745,15 @@ fn performance_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             if r.clicked() {
                 let _ = app.run("library.clearPreviews", json!({}));
             }
+        });
+        // the loupe's finished pictures, kept in a folder of their own
+        row(ui, t, crate::i18n::tr("Standard previews"), |ui| {
+            let limit = lightcraft_engine::media::STANDARD_DISK_BYTES as f64 / 1073741824.0;
+            let text = match standard {
+                Some(b) => format!("{:.1} MB of {limit:.0} GB", b as f64 / 1048576.0),
+                None => "memory only".into(),
+            };
+            ui.label(RichText::new(text).color(t.text));
         });
     }
     if heading(ui, t, "settings.performance.local.folders", crate::i18n::tr("Local folders")) {

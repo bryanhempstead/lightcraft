@@ -343,6 +343,8 @@ pub fn save(profile: &CameraProfile, dir: &Path) -> Result<PathBuf, String> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, json).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // (standard previews made on the old profile are not this picture)
+    crate::render_inputs::bump();
     Ok(path)
 }
 
@@ -385,36 +387,40 @@ pub fn get(model: &str) -> Option<Arc<CameraProfile>> {
 /// keys, so thumbnails rendered before a profile existed are not reused after.
 pub fn cache_key() -> u64 {
     static KEY: OnceLock<u64> = OnceLock::new();
-    *KEY.get_or_init(|| {
-        let entries = dir().and_then(|d| std::fs::read_dir(d).ok());
-        let mut files: Vec<(String, u64, u64)> = entries
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .filter_map(|e| {
-                let meta = e.metadata().ok()?;
-                let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
-                Some((e.file_name().to_string_lossy().into_owned(), meta.len(), modified))
-            })
-            .collect();
-        files.sort();
-        let mut h = lightcraft_preview::Hasher128::new();
-        for (name, len, modified) in &files {
-            h.str(name).u64(*len).u64(*modified);
-        }
-        for (model, json) in BUNDLED {
-            h.str(model).str(json);
-        }
-        // Bryan's fork: sources decoded through Adobe's profiles (and their exposure offsets)
-        h.u64(crate::adobe::VERSION).u64(crate::adobe::enabled() as u64);
-        if let Some(p) = config_dir().map(|d| d.join("adobe-exposure.json"))
-            && let Ok(meta) = std::fs::metadata(&p)
-        {
-            h.u64(meta.len()).u64(meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs()));
-        }
-        h.finish().0 as u64
-    })
+    *KEY.get_or_init(live_key)
+}
+
+/// [`cache_key`] read from the folder now (the standard previews' key follows a Camera Matching save made in this
+/// process: [`crate::render_inputs`]).
+pub(crate) fn live_key() -> u64 {
+    let entries = dir().and_then(|d| std::fs::read_dir(d).ok());
+    let mut files: Vec<(String, u64, u64)> = entries
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+            Some((e.file_name().to_string_lossy().into_owned(), meta.len(), modified))
+        })
+        .collect();
+    files.sort();
+    let mut h = lightcraft_preview::Hasher128::new();
+    for (name, len, modified) in &files {
+        h.str(name).u64(*len).u64(*modified);
+    }
+    for (model, json) in BUNDLED {
+        h.str(model).str(json);
+    }
+    // Bryan's fork: sources decoded through Adobe's profiles (and their exposure offsets)
+    h.u64(crate::adobe::VERSION).u64(crate::adobe::enabled() as u64);
+    if let Some(p) = config_dir().map(|d| d.join("adobe-exposure.json"))
+        && let Ok(meta) = std::fs::metadata(&p)
+    {
+        h.u64(meta.len()).u64(meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs()));
+    }
+    h.finish().0 as u64
 }
 
 type Pairs = Vec<([f64; 3], [f64; 3])>;

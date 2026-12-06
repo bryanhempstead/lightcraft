@@ -33,6 +33,15 @@ fn dirs() -> Vec<PathBuf> {
     v
 }
 
+/// The lens profiles the folders hold ([`crate::render_inputs::key`]): every `.lcp`, as deep as [`scan`] looks.
+pub(crate) fn roots_signature() -> u64 {
+    let mut h = lightcraft_preview::Hasher128::new();
+    for d in dirs() {
+        h.str(&d.to_string_lossy()).u64(crate::render_inputs::tree_stamp(&d, 5, "lcp"));
+    }
+    h.finish().0 as u64
+}
+
 /// Lower-case letters and digits only (`EF24mm f/1.4L II USM` → `ef24mmf14liiusm`).
 fn norm(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()

@@ -44,17 +44,28 @@ impl Session {
                 self.tile_drops.push(key);
             }
         }
+        // the photo's standard previews (one folder per photo: a copy of it that stays has its own)
+        for p in gone {
+            let group = Session::std_group(p);
+            if !self.standard_drops.contains(&group) {
+                self.standard_drops.push(group);
+            }
+        }
     }
 
     /// The end of a top-level command: delete the queued tiles if the command's changes are saved
     /// (`saved`), else forget them (nothing is deleted).
     pub(crate) fn finish_tile_drops(&mut self, saved: bool) {
         let keys = std::mem::take(&mut self.tile_drops);
+        let groups = std::mem::take(&mut self.standard_drops);
         if !saved {
             return;
         }
         for key in keys {
             self.media.rendered.remove(key);
+        }
+        for group in groups {
+            self.media.standard.remove_group(group, None);
         }
     }
 }

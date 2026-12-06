@@ -119,6 +119,16 @@ pub fn thumb_content_key(p: &Photo) -> String {
 /// Memory budgets.
 const THUMB_SOURCE_BYTES: usize = 384 << 20;
 const RENDERED_MEM_BYTES: usize = 128 << 20;
+/// Bumped when the loupe's render changes in a way that makes the stored standard previews different from a fresh one.
+const STANDARD_VERSION: u64 = 2;
+/// Memory for the decoded standard previews of the photos just shown.
+const STANDARD_MEM_BYTES: usize = 96 << 20;
+/// Disk budget for the standard previews (their own folder; the oldest go first).
+pub const STANDARD_DISK_BYTES: u64 = 2 << 30;
+/// Decoded [`SourceLevel::Screen`] sources kept: the photo on screen, its neighbours the loupe reads ahead, and one more.
+/// … and the bytes they may take together (the newest always stays).
+const SCREEN_BYTES: usize = 400 << 20;
+const SCREEN_SOURCES: usize = 4;
 /// Disk budget for the thumbnail cache.
 pub const DISK_CACHE_BYTES: u64 = 2 << 30;
 
@@ -129,6 +139,29 @@ pub enum SourceLevel {
     Preview,
     /// The original at its native resolution (exports larger than a preview).
     Full,
+    /// What a Fit loupe of a large window needs (just over a preview, [`screen_edge`] px): a raw's mosaic binned
+    /// 2 × 2 straight to that size, a quarter of the work and memory of the full-size demosaic that [`Self::Full`] is.
+    /// Only the loupe's own renders use it ([`Session::loupe_job`]); exports and analysis keep Full and Preview.
+    Screen,
+}
+
+/// The longest edge of a [`SourceLevel::Screen`] source (px): the loupe's Fit size, set by the app
+/// ([`set_screen_edge`]).
+static SCREEN_EDGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(3072);
+/// The most a Screen source is decoded at: a 24 MP raw (5976 px) bins 2 × 2 to 2988 px, which serves a view up to
+/// this size (see [`crate::files::bin_factor`]); a larger Fit view takes the full-size source as before.
+pub const SCREEN_MAX_EDGE: usize = 3300;
+
+/// The long edge a [`SourceLevel::Screen`] source is decoded at.
+pub fn screen_edge() -> usize {
+    SCREEN_EDGE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The loupe's Fit size in physical pixels, for [`SourceLevel::Screen`] (rounded up to 64 px, kept between a
+/// preview and [`SCREEN_MAX_EDGE`]). Decoded Screen sources of another size are dropped when it changes.
+pub fn set_screen_edge(px: usize) {
+    let e = px.div_ceil(64).saturating_mul(64).clamp(SourceLevel::Preview.max_edge() + 64, SCREEN_MAX_EDGE);
+    SCREEN_EDGE.store(e, std::sync::atomic::Ordering::Relaxed);
 }
 
 impl SourceLevel {
@@ -137,6 +170,7 @@ impl SourceLevel {
             SourceLevel::Thumb => 512,
             SourceLevel::Preview => 2560,
             SourceLevel::Full => usize::MAX,
+            SourceLevel::Screen => screen_edge(),
         }
     }
     /// Smallest level that can serve an output of `long_edge` pixels.
@@ -170,11 +204,17 @@ pub struct DecodedSource {
     pub base: Option<Arc<str>>,
     /// Decoded from this in-place Enhance result ([`crate::enhance::enhanced_source`]).
     pub enhanced: Option<crate::enhance::Enhanced>,
+    /// A [`SourceLevel::Screen`] source: the long edge it was asked to be decoded at (the cache keeps each one by it, and
+    /// a loupe of another size does not find it).
+    pub screen_edge: Option<usize>,
+    /// Not the photo's own pixels but a stand-in for them: a smart preview standing in for an offline original, or the
+    /// camera's embedded JPEG of a raw that did not decode. Shown, never kept as a preview (nor filed as a screen source).
+    pub proxy: bool,
 }
 
 impl DecodedSource {
     pub fn new(image: Arc<Rgb32f>, info: Option<SourceInfo>) -> Self {
-        DecodedSource { image, info, camera_tone: None, own_profile: false, base: None, enhanced: None }
+        DecodedSource { image, info, camera_tone: None, own_profile: false, base: None, enhanced: None, screen_edge: None, proxy: false }
     }
 
     /// What to render these pixels against: the decoder's facts, else `header` (the catalog's)
@@ -204,6 +244,10 @@ pub enum SourceRef {
         base: Option<Arc<str>>,
         /// Decode from this in-place Enhance result, when it is there ([`crate::enhance::enhanced_source`]).
         enhanced: Option<crate::enhance::Enhanced>,
+        /// A [`SourceLevel::Screen`] source: `max_edge` is the loupe's size when the job was made (not read again at
+        /// decode time, when a resized window has moved the global one), and a 2 × 2 binned raw gets its detail back
+        /// ([`crate::files::restore_binned_detail`]).
+        screen: bool,
     },
     /// A smart preview standing in for a missing original.
     Smart {
@@ -254,17 +298,25 @@ impl SourceRef {
         let image = match self {
             SourceRef::Loaded(a) => return Ok((**a).clone()),
             SourceRef::Demo { scene, max_edge } => demo_render(scene, *max_edge),
-            SourceRef::File { path, max_edge, loader, fallback, own_profile, base, enhanced } => {
+            SourceRef::File { path, max_edge, loader, fallback, own_profile, base, enhanced, screen } => {
                 let r = match loader {
-                    Some(l) => crate::files::with_own_profile(*own_profile, || {
-                        crate::files::with_base_profile(base.clone(), || crate::enhance::with_enhanced(enhanced.clone(), || l(path, *max_edge)))
-                    })
-                    .map(|(image, info)| DecodedSource {
-                        own_profile: *own_profile,
-                        base: base.clone(),
-                        enhanced: enhanced.clone(),
-                        ..DecodedSource::new(Arc::new(image), Some(info))
-                    }),
+                    Some(l) => {
+                        let (r, proxy) = crate::files::capture_proxy(|| {
+                            crate::files::with_own_profile(*own_profile, || {
+                                crate::files::with_base_profile(base.clone(), || {
+                                    crate::files::with_screen(*screen, || crate::enhance::with_enhanced(enhanced.clone(), || l(path, *max_edge)))
+                                })
+                            })
+                        });
+                        r.map(|(image, info)| DecodedSource {
+                            own_profile: *own_profile,
+                            base: base.clone(),
+                            enhanced: enhanced.clone(),
+                            screen_edge: screen.then_some(*max_edge),
+                            proxy,
+                            ..DecodedSource::new(Arc::new(image), Some(info))
+                        })
+                    }
                     None => Err(format!("no decoder available for {path}")),
                 };
                 // An offline original renders from its smart preview (no decoder facts: header ones).
@@ -317,6 +369,9 @@ pub struct MediaCache {
     thumbs: Lru<PhotoId, DecodedSource>,
     /// Decoded preview-level sources with their last use ([`lightcraft_preview::next_tick`]).
     previews: Vec<(PhotoId, DecodedSource, u64)>,
+    /// Decoded screen-level sources ([`SourceLevel::Screen`]) with their last use; each knows the edge it was decoded at
+    /// ([`DecodedSource::screen_edge`]).
+    screens: Vec<(PhotoId, DecodedSource, u64)>,
     /// The last full-resolution original (exports; one at a time: ~300 MB at 24 MP).
     full: Option<(PhotoId, DecodedSource, u64)>,
     /// How many previews to keep (LRU).
@@ -337,6 +392,8 @@ pub struct MediaCache {
     scenes: Vec<lightcraft_scenes::Scene>,
     /// Rendered thumbnails (memory, plus disk once a library is attached).
     pub rendered: Arc<PreviewCache>,
+    /// The loupe's finished renders, kept as high-quality previews in a folder of their own ([`Session::standard_ready`]).
+    pub standard: Arc<PreviewCache>,
 }
 
 impl Default for MediaCache {
@@ -346,6 +403,7 @@ impl Default for MediaCache {
             settings_hashes: SettingsHashes::default(),
             thumbs: Lru::new(THUMB_SOURCE_BYTES.min(budget)),
             previews: Vec::new(),
+            screens: Vec::new(),
             full: None,
             preview_capacity: 0,
             budget,
@@ -357,6 +415,7 @@ impl Default for MediaCache {
             availability: Default::default(),
             scenes: Vec::new(),
             rendered: Arc::new(PreviewCache::memory(rendered_budget(budget))),
+            standard: Arc::new(PreviewCache::memory(STANDARD_MEM_BYTES.min(budget / 4))),
         }
     }
 }
@@ -377,6 +436,10 @@ impl MediaCache {
     pub fn attach_disk_cache(&mut self, dir: &std::path::Path, disk_bytes: u64) {
         self.rendered.retire();
         self.rendered = Arc::new(PreviewCache::with_disk(rendered_budget(self.budget), dir, disk_bytes));
+        // (the loupe's standard previews live next to the thumbnails, in their own folder and budget)
+        self.standard.retire();
+        self.standard =
+            Arc::new(PreviewCache::with_disk_hq(STANDARD_MEM_BYTES.min(self.budget / 4), &dir.with_file_name("standard"), STANDARD_DISK_BYTES));
     }
 
     /// Change the disk budget of the cache in `dir`: in place when that cache is attached (its
@@ -408,6 +471,7 @@ impl MediaCache {
         self.settings_hashes = SettingsHashes::default();
         self.thumbs = Lru::new(THUMB_SOURCE_BYTES.min(self.budget));
         self.previews.clear();
+        self.screens.clear();
         self.full = None;
     }
 
@@ -427,7 +491,7 @@ impl MediaCache {
     /// Bytes held by decoded sources and rendered previews in memory.
     pub fn held(&self) -> usize {
         let (t, p, f) = self.usage();
-        t.bytes + p.bytes + f.bytes + self.rendered.mem_usage().1
+        t.bytes + p.bytes + f.bytes + self.rendered.mem_usage().1 + self.standard.mem_usage().1
     }
 
     /// Evict least recently used entries across the source caches and the rendered previews
@@ -437,17 +501,22 @@ impl MediaCache {
         let mut held = self.held();
         while held > self.budget {
             let newest_preview = self.previews.iter().map(|e| e.2).max();
+            let newest_screen = self.screens.iter().map(|e| e.2).max();
             let candidates = [
                 self.thumbs.oldest_tick().map(|t| (t, 0)),
                 self.previews.iter().filter(|e| Some(e.2) != newest_preview).map(|e| e.2).min().map(|t| (t, 1)),
                 self.full.as_ref().map(|e| (e.2, 2)),
                 self.rendered.oldest_tick().map(|t| (t, 3)),
+                self.screens.iter().filter(|e| Some(e.2) != newest_screen).map(|e| e.2).min().map(|t| (t, 4)),
+                self.standard.oldest_tick().map(|t| (t, 5)),
             ];
             let Some((tick, which)) = candidates.into_iter().flatten().min() else { break };
             let freed = match which {
                 0 => self.thumbs.pop_oldest(),
                 1 => self.previews.iter().position(|e| e.2 == tick).map(|i| source_bytes(&self.previews.remove(i).1.image)),
                 2 => self.full.take().map(|e| source_bytes(&e.1.image)),
+                4 => self.screens.iter().position(|e| e.2 == tick).map(|i| source_bytes(&self.screens.remove(i).1.image)),
+                5 => self.standard.evict_oldest(),
                 _ => self.rendered.evict_oldest(),
             };
             match freed {
@@ -472,7 +541,16 @@ impl MediaCache {
                 e.2 = lightcraft_preview::next_tick();
                 e.1.clone()
             }),
+            SourceLevel::Screen => self.get_screen(id, screen_edge()),
         }
+    }
+
+    /// The screen-level source of `id` decoded at `edge` (one decoded for another loupe size is of no use).
+    fn get_screen(&mut self, id: PhotoId, edge: usize) -> Option<DecodedSource> {
+        self.screens.iter_mut().find(|e| e.0 == id && e.1.screen_edge == Some(edge)).map(|e| {
+            e.2 = lightcraft_preview::next_tick();
+            e.1.clone()
+        })
     }
 
     /// The decoder's facts for `id` are cached (a header-only stand-in is not).
@@ -481,6 +559,7 @@ impl MediaCache {
             .peek(&id)
             .into_iter()
             .chain(self.previews.iter().filter(|e| e.0 == id).map(|e| &e.1))
+            .chain(self.screens.iter().filter(|e| e.0 == id).map(|e| &e.1))
             .chain(self.full.iter().filter(|e| e.0 == id).map(|e| &e.1))
             .any(|s| s.info.is_some())
     }
@@ -493,6 +572,7 @@ impl MediaCache {
                 .peek(&id)
                 .into_iter()
                 .chain(self.previews.iter().filter(|e| e.0 == id).map(|e| &e.1))
+                .chain(self.screens.iter().filter(|e| e.0 == id).map(|e| &e.1))
                 .chain(self.full.iter().filter(|e| e.0 == id).map(|e| &e.1))
         };
         match cached().find(|s| s.info.is_some()).or_else(|| cached().next()) {
@@ -522,6 +602,25 @@ impl MediaCache {
                 }
             }
             SourceLevel::Full => self.full = Some((id, img, tick)),
+            SourceLevel::Screen => {
+                // (a stand-in for the photo is not a source of it at the loupe's size: it would be taken for one)
+                if img.proxy {
+                    return;
+                }
+                let mut img = img;
+                let edge = *img.screen_edge.get_or_insert_with(screen_edge);
+                // (sources of another loupe size are of no use any more)
+                self.screens.retain(|e| e.0 != id && e.1.screen_edge == Some(edge));
+                self.screens.push((id, img, tick));
+                // (the photo on screen and its neighbours: what read-ahead keeps for the next steps, by count and by
+                // bytes: a sensor that does not bin is a full-size source of 300 MB)
+                while self.screens.len() > SCREEN_SOURCES
+                    || (self.screens.len() > 1 && self.screens.iter().map(|e| source_bytes(&e.1.image)).sum::<usize>() > SCREEN_BYTES)
+                {
+                    let oldest = self.screens.iter().enumerate().min_by_key(|(_, e)| e.2).map(|(i, _)| i).unwrap_or(0);
+                    self.screens.remove(oldest);
+                }
+            }
         }
         self.enforce_budget();
     }
@@ -530,6 +629,7 @@ impl MediaCache {
     pub fn forget(&mut self, id: PhotoId) {
         self.thumbs.remove(&id);
         self.previews.retain(|e| e.0 != id);
+        self.screens.retain(|e| e.0 != id);
         if self.full.as_ref().is_some_and(|e| e.0 == id) {
             self.full = None;
         }
@@ -543,7 +643,8 @@ impl MediaCache {
     /// Decoded sources held: (thumbnail level, preview level, full size).
     pub fn usage(&self) -> (crate::memory::Usage, crate::memory::Usage, crate::memory::Usage) {
         use crate::memory::Usage;
-        let previews = Usage::new(self.previews.len(), self.previews.iter().map(|e| source_bytes(&e.1.image)).sum());
+        let previews =
+            Usage::new(self.previews.len() + self.screens.len(), self.previews.iter().chain(&self.screens).map(|e| source_bytes(&e.1.image)).sum());
         let full = self.full.as_ref().map(|e| Usage::new(1, source_bytes(&e.1.image))).unwrap_or_default();
         (Usage::new(self.thumbs.len(), self.thumbs.cost()), previews, full)
     }
@@ -564,18 +665,23 @@ impl MediaCache {
         let own = own_profile_source_as(p, profile);
         let base = base_profile_source(p, profile);
         let enh = crate::enhance::enhanced_source(p);
-        if edge.is_none()
-            && let Some(a) = self
-                .get_source(p.id, level)
-                .filter(|a| (a.own_profile == own && a.base == base && a.enhanced == enh) || !matches!(p.source, Source::File { .. }))
-        {
+        // (a screen-level source is looked for, and decoded, at the one size read now: the loupe's size can move
+        // between this and the decode)
+        let screen_at = (level == SourceLevel::Screen).then(|| edge.unwrap_or_else(screen_edge));
+        let hit = match (edge, screen_at) {
+            (None, Some(at)) => self.get_screen(p.id, at),
+            (None, None) => self.get_source(p.id, level),
+            _ => None,
+        };
+        if let Some(a) = hit.filter(|a| (a.own_profile == own && a.base == base && a.enhanced == enh) || !matches!(p.source, Source::File { .. })) {
             return SourceRef::Loaded(Box::new(a));
         }
-        let mut r = self.source_ref_uncached(p, level, edge);
-        if let SourceRef::File { own_profile, base: b, enhanced, .. } = &mut r {
+        let mut r = self.source_ref_uncached(p, level, edge.or(screen_at));
+        if let SourceRef::File { own_profile, base: b, enhanced, screen, .. } = &mut r {
             *own_profile = own;
             *b = base;
             *enhanced = enh;
+            *screen = screen_at.is_some() && edge.is_none();
         }
         r
     }
@@ -583,7 +689,7 @@ impl MediaCache {
     fn source_ref_uncached(&mut self, p: &Photo, level: SourceLevel, edge: Option<usize>) -> SourceRef {
         // Procedural scenes have a nominal size: "full" is that size, not unbounded.
         let max_edge = edge.unwrap_or(level.max_edge()).min(match (&p.source, level) {
-            (Source::Demo { .. }, SourceLevel::Full) => p.width.max(p.height).max(1) as usize,
+            (Source::Demo { .. }, SourceLevel::Full | SourceLevel::Screen) => p.width.max(p.height).max(1) as usize,
             _ => usize::MAX,
         });
         // a video: its poster frame (LR-VID-COVER), whose time travels with the path
@@ -597,6 +703,7 @@ impl MediaCache {
                 own_profile: false,
                 base: None,
                 enhanced: None,
+                screen: false,
             };
         }
         // the original is offline: its smart preview, when there is one. Only cached answers are
@@ -637,6 +744,7 @@ impl MediaCache {
                         own_profile: false,
                         base: None,
                         enhanced: None,
+                        screen: false,
                     },
                 }
             }
@@ -648,6 +756,7 @@ impl MediaCache {
                 own_profile: false,
                 base: None,
                 enhanced: None,
+                screen: false,
             },
         }
     }
@@ -679,6 +788,12 @@ pub struct RenderJob {
     pub stages: Option<Arc<StageCache>>,
     /// Keep a full-quality result here as the photo's view preview ([`crate::Session::loupe_job`]).
     pub view_cache: Option<(Arc<PreviewCache>, Hash128)>,
+    /// … and here as its standard preview for this size and these edits (shown as the final picture, never replaced).
+    pub standard_cache: Option<(Arc<PreviewCache>, Hash128)>,
+    /// The long edge (px) the source must have for this render to be as sharp as a full-size one would make it
+    /// ([`source_edge_needed`]); 0 = not known. A smaller source (a loupe that was resized while the job waited) makes a
+    /// soft picture that is never kept as a preview.
+    pub source_need: usize,
     /// What a lens profile named in `settings` needs to know of the photo (Lightroom's choice,
     /// [`DevelopSettings::optics`]`.lens_profile_ref`): `None` = the file's own lens data only.
     pub lens_facts: Option<LensFacts>,
@@ -762,6 +877,7 @@ impl RenderJob {
         self.settings = Arc::new(s);
         self.request.depth = lightcraft_pipeline::OutputDepth::F32Hdr;
         self.view_cache = None;
+        self.standard_cache = None;
         self.cache = None;
         self
     }
@@ -778,6 +894,7 @@ impl RenderJob {
         self.request.overlay = lightcraft_pipeline::Overlay::None;
         self.request.proof = None;
         self.view_cache = None;
+        self.standard_cache = None;
         self.cache = None;
         self
     }
@@ -793,6 +910,7 @@ impl RenderJob {
         // a diagnostic view (visualized range / spots) must never become the photo's cached preview
         if overlay != lightcraft_pipeline::Overlay::None {
             self.view_cache = None;
+            self.standard_cache = None;
         }
         self
     }
@@ -807,6 +925,7 @@ impl RenderJob {
         }
         if proof.is_some() {
             self.view_cache = None;
+            self.standard_cache = None;
         }
         self
     }
@@ -830,6 +949,9 @@ impl RenderJob {
     }
 
     pub fn run(self) -> RenderResult {
+        // (the view cache has its own generation: a clear of it while this renders keeps the result out)
+        let view_generation = self.view_cache.as_ref().map(|(c, _)| c.generation());
+        let standard_generation = self.standard_cache.as_ref().map(|(c, _)| c.generation());
         if let Some((cache, key)) = &self.cache
             && let Some(img) = cache.get_at(self.cache_generation, *key)
         {
@@ -889,10 +1011,23 @@ impl RenderJob {
                 if let Some((cache, key)) = &self.cache {
                     cache.put_at(self.cache_generation, *key, Arc::new(rendered.image.clone()));
                 }
-                if let Some((cache, key)) = &self.view_cache
-                    && self.request.quality == Quality::Full
-                {
-                    cache.put_deferred_at(self.cache_generation, *key, Arc::new(rendered.image.clone()));
+                // (a screen-level source that came out smaller than this render needs — the loupe was resized while the
+                // job waited — makes a soft picture: shown once, never kept as a preview)
+                // (… or a stand-in for the photo: a smart preview of an offline original, the embedded JPEG of a raw that did
+                // not decode: at any level)
+                // (the embedded JPEG of a photo known not to decode — preview-only — is its own picture, the best there is)
+                let soft = (source.proxy && (self.info.raw || source.info.is_none()))
+                    || src.width.max(src.height) * 100 < self.source_need * 98
+                    // (an in-place Enhance whose result is gone decodes the plain raw: not the picture that was asked for)
+                    || source.enhanced.as_ref().is_some_and(|e| !crate::enhance::product_ready(e));
+                if self.request.quality == Quality::Full && !soft && (self.view_cache.is_some() || self.standard_cache.is_some()) {
+                    let image = Arc::new(rendered.image.clone());
+                    if let Some((cache, key)) = &self.view_cache {
+                        cache.put_deferred_at(view_generation.unwrap_or_else(|| cache.generation()), *key, image.clone());
+                    }
+                    if let Some((cache, key)) = &self.standard_cache {
+                        cache.put_deferred_replacing_group_at(standard_generation.unwrap_or_else(|| cache.generation()), *key, image);
+                    }
                 }
                 RenderResult {
                     request_id: self.request_id,
@@ -1002,6 +1137,9 @@ pub fn develop_region(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum QuickSource {
+    /// The photo's standard preview ([`Session::standard_ready`]): the loupe's own render for its current edits at
+    /// the loupe's size, as it would be drawn — final, nothing to replace it.
+    Standard,
     /// The photo's own develop render for its current settings (cached view or thumbnail render).
     Cached,
     /// The camera's embedded JPEG (unedited raws).
@@ -1017,7 +1155,9 @@ pub struct QuickJob {
     pub request_id: u64,
     pub photo: PhotoId,
     pub key: u64,
-    /// Cached renders to try first, in order: (cache, key).
+    /// The photo's standard preview (tried before everything else; its result is [`QuickSource::Standard`]).
+    pub standard: Option<(Arc<PreviewCache>, Hash128)>,
+    /// Cached renders to try next, in order: (cache, key).
     pub cached: Vec<(Arc<PreviewCache>, Hash128)>,
     /// Embedded preview of an unedited raw: (path, loader, max edge).
     pub embedded: Option<(String, PreviewLoader, usize)>,
@@ -1043,6 +1183,11 @@ impl QuickJob {
             let histogram = Histogram::of_srgb8(&image);
             Ok(Rendered { image, histogram, deep: None, region: None })
         };
+        if let Some((cache, k)) = &self.standard
+            && let Some(img) = cache.get(*k)
+        {
+            return done(rendered(Arc::unwrap_or_clone(img)), Some(QuickSource::Standard));
+        }
         for (cache, k) in &self.cached {
             if let Some(img) = cache.get(*k) {
                 return done(rendered(Arc::unwrap_or_clone(img)), Some(QuickSource::Cached));
@@ -1164,14 +1309,23 @@ pub struct ReframePin {
 impl crate::Session {
     /// Build a render job for `id` fitting `max_w × max_h`. `before` renders the unedited look.
     pub fn render_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, before: bool, apply_crop: bool) -> Option<RenderJob> {
-        self.build_job(id, max_w, max_h, before, apply_crop, None)
+        self.build_job(id, max_w, max_h, before, apply_crop, None, false)
     }
 
     /// A grid/filmstrip thumbnail job: the long edge is rounded up to one of [`THUMB_SIZES`]
     /// (≥ `long_edge`) and the result comes from / goes to the thumbnail cache (memory + disk).
     pub fn thumb_job(&mut self, id: PhotoId, long_edge: usize) -> Option<RenderJob> {
         let b = thumb_bucket(long_edge);
-        self.build_job(id, b, b, false, true, Some(b))
+        self.build_job(id, b, b, false, true, Some(b), false)
+    }
+
+    /// The source level an output needing a source of `edge` px takes: [`SourceLevel::for_size`], except that the
+    /// loupe's (`screen`) renders a preview cannot serve and the Screen level can take it ([`SourceLevel::Screen`]).
+    fn level_for(edge: usize, screen: bool) -> SourceLevel {
+        match SourceLevel::for_size(edge) {
+            SourceLevel::Full if screen && edge <= screen_edge() => SourceLevel::Screen,
+            l => l,
+        }
     }
 
     fn build_job(
@@ -1182,12 +1336,14 @@ impl crate::Session {
         before: bool,
         apply_crop: bool,
         thumb_bucket: Option<usize>,
+        screen: bool,
     ) -> Option<RenderJob> {
         let p = self.catalog.photo(id)?.clone();
         let settings = if before { Arc::new(self.before_settings(&p)) } else { p.develop.clone() };
         // a video's poster shows what playback and export apply (Classic's video settings)
         let settings = if p.kind == MediaKind::Video { Arc::new(crate::video::video_settings(&settings)) } else { settings };
-        let level = SourceLevel::for_size(source_edge_needed(&p, &settings, max_w.max(max_h), apply_crop));
+        let need = source_edge_needed(&p, &settings, max_w.max(max_h), apply_crop);
+        let level = Self::level_for(need, screen);
         // a raw's grid tile is developed from a larger source than the 512 px one ([`THUMB_RAW_EDGE`])
         let source = match thumb_bucket {
             Some(_) if level == SourceLevel::Thumb && thumb_raw_source(&p) => {
@@ -1240,6 +1396,12 @@ impl crate::Session {
             cache,
             stages: None,
             view_cache: None,
+            standard_cache: None,
+            // (a photo smaller than the loupe needs is as sharp as it gets: its own size is what its source must have)
+            source_need: match p.width.max(p.height) as usize {
+                0 => need,
+                native => need.min(native),
+            },
             lens_facts: LensFacts::of(&p),
             context: None,
         })
@@ -1268,7 +1430,7 @@ impl crate::Session {
     /// The result's [`Rendered::region`] says where its pixels go.
     pub fn detail_job(&mut self, id: PhotoId, scale: f64, region: lightcraft_pipeline::Region, apply_crop: bool, before: bool) -> Option<RenderJob> {
         let (w, h) = self.detail_size(id, scale, apply_crop)?;
-        let mut job = self.build_job(id, w, h, before, apply_crop, None)?;
+        let mut job = self.build_job(id, w, h, before, apply_crop, None, false)?;
         let p = self.catalog.photo(id)?.clone();
         let content = Hasher128::new().str(&content_key(&p)).finish().0 as u64;
         let creq = RenderRequest { apply_crop, ..RenderRequest::fit(SourceLevel::Preview.max_edge(), SourceLevel::Preview.max_edge()) };
@@ -1282,6 +1444,7 @@ impl crate::Session {
         job.key ^= region.key().rotate_left(7) ^ 0x7469_6c65; // "tile"
         job.context = Some((ctx, creq, gkey));
         job.view_cache = None;
+        job.standard_cache = None;
         job.cache = None;
         Some(job)
     }
@@ -1352,6 +1515,8 @@ impl crate::Session {
             cache: Some((self.media.rendered.clone(), ck)),
             stages: None,
             view_cache: None,
+            standard_cache: None,
+            source_need: 0,
             lens_facts: LensFacts::of(&p),
             context: None,
         })
@@ -1399,6 +1564,8 @@ impl crate::Session {
             cache: Some((self.media.rendered.clone(), ck)),
             stages: None,
             view_cache: None,
+            standard_cache: None,
+            source_need: 0,
             lens_facts: LensFacts::of(&p),
             context: None,
         })
@@ -1419,9 +1586,23 @@ impl crate::Session {
     /// The loupe's render job: like [`Self::render_job`], and a full-quality result is kept as the
     /// photo's view preview (memory, and disk with a library) for [`Self::quick_view_job`].
     pub fn loupe_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, apply_crop: bool) -> Option<RenderJob> {
-        let mut job = self.render_job(id, max_w, max_h, false, apply_crop)?;
+        let mut job = self.build_job(id, max_w, max_h, false, apply_crop, None, true)?;
         let p = self.catalog.photo(id)?;
         job.view_cache = Some((self.media.rendered.clone(), Self::view_key(p, apply_crop)));
+        Some(job)
+    }
+
+    /// The main loupe's job at Fit (the photo's cropped picture at the loupe's own size): [`Self::loupe_job`], whose
+    /// full-quality result is also kept as the photo's standard preview ([`Self::standard_ready`]), the picture shown as
+    /// the final one when the loupe next lands on the photo. Only this job writes one: not a zoomed render, the Crop
+    /// tool's uncropped one, another window's, a bounding-box build or a draft.
+    pub fn standard_loupe_job(&mut self, id: PhotoId, max_w: usize, max_h: usize) -> Option<RenderJob> {
+        let mut job = self.loupe_job(id, max_w, max_h, true)?;
+        let p = self.catalog.photo(id)?.clone();
+        if p.kind != MediaKind::Video {
+            let key = self.std_key(&p, true, max_w.max(max_h));
+            job.standard_cache = Some((self.media.standard.clone(), key));
+        }
         Some(job)
     }
 
@@ -1429,6 +1610,51 @@ impl crate::Session {
     /// loupe's stand-in ([`Self::quick_view_job`])? Looks only: no file is read or decoded.
     pub fn view_cached(&self, id: PhotoId, apply_crop: bool) -> bool {
         self.catalog.photo(id).is_some_and(|p| self.media.rendered.contains(Self::view_key(p, apply_crop)))
+    }
+
+    /// Does photo `id` have its standard preview for its current edits at a loupe of `edge` px (memory or disk)? A
+    /// preview made for another size, or before an edit, is no preview of this picture. Looks only.
+    pub fn standard_ready(&mut self, id: PhotoId, apply_crop: bool, edge: usize) -> bool {
+        let Some(p) = self.catalog.photo(id).cloned() else { return false };
+        let key = self.std_key(&p, apply_crop, edge);
+        self.media.standard.contains(key)
+    }
+
+    /// The key of a photo's standard preview: its content, its edits ([`Photo::develop`] hash, and what Generative Remove
+    /// / reflection pixels that arrive later add to it), the lens facts a profile correction reads, the crop, the exact
+    /// long edge of the loupe's render (`edge` px), the render's version and the render inputs that are not the edits
+    /// ([`crate::render_inputs`]: lens, camera and look profiles). Not the old size-independent [`Self::view_key`]: this
+    /// picture is shown as the final one, so it must be the one of this size and this look. The key's top 64 bits are
+    /// the photo ([`Self::std_group`]): a photo's previews share a folder.
+    pub(crate) fn std_key(&mut self, p: &Photo, apply_crop: bool, edge: usize) -> Hash128 {
+        let develop = self.media.settings_hashes.get(p.id, &p.develop);
+        let lens = LensFacts::of(p);
+        let bits = |v: Option<f64>| v.map_or(0, f64::to_bits);
+        let rest = Hasher128::new()
+            .str(&content_key(p))
+            .str("standard")
+            .u64(develop)
+            .u64(crate::genremove::render_key(&p.develop))
+            .u64(apply_crop as u64)
+            .u64(edge as u64)
+            .u64(RENDER_CACHE_VERSION)
+            .u64(STANDARD_VERSION)
+            .u64(crate::render_inputs::key())
+            // (an in-place Enhance whose result is not there renders the plain raw: that is another picture than the
+            // enhanced one, and the one that comes when it is made)
+            .u64(crate::enhance::enhanced_source(p).map_or(0, |e| 1 + u64::from(e.product.exists())))
+            .u64(lens.map_or(0, |l| l.width.to_bits()))
+            .u64(lens.map_or(0, |l| l.height.to_bits()))
+            .u64(bits(lens.and_then(|l| l.focal)))
+            .u64(bits(lens.and_then(|l| l.f_number)))
+            .finish();
+        Hash128((u128::from(Self::std_group(p)) << 64) | (rest.0 & u128::from(u64::MAX)))
+    }
+
+    /// The folder (key group) of a photo's standard previews: the photo itself (its content and its place in the catalog:
+    /// a virtual copy shares its master's file but has its own edits, and so its own previews).
+    pub(crate) fn std_group(p: &Photo) -> u64 {
+        Hasher128::new().str(&content_key(p)).str("standard-group").u64(p.id.0).finish().0 as u64
     }
 
     /// A draft of the view `id` shows at `view_long_edge` pixels (a slider drag or console turn
@@ -1440,7 +1666,7 @@ impl crate::Session {
     pub fn view_draft_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, apply_crop: bool, view_long_edge: usize) -> Option<RenderJob> {
         let mut job = self.loupe_job(id, max_w, max_h, apply_crop)?.draft();
         let p = self.catalog.photo(id)?.clone();
-        let want = SourceLevel::for_size(source_edge_needed(&p, &p.develop, view_long_edge, apply_crop));
+        let want = Self::level_for(source_edge_needed(&p, &p.develop, view_long_edge, apply_crop), true);
         if want != job.level
             && let r @ SourceRef::Loaded(_) = self.media.source_ref(&p, want)
         {
@@ -1493,7 +1719,7 @@ impl crate::Session {
         let mut job = self.preview_job(id, edge, edge, false, &s)?.draft();
         let want = match kept {
             Some(k) => k.level,
-            None => SourceLevel::for_size(source_edge_needed(&p, &p.develop, view_long_edge, true)),
+            None => Self::level_for(source_edge_needed(&p, &p.develop, view_long_edge, true), true),
         };
         if want != job.level
             && let r @ SourceRef::Loaded(_) = self.media.source_ref(&p, want)
@@ -1523,10 +1749,25 @@ impl crate::Session {
         let small = self.thumb_job(id, THUMB_SIZES[THUMB_SIZES.len() - 1])?;
         // (the thumbnail job itself starts with the cached thumbnail, after the sharper embedded preview)
         let cached = vec![(self.media.rendered.clone(), Self::view_key(&p, apply_crop))];
-        let h = Hasher128::new().str(&content_key(&p)).str("quick").u64(p.develop.hash64()).u64(apply_crop as u64).finish();
+        let develop = self.media.settings_hashes.get(id, &p.develop);
+        // (the standard preview's key without its size too: the loupe takes a stand-in of this key as the final picture, so
+        // it must be of everything that key follows: the lens facts, an Enhance result that is there or not, …)
+        let std_inputs = self.std_key(&p, apply_crop, 0).0 as u64;
+        let h = Hasher128::new()
+            .str(&content_key(&p))
+            .str("quick")
+            .u64(std_inputs)
+            .u64(develop)
+            .u64(crate::genremove::render_key(&p.develop))
+            .u64(apply_crop as u64)
+            .u64((max_edge as u64 + 32) / 64)
+            .u64(crate::render_inputs::key())
+            .finish();
         let key = h.0 as u64;
         let embedded = self.embedded_of(&p).map(|(path, l)| (path, l, max_edge.clamp(1, SourceLevel::Preview.max_edge())));
-        Some(QuickJob { request_id: 0, photo: id, key, cached, embedded, small: apply_crop.then(|| Box::new(small)) })
+        // (the standard preview of this size; the render of another size, kept before it, is only a stand-in)
+        let standard = (p.kind != MediaKind::Video).then(|| (self.media.standard.clone(), self.std_key(&p, apply_crop, max_edge)));
+        Some(QuickJob { request_id: 0, photo: id, key, standard, cached, embedded, small: apply_crop.then(|| Box::new(small)) })
     }
 
     /// A first grid thumbnail for an unedited raw: the cached render for `job` (the real
@@ -1541,6 +1782,7 @@ impl crate::Session {
             request_id: 0,
             photo: job.photo,
             key: job.key,
+            standard: None,
             cached: job.cache.clone().into_iter().collect(),
             embedded: Some((path, l, edge)),
             small: None,
@@ -1872,6 +2114,7 @@ mod tests {
             own_profile: false,
             base: None,
             enhanced: None,
+            screen: false,
         };
         job.info = SourceInfo::default(); // Header facts cannot override decoder facts.
         job.settings = Arc::new(DevelopSettings::default());

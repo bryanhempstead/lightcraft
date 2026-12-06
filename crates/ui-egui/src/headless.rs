@@ -180,6 +180,8 @@ impl Headless {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut app = app.with_control(rx);
         app.headless_host = true;
+        // (tests and screenshots read the photo textures' pixels)
+        app.renderer.keep_pixels = true;
         // no background dust search in headless runs unless a script asks for it (`app.dust_delay`: seconds, finite)
         app.dust_delay = f64::INFINITY;
         Headless {
