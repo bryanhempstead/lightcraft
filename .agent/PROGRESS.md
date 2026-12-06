@@ -1,5 +1,13 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-06 09:10 — main session: Fit standard previews + showcase fixes INSTALLED (main c18978096, ~/Applications/LightCraft.app)
+- The two 12-06 08:2x merges (loupe Fit standard preview c7ce75d2a, showcase 915faf21e) were on main but not installed or on this board.
+- Checked: engine tests_standard/export_fixes/galleries/gallery_server/slideshow/thumb_delete + fit_screen_source green;
+  ui-egui tests_ahead pass alone (fail under load 40+); `a_standard_preview_is_adopted_only_at_the_exact_size` loaded a 3000 px
+  texture over egui's test max side → fixed in the test (c18978096). Headless demo snapshot OK. LC was closed: binary copied + re-signed.
+- Board cleanup: 9a merged-DNG tint and 9c `merge.` drop-down in Develop were DONE 12-02 (fb2b2b713, docs/merge.md) — the 11-27 run sheet was stale.
+- Running: engineer worktree on dust "same spot across the shoot" (library-level recurring spot check), not merged.
+
 ## 12-05 19:25 — main session: loupe read-ahead LIVE (main 5d11ec6bd, installed ~/Applications/LightCraft.app)
 - Bryan: photo-to-photo previews slow. Read-ahead renders +1/+2/-1 with the loupe's exact job key; reviewer found no stale path; all 7 review items fixed + stale-case test.
 - Real library check (load ~20 from another session's pay.load tests): dwell 2 s → sharp median 2 ms, worst 389 ms; dwell 1 s → sharp median 177 ms, some not sharp before leaving; before was ~2.2 s median. Longest update 57 ms.
@@ -402,9 +410,9 @@ Proof (timings, screenshots): side-session notes `local_fea3235f…/step-grab-ev
 
 ## 11-27 — Omega run sheet (Claude, written 2026-11-24 ~18:40) — the docket items 8 + 9 above as briefs
 Orchestrator reads this first on the 27th. Rust: every brief's Done-when includes `cargo test -p <crate>` + clippy clean for the crate touched.
-- [ ] **9a · merged DNG tint +7 vs frames −7** — engineer. Done when: a regression test on the LinearRaw WB path passes and `lightcraft-cli render` of a merged pano reads the same tint as its frames.
+- [x] (done 12-02, fb2b2b713) **9a · merged DNG tint +7 vs frames −7** — engineer. Done when: a regression test on the LinearRaw WB path passes and `lightcraft-cli render` of a merged pano reads the same tint as its frames.
 - [x] **9b · Develop crop bottom-edge drag moves the whole crop** (warped pano) — done 11-24 (Claude). Cause: `crop_overlay` picked the handle from the pointer at `drag_started` (already moved), so a quick drag off the edge tick landed inside → Move. Now picks from `press_origin`, and the whole edge (8 px) is grabbable, cursor too. Test `tests_crop_drag.rs` (plain + perspective-warped, tick / along the edge, slow / one-step). Left: try on a real merged pano (needs.you).
-- [ ] **9c · `merge.` drop-down at top of Develop for merged photos** (change options → re-merge) — engineer, then reviewer. Done when: re-merge from the drop-down makes a new result with the changed option; screenshot + spacing audit.
+- [x] (done 12-02, merge.remerge chip) **9c · `merge.` drop-down at top of Develop for merged photos** (change options → re-merge) — engineer, then reviewer. Done when: re-merge from the drop-down makes a new result with the changed option; screenshot + spacing audit.
 - [ ] **9d · Edit In → PhotoCraft → back keeps every setting** — builder (verify only, report diffs). Done when: before/after settings dump is identical, or the differing keys are listed here.
 - [~] **8 · multiple exposure (`multi.exposure.` merge kind)** — built 12-02 on branch claude/multi-exposure (Claude engineer, not yet merged): `crates/merge/src/multi.rs` compositor, `merge.multiExposure` + recipe/remerge, masks (linear / radial / brush), editor in the Merge box (`crates/ui-egui/src/multi_exposure.rs`); docs/merge.md "multi.exposure.". Phase 2 (review fixes + layout) done, uncommitted. Catalog format is now 14 (MergeType::MultiExposure); unmerged origin/claude/asshot also took 14, so whichever merges second renumbers to 15. Left: TIFF output, own page, his eyes on a real double exposure. Original brief: — big: `/effort xhigh`. scout first: PhotoCraft (~/crafts/photocraft) layer + blend-mode code we can reuse. Then engineer in slices (layers/blend/opacity → transform → mask → DNG/TIFF + recipe). Done when per slice: a test + a rendered result looked at.
 - [ ] **SB merge page** (branch `agent-mergepage`, ~/second-brain-mergepage) — engineer finishes layout./aspect./per.row. + merge box; reviewer vs LightCraft's merge page; orchestrator merges + one SB restart with his OK.
