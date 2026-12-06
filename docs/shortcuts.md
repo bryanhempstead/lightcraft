@@ -297,14 +297,14 @@ Keys are the Mac ones (⌘ = Cmd, ⌥ = Alt, ⇧ = Shift, ⌃ = Ctrl); on Window
 | Stack ▸ Split Stack |  | `stack.split` |
 | Stack ▸ Expand/Collapse Stack | `S` | `stack.toggle` |
 | Stack ▸ Auto-Stack by Capture Time… |  | `dialog.autoStack` |
-| Photo Merge ▸ HDR with Last Settings | `⌃⇧H` | `merge.hdrLast` |
 | Photo Merge ▸ Panorama with Last Settings | `⌃⇧M` | `merge.panoramaLast` |
+| Photo Merge ▸ HDR with Last Settings | `⌃⇧H` | `merge.hdrLast` |
 | Photo Merge ▸ HDR Panorama with Last Settings |  | `merge.hdrPanoramaLast` |
 | Photo Merge ▸ Focus Stack with Last Settings |  | `merge.focusLast` |
 | Photo Merge ▸ Mark as Sequence |  | `sequence.mark` |
 | Photo Merge ▸ Merge Again… |  | `merge.remergeOptions` |
-| Photo Merge ▸ HDR… | `⌃H` | `dialog.mergeHdr` |
 | Photo Merge ▸ Panorama… | `⌃M` | `dialog.mergePanorama` |
+| Photo Merge ▸ HDR… | `⌃H` | `dialog.mergeHdr` |
 | Photo Merge ▸ HDR Panorama… |  | `dialog.mergeHdrPanorama` |
 | Photo Merge ▸ Focus Stack… | `⌃⌥F` | `dialog.mergeFocus` |
 | Photo Merge ▸ Best Take… | `⌃⌥T` | `dialog.mergeTake` |

@@ -149,6 +149,8 @@ mod tests_media;
 #[cfg(test)]
 mod tests_merge_dialog;
 #[cfg(test)]
+mod tests_merge_faces;
+#[cfg(test)]
 mod tests_merge_page;
 #[cfg(test)]
 mod tests_merges;
@@ -1051,7 +1053,7 @@ impl LightcraftApp {
             return;
         }
         let now = now_ms();
-        let busy = self.renderer.in_flight() > 0 || self.merge.busy();
+        let busy = self.renderer.in_flight() > 0 || self.merge.busy() || self.merge.faces_busy();
         let mut shots = std::mem::take(&mut self.pending_screenshots);
         let mut shadow_ticked = false;
         shots.retain_mut(|s| {

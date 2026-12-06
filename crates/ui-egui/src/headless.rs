@@ -248,6 +248,8 @@ impl Headless {
         self.app.renderer.in_flight() > 0
             || crate::panels::left::fs_cached_running(&self.view.ctx) > 0
             || self.app.merge.busy()
+            // the faces. row looking for faces
+            || self.app.merge.faces_busy()
             || self.app.scan.is_some()
             || self.app.import.is_some()
             || self.app.export.is_some()

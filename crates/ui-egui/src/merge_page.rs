@@ -615,9 +615,23 @@ fn panel_body(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if section(ui, "frames", "frames.") {
         inset(ui, |ui| frames(app, ui, &gv));
     }
+    // a stack: the people in two frames or more, and whose face to use (kept for the merge. that follows)
+    if gv.g.kind == MergeType::Stack && section(ui, "faces", "faces.") {
+        inset(ui, |ui| faces(app, ui, &gv));
+    }
     if section(ui, "options", "options.") {
         inset(ui, |ui| options(app, ui, &gv));
     }
+}
+
+/// The faces. section of a stack: [`crate::merge::faces_block`] on the frames the group merges; the picks are
+/// kept per group (`merge.group_picks`) for merge.now., the group's merge. and the Merge box opened on it.
+fn faces(app: &mut LightcraftApp, ui: &mut egui::Ui, gv: &GroupView) {
+    let frames = app.session.merge_group_frames(&gv.g, &[]);
+    let mut picks = app.merge.group_picks.remove(&gv.g.id).unwrap_or_default();
+    let mut restore = Vec::new();
+    crate::merge::faces_block(app, ui, &frames, &mut picks, &mut restore, "mergePageFace", false);
+    app.merge.group_picks.insert(gv.g.id.clone(), picks);
 }
 
 /// prev. / next. and where the group is; its kind (buttons: merge it as another); confidence,

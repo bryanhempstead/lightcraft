@@ -541,6 +541,8 @@ fn best_take_lists_faces_and_a_click_swaps_one_in() {
     h.app.run("library.select", json!({"ids": sel})).unwrap();
     crate::merge::open(&mut h.app, "merge.take").unwrap();
     h.settle(SETTLE);
+    assert!(h.step_until(SETTLE, |h| !opts(h).people.is_empty()), "the faces were found");
+    h.settle(SETTLE);
 
     // the dialog lists her, with a face from each photo
     let o = opts(&h);

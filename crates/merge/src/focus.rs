@@ -24,11 +24,16 @@ use crate::{Frame, FrameColor, MergeError, Progress, Result, check};
 pub struct FocusOptions {
     /// Line the frames up first (off for a locked-down tripod and no focus breathing).
     pub align: bool,
+    /// Best Take on the stack: a person's face taken from another frame onto the stack's picture
+    /// (`donor` = index of the frame it comes from, `base_box` = where the face is in the first frame,
+    /// the stack's reference; boxes upright and normalized, as `merge.faces` finds them). A face from the
+    /// first frame itself is already there. Empty: none.
+    pub swaps: Vec<crate::take::FaceSwap>,
 }
 
 impl Default for FocusOptions {
     fn default() -> FocusOptions {
-        FocusOptions { align: true }
+        FocusOptions { align: true, swaps: Vec::new() }
     }
 }
 
@@ -76,7 +81,8 @@ pub fn merge_focus(mut frames: Vec<Frame>, opts: &FocusOptions, progress: &Progr
     if n < 2 {
         return Err(MergeError::TooFew(n, 2));
     }
-    if frames.iter().any(|f| f.orientation != frames[0].orientation) {
+    // (faces are found in the upright picture, so a stack with face swaps works on upright frames)
+    if !opts.swaps.is_empty() || frames.iter().any(|f| f.orientation != frames[0].orientation) {
         for f in frames.iter_mut() {
             f.orient();
         }
@@ -144,6 +150,12 @@ pub fn merge_focus(mut frames: Vec<Frame>, opts: &FocusOptions, progress: &Progr
         let a = acc.get(k).copied().unwrap_or([0.0; 3]);
         *o = if s > 0.0 { [a[0] / s, a[1] / s, a[2] / s] } else { frames[0].image.data.get(k).copied().unwrap_or([0.0; 3]) };
     });
+    if !opts.swaps.is_empty() {
+        check(progress, 0.97, "Placing faces")?;
+        let donors: Vec<Option<&Rgb32f>> = frames.iter().map(|f| Some(&f.image)).collect();
+        let swaps: Vec<crate::take::FaceSwap> = opts.swaps.iter().filter(|s| s.donor != 0).cloned().collect();
+        crate::take::apply_swaps(&mut out, &donors, &swaps, progress, (0.97, 0.995))?;
+    }
     let rf = &frames[0];
     Ok(FocusResult {
         image: out,
@@ -197,10 +209,60 @@ mod tests {
         let (w, h) = (160, 96);
         let a = Frame::from_linear_rec2020(scene(w, h, true), None);
         let b = Frame::from_linear_rec2020(scene(w, h, false), None);
-        let r = merge_focus(vec![a, b], &FocusOptions { align: false }, &crate::no_progress).unwrap();
+        let r = merge_focus(vec![a, b], &FocusOptions { align: false, ..Default::default() }, &crate::no_progress).unwrap();
         let (l, rr) = (contrast(&r.image, 10, w / 2 - 10), contrast(&r.image, w / 2 + 10, w - 11));
         let sharp = contrast(&scene(w, h, true), 10, w / 2 - 10);
         assert!(l > 0.9 * sharp && rr > 0.9 * sharp, "left {l} right {rr} vs sharp {sharp}");
+    }
+
+    /// A textured scene with one textured "face" disc at `at` (radius 14); `id` makes the face's texture differ.
+    fn faces_scene(w: usize, h: usize, faces: &[((f64, f64), f64)]) -> Rgb32f {
+        let mut img = Rgb32f::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let mut v = 0.2 + 0.05 * (((x / 3) + (y / 5)) % 2) as f32;
+                for &((fx, fy), id) in faces {
+                    let (dx, dy) = (x as f64 - fx, y as f64 - fy);
+                    if dx * dx + dy * dy < 14.0 * 14.0 {
+                        v = 0.55 + 0.2 * ((dx * (0.35 + 0.1 * id)).sin() * (dy * 0.3).cos()) as f32;
+                    }
+                }
+                img.data[y * w + x] = [v, v, v];
+            }
+        }
+        img
+    }
+
+    /// A stack whose second frame has the better look for person 2: the stack keeps frame 1's
+    /// person 1 and takes person 2 from frame 2 (and only there).
+    #[test]
+    fn stack_takes_a_face_from_another_frame() {
+        let (w, h) = (200, 120);
+        let (p1, p2) = ((50.0, 60.0), (140.0, 60.0));
+        let a = faces_scene(w, h, &[(p1, 1.0), (p2, 2.0)]);
+        let b = faces_scene(w, h, &[(p1, 3.0), (p2, 4.0)]);
+        let bx = |c: (f64, f64)| [(c.0 - 18.0) / w as f64, (c.1 - 18.0) / h as f64, 36.0 / w as f64, 36.0 / h as f64];
+        let opts = FocusOptions { align: false, swaps: vec![crate::take::FaceSwap { donor: 1, base_box: bx(p2), donor_box: bx(p2) }] };
+        let fa = Frame::from_linear_rec2020(a.clone(), None);
+        let fb = Frame::from_linear_rec2020(b.clone(), None);
+        let plain = merge_focus(vec![fa.clone(), fb.clone()], &FocusOptions { align: false, ..Default::default() }, &crate::no_progress).unwrap();
+        let r = merge_focus(vec![fa, fb], &opts, &crate::no_progress).unwrap();
+        // person 2's face is frame 2's (the face centre and a point a bit off it) …
+        for (x, y) in [(140usize, 60usize), (146, 54), (134, 66)] {
+            let (got, want) = (r.image.get(x, y)[0], b.get(x, y)[0]);
+            assert!((got - want).abs() < 0.03, "person 2 at ({x},{y}): {got} vs frame 2's {want}");
+        }
+        // … person 1 and everything else are exactly what the plain stack made
+        for (x, y) in [(50usize, 60usize), (44, 54), (5, 5), (100, 100), (190, 10)] {
+            assert_eq!(r.image.get(x, y), plain.image.get(x, y), "({x},{y}) untouched");
+        }
+        // and a swap from the first frame itself, or a bad box, is harmless / an error
+        let own = FocusOptions { align: false, swaps: vec![crate::take::FaceSwap { donor: 0, base_box: bx(p2), donor_box: bx(p2) }] };
+        let fa = Frame::from_linear_rec2020(a.clone(), None);
+        let fb = Frame::from_linear_rec2020(b.clone(), None);
+        assert_eq!(merge_focus(vec![fa.clone(), fb.clone()], &own, &crate::no_progress).unwrap().image, plain.image);
+        let bad = FocusOptions { align: false, swaps: vec![crate::take::FaceSwap { donor: 9, base_box: bx(p2), donor_box: bx(p2) }] };
+        assert!(merge_focus(vec![fa, fb], &bad, &crate::no_progress).is_err());
     }
 
     #[test]

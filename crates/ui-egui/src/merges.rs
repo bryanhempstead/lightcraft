@@ -467,6 +467,13 @@ fn queue(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
             opts.auto_settings = a;
         }
         opts.command = k.command().to_string();
+        // the faces picked for this group on the merge. page (a Merge box's own picks come in `options`)
+        if opts.people.is_empty()
+            && opts.takes_faces()
+            && let Some(picks) = app.merge.group_picks.get(&g.id).filter(|p| p.iter().all(|x| x.boxes.len() == frames.len()))
+        {
+            opts.people = picks.clone();
+        }
         app.merge.group_queue.push_back(crate::merge::GroupMerge { group: g.id.clone(), kind: k, frames, opts: Some(opts) });
         queued += 1;
     }

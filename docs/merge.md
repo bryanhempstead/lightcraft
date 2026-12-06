@@ -6,8 +6,9 @@ All algorithms are our own implementations from published papers (cited in the m
 
 ## Using it
 
-- **App:** select the photos, then *Photo Merge ▸ HDR…* (`Ctrl+H`), *Panorama…* (`Ctrl+M`) or
-  *HDR Panorama…* from the photo context menu (or the `dialog.merge*` commands). The dialog previews
+- **App:** select the photos, then *Photo Merge ▸ Panorama…* (`Ctrl+M`), *HDR…* (`Ctrl+H`) or
+  *HDR Panorama…* (panorama is listed first everywhere the kinds are: the Merge box's kind chips, the merge. page and
+  its filters, the Photo Merge menu, the left panel's buttons; Bryan 2026-12-06) from the photo context menu (or the `dialog.merge*` commands). The dialog previews
   the merge at ≤ 1024 px and re-runs the preview when an option changes; *Merge* runs the full merge
   in the background (progress in a toast). The result is written next to the first photo as
   `<name>-HDR.dng`, `-Pano.dng` or `-HDR-Pano.dng`, imported and selected.
@@ -15,6 +16,8 @@ All algorithms are our own implementations from published papers (cited in the m
   - `merge.hdr {ids?, align=true, deghost=none|low|medium|high, autoSettings=true, stack=false, preview=false, showOverlay=false, previewPath?}`
   - `merge.panorama {ids?, projection=auto|spherical|cylindrical|perspective, boundaryWarp=0..100, autoCrop=false, crop=[x0,y0,x1,y1] (normalized; replaces the auto-crop rectangle — the dialog's draggable crop frame), fillEdges=false, autoSettings=true, maxMegapixels=40, preview, previewPath?}`
   - `merge.hdrPanorama {ids?, bracket=0 (from EXIF), …both sets of options}`
+  - `merge.focus {ids?, align=true, swaps?: [{donor: photo index, baseBox: [x, y, w, h], donorBox}], …}`: a focus stack; `swaps` is
+    the faces. pick below (boxes from `merge.faces`, `baseBox` = the face in the FIRST photo).
   - every `merge.*` command (not a multiple exposure) also takes `denoise` (0..100, or `true` for 50; default off): the raw
     frames are denoised (Enhance's Denoise: RawNIND when installed, else the built-in denoiser) **before** they are merged,
     because Denoise works on the Bayer mosaic and a merged picture is no longer one (`lightcraft_merge::load_frame_with`,
@@ -108,11 +111,49 @@ gain compensation from the overlaps. Seams: each pixel goes to the image with th
 centre-weighted feather weight; multi-band blending (Laplacian pyramids) in log space. Boundary
 Warp: a separable stretch of the smoothed valid-area edges to the canvas edges. Auto Crop: the
 largest rectangle of image data (set as the develop crop, so it stays adjustable). Fill Edges:
-push–pull diffusion. Output: 16-bit integer DNG (16-bit float for HDR panoramas).
+real texture, not a smear: the Remove tool's multi-scale PatchMatch completion (`lightcraft-inpaint`, Wexler/Barnes) copies
+patches of the stitched picture itself into the empty corners (the hole is the pixels with alpha < 1 grown by 2 px; matched
+in a gamma-lifted space so dark and bright areas weigh alike). It runs on the merge worker (cancellable, polled per
+EM iteration), never the UI thread. Push–pull diffusion stays only as the fallback when there is no complete patch to
+copy from (`finish::fill_edges_diffusion`). Output: 16-bit integer DNG (16-bit float for HDR panoramas).
 
 **DNG output** (`output.rs`): LinearRaw, 3 samples, Deflate tiles; values scaled below 1.0 with the
 scale in `BaselineExposure`; raw sources keep their DNG colour tags (camera RGB), other sources get
 `ColorMatrix1`/`ForwardMatrix1` of their RGB space.
+
+## faces. — whose take (Bryan 2026-12-06)
+
+"In the merge area I still don't have the option to choose what person's take I want in it — if I merge a few photos
+and the same person is in multiple I want to be able to choose the best take from them." Best Take used to be its
+own kind (`take.`) he had to choose on purpose. Now the choice is where he works:
+
+- **Where:** the Merge box of a **focus stack** (`focus.`: a picked group, a found group opened from the merge. page, a
+  selection, Merge Again) shows a `faces.` row between the kind chips and the options; the merge. page's right panel has
+  a `faces.` section for a selected stack group (its picks are kept per group in `merge.group_picks` and used by
+  merge.now., the group's `merge.` button and the Merge box opened on it). `take.` keeps its own picker (start photo +
+  every person). **Not** HDR (the photos differ in exposure and a bracket's people are deghosted already), a panorama /
+  HDR panorama (the stitched picture is no single photo's, so a face box has no place on it) or a multiple exposure
+  (layers laid over each other): their rows would promise a pick the result can't carry.
+- **The row:** each person found in the first photo and at least one other, as a name and their face from every photo that
+  has it (72 px, 8 px apart, 12 px between people; scrolls inside 300 px). The first photo's face is framed (the
+  default); a click uses that photo's face (hover: the face about 200 px). A photo with no faces says `photo n: 0 faces`
+  in dim text; nobody found at all says `0 faces`. While the faces are looked for the row shows `…`; nothing is greyed.
+  Widgets: `takeFace-<person>-<photo>`, `label:takeFaceLoading`, `label:takeFaceZero-<photo>`, `label:takeFaceNone`.
+- **Finding faces off the UI thread:** `Session::plan_take_faces` (on the session: the tagged faces and the render jobs)
+  then `FacesJob::run` on a `merge-faces` thread (the renders + Apple Vision for photos with no tagged face); the answer
+  is kept per set of photos in `merge.faces` until the Merge box opens again (`faces_of`). `merge.faces` (command) is the
+  same, blocking.
+- **On the result:** `lightcraft_merge::take::apply_swaps` (Best Take's placement and blend: the donor face is placed on
+  the base face by the two boxes, fine-tuned by a patch search, brightness/colour matched on a ring just outside it,
+  composited through a feathered oval) puts each pick onto the **merged** picture, which for a stack has the first
+  photo's geometry (frames are made upright first when picks are made). `FocusOptions.swaps`, the `swaps` of `merge.focus`.
+- **Merge Again keeps the picks:** the recipe stores `swaps` (absent when there are none); `merge.remerge` repeats them,
+  and the box opens with the faces found again and each pick put back on the person it was made for (`MergeDialog.swaps`
+  → `sync_people`, matched by the base face's place).
+- Tests: `tests_merge::{best_take_puts_the_picked_face_in_and_the_recipe_keeps_the_pick,
+  a_focus_stack_takes_the_picked_face_too_and_remembers_it}` (engine: pixels at the picked box = frame 3's, base pixels
+  elsewhere, recipe round trip), `focus::tests::stack_takes_a_face_from_another_frame`,
+  `tests_merge_faces::*` (the row, `…`, `0 faces`, the pick through the dialog's merge, Merge Again, spacing audit).
 
 ## Measured (synthetic tests, `cargo test -p lightcraft-merge`)
 
@@ -127,8 +168,9 @@ scale in `BaselineExposure`; raw sources keep their DNG colour tags (camera RGB)
 - No lens-distortion model in the panorama bundle adjustment (rectilinear lenses assumed); no
   360° wrap-around; flat (translating-camera) scans are fitted with the rotation model.
 - No camera response calibration for JPEG brackets (sRGB decoding is taken as linear light).
-- Boundary Warp is a separable stretch, not a content-preserving mesh warp; Fill Edges is diffusion,
-  not patch synthesis.
+- Boundary Warp is a separable stretch, not a content-preserving mesh warp. Fill Edges invents texture from the
+  picture's own patches: it continues stripes and noise convincingly, but a hole in front of something unique (a face,
+  a sign) gets a lookalike, not the truth.
 - *Create Stack*: the result goes on top of a collapsed stack of its sources (`Catalog::stack_with_ops`); its
   caption also lists them.
 - Panorama output is limited to `maxMegapixels` (default 40) — blending memory is ~25 bytes/pixel.

@@ -66,11 +66,15 @@ pub struct CompleteParams {
     /// structure is decided at coarse scale, fine levels just add detail.
     pub refine_extent: usize,
     pub seed: u64,
+    /// The last vote at full size copies each hole pixel from the centre of its own best-matching patch instead of
+    /// averaging the (up to `(2r+1)²`) overlapping matches: the average of unrelated noise or grain is flat, so a
+    /// textured hole came out smooth. Off by default (the Remove tool's look); Panorama Fill Edges turns it on.
+    pub sharp_finish: bool,
 }
 
 impl Default for CompleteParams {
     fn default() -> Self {
-        Self { patch_radius: 3, em_iters: 8, min_em_iters: 2, pm_iters: 2, refine_extent: 96, seed: 1 }
+        Self { patch_radius: 3, em_iters: 8, min_em_iters: 2, pm_iters: 2, refine_extent: 96, seed: 1, sharp_finish: false }
     }
 }
 
@@ -287,7 +291,7 @@ impl Solver<'_> {
     }
 
     /// Re-estimate hole pixels by a similarity-weighted vote of all overlapping patch matches.
-    fn vote(&mut self, nnf: &[(i32, i32)], cost: &[f32]) {
+    fn vote(&mut self, nnf: &[(i32, i32)], cost: &[f32], sharp: bool) {
         let (w, h, ch, r) = (self.w, self.h, self.ch, self.r);
         // σ² from the 75th percentile of match costs (Wexler et al. use a robust scale like this).
         let mut cs: Vec<f32> = cost.iter().zip(&self.targets).filter(|(c, t)| **t && c.is_finite()).map(|(c, _)| *c).collect();
@@ -307,6 +311,18 @@ impl Solver<'_> {
             for x in 0..w {
                 if !self.hole[y * w + x] {
                     continue;
+                }
+                // sharp finish: the centre of this pixel's own best match, as it is
+                if sharp {
+                    let i = y * w + x;
+                    let s = nnf[i];
+                    if cost[i].is_finite() && self.is_valid(s.0, s.1) {
+                        let si = (s.1 as usize * w + s.0 as usize) * ch;
+                        if let Some(px) = img.get(si..si + ch) {
+                            out.push((x, px.to_vec()));
+                            continue;
+                        }
+                    }
                 }
                 let mut acc = vec![0.0f32; ch];
                 let mut wsum = 0.0f32;
@@ -509,7 +525,7 @@ pub fn complete_with(
                 solver.patchmatch(&mut nnf, &mut cost, pass + it * pm_iters, p.seed.wrapping_add((li * 1000 + it) as u64), radius);
             }
             check()?;
-            solver.vote(&nnf, &cost);
+            solver.vote(&nnf, &cost, p.sharp_finish && li == 0 && it + 1 == em);
             check()?;
         }
         prev = Some((lw, lh, limg));

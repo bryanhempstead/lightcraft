@@ -448,9 +448,9 @@ pub enum MergeType {
 
 impl MergeType {
     /// The kinds a merges. group can be (a multi.exposure. is made by hand, never found).
-    pub const ALL: [MergeType; 5] = [MergeType::Hdr, MergeType::Pano, MergeType::Stack, MergeType::HdrPano, MergeType::Sequence];
+    pub const ALL: [MergeType; 5] = [MergeType::Pano, MergeType::Hdr, MergeType::Stack, MergeType::HdrPano, MergeType::Sequence];
     /// The kinds a Photo Merge makes a photo of from a merges. group (not a sequence., not a multi.exposure.).
-    pub const MERGES: [MergeType; 4] = [MergeType::Hdr, MergeType::Pano, MergeType::Stack, MergeType::HdrPano];
+    pub const MERGES: [MergeType; 4] = [MergeType::Pano, MergeType::Hdr, MergeType::Stack, MergeType::HdrPano];
     /// A merges. group of this kind can be merged: not a sequence. (grouped, never merged) and not a multi.exposure.
     /// (made by hand from photos picked, never a found group).
     pub fn is_merge(self) -> bool {

@@ -587,7 +587,14 @@ pub fn parse(id: &str, p: &Value) -> Result<(MergeKind, MergeFinish)> {
                 None => MultiOptions::default(),
             },
         },
-        "merge.focus" => MergeKind::Focus { focus: FocusOptions { align: p.get("align").and_then(Value::as_bool).unwrap_or(true) } },
+        "merge.focus" => MergeKind::Focus {
+            focus: FocusOptions {
+                align: p.get("align").and_then(Value::as_bool).unwrap_or(true),
+                // Best Take on the stack: each person's face from the frame picked for them (the first photo is the base)
+                swaps: serde_json::from_value(p.get("swaps").filter(|v| !v.is_null()).cloned().unwrap_or(json!([])))
+                    .map_err(|e| bad(format!("swaps: {e}")))?,
+            },
+        },
         _ => MergeKind::HdrPanorama { hdr, pano, bracket: p.get("bracket").and_then(Value::as_u64).unwrap_or(0) as usize },
     };
     let finish = MergeFinish {

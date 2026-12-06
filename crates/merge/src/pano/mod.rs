@@ -359,7 +359,8 @@ pub fn stitch(frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -> Re
         None
     };
     if opts.fill_edges {
-        image = finish::fill_edges(&image, &alpha);
+        check(progress, 0.95, "Filling edges")?;
+        image = finish::fill_edges(&image, &alpha, &|| !progress(0.95, "Filling edges")).ok_or(crate::MergeError::Cancelled)?;
     }
     let r = &frames[used[0]];
     Ok(PanoResult {
