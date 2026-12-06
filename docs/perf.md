@@ -139,3 +139,78 @@ behind the sharp render) to compare.
   the sharp render rebuilds them. `console_dial_lag` (`LC_BENCH_LINE="Temperature = ^1,2000,50000"
   LC_BENCH_GAP_MS=18`, R6 CR3, edited): median tick → screen 283 ms → 73 ms (Exposure 57 ms, same run, heavy load);
   cropped (`LC_BENCH_CROP=1`) 2–8 s → 46 ms.
+
+## Photo to photo in the loupe (2026-12-05)
+
+Bryan: "going photo to photo the previews are taking a while to load in". Timed inside the app
+(`ui.inspect` → `perf.steps`, written by `crates/ui-egui/src/step_trace.rs`; `tools/preview-step-bench.py`
+steps a scratch library and prints it): per step, ms to the first pixels, to the first picture that is not a
+blurred thumbnail, to the sharp render, and the longest single update, with the part of the frame that held it
+(`perf.steps.slow`). Scratch library of 14 of his Leica M262 DNGs and 2 Ricoh GR III DNGs with their sidecars,
+fresh catalogue and caches for every run, window 1780 × 1000 pt at 2×, M3 Pro, load average 8–11 (other sessions
+compiling; the same load for both builds, runs alternated).
+
+What was found:
+
+- **The UI thread was not what made a step slow.** Longest single update while stepping: 1–60 ms before, 1–10 ms
+  after. Two UI-thread blocks that can reach seconds were removed anyway: `app.gpu` at start-up created the GPU
+  device on the first frame (0.5 s here, 2.9 s was the `maxUpdateMs` of his running app, which started under
+  load) — the preference is now set without asking the device; and freeing the GPU buffers and the heap after 3 s
+  of idle ran in `poll` — now on its own thread. (`ui.inspect` with its default `memory` also waits for the GPU
+  while a render runs: poll with `{"memory": false}`.)
+- **Every step started its picture from nothing.** The next / previous photo's decoded source was kept, but its
+  render was thrown away and redone on the GPU after the step (0.3–1.2 s even with the source loaded), and the
+  prefetch only began once the photo on screen was sharp: with 1–2 s between steps the neighbour was never ready.
+  A held key also started a full render for every photo it passed.
+- A render waited for a free worker whenever the others were in the middle of thumbnail decodes (no thread was
+  kept for the photo on screen).
+
+What changed:
+
+- **Read-ahead** (`panels/detail.rs` `read_ahead`, `render.rs` `Slot::Ahead` / `Slot::Cold`): 120 ms after a photo
+  comes on screen, the two photos ahead in the direction he is going and the one behind are rendered as the loupe
+  will draw them (same job, same key) and kept as textures. A step to one of them is finished in the frame that
+  changes the photo (`Renderer::take_ahead`: the texture becomes the loupe's, no stand-in, no render request); a step
+  to one still being rendered waits for it (`adopt_ahead`) instead of decoding it again. Once idle 0.6 s, the photos
+  further along (6 ahead, 2 behind) are rendered into the preview cache, one at a time at the lowest priority
+  (`Renderer::cold`): their standard preview, kept on disk with the library, is the stand-in of a quick step.
+  Queued work for photos he left is dropped; at most 2 textured renders at once; the first neighbour's decoded
+  source is kept as before, the others keep only pixels (a decoded source is 52 MB).
+- A held key: a render that has not started waits until the photo has stayed 100 ms when the step came within
+  300 ms of the one before.
+- **Workers are reserved for the loupe only while it is the view** (`Renderer::reserve_interactive`, called each
+  frame from the logic): two job-pool workers (one on a pool of fewer than six) take jobs of priority 90 and up
+  (`JobPool::set_reserved`): the loupe, its stand-in and hover previews never queue behind thumbnails or read-ahead.
+  In the grid, Compare and the rest every worker takes thumbnails again.
+- **A render the loupe waits for runs like the loupe's own**: `adopt_ahead` raises its queue priority and sets a flag
+  the job reads when it starts (interactive pool instead of background); one already running keeps the pool it began
+  on. The loupe's own request of the photo just left is dropped when the loupe takes or waits for a render made ahead,
+  or holds back for a held key (`Renderer::drop_main`), so it no longer counts as busy and stalls the read-ahead.
+- **After a step the first drag finds its stages and source**: the decoded sources of every photo read ahead stay in
+  the session's cache, and the photo next in line (`rank 0`) renders into a stage cache of its own that becomes the
+  loupe's with the texture. A picker (White Balance Selector…) reads the CPU pixels of the loupe's render, which a
+  texture made ahead does not keep: read-ahead is not adopted while a picker is the tool, and switching to one asks
+  for the render once more.
+- **Memory**: nothing is read ahead zoomed in (Fill, 100 %…) or when the render would be over 4608 px on its long
+  edge; the textures made ahead keep no CPU copy of their pixels; `ui.inspect` → `memory.ahead` counts their
+  textures, CPU copies and stage caches (`stageCpuBytes`, `stageGpuBytes`).
+- **The cache-only read-ahead never stalls**: it passes over a photo asked for before (it failed, or landed nowhere
+  the cache looks) and does not start for a view that is never cached (soft proof, overlay, HDR view). A render
+  made ahead of the photo on screen that the loupe did not take (edit, resize, proof changed the key) is dropped.
+
+Benches (scratch instance on port 7981 only, never his library): `tools/preview-step-bench.py` (steps),
+`tools/preview-drag-bench.py` (first Exposure drag after a step: first draft and sharp-after-drag ms) and
+`tools/preview-thumb-bench.py` (import start to the last grid thumbnail). The drag and thumbnail benches were written
+for the 12-05 review fixes and still need a run on the visible app.
+
+Results (scratch library, per step; "sharp" = the finished render on screen):
+
+| Dwell on each photo | Before: first / good / sharp (median, worst) | After: first / good / sharp (median, worst) |
+|---|---|---|
+| 2.5 s (looking at it) | 1 ms / 20 ms (thumb at 512 px) / **1.2 s, 2.8 s** | 1 ms / 1 ms / **1 ms, 4 ms** (13 of 13 from read-ahead) |
+| 1.0 s | 1 ms / 30 ms / **2.2 s, 3.3 s** | 1 ms / 4 ms / **4 ms, 0.5 s** |
+| 0.5 s (wait for sharp, then step) | 1 ms / 16 ms / **2.1 s, 5.3 s** | 1 ms / 18 ms / **0.7 s, 1.3 s** |
+| 0.1 s (held key) | 1 ms / 5 ms / no sharp until he stops | 1 ms / 34 ms (worst 131) / no sharp until he stops |
+| Longest single update | 60 ms | 4 ms |
+
+CPU for a held-key run of 14 steps incl. import and thumbnails: 28 s → 35 s (the read-ahead's decodes).

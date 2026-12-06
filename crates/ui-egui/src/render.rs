@@ -37,6 +37,12 @@ pub enum Slot {
     /// Background preparation of a neighbouring photo (no texture: its decoded source and view
     /// render are cached by the engine). 0 = next, 1 = previous.
     Prefetch(u8),
+    /// A neighbouring photo's loupe render, kept as a texture until the loupe lands on it: stepping to
+    /// it then shows the finished render at once, with no render at all ([`Renderer::take_ahead`]).
+    Ahead(PhotoId),
+    /// A photo further along the way whose loupe render is only kept in the preview cache (memory, and
+    /// the disk with a library: the photo's *standard preview*), for the stand-in of a quick step.
+    Cold(PhotoId),
     /// A variant thumbnail (profile / preset browsers), by its job key ([`Session::variant_job`]).
     /// Kept in a bounded LRU ([`VARIANT_TEXTURES`]).
     Variant(u64),
@@ -111,7 +117,7 @@ impl Prepared {
         let img = &x.image;
         let pixels = match (slot, x.region) {
             (Slot::Detail(_), Some(px)) => crate::tiles::piece_pixels(img, px, p3),
-            (Slot::Detail(_) | Slot::Prefetch(_) | Slot::HdrMaster, _) => return None,
+            (Slot::Detail(_) | Slot::Prefetch(_) | Slot::Cold(_) | Slot::HdrMaster, _) => return None,
             _ => vec![Pixels::of(&img.as_bytes(), [img.width, img.height], p3)],
         };
         Some(Prepared { p3, pixels })
@@ -156,6 +162,14 @@ fn with_urgency<R>(background: bool, f: impl FnOnce() -> R) -> R {
 /// The [`Slot::Prefetch`] number of [`Renderer::warm`]'s jobs (0 and 1 are the neighbours).
 pub const WARM_SLOT: u8 = 2;
 
+/// Jobs of this priority or more (the loupe, its stand-in, hover previews) may use the pool's reserved worker.
+pub const INTERACTIVE_PRIORITY: u32 = 90;
+
+/// Neighbouring photos whose loupe render is kept as a texture ([`Slot::Ahead`]).
+pub const AHEAD_TEXTURES: usize = 3;
+/// Read-ahead renders (textures) running or queued at once: each is a raw decode and a render.
+pub const AHEAD_AT_ONCE: usize = 2;
+
 /// Variant thumbnails kept as textures (LRU).
 pub const VARIANT_TEXTURES: usize = 96;
 /// Priority of variant thumbnail jobs: below on-screen grid thumbnails and the loupe.
@@ -190,6 +204,8 @@ pub struct Renderer {
     /// The views' native-resolution detail ([`Slot::Detail`], [`crate::tiles`]).
     pub tiles: HashMap<u8, crate::tiles::TileView>,
     pub last_main_ms: f64,
+    /// How long the last loupe render waited in the queue for a free worker.
+    pub last_main_wait_ms: f64,
     /// Loupe ([`Slot::Main`]) requests accepted (not already current or pending) since start.
     pub main_requests: u64,
     /// Jobs finished since start (for inspect/perf).
@@ -216,6 +232,16 @@ pub struct Renderer {
     sharp_last: (PhotoId, bool),
     /// Variant key → frame it was last asked for (LRU of [`Slot::Variant`] textures).
     variant_used: HashMap<u64, u64>,
+    /// Photo → frame its [`Slot::Ahead`] render was last wanted.
+    ahead_used: HashMap<PhotoId, u64>,
+    /// Photo → the stage cache its [`Slot::Ahead`] render fills: it becomes the loupe's ([`Slot::Main`]) when the
+    /// loupe lands on the photo, so the first slider drag there finds the stages of the render it is looking at.
+    ahead_stages: HashMap<PhotoId, Arc<StageCache>>,
+    /// Photo → set once the loupe is waiting for its [`Slot::Ahead`] render: a job that has not started runs on the
+    /// interactive pool then, like the loupe's own.
+    ahead_urgent: HashMap<PhotoId, Arc<std::sync::atomic::AtomicBool>>,
+    /// Are workers held back for the loupe ([`Self::reserve_interactive`])?
+    reserve_on: bool,
     /// Frames polled so far.
     frame: u64,
     /// Since when nothing has been pending, and whether the GPU pool was trimmed since.
@@ -270,6 +296,7 @@ impl Renderer {
             textures: HashMap::new(),
             tiles: HashMap::new(),
             last_main_ms: 0.0,
+            last_main_wait_ms: 0.0,
             main_requests: 0,
             completed: 0,
             keep_pixels: false,
@@ -281,6 +308,10 @@ impl Renderer {
             prefetched: HashMap::new(),
             sharp_last: (PhotoId(u64::MAX), false),
             variant_used: HashMap::new(),
+            ahead_used: HashMap::new(),
+            ahead_stages: HashMap::new(),
+            ahead_urgent: HashMap::new(),
+            reserve_on: false,
             frame: 0,
             #[cfg(not(target_arch = "wasm32"))]
             idle: None,
@@ -447,6 +478,272 @@ impl Renderer {
         );
     }
 
+    /// Hold workers back for the loupe while it is the view ([`INTERACTIVE_PRIORITY`] and up only): the photo on
+    /// screen (one render running, its stand-in or the next step's right behind it) then always finds a free
+    /// thread, however many decodes the others are in the middle of. Off in the grid, Compare and the rest, where
+    /// thumbnails want every thread. Two workers (one on a pool of fewer than six); idempotent.
+    pub fn reserve_interactive(&mut self, on: bool) {
+        if self.reserve_on == on {
+            return;
+        }
+        self.reserve_on = on;
+        let n = if self.pool.threads() >= 6 { 2 } else { 1 };
+        self.pool.set_reserved(if on { n } else { 0 }, if on { INTERACTIVE_PRIORITY } else { 0 });
+    }
+
+    /// Render a neighbouring photo's loupe image ahead of the step to it and keep it as a texture
+    /// ([`Slot::Ahead`]); its decoded source goes to the session's cache (the first slider drag after the step
+    /// then finds it loaded). `own_stages`: the render fills a stage cache of its own, which the loupe takes over
+    /// with the texture (the photo next in line; further out the stages are not kept). Asking again for the same key
+    /// does nothing; a different key (an edit, a resize) replaces it.
+    pub fn ahead(&mut self, id: PhotoId, mut job: RenderJob, priority: u32, own_stages: bool) {
+        let slot = Slot::Ahead(id);
+        self.ahead_used.insert(id, self.frame);
+        if self.is_current(slot, job.key) || self.failed.get(&slot).is_some_and(|f| f.0 == job.key && f.2 == self.catalog_rev) {
+            return;
+        }
+        self.pending.insert(slot, (job.key, priority));
+        job.request_id = lightcraft_preview::next_tick();
+        self.request_ids.insert(slot, job.request_id);
+        if own_stages {
+            let stages = self.ahead_stages.entry(id).or_default().clone();
+            job = job.with_stages(stages);
+        } else {
+            self.ahead_stages.remove(&id);
+        }
+        let urgent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.ahead_urgent.insert(id, urgent.clone());
+        let key = job.key;
+        let p3 = self.display_p3;
+        self.pool.submit(
+            slot,
+            key,
+            priority,
+            Box::new(move || {
+                // (read by the worker when it starts: a job the loupe is already waiting for runs like the loupe's)
+                let r = if urgent.load(std::sync::atomic::Ordering::Relaxed) {
+                    with_urgency(false, || lightcraft_engine::memory::interactive(|| job.run()))
+                } else {
+                    with_urgency(true, || lightcraft_engine::memory::in_background(|| job.run()))
+                };
+                let prepared = Prepared::of(slot, &r, p3);
+                (r, prepared)
+            }),
+        );
+    }
+
+    /// Render a photo's loupe image into the preview cache only ([`Slot::Cold`]): the next quick step to
+    /// it shows that, not a blurred thumbnail. Once per key. → whether a job was started (false: this one was
+    /// asked for before, whatever came of it).
+    pub fn cold(&mut self, id: PhotoId, mut job: RenderJob, priority: u32) -> bool {
+        let slot = Slot::Cold(id);
+        self.ahead_used.insert(id, self.frame);
+        if self.prefetched.get(&slot) == Some(&job.key) {
+            return false;
+        }
+        self.prefetched.insert(slot, job.key);
+        self.pending.insert(slot, (job.key, priority));
+        job.request_id = lightcraft_preview::next_tick();
+        self.request_ids.insert(slot, job.request_id);
+        let key = job.key;
+        self.pool.submit(
+            slot,
+            key,
+            priority,
+            Box::new(move || {
+                let mut r = with_urgency(true, || lightcraft_engine::memory::in_background(|| job.run()));
+                r.loaded = None;
+                (r, None)
+            }),
+        );
+        true
+    }
+
+    /// Is photo `id`'s loupe render for `key` waiting as a texture ([`Self::ahead`])?
+    pub fn has_ahead(&self, id: PhotoId, key: u64) -> bool {
+        self.textures.get(&Slot::Ahead(id)).is_some_and(|t| t.key == key && t.photo == id)
+    }
+
+    /// Read-ahead renders kept as textures ([`Self::ahead`]) that wait or run.
+    pub fn ahead_pending(&self) -> usize {
+        self.pending.keys().filter(|s| matches!(s, Slot::Ahead(_))).count()
+    }
+
+    /// The loupe is on photo `id` and its render for `key` is being made ahead ([`Self::ahead`]) but not
+    /// in yet: waiting for it beats starting the same decode again. Moves it up the queue (the loupe's
+    /// own priority). → whether that is so.
+    pub fn adopt_ahead(&mut self, id: PhotoId, key: u64) -> bool {
+        let slot = Slot::Ahead(id);
+        if self.pending.get(&slot).is_none_or(|p| p.0 != key) {
+            return false;
+        }
+        self.pool.reprioritize(|s, p| Some(if *s == slot { 100 } else { p }));
+        self.pending.insert(slot, (key, 100));
+        // (a job that has not started runs like the loupe's own; one already running keeps the pool it began on)
+        if let Some(u) = self.ahead_urgent.get(&id) {
+            u.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// The loupe's own render request is no longer wanted (the loupe took, or waits for, a render made ahead, or
+    /// holds back for a held key): a queued one leaves the queue and a running one's result is ignored, so the
+    /// photo just left no longer counts as busy work.
+    pub fn drop_main(&mut self) {
+        self.pending.remove(&Slot::Main);
+        self.request_ids.remove(&Slot::Main);
+        // (a late result of an older loupe request must not pass for a newer draft of this one)
+        self.shown_ids.insert(Slot::Main, lightcraft_preview::next_tick());
+        self.queue.retain(|q| q.slot != Slot::Main);
+        for s in self.pool.reprioritize(|s, p| if *s == Slot::Main { None } else { Some(p) }) {
+            self.pending.remove(&s);
+        }
+    }
+
+    /// Does any read-ahead job (texture or cache-only) wait or run?
+    pub fn ahead_busy(&self) -> bool {
+        self.pending.keys().any(|s| matches!(s, Slot::Ahead(_) | Slot::Cold(_)))
+    }
+
+    /// Does a cache-only read-ahead job ([`Self::cold`]) wait or run?
+    pub fn cold_busy(&self) -> bool {
+        self.pending.keys().any(|s| matches!(s, Slot::Cold(_)))
+    }
+
+    /// The loupe lands on photo `id`, whose render for `key` was made ahead ([`Self::ahead`]): that
+    /// texture becomes the loupe's ([`Slot::Main`]) — the finished picture, drawn this very frame, no
+    /// stand-in and no render. A render of the photo just left that is still queued or running is
+    /// dropped (its late result is ignored). → whether it did.
+    pub fn take_ahead(&mut self, id: PhotoId, key: u64) -> bool {
+        if !self.has_ahead(id, key) {
+            return false;
+        }
+        let Some(t) = self.textures.remove(&Slot::Ahead(id)) else { return false };
+        self.last_main_ms = t.ms;
+        self.last_main_wait_ms = 0.0;
+        self.drop_main();
+        // the stages of this render are the loupe's now (the left photo's are of no use)
+        if let Some(s) = self.ahead_stages.remove(&id) {
+            self.stages.insert(Slot::Main, s);
+        }
+        self.ahead_urgent.remove(&id);
+        self.textures.insert(Slot::Main, Tex { quick: None, ..t });
+        true
+    }
+
+    /// Read-ahead housekeeping, once per frame in the loupe: `keep` are the photos whose read-ahead is
+    /// wanted now (`current` is the one on screen, whose render made ahead is waited for while it is on its way
+    /// but is of no use as a finished texture the loupe did not take: it is dropped). Queued jobs for any other
+    /// photo leave the queue, running ones no longer count (their results are ignored) and their textures go
+    /// (the newest [`AHEAD_TEXTURES`] of the rest stay).
+    pub fn retain_ahead(&mut self, current: Option<PhotoId>, keep: &[PhotoId]) {
+        let wanted = |s: &Slot| matches!(s, Slot::Ahead(id) | Slot::Cold(id) if keep.contains(id));
+        let dropped = self.pool.reprioritize(|s, p| if matches!(s, Slot::Ahead(_) | Slot::Cold(_)) && !wanted(s) { None } else { Some(p) });
+        for s in dropped {
+            self.pending.remove(&s);
+            self.request_ids.remove(&s);
+        }
+        let (pending, request_ids) = (&mut self.pending, &mut self.request_ids);
+        self.queue.retain(|q| {
+            let drop = matches!(q.slot, Slot::Ahead(_) | Slot::Cold(_)) && !wanted(&q.slot);
+            if drop {
+                pending.remove(&q.slot);
+                request_ids.remove(&q.slot);
+            }
+            !drop
+        });
+        // a render that is running for a photo no longer wanted cannot be stopped, but nothing waits for it
+        // (its result finds no request and is ignored)
+        self.pending.retain(|s, _| !matches!(s, Slot::Ahead(_) | Slot::Cold(_)) || wanted(s));
+        self.request_ids.retain(|s, _| !matches!(s, Slot::Ahead(_) | Slot::Cold(_)) || wanted(s));
+        // a finished render of the photo on screen that the loupe did not take (the key moved on: an edit, a
+        // resize, a proof) can never be taken
+        if let Some(id) = current {
+            self.textures.remove(&Slot::Ahead(id));
+            if !self.pending.contains_key(&Slot::Ahead(id)) {
+                self.ahead_stages.remove(&id);
+            }
+        }
+        self.textures.retain(|s, _| !matches!(s, Slot::Ahead(_)) || wanted(s));
+        self.failed.retain(|s, _| !matches!(s, Slot::Ahead(_)) || wanted(s));
+        self.prefetched.retain(|s, _| !matches!(s, Slot::Cold(_)) || wanted(s));
+        // bound what is left
+        let excess = self.ahead_count().saturating_sub(AHEAD_TEXTURES);
+        if excess > 0 {
+            let mut have: Vec<(u64, PhotoId)> = self
+                .textures
+                .keys()
+                .filter_map(|s| if let Slot::Ahead(id) = s { Some((self.ahead_used.get(id).copied().unwrap_or(0), *id)) } else { None })
+                .collect();
+            have.sort_unstable();
+            for (_, id) in have.into_iter().take(excess) {
+                self.textures.remove(&Slot::Ahead(id));
+            }
+        }
+        self.ahead_used.retain(|id, _| keep.contains(id));
+        let held = |id: &PhotoId| self.textures.contains_key(&Slot::Ahead(*id)) || self.pending.contains_key(&Slot::Ahead(*id));
+        let gone: Vec<PhotoId> = self.ahead_stages.keys().chain(self.ahead_urgent.keys()).filter(|id| !held(id)).copied().collect();
+        for id in gone {
+            self.ahead_stages.remove(&id);
+            self.ahead_urgent.remove(&id);
+        }
+    }
+
+    /// Tests: workers held back for the loupe ([`Self::reserve_interactive`])?
+    #[cfg(test)]
+    pub(crate) fn reserved(&self) -> bool {
+        self.reserve_on
+    }
+
+    /// Tests: is the loupe waiting for photo `id`'s render made ahead?
+    #[cfg(test)]
+    pub(crate) fn ahead_urgent(&self, id: PhotoId) -> bool {
+        self.ahead_urgent.get(&id).is_some_and(|u| u.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Tests: the stage cache the render made ahead of photo `id` fills, if it has one.
+    #[cfg(test)]
+    pub(crate) fn ahead_stage_cache(&self, id: PhotoId) -> Option<Arc<StageCache>> {
+        self.ahead_stages.get(&id).cloned()
+    }
+
+    /// Tests: the loupe's stage cache.
+    #[cfg(test)]
+    pub(crate) fn main_stage_cache(&self) -> Option<Arc<StageCache>> {
+        self.stages.get(&Slot::Main).cloned()
+    }
+
+    /// What read-ahead holds: textures, their CPU copies, stage caches (CPU and GPU bytes).
+    fn ahead_memory(&self) -> serde_json::Value {
+        let tex = self.textures.iter().filter(|(s, _)| matches!(s, Slot::Ahead(_)));
+        let (count, bytes, copies) =
+            tex.fold((0, 0, 0), |(n, b, c), (_, t)| (n + 1, b + t.size[0] * t.size[1] * 4, c + t.pixels.as_ref().map_or(0, |p| p.pixels.len() * 4)));
+        let cpu: usize = self.ahead_stages.values().map(|s| s.bytes()).sum();
+        let gpu: usize = self.ahead_stages.values().map(|s| lightcraft_engine::gpu::stage_bytes(s)).sum();
+        serde_json::json!({"textures": count, "bytes": bytes, "cpuCopyBytes": copies, "stageCpuBytes": cpu, "stageGpuBytes": gpu, "pending": self.ahead_pending()})
+    }
+
+    /// A picker (White Balance Selector) reads the pixels of the render the loupe shows, and a render the loupe took
+    /// over from read-ahead keeps no CPU copy: ask for it again (what is on screen stays until the new one lands).
+    pub fn need_main_pixels(&mut self) {
+        if !self.keep_pixels
+            && let Some(t) = self.textures.get_mut(&Slot::Main)
+            && t.pixels.is_none()
+            && t.quick.is_none()
+        {
+            t.key = 0;
+        }
+    }
+
+    /// Is there anything read ahead (textures, queued or running renders) to let go of?
+    pub fn has_ahead_work(&self) -> bool {
+        self.ahead_count() > 0 || self.ahead_busy()
+    }
+
+    fn ahead_count(&self) -> usize {
+        self.textures.keys().filter(|s| matches!(s, Slot::Ahead(_))).count()
+    }
+
     /// Tests: switch to the old way of rendering drafts ([`Renderer::legacy`]).
     #[cfg(test)]
     pub(crate) fn legacy_mode(&mut self) {
@@ -496,6 +793,8 @@ impl Renderer {
         self.textures.clear();
         self.tiles.clear();
         self.stages.clear();
+        self.ahead_stages.clear();
+        self.ahead_urgent.clear();
         self.quick_tried.clear();
         self.failed.clear();
         self.prefetched.clear();
@@ -656,14 +955,14 @@ impl Renderer {
         let mut finished = Vec::new();
         while let Some(done) = self.pool.try_recv() {
             let (r, prepared) = done.result;
-            finished.push((done.slot, r, if done.ms > 0.0 { done.ms } else { inline_ms }, prepared));
+            finished.push((done.slot, r, if done.ms > 0.0 { done.ms } else { inline_ms }, prepared, done.waited_ms));
         }
         if let Some(off) = self.offload.as_mut() {
-            finished.extend(off.finished().into_iter().map(|(s, r, ms)| (s, r, ms, None)));
+            finished.extend(off.finished().into_iter().map(|(s, r, ms)| (s, r, ms, None, 0.0)));
         }
         self.dispatch();
         let mut changed = false;
-        for (mut slot, r, ms, prepared) in finished {
+        for (mut slot, r, ms, prepared, waited) in finished {
             // pixels converted on the render worker, unless the display changed since
             let prepared = prepared.filter(|p| p.p3 == self.display_p3);
             self.completed += 1;
@@ -724,14 +1023,17 @@ impl Renderer {
                     x
                 }
                 Err(e) => {
-                    if !matches!(slot, Slot::Prefetch(_)) {
+                    if matches!(slot, Slot::Ahead(_)) {
+                        // (read-ahead: a photo that can't be read is told of when the loupe lands on it)
+                        self.failed.insert(slot, (r.key, e, self.catalog_rev));
+                    } else if !matches!(slot, Slot::Prefetch(_) | Slot::Cold(_)) {
                         log::warn!("render {slot:?}: {e}");
                         self.failed.insert(slot, (r.key, e, self.catalog_rev));
                     }
                     continue;
                 }
             };
-            if matches!(slot, Slot::Prefetch(_)) {
+            if matches!(slot, Slot::Prefetch(_) | Slot::Cold(_)) {
                 continue;
             }
             if let Slot::ThumbQuick(id) = slot {
@@ -797,6 +1099,7 @@ impl Renderer {
             }
             if slot == Slot::Main {
                 self.last_main_ms = ms;
+                self.last_main_wait_ms = waited;
                 if crate::dial::log_enabled() {
                     crate::dial::log(&format!("land key={} render_ms={ms:.1} size={:?}", r.key, [img.width, img.height]));
                 }
@@ -831,8 +1134,15 @@ impl Renderer {
         }
         let waited = now.duration_since(since);
         if waited >= IDLE_TRIM {
-            lightcraft_engine::gpu::trim_pool(0);
-            lightcraft_engine::memory::release();
+            // (off this thread: freeing a gigabyte of GPU buffers and handing the heap back to the system
+            // waits for any render still holding them, and was seen to hold a frame for seconds)
+            let trim = || {
+                lightcraft_engine::gpu::trim_pool(0);
+                lightcraft_engine::memory::release();
+            };
+            if std::thread::Builder::new().name("lc-trim".into()).spawn(trim).is_err() {
+                log::debug!("could not start the trim thread");
+            }
             self.idle = Some((since, true));
         } else {
             ctx.request_repaint_after(IDLE_TRIM - waited);
@@ -849,6 +1159,7 @@ impl Renderer {
         serde_json::json!({
             "stageCaches": {"count": self.stages.len(), "cpuBytes": cpu, "gpuBytes": gpu},
             "textures": {"count": self.textures.len(), "bytes": tex, "cpuCopyBytes": copies},
+            "ahead": self.ahead_memory(),
         })
     }
 

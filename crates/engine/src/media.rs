@@ -1425,6 +1425,12 @@ impl crate::Session {
         Some(job)
     }
 
+    /// Does photo `id` have a render of its current look in the preview cache (memory or disk) for the
+    /// loupe's stand-in ([`Self::quick_view_job`])? Looks only: no file is read or decoded.
+    pub fn view_cached(&self, id: PhotoId, apply_crop: bool) -> bool {
+        self.catalog.photo(id).is_some_and(|p| self.media.rendered.contains(Self::view_key(p, apply_crop)))
+    }
+
     /// A draft of the view `id` shows at `view_long_edge` pixels (a slider drag or console turn
     /// in the loupe), at `max_w × max_h`: drawn from the same decoded source as the view's sharp
     /// render when that one is loaded, rather than the smaller one its own size would pick.

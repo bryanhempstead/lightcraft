@@ -547,6 +547,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         crop_exit_glide(app, ui, &mut img_rect, crop_tool, id, fullscreen);
     }
     app.image_rect = Some(img_rect);
+    app.trace.mark("loupe.layout");
     // request renders: the loupe at display resolution (drafts during drags)
     // (a crop gesture in the Crop tool — a handle, the hand, a turn, the Straighten slider, a dial — only
     // moves the frame and the turn drawn over the one uncropped photo: nothing in the photo changes, so
@@ -555,6 +556,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // a crop / straighten dial changes the geometry: every draft is a whole-pipeline render (no
     // stage can be kept), so it is made smaller to keep up with the detents
     let legacy = app.renderer.legacy();
+    if !interacting && !crop_tool && !legacy {
+        note_active(app, ui.ctx(), id);
+    }
     let reframing = !legacy && !crop_tool && app.console_drag.as_ref().is_some_and(|(_, c)| c.starts_with("crop."));
     let scale = if !interacting {
         1.0
@@ -583,20 +587,33 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     };
     if let Some(job) = job {
         app.ui.alt_down = ui.input(|i| i.modifiers.alt);
-        let job = job.with_overlay(view_overlay(app, &d)).with_proof(app.ui.soft_proof.then_some(app.ui.proof));
-        // an HDR edit on an HDR display: its HDR rendition (unless previewing the SDR one)
-        let job = match hdr_headroom(app) {
-            Some(h) if !app.ui.soft_proof => job.with_hdr_view(h),
-            _ => job,
-        };
+        let job = dressed(app, job, &d);
         // the Crop tool's render is the whole uncropped photo: the loupe knows it by its key, so that
         // (a) a Main texture that is not one is the cropped photo, drawn in the frame until the whole one is in,
         // and (b) when the tool closes the crop is cut out of it at once, until the cropped render lands
         if crop_tool {
             app.note_uncropped_key(job.key);
         }
-        app.renderer.request(Slot::Main, job, 100);
+        // a render made ahead of this step is the picture: no stand-in, no render; one still being made is
+        // waited for (the same decode started again would slow both)
+        // (a picker reads the pixels of the render on screen, and one taken over from read-ahead keeps no CPU copy)
+        let picker = crate::eyedropper::is_picker(&app.ui.tool);
+        if picker {
+            app.renderer.need_main_pixels();
+        }
+        let adopted = !interacting && !crop_tool && !picker && (app.renderer.take_ahead(id, job.key) || app.renderer.adopt_ahead(id, job.key));
+        // (a render that has not started is not asked for while a held key still flicks through the photos)
+        let held = !interacting && !crop_tool && !legacy && !adopted && !app.renderer.is_current(Slot::Main, job.key) && hold_main(app, ui.ctx());
+        if adopted || held {
+            // (the loupe's render of the photo just left is of no use any more: a queued one goes, a running one's
+            // result is ignored, and neither keeps the read-ahead waiting for "the loupe is busy")
+            app.renderer.drop_main();
+        }
+        if !adopted && !held {
+            app.renderer.request(Slot::Main, job, 100);
+        }
     }
+    app.trace.mark("loupe.request");
     // hovering a preset or profile: the photo with that look, shown instead of the loupe render
     // once it is ready (nothing is committed)
     let hover_key = match app.hover_preview.clone() {
@@ -623,34 +640,23 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             app.renderer.warm(Slot::Main, job, PREFETCH_PRIORITY + 1);
         }
     }
-    // once this photo is on screen: prepare its neighbours in filmstrip order (source decoded and
-    // kept, view render cached) so stepping to them is instant
-    // (not in the Crop tool: nobody steps to the next photo from there, and their crops aren't what it shows)
-    if !interacting && !crop_tool && !app.renderer.is_pending(Slot::Main) && app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == id) {
-        let ids = app.session.visible_cloned();
-        if let Some(i) = ids.iter().position(|p| *p == id) {
-            let next = ids.get(i + 1).copied();
-            let prev = i.checked_sub(1).and_then(|j| ids.get(j)).copied();
-            for (n, nid) in [next, prev].into_iter().enumerate() {
-                let Some(nid) = nid else { continue };
-                let Some(np) = app.session.catalog.photo(nid).cloned() else { continue };
-                let nf = Frame::with_lens(np.width.max(1) as usize, np.height.max(1) as usize, &np.develop, !crop_tool, np.embedded_lens.as_ref());
-                let na = nf.aspect() as f32;
-                let nr = fit_rect(main_area, na, app.ui.zoom, [np.width.max(1) as usize, np.height.max(1) as usize], ppp, app.ui.pan);
-                let nw = (nr.width().max(nr.height()) * ppp).min(max_edge) as usize;
-                let (w, h) = if na >= 1.0 { (nw, (nw as f32 / na) as usize) } else { ((nw as f32 * na) as usize, nw) };
-                if let Some(job) = app.session.loupe_job(nid, w.max(8), h.max(8), !crop_tool) {
-                    app.renderer.prefetch(Slot::Prefetch(n as u8), job, PREFETCH_PRIORITY);
-                }
-            }
-        }
+    // read ahead: the photos the next steps land on are rendered in the background (what the loupe will
+    // draw, as textures: stepping to one shows it at once), and those further along into the preview cache
+    // (not in the Crop tool: nobody steps on from there, and their crops aren't what it shows)
+    if !interacting && !crop_tool && !legacy {
+        read_ahead(app, ui.ctx(), id, main_area, ppp, max_edge);
+    } else {
+        app.renderer.retain_ahead(None, &[]);
+        app.ahead.photo = None;
     }
+    app.trace.mark("loupe.prefetch");
     // until the loupe has this photo: show its cached render / embedded preview / a thumbnail
     if app.renderer.textures.get(&Slot::Main).is_none_or(|t| t.photo != id)
         && let Some(q) = app.session.quick_view_job(id, want.max(8), !crop_tool)
     {
         app.renderer.request_quick(Slot::Preview, q, 110);
     }
+    app.trace.mark("loupe.quick");
     let show_before = app.ui.before_after == BeforeAfter::Original || ui.input(|i| i.key_down(egui::Key::Backslash));
     if (split || show_before || split_view)
         && let Some(job) = app.session.render_job(id, rw.max(8), rh.max(8), true, !crop_tool)
@@ -773,6 +779,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     app.hdr_view = hdr_shown.into_inner();
     app.loupe_shown = Some((id, shown));
+    app.trace.mark("loupe.draw");
     // native-resolution detail over the preview at 1:1 and beyond the preview size (`tiles`):
     // the after view (or the before view while it is shown alone), and the before half of a
     // two-view or split Before/After (view 3); not over an HDR rendition
@@ -1534,8 +1541,193 @@ fn navigator(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, img: Rect
     }
 }
 
-/// Neighbour prefetch: below on-screen thumbnails, above background thumbnail refreshes.
+/// The warm-up of the loupe's draft stages: below on-screen thumbnails, above background thumbnail refreshes.
 const PREFETCH_PRIORITY: u32 = 4;
+/// Read-ahead renders kept as textures, nearest first: above the filmstrip's thumbnails (a step is what he is about to
+/// do), below the loupe and its stand-in.
+const AHEAD_PRIORITY: u32 = 60;
+/// The longest edge (pixels) of a render made ahead: a texture of the loupe's size is 4 bytes a pixel, three of them
+/// stay (a 4608 × 3072 one is 56 MB).
+const AHEAD_MAX_EDGE: usize = 4608;
+/// Read-ahead renders for the preview cache only: after every thumbnail.
+const COLD_PRIORITY: u32 = 2;
+/// The photo must stay on screen this long (seconds) before anything is read ahead: a held arrow key
+/// passes photos nobody looks at.
+const AHEAD_SETTLE: f64 = 0.12;
+/// Steps closer together than this (seconds) are a held key or a quick flick…
+const RAPID_STEPS: f64 = 0.3;
+/// … and then the photo's own sharp render waits this long (seconds) for the next step before it starts.
+const MAIN_HOLD: f64 = 0.1;
+/// … and this long before the cache-only renders start.
+const COLD_SETTLE: f64 = 0.6;
+/// Photos read ahead into the cache in the direction of travel, and behind.
+const COLD_AHEAD: i64 = 6;
+const COLD_BEHIND: i64 = 2;
+
+/// What the loupe's read-ahead knows: the photo it is working around and which way he is going.
+pub struct AheadState {
+    /// Render the photos further along into the preview cache too (off in unit tests: every demo photo they
+    /// open would paint its neighbours' scenes).
+    pub cold: bool,
+    pub photo: Option<PhotoId>,
+    index: usize,
+    /// +1 forward through the view's list, -1 back: the way the last step went.
+    dir: i64,
+    /// When (egui time) the photo came on screen, and how long after the photo before it did.
+    since: f64,
+    gap: f64,
+    /// Every cache-only render around this photo is in (nothing more to do until it changes).
+    cold_done: bool,
+}
+
+impl Default for AheadState {
+    fn default() -> Self {
+        AheadState { cold: !cfg!(test), photo: None, index: 0, dir: 1, since: 0.0, gap: f64::MAX, cold_done: false }
+    }
+}
+
+/// A loupe job as the loupe asks for it: with the view's overlay, the soft proof and the HDR
+/// rendition. Main's request and the read-ahead's go through here, so a render made ahead has the very
+/// key the loupe asks for when it lands on the photo.
+fn dressed(app: &LightcraftApp, job: lightcraft_engine::media::RenderJob, d: &DevelopSettings) -> lightcraft_engine::media::RenderJob {
+    let job = job.with_overlay(view_overlay(app, d)).with_proof(app.ui.soft_proof.then_some(app.ui.proof));
+    // an HDR edit on an HDR display: its HDR rendition (unless previewing the SDR one)
+    match hdr_headroom(app) {
+        Some(h) if !app.ui.soft_proof => job.with_hdr_view(h),
+        _ => job,
+    }
+}
+
+/// The job that renders photo `nid` as the loupe will ask for it once it is on screen.
+fn ahead_job(app: &mut LightcraftApp, nid: PhotoId, main_area: Rect, ppp: f32, max_edge: f32) -> Option<lightcraft_engine::media::RenderJob> {
+    let np = app.session.catalog.photo(nid).cloned()?;
+    let native = [np.width.max(1) as usize, np.height.max(1) as usize];
+    let nf = Frame::with_lens(native[0], native[1], &np.develop, true, np.embedded_lens.as_ref());
+    let na = nf.aspect() as f32;
+    let nr = fit_rect(main_area, na, app.ui.zoom, native, ppp, app.ui.pan);
+    let nw = (nr.width().max(nr.height()) * ppp).min(max_edge) as usize;
+    // (a render that big is no read-ahead: three of them are a gigabyte of textures)
+    if nw > AHEAD_MAX_EDGE {
+        return None;
+    }
+    let (w, h) = if na >= 1.0 { (nw, (nw as f32 / na) as usize) } else { ((nw as f32 * na) as usize, nw) };
+    let job = app.session.loupe_job(nid, w.max(8), h.max(8), true)?;
+    Some(dressed(app, job, &np.develop))
+}
+
+/// The loupe is on `id` this frame: note when it got there and which way he is going.
+fn note_active(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) {
+    if app.ahead.photo == Some(id) {
+        return;
+    }
+    let now = ctx.input(|i| i.time);
+    let (_, list) = app.session.visible_shared();
+    let Some(i) = list.iter().position(|p| *p == id) else { return };
+    let moved = app.ahead.photo.is_some() && i != app.ahead.index;
+    app.ahead = AheadState {
+        photo: Some(id),
+        index: i,
+        dir: if moved { if i > app.ahead.index { 1 } else { -1 } } else { app.ahead.dir },
+        gap: if app.ahead.photo.is_some() { now - app.ahead.since } else { f64::MAX },
+        since: now,
+        cold_done: false,
+        cold: app.ahead.cold,
+    };
+}
+
+/// A held arrow key passes photos nobody looks at: when the photo changed again soon after the one before
+/// it, its sharp render waits until it has stayed [`MAIN_HOLD`] seconds (its stand-in is on screen meanwhile);
+/// the first step of a series, and any step after a pause, starts its render at once.
+fn hold_main(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    let stayed = ctx.input(|i| i.time) - app.ahead.since;
+    let hold = app.ahead.photo.is_some() && app.ahead.gap < RAPID_STEPS && stayed < MAIN_HOLD;
+    if hold {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(MAIN_HOLD - stayed + 0.01));
+    }
+    hold
+}
+
+/// Prepare the photos around `id` for the steps to come (Lightroom shows the next photo the moment
+/// the key goes down because it built its preview before; this is that):
+/// - the next two in the direction he is going and the one behind are rendered as the loupe will draw
+///   them, a few at a time at background priority, once `id` has stayed on screen for [`AHEAD_SETTLE`]; the
+///   loupe lands on one of them with the finished picture ([`crate::render::Renderer::take_ahead`]);
+/// - once nothing else is going on, the photos further along (and a few behind) get their render into the
+///   preview cache, one at a time ([`COLD_AHEAD`]): a quick step to those shows a good picture within a
+///   frame or two instead of a blurred thumbnail, and the render is kept on disk with the library;
+/// - queued work for photos he has moved away from is dropped.
+fn read_ahead(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId, main_area: Rect, ppp: f32, max_edge: f32) {
+    let now = ctx.input(|i| i.time);
+    let (_, list) = app.session.visible_shared();
+    let Some(i) = list.iter().position(|p| *p == id) else { return };
+    app.ahead.index = i;
+    // zoomed in (Fill, 100 %…) the loupe's render is as big as the photo: nothing is read ahead
+    if app.ui.zoom != Zoom::Fit {
+        app.renderer.retain_ahead(Some(id), &[id]);
+        return;
+    }
+    let d = if app.ahead.dir < 0 { -1 } else { 1 };
+    let at = |off: i64| -> Option<PhotoId> {
+        let j = i64::try_from(i).ok()?.checked_add(off)?;
+        usize::try_from(j).ok().and_then(|j| list.get(j)).copied()
+    };
+    // (nearest first) the textured ones: two ahead of him and one behind
+    // (the browser build runs jobs on its one thread: the next photo only)
+    let steps: &[i64] = if cfg!(target_arch = "wasm32") { &[1] } else { &[1, 2, -1] };
+    let textured: Vec<(i64, PhotoId)> = steps.iter().map(|o| o * d).filter_map(|o| at(o).map(|p| (o, p))).collect();
+    let cold: Vec<PhotoId> = if app.ahead.cold && !cfg!(target_arch = "wasm32") {
+        (3..=COLD_AHEAD).map(|n| n * d).chain((2..=COLD_BEHIND).map(|n| -n * d)).filter_map(at).collect()
+    } else {
+        Vec::new()
+    };
+    // (the photo itself: a render of it that is still on its way is the one the loupe waits for)
+    let keep: Vec<PhotoId> = std::iter::once(id).chain(textured.iter().map(|t| t.1)).chain(cold.iter().copied()).collect();
+    app.renderer.retain_ahead(Some(id), &keep);
+    let waited = now - app.ahead.since;
+    if waited < AHEAD_SETTLE {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(AHEAD_SETTLE - waited + 0.01));
+        return;
+    }
+    let busy = app.renderer.is_pending(Slot::Main);
+    for (rank, (_, nid)) in textured.into_iter().enumerate() {
+        // the loupe's own render comes first: only the next photo is prepared while it still runs
+        if busy && rank > 0 {
+            break;
+        }
+        // (each is a decode and a render: two at a time, the nearest first)
+        if app.renderer.ahead_pending() >= crate::render::AHEAD_AT_ONCE && !app.renderer.is_pending(Slot::Ahead(nid)) {
+            continue;
+        }
+        if let Some(job) = ahead_job(app, nid, main_area, ppp, max_edge) {
+            // (the photo next in line also keeps its stages for the loupe: the first drag after the step finds them; each
+            // stage cache holds the GPU's buffers of a full-size render, so only that one)
+            app.renderer.ahead(nid, job, AHEAD_PRIORITY - rank as u32, rank == 0);
+        }
+    }
+    if app.ahead.cold_done || busy || app.renderer.ahead_busy() {
+        return;
+    }
+    if waited < COLD_SETTLE {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(COLD_SETTLE - waited + 0.01));
+        return;
+    }
+    for nid in cold {
+        if app.session.view_cached(nid, true) {
+            continue;
+        }
+        let Some(job) = ahead_job(app, nid, main_area, ppp, max_edge) else { continue };
+        // a soft proof, an overlay or an HDR view is never kept as the photo's cached render: there is nothing to wait for
+        if job.view_cache.is_none() {
+            break;
+        }
+        // one at a time: the next is asked for when this one is in (one asked for before — it failed, or landed
+        // nowhere the cache looks — is passed over)
+        if app.renderer.cold(nid, job, COLD_PRIORITY) {
+            return;
+        }
+    }
+    app.ahead.cold_done = true;
+}
 /// Loupe drafts (slider drags, console turns) at this share of the view's pixel size.
 const DRAFT_SCALE: f32 = 0.6;
 /// … and while a console dial moves the crop (every draft re-renders the whole pipeline).

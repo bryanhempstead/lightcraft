@@ -88,6 +88,11 @@ impl PreviewCache {
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, img, c);
     }
 
+    /// Is `key` in memory or on disk? Looks only: nothing is read, decoded or touched.
+    pub fn contains(&self, key: Hash128) -> bool {
+        self.mem.lock().unwrap_or_else(|e| e.into_inner()).peek(&key).is_some() || self.disk.as_ref().is_some_and(|d| d.file_of(key).is_some())
+    }
+
     /// Forget `key`: its memory entry and its file on disk (none of either is fine).
     pub fn remove(&self, key: Hash128) {
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);

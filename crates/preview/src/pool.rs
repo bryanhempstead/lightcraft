@@ -24,6 +24,9 @@ struct Entry<S, R> {
     /// ([`JobPool::submit_in_group`]).
     group: Option<u32>,
     job: Job<R>,
+    /// When it was queued (native only), for [`Done::waited_ms`].
+    #[cfg(not(target_arch = "wasm32"))]
+    queued_at: std::time::Instant,
 }
 
 /// Called by a worker once a finished job's result can be received.
@@ -41,6 +44,8 @@ struct Shared<S, R> {
     /// their group (both read under `queue`'s lock).
     exclusive: Mutex<Option<Exclusive<S>>>,
     running: Mutex<Vec<(u64, Option<u32>)>>,
+    /// Workers with an index below `.0` only take jobs of priority `.1` or more ([`JobPool::set_reserved`]).
+    reserved: Mutex<(usize, u32)>,
 }
 
 /// A finished job.
@@ -51,6 +56,8 @@ pub struct Done<S, R> {
     pub result: R,
     /// Run time in milliseconds (0 on wasm).
     pub ms: f64,
+    /// Milliseconds the job sat in the queue before a worker took it (0 on wasm).
+    pub waited_ms: f64,
 }
 
 pub struct JobPool<S, R> {
@@ -75,6 +82,7 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
                 on_done: Mutex::new(None),
                 exclusive: Mutex::new(None),
                 running: Mutex::new(Vec::new()),
+                reserved: Mutex::new((0, 0)),
             }),
             tx,
             rx,
@@ -106,14 +114,15 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
             let shared = self.shared.clone();
             let tx = self.tx.clone();
             let _ = std::thread::Builder::new().name(format!("lc-job-{i}")).spawn(move || {
-                while let Some(e) = take(&shared, true) {
+                while let Some(e) = take(&shared, true, i) {
                     let t0 = std::time::Instant::now();
+                    let waited_ms = t0.duration_since(e.queued_at).as_secs_f64() * 1000.0;
                     let (seq, job) = (e.seq, e.job);
                     // a panicking job gives up its group (and the worker lives on); it has no result
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                     finished(&shared, seq);
                     let Ok(result) = result else { continue };
-                    let done = Done { slot: e.slot, key: e.key, result, ms: t0.elapsed().as_secs_f64() * 1000.0 };
+                    let done = Done { slot: e.slot, key: e.key, result, ms: t0.elapsed().as_secs_f64() * 1000.0, waited_ms };
                     if tx.send(done).is_err() {
                         break;
                     }
@@ -141,7 +150,16 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
         let (lock, cv) = (&self.shared.queue, &self.shared.cv);
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         q.retain(|e| e.slot != slot);
-        q.push(Entry { slot, key, priority, seq: self.seq, group, job });
+        q.push(Entry {
+            slot,
+            key,
+            priority,
+            seq: self.seq,
+            group,
+            job,
+            #[cfg(not(target_arch = "wasm32"))]
+            queued_at: std::time::Instant::now(),
+        });
         cv.notify_all();
     }
 
@@ -177,6 +195,23 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
         *self.shared.exclusive.lock().unwrap_or_else(|e| e.into_inner()) = f;
     }
 
+    /// Keep the first `workers` threads for jobs of priority `min_priority` or more: background work
+    /// (thumbnails, read-ahead) can fill every other thread and still never delay the photo on screen,
+    /// whose job would otherwise wait for one of them to finish a decode that can't be stopped. At most
+    /// all but one thread; takes effect for the next job each worker picks.
+    pub fn set_reserved(&self, workers: usize, min_priority: u32) {
+        // (under the queue's lock: a worker that has just read the old setting is then either still before its
+        // wait, and sees this one, or already waiting, and is woken)
+        let _q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        *self.shared.reserved.lock().unwrap_or_else(|e| e.into_inner()) = (workers.min(self.threads.saturating_sub(1)), min_priority);
+        self.shared.cv.notify_all();
+    }
+
+    /// How many worker threads the pool runs.
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
     /// Is a job for `slot` queued?
     pub fn is_queued(&self, slot: S) -> bool {
         self.shared.queue.lock().map(|q| q.iter().any(|e| e.slot == slot)).unwrap_or(false)
@@ -202,12 +237,12 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
     pub fn run_inline(&mut self, n: usize) -> usize {
         let mut ran = 0;
         while ran < n {
-            let Some(e) = take(&self.shared, false) else { break };
+            let Some(e) = take(&self.shared, false, usize::MAX) else { break };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(e.job));
             finished(&self.shared, e.seq);
             ran += 1;
             let Ok(result) = result else { continue };
-            let _ = self.tx.send(Done { slot: e.slot, key: e.key, result, ms: 0.0 });
+            let _ = self.tx.send(Done { slot: e.slot, key: e.key, result, ms: 0.0, waited_ms: 0.0 });
         }
         ran
     }
@@ -215,17 +250,22 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
 
 /// Pop the best job (highest priority, newest first). Blocks when `wait` until one is queued or
 /// the pool shuts down.
-fn take<S: PartialEq + Copy, R>(shared: &Shared<S, R>, wait: bool) -> Option<Entry<S, R>> {
+fn take<S: PartialEq + Copy, R>(shared: &Shared<S, R>, wait: bool, worker: usize) -> Option<Entry<S, R>> {
     let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if shared.shutdown.load(Ordering::Relaxed) {
             return None;
         }
         let exclusive = shared.exclusive.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // a reserved worker leaves background work to the others, so the photo on screen never waits for a free thread
+        let (reserved, min_priority) = *shared.reserved.lock().unwrap_or_else(|e| e.into_inner());
+        let floor = if worker < reserved { min_priority } else { 0 };
         let mut running = shared.running.lock().unwrap_or_else(|e| e.into_inner());
         let group = |e: &Entry<S, R>| e.group.or_else(|| exclusive.as_ref().and_then(|f| f(&e.slot)));
         let blocked = |e: &Entry<S, R>| group(e).is_some_and(|g| running.iter().any(|(_, r)| *r == Some(g)));
-        if let Some(i) = q.iter().enumerate().filter(|(_, e)| !blocked(e)).max_by_key(|(_, e)| (e.priority, e.seq)).map(|(i, _)| i) {
+        if let Some(i) =
+            q.iter().enumerate().filter(|(_, e)| e.priority >= floor && !blocked(e)).max_by_key(|(_, e)| (e.priority, e.seq)).map(|(i, _)| i)
+        {
             let e = q.swap_remove(i);
             running.push((e.seq, group(&e)));
             return Some(e);

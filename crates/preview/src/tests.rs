@@ -437,3 +437,94 @@ fn remove_deletes_one_file_and_keeps_the_byte_count() {
     assert!(!d.remove(b));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Background work (thumbnails, read-ahead) can fill every ordinary worker and the photo on screen still
+/// finds a free thread: a reserved worker only takes jobs of the priority it is kept for.
+#[test]
+fn a_reserved_worker_is_left_to_the_important_jobs() {
+    let mut p: JobPool<u32, u32> = JobPool::new(3);
+    p.set_reserved(1, 90);
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go_rx = Arc::new(std::sync::Mutex::new(go_rx));
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let gated = |n: u32| {
+        let (go_rx, started_tx) = (go_rx.clone(), started_tx.clone());
+        Box::new(move || {
+            let _ = started_tx.send(());
+            let _ = go_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(30));
+            n
+        }) as Box<dyn FnOnce() -> u32 + Send>
+    };
+    // two background jobs take the two ordinary workers
+    p.submit(1, 1, 1, gated(1));
+    p.submit(2, 2, 1, gated(2));
+    for _ in 0..2 {
+        started_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("a background job started");
+    }
+    // a third has no worker to go to; the loupe's job runs at once on the reserved one
+    p.submit(3, 3, 1, Box::new(|| 3));
+    p.submit(4, 4, 100, Box::new(|| 4));
+    let t0 = std::time::Instant::now();
+    let mut first = None;
+    while first.is_none() && t0.elapsed().as_secs() < 30 {
+        first = p.try_recv();
+    }
+    let first = first.expect("the important job ran");
+    assert_eq!(first.result, 4);
+    assert!(first.waited_ms < 5_000.0, "waited {} ms", first.waited_ms);
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(p.try_recv().is_none(), "the third background job still waits: the reserved worker leaves it alone");
+    drop(go_tx);
+    let mut got = vec![];
+    while got.len() < 3 && t0.elapsed().as_secs() < 30 {
+        if let Some(d) = p.try_recv() {
+            got.push(d.result);
+        }
+    }
+    got.sort_unstable();
+    assert_eq!(got, vec![1, 2, 3]);
+}
+
+#[test]
+fn letting_go_of_the_reserve_gives_background_jobs_every_worker_again() {
+    let mut p: JobPool<u32, u32> = JobPool::new(3);
+    p.set_reserved(1, 90);
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go_rx = Arc::new(std::sync::Mutex::new(go_rx));
+    let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for n in 1..=3u32 {
+        let (go_rx, running) = (go_rx.clone(), running.clone());
+        p.submit(
+            n,
+            u64::from(n),
+            3,
+            Box::new(move || {
+                running.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = go_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(30));
+                n
+            }),
+        );
+    }
+    let wait_for = |n: usize| {
+        let t0 = std::time::Instant::now();
+        while running.load(std::sync::atomic::Ordering::SeqCst) < n && t0.elapsed().as_secs() < 30 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        running.load(std::sync::atomic::Ordering::SeqCst)
+    };
+    assert_eq!(wait_for(2), 2);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(running.load(std::sync::atomic::Ordering::SeqCst), 2, "the reserved worker takes no thumbnail-priority job");
+    // out of the loupe: the third job takes the worker that was held back, while the first two still run
+    p.set_reserved(0, 0);
+    assert_eq!(wait_for(3), 3, "every worker takes background jobs again");
+    drop(go_tx);
+    let t0 = std::time::Instant::now();
+    let mut n = 0;
+    while n < 3 && t0.elapsed().as_secs() < 30 {
+        if p.try_recv().is_some() {
+            n += 1;
+        }
+    }
+    assert_eq!(n, 3);
+}

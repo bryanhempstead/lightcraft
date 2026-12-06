@@ -57,6 +57,7 @@ pub mod shortcuts;
 pub mod shortcuts_page;
 pub mod softpaint;
 pub mod state;
+pub mod step_trace;
 pub mod suggest;
 pub mod tasks;
 pub mod theme;
@@ -65,6 +66,8 @@ pub mod time_sync;
 pub mod video_ui;
 pub mod widgets;
 
+#[cfg(test)]
+mod tests_ahead;
 #[cfg(test)]
 mod tests_alt_preview;
 #[cfg(test)]
@@ -105,8 +108,6 @@ mod tests_export_page;
 mod tests_eyedropper;
 #[cfg(test)]
 mod tests_fav_keep;
-#[cfg(test)]
-mod tests_shortcuts_page;
 #[cfg(test)]
 mod tests_filmstrip;
 #[cfg(test)]
@@ -195,6 +196,8 @@ mod tests_scroll;
 mod tests_sequences;
 #[cfg(test)]
 mod tests_shoots;
+#[cfg(test)]
+mod tests_shortcuts_page;
 #[cfg(test)]
 mod tests_slideshow;
 #[cfg(test)]
@@ -443,6 +446,10 @@ pub struct LightcraftApp {
     /// What the loupe drew last frame: photo and source ("render", "cached", "embedded", "small",
     /// "thumb", "none").
     pub loupe_shown: Option<(lightcraft_catalog::PhotoId, &'static str)>,
+    /// Photo-to-photo timings and slow frames ([`step_trace`]).
+    pub trace: step_trace::StepTrace,
+    /// The loupe's read-ahead of the photos around the active one.
+    pub ahead: panels::detail::AheadState,
     /// Photo Merge dialog previews and background merges.
     pub merge: merge::MergeState,
     /// sequence.: the preview loop and the exports running ([`sequences`]).
@@ -595,6 +602,8 @@ impl LightcraftApp {
             widgets: vec![],
             gesture: None,
             loupe_shown: None,
+            trace: Default::default(),
+            ahead: Default::default(),
             merge: merge::MergeState::default(),
             sequences: Default::default(),
             pano_hint: Default::default(),
@@ -1165,6 +1174,7 @@ impl LightcraftApp {
     pub fn logic(&mut self, ctx: &egui::Context) {
         theme::sync_accents(ctx, &self.ui.settings.accents);
         let t0 = now_ms();
+        self.trace.begin_frame(t0);
         self.logic_pass = self.logic_pass.wrapping_add(1);
         panels::library_problem::logic(self);
         self.logic_inner(ctx);
@@ -1215,20 +1225,33 @@ impl LightcraftApp {
         }
         self.last_time = now;
         self.drain_control(ctx);
+        self.trace.mark("control");
         self.crop_view_reset();
         device_cmds::frame(self, ctx);
         self.apply_settings(ctx);
+        self.trace.mark("settings");
         if !self.synthetic.is_empty() {
             ctx.request_repaint();
         }
         self.renderer.poll(ctx, &mut self.session);
+        self.trace.mark("renderer.poll");
+        // two workers are kept for the loupe while it is the view; the grid and the rest use every thread
+        self.renderer.reserve_interactive(self.ui.view == state::ViewMode::Detail);
+        // read-ahead is the loupe's: out of it, what was prepared for the next steps is let go
+        if self.ui.view != state::ViewMode::Detail && self.renderer.has_ahead_work() {
+            self.renderer.retain_ahead(None, &[]);
+            self.ahead.photo = None;
+        }
         merge::poll(self, ctx);
+        self.trace.mark("merge.poll");
         merges::tick(self, ctx);
+        self.trace.mark("merges.tick");
         sequences::tick(self, ctx);
         pano_hint::tick(self, ctx);
         enhance::poll(self, ctx);
         import::poll_scan(self, ctx);
         import::tick(self, ctx);
+        self.trace.mark("import.tick");
         recheck::tick(self);
         missing::tick(self, ctx);
         tasks::poll(self, ctx);
@@ -1279,6 +1302,7 @@ impl LightcraftApp {
         }
         fav_keep_ui::tick(self, ctx);
         self.session.persist_if_dirty();
+        self.trace.mark("persist");
         self.collect_screenshots(ctx);
         self.issue_screenshots(ctx);
         fixnotes::poll(self);
@@ -1292,6 +1316,7 @@ impl LightcraftApp {
         }
         keymap::poll_midi(self, ctx);
         keymap::console_tick(self, ctx);
+        self.trace.mark("console");
         panels::detail::crop_wheel_tick(self, ctx);
         // leaving the Crop tool (any way) closes the crop session: what follows is a step of its own
         let crop_open = self.ui.right == state::RightPanel::Crop;
@@ -1309,6 +1334,7 @@ impl LightcraftApp {
         if self.fonts_ready {
             shortcuts::handle(self, ctx);
         }
+        self.trace.mark("shortcuts");
         // dial ticks that came in after the first of this pass: one edit for the lot, before layout
         keymap::flush_nudges(self);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1349,7 +1375,9 @@ impl LightcraftApp {
         }
         if self.gpu_applied != Some(self.ui.settings.gpu) {
             self.gpu_applied = Some(self.ui.settings.gpu);
-            let _ = self.session.execute("app.gpu", &serde_json::json!({"enabled": self.ui.settings.gpu}));
+            // (the `app.gpu` command answers with the adapter, which creates the GPU device on the spot: 0.5 s to
+            // 3 s of the first frame, on this thread; the preference alone needs nothing of the device)
+            lightcraft_engine::gpu::set_enabled(self.ui.settings.gpu);
             // GPU device + kernels off the UI thread, once the window is up and only when GPU
             // rendering is on: a broken driver must not keep the window from appearing (issue #136)
             if self.ui.settings.gpu {
@@ -1413,6 +1441,14 @@ impl LightcraftApp {
         self.perf.update_ms = self.perf.logic_ms + self.perf.frame_ms;
         self.perf.max_update_ms = self.perf.max_update_ms.max(self.perf.update_ms);
         self.perf.window.add(self.perf.update_ms, self.perf.logic_ms);
+        let active = self.session.active();
+        let sharp = active
+            .filter(|id| {
+                !self.renderer.is_pending(render::Slot::Main)
+                    && self.renderer.textures.get(&render::Slot::Main).is_some_and(|t| t.photo == *id && t.quick.is_none())
+            })
+            .map(|_| (self.renderer.last_main_ms, self.renderer.last_main_wait_ms));
+        self.trace.end_frame(now_ms(), self.perf.update_ms, active, self.loupe_shown, sharp);
     }
 
     /// Lay out the whole window.
@@ -1425,6 +1461,7 @@ impl LightcraftApp {
             return;
         }
         let t0 = now_ms();
+        self.trace.mark("between");
         // last frame's header folds into the UI state (saved in ui.json); this frame draws from it
         folds::sync(&ctx, &mut self.ui.folds);
         if std::mem::take(&mut self.ui.quit) {
@@ -1456,12 +1493,14 @@ impl LightcraftApp {
         if self.ui.top_panel {
             panels::topbar::show(self, ui);
         }
+        self.trace.mark("topbar");
         panels::library_problem::banner(self, ui);
         // (the export. tab is one page of its own: no filmstrip, side panels or toolbar)
         let on_export = self.ui.view == state::ViewMode::Export;
         if !on_export {
             panels::filmstrip::show(self, ui);
         }
+        self.trace.mark("filmstrip");
         let develop = self.ui.module == state::Module::Develop;
         if on_export {
         } else if self.ui.right_panel {
@@ -1492,9 +1531,11 @@ impl LightcraftApp {
             }
         }
         // (the galleries. tab has no grid toolbar: its actions are in its own header)
+        self.trace.mark("side panels");
         if self.ui.toolbar && !matches!(self.ui.view, state::ViewMode::Galleries | state::ViewMode::Export | state::ViewMode::Slideshow) {
             panels::bottombar::show(self, ui);
         }
+        self.trace.mark("toolbar");
         let t = theme::Tokens::get(&ctx);
         let bg = if matches!(self.ui.view, state::ViewMode::Detail | state::ViewMode::Compare | state::ViewMode::Survey | state::ViewMode::Reference)
         {
@@ -1514,6 +1555,7 @@ impl LightcraftApp {
             state::ViewMode::Slideshow => panels::slideshow::show(self, ui),
             state::ViewMode::Export => export_page::show(self, ui),
         });
+        self.trace.mark("canvas");
         // the identity plate: over the panels and the photo area, under dialogs and menus
         identity::paint(self, ui, canvas.response.rect);
         pano_hint::show(self, &ctx, canvas.response.rect);
@@ -1528,6 +1570,7 @@ impl LightcraftApp {
         import::progress(self, &ctx);
         import::scan_progress(self, &ctx);
         export_task::poll(self, &ctx);
+        self.trace.mark("dialogs");
         panels::grid::drag_feedback(self, &ctx);
         panels::lights_out(self, &ctx);
         panels::toast(self, &ctx);
