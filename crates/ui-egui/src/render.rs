@@ -1710,7 +1710,8 @@ mod thumbnail_tests {
     fn a_standard_preview_is_adopted_only_at_the_exact_size() {
         let (mut app, _work, ctx) = fixture();
         let stand_in = |app: &mut crate::LightcraftApp, size: [usize; 2]| {
-            let tex = ctx.load_texture("standard", egui::ColorImage::filled(size, egui::Color32::GRAY), egui::TextureOptions::LINEAR);
+            // the recorded `size` is what counts; a small texture stays under the test context's max texture side
+            let tex = ctx.load_texture("standard", egui::ColorImage::filled([4, 4], egui::Color32::GRAY), egui::TextureOptions::LINEAR);
             app.renderer.textures.insert(
                 Slot::Preview,
                 Tex {
@@ -1741,7 +1742,7 @@ mod thumbnail_tests {
         assert!(!app.renderer.quick_in_flight(42), "nothing was asked for");
         // a step to a photo with a render made ahead: that picture has stages, so the first drag is not left to pay for them
         assert_eq!(app.renderer.adopted_standard, Some((PhotoId(1), 8)));
-        let tex = ctx.load_texture("ahead", egui::ColorImage::filled([3000, 2000], egui::Color32::GRAY), egui::TextureOptions::LINEAR);
+        let tex = ctx.load_texture("ahead", egui::ColorImage::filled([4, 4], egui::Color32::GRAY), egui::TextureOptions::LINEAR);
         app.renderer.textures.insert(
             Slot::Ahead(PhotoId(2)),
             Tex {
