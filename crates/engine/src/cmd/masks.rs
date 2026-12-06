@@ -755,7 +755,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Dust Spot Count",
             [],
             None,
-            "{id?: photo (the active one), compute?: bool (false)} — how many dust specks the background search found in the photo (the dust. suggestion the Develop view shows): {count, ready, current, pending, noise: {luma, chroma, score} | null (how noisy the rendered photo looks, 8-bit steps: the denoise. suggestion's measure)}. `ready` = a search has finished for it; `current` = that count still holds (the photo's spots haven't changed since); with `compute` a missing or stale count is searched now (renders the photo: slow) → same",
+            "{id?: photo (the active one), compute?: bool (false)} — how many dust specks the background search found in the photo (the dust. suggestion the Develop view shows): {count, ready, current, pending, noise: {luma, chroma, score} | null (how noisy the rendered photo looks, 8-bit steps: the denoise. suggestion's measure), shoot: {frames, spots, ready, pending}}. `ready` = a search has finished for it; `current` = that count still holds (the photo's spots haven't changed since); `count` includes the `shoot.spots` the photo shares with the rest of its shoot (same camera body, folder and close in time, f/5.6 or narrower: a faint smudge that recurs at one sensor position in enough frames; see remove.dustShoot); with `compute` a missing or stale count is searched now, the shoot's other frames too (renders the photos: slow) → same",
             has_active,
             |s, p| {
                 let c = "remove.dustCount";
@@ -766,15 +766,43 @@ pub fn specs() -> Vec<CommandSpec> {
                 if s.catalog.photo(id).is_none() {
                     return Err(bad(c, "no such photo"));
                 }
-                if bool_or(p, "compute", false)
-                    && let Some(job) = s.dust_count_job(id)
-                {
-                    let done = job.run();
-                    s.dust_count_done(done);
+                if bool_or(p, "compute", false) {
+                    if let Some(job) = s.dust_count_job(id) {
+                        let done = job.run();
+                        s.dust_count_done(done);
+                    }
+                    s.shoot_compute(id);
                 }
                 let found = s.dust_count(id);
                 let noise = s.noise_level(id).map(|(n, _)| json!({"luma": n.luma, "chroma": n.chroma, "score": n.score()}));
-                Ok(json!({"count": found.map_or(0, |f| f.0), "ready": found.is_some(), "current": found.is_some_and(|f| f.1), "pending": s.dust_count_pending(id), "noise": noise}))
+                let shoot = json!({"frames": s.shoot_peers(id).len(), "spots": s.shoot_spots(id).len(), "ready": s.shoot_ready(id), "pending": s.shoot_pending(id)});
+                Ok(json!({"count": found.map_or(0, |f| f.0), "ready": found.is_some(), "current": found.is_some_and(|f| f.1), "pending": s.dust_count_pending(id), "noise": noise, "shoot": shoot}))
+            }
+        ),
+        cmd!(
+            query "remove.dustShoot",
+            "Dust Across the Shoot",
+            [],
+            None,
+            "{id?: photo (the active one), compute?: bool (false)} — sensor dust seen at the same place in many frames of one shoot (Bryan 2026-12-06: faint 40-60 px smudges on mottled cloud that no single photo can tell from sky): the frames compared are the photo's shoot (same camera body and serial, same folder, same upright size, captured within 12 h, f/5.6 or narrower and within two stops of each other; at most 24, nearest in time first), each searched with the looser rules of the finder, and a spot counts when it recurs at one sensor position (the photo's rotation undone, the uncropped picture) in at least a quarter of them and three at least. → {frames: [photo ids], spots: [{x, y, size, frames}] (0..1 of the upright sensor, size a fraction of the long edge), ready, pending, extra: [{x, y, size}] (as this photo shows them, inside its crop, not found by its own search and not healed yet: what `remove.detect` adds to its list)}; with `compute` the frames without a current search are rendered and searched now (slow)",
+            has_active,
+            |s, p| {
+                let c = "remove.dustShoot";
+                let id = match p.get("id").and_then(Value::as_u64) {
+                    Some(n) => lightcraft_catalog::PhotoId(n),
+                    None => s.active().ok_or_else(|| bad(c, "no active photo"))?,
+                };
+                if s.catalog.photo(id).is_none() {
+                    return Err(bad(c, "no such photo"));
+                }
+                if bool_or(p, "compute", false) {
+                    s.shoot_compute(id);
+                }
+                let frames: Vec<u64> = s.shoot_peers(id).iter().map(|p| p.0).collect();
+                let spots: Vec<Value> = s.shoot_spots(id).iter().map(|d| json!({"x": d.x, "y": d.y, "size": d.radius, "frames": d.frames})).collect();
+                let found = s.dust_counts.found_of(id);
+                let extra: Vec<Value> = s.shoot_extras(id, &found).iter().map(|d| json!({"x": d.x, "y": d.y, "size": d.radius})).collect();
+                Ok(json!({"frames": frames, "spots": spots, "ready": s.shoot_ready(id), "pending": s.shoot_pending(id), "extra": extra}))
             }
         ),
         cmd!(

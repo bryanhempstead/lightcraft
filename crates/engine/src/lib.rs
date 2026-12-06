@@ -29,6 +29,7 @@ pub mod crs_table;
 pub mod demo;
 pub mod devices;
 pub mod disks;
+pub mod dust_shoot;
 pub mod enhance;
 pub mod export;
 pub mod export_lrtemplate;
@@ -1530,6 +1531,8 @@ mod tests_delete;
 mod tests_dng_export;
 #[cfg(test)]
 mod tests_dust;
+#[cfg(test)]
+mod tests_dust_shoot;
 #[cfg(test)]
 mod tests_edit_in_roundtrip;
 #[cfg(test)]

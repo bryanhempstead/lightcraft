@@ -33,6 +33,7 @@ pub mod cull;
 pub mod dehaze_cr;
 pub mod dump;
 pub mod dust;
+pub mod dust_shoot;
 pub mod finish;
 pub mod geometry;
 pub mod grading_cr;

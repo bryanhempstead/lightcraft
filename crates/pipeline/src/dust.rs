@@ -86,6 +86,29 @@ const SCALES: [(f32, f32, f32, f32); 3] = [(0.0012, 0.8, 1.0, 0.012), (0.0035, 2
 /// stronger than the texture in a ring around it (soft-edged discs and smears on sky pass, detail on busy areas
 /// doesn't) and dims the colours alike.
 pub fn detect(img: &Rgba8, sensitivity: f32) -> Vec<DustSpot> {
+    detect_with(img, sensitivity, &Tuning::STRICT)
+}
+
+/// How strict the finder is about the texture around a blob: [`Tuning::STRICT`] is what the single photo is judged by
+/// (what `remove.detect` lists), [`Tuning::LOOSE`] is for candidates that the shoot check ([`crate::dust_shoot`]) then keeps
+/// only when they recur at one sensor position.
+#[derive(Clone, Copy, Debug)]
+pub struct Tuning {
+    /// A blob must be this many times the grain of its block (`dark`'s median absolute deviation) to be a seed.
+    pub grain_mult: f32,
+    /// How many times quieter than the blob the ring around it must be.
+    pub ring_ratio: f32,
+}
+
+impl Tuning {
+    pub const STRICT: Tuning = Tuning { grain_mult: 5.0, ring_ratio: RING_RATIO };
+    /// Faint smudges (3-8 % darker, 40-60 px) on mottled cloud: the cloud's own texture is as strong as the smudge, so a
+    /// local rule can't keep them apart; recurrence across frames does.
+    pub const LOOSE: Tuning = Tuning { grain_mult: 2.5, ring_ratio: 2.0 };
+}
+
+/// [`detect`] with the texture rules set by `tune`.
+pub fn detect_with(img: &Rgba8, sensitivity: f32, tune: &Tuning) -> Vec<DustSpot> {
     let (w, h) = (img.width, img.height);
     if w < 32 || h < 32 || img.data.len() < w * h {
         return Vec::new();
@@ -119,8 +142,8 @@ pub fn detect(img: &Rgba8, sensitivity: f32) -> Vec<DustSpot> {
         // darker than the surroundings (negative: brighter)
         let dark: Vec<f32> = bg.data.iter().zip(&sm.data).map(|(b, v)| b - v).collect();
         let grain = Grain::of(&dark, w, h);
-        let thr = |i: usize| (base * floor).max(5.0 * grain.at(i % w, i / w));
-        blobs.extend(extract(&dark, &fine, w, h, k, sigma, long, &thr));
+        let thr = |i: usize| (base * floor).max(tune.grain_mult * grain.at(i % w, i / w));
+        blobs.extend(extract(&dark, &fine, w, h, k, sigma, long, tune.ring_ratio, &thr));
     }
     // the finest scale first (a bigger scale's blob is wider for the blur alone), then the clearest: a blob centred inside a
     // kept one is part of it
@@ -241,7 +264,17 @@ fn neutral(img: &Rgba8, b: &Blob) -> Option<(f32, f32)> {
 
 /// Blobs of `dark` (`w`×`h`) at one scale that stand above the threshold `thr(pixel)`.
 #[allow(clippy::too_many_arguments)]
-fn extract(dark: &[f32], fine: &Plane, w: usize, h: usize, scale: usize, sigma: f32, long: f32, thr: &dyn Fn(usize) -> f32) -> Vec<Blob> {
+fn extract(
+    dark: &[f32],
+    fine: &Plane,
+    w: usize,
+    h: usize,
+    scale: usize,
+    sigma: f32,
+    long: f32,
+    ring_ratio: f32,
+    thr: &dyn Fn(usize) -> f32,
+) -> Vec<Blob> {
     let mut seeds: Vec<(f32, u32)> = dark.iter().enumerate().filter(|(i, v)| **v >= thr(*i)).map(|(i, v)| (*v, i as u32)).collect();
     seeds.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     let (rmin, amax) = ((0.0008 * long).max(1.0), 0.03 * long);
@@ -336,7 +369,7 @@ fn extract(dark: &[f32], fine: &Plane, w: usize, h: usize, scale: usize, sigma: 
             continue;
         }
         let rms = (sq / cnt as f32).sqrt();
-        if peak < RING_RATIO * rms || dim * 5 > cnt {
+        if peak < ring_ratio * rms || dim * 5 > cnt {
             continue;
         }
         // the steepest slope on the blob's edge

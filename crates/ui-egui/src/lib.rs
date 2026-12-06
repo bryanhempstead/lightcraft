@@ -207,6 +207,8 @@ mod tests_spacing_galleries;
 #[cfg(test)]
 mod tests_suggest;
 #[cfg(test)]
+mod tests_suggest_shoot;
+#[cfg(test)]
 mod tests_switch_library;
 #[cfg(test)]
 mod tests_targeted_drag;
@@ -412,6 +414,8 @@ pub struct LightcraftApp {
     pub dust_hidden: std::collections::HashSet<lightcraft_catalog::PhotoId>,
     /// The background dust search running now ([`suggest::dust_tick`]).
     pub dust_task: Option<std::sync::mpsc::Receiver<lightcraft_engine::remove_detect::DustCountDone>>,
+    /// The background same-spot-across-the-shoot search running now (a batch of the shoot's other frames, [`suggest::dust_tick`]).
+    pub dust_shoot_task: Option<std::sync::mpsc::Receiver<lightcraft_engine::dust_shoot::ShootDone>>,
     /// The photo the Develop view has shown since this time (seconds): its dust search waits for `dust_delay`.
     pub dust_watch: Option<(lightcraft_catalog::PhotoId, f64, std::sync::Weak<lightcraft_develop::DevelopSettings>)>,
     /// How long a photo is shown before its dust search starts (seconds; tests set 0).
@@ -593,6 +597,7 @@ impl LightcraftApp {
             denoise_hidden: Default::default(),
             dust_hidden: Default::default(),
             dust_task: None,
+            dust_shoot_task: None,
             dust_watch: None,
             dust_delay: 1.0,
             merge_tab: false,
