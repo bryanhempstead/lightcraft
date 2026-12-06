@@ -94,6 +94,11 @@ pub fn enhanced_source(p: &Photo) -> Option<Enhanced> {
     enhanced_for(p, &options_of(&p.develop))
 }
 
+/// Is the in-place result there, whole and made from this very key?
+pub(crate) fn product_ready(e: &Enhanced) -> bool {
+    lightcraft_denoise_core::product::is_current(&e.product, &e.key)
+}
+
 thread_local! {
     static ENHANCED: std::cell::RefCell<Option<Enhanced>> = const { std::cell::RefCell::new(None) };
 }
@@ -417,7 +422,8 @@ pub fn denoised_camera_rgb(
         if !lightcraft_enhance::job::bayer(raw) {
             return Ok(None);
         }
-        let options = Options { denoise: if amount.is_finite() { amount.clamp(1.0, 100.0) } else { 50.0 }, raw_details: false, super_resolution: false };
+        let options =
+            Options { denoise: if amount.is_finite() { amount.clamp(1.0, 100.0) } else { 50.0 }, raw_details: false, super_resolution: false };
         let models = lightcraft_enhance::job::Models { denoise: loaded::denoise(models_root)?, super_resolution: None };
         let stopped = std::sync::atomic::AtomicBool::new(false);
         let watch = |f: f32, s: &str| {

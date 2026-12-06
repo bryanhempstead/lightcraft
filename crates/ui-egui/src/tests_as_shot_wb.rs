@@ -51,6 +51,7 @@ fn decode(h: &mut Headless, info: SourceInfo) {
         own_profile: false,
         base: None,
         enhanced: None,
+        screen: false,
     };
     let r = job.run();
     assert!(r.loaded.as_ref().is_some_and(|l: &DecodedSource| l.info == Some(info)));

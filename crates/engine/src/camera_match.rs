@@ -676,7 +676,7 @@ fn small_lab(s: &mut Session, id: PhotoId, d: &DevelopSettings) -> Option<Vec<[f
     let mut job = s.render_job(id, 256, 256, false, true)?;
     job.key ^= d.hash64();
     job.settings = std::sync::Arc::new(chart_settings_keep_crop(d));
-    (job.cache, job.stages, job.view_cache) = (None, None, None);
+    (job.cache, job.stages, job.view_cache, job.standard_cache) = (None, None, None, None);
     let r = job.run();
     s.accept(&r);
     let img = r.rendered.ok()?.image;

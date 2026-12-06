@@ -222,6 +222,39 @@ pub fn bin_factor(raw: &lightcraft_raw::RawImage, max_edge: usize) -> Option<usi
     [8usize, 6, 4, 3, 2].into_iter().find(|&k| raw.can_bin(k) && (long / k >= need || (k == 3 && !raw.can_bin(2) && long / k >= need3)))
 }
 
+/// Sigma (px of the binned image) and strength of [`restore_binned_detail`]; tuned with
+/// `tests/fit_screen_source.rs` so a Fit view of the binned source has the detail of the full-size one.
+const BIN_DETAIL_SIGMA: f32 = 0.75;
+const BIN_DETAIL_AMOUNT: f32 = 0.3;
+
+/// Give a 2 × 2 binned source the bite of the full-size demosaic resampled to the same size: an unsharp mask on its
+/// luminance (in a square-root encoding, so bright areas do not ring), colour untouched. `luma` weighs the image's
+/// channels into luminance.
+pub fn restore_binned_detail(img: &mut Rgb32f, luma: [f32; 3]) {
+    let mut y = lightcraft_raster::Plane::new(img.width, img.height);
+    let width = img.width;
+    let src = &img.data;
+    lightcraft_raster::par_rows(&mut y.data, width, |row, out| {
+        for (x, o) in out.iter_mut().enumerate() {
+            let p = src[row * width + x];
+            *o = (luma[0] * p[0] + luma[1] * p[1] + luma[2] * p[2]).max(0.0).sqrt();
+        }
+    });
+    let blurred = lightcraft_raster::blur::gaussian(&y, BIN_DETAIL_SIGMA);
+    let (yd, bd) = (&y.data, &blurred.data);
+    lightcraft_raster::par_rows(&mut img.data, width, |row, out| {
+        for (x, p) in out.iter_mut().enumerate() {
+            let (s, b) = (yd[row * width + x], bd[row * width + x]);
+            if s <= 1e-4 {
+                continue;
+            }
+            let sharp = (s + BIN_DETAIL_AMOUNT * (s - b)).max(0.0);
+            let gain = ((sharp / s) * (sharp / s)).clamp(0.25, 4.0);
+            *p = p.map(|v| v * gain);
+        }
+    });
+}
+
 /// A raw's camera RGB for a source of at most `max_edge`: its in-place Enhance result when this load asked for one
 /// ([`crate::enhance::with_enhanced`]), else the mosaic binned straight to about the size needed, or demosaiced.
 /// `wb` is the as-shot white balance (camera multipliers) and `m` the camera → working-space matrix, which the
@@ -244,6 +277,11 @@ fn develop_source(raw: &lightcraft_raw::RawImage, max_edge: usize, wb: [f32; 3],
             // colour filter array into slow orange / teal bands (as in Camera Raw's own render, only stronger)
             if bayer {
                 lightcraft_raw::suppress_colour_moire(&mut img, wb, luma, k.unwrap_or(1));
+            }
+            // a Fit view of a big window is binned instead of demosaiced at full size and resampled: the 2 × 2 box
+            // is softer than that resample, so the loupe's own size gets the difference back
+            if k == Some(2) && screen_load() {
+                restore_binned_detail(&mut img, luma);
             }
             Ok(img)
         }
@@ -273,7 +311,15 @@ pub fn load_bytes(bytes: &[u8], max_edge: usize) -> Result<(Rgb32f, SourceInfo),
     let (own, base) = (own_profile(), base_profile());
     // (the scope may run on a pool thread: this load's in-place Enhance goes along)
     let enh = crate::enhance::current_enhanced();
-    rayon::scope(|_| crate::enhance::with_enhanced(enh, || load_bytes_now(std::borrow::Cow::Borrowed(bytes), max_edge, own, base)))
+    let screen = screen_load();
+    // (a stand-in noted on the pool thread is noted again on this one, where the job that asked for the load reads it)
+    let (r, proxy) = rayon::scope(|_| {
+        capture_proxy(|| crate::enhance::with_enhanced(enh, || load_bytes_now(std::borrow::Cow::Borrowed(bytes), max_edge, own, base, screen)))
+    });
+    if proxy {
+        note_proxy();
+    }
+    r
 }
 
 /// [`load_bytes`] taking the file's bytes: a raw file's bytes are freed as soon as it is decoded
@@ -281,11 +327,20 @@ pub fn load_bytes(bytes: &[u8], max_edge: usize) -> Result<(Rgb32f, SourceInfo),
 pub fn load_vec(bytes: Vec<u8>, max_edge: usize) -> Result<(Rgb32f, SourceInfo), String> {
     let (own, base) = (own_profile(), base_profile());
     let enh = crate::enhance::current_enhanced();
-    rayon::scope(move |_| crate::enhance::with_enhanced(enh, || load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, own, base)))
+    let screen = screen_load();
+    let (r, proxy) = rayon::scope(move |_| {
+        capture_proxy(|| crate::enhance::with_enhanced(enh, || load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, own, base, screen)))
+    });
+    if proxy {
+        note_proxy();
+    }
+    r
 }
 
 thread_local! {
     static OWN_PROFILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PROXY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BASE_PROFILE: std::cell::RefCell<Option<std::sync::Arc<str>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -301,6 +356,46 @@ pub fn with_base_profile<R>(id: Option<std::sync::Arc<str>>, f: impl FnOnce() ->
 
 pub(crate) fn base_profile() -> Option<std::sync::Arc<str>> {
     BASE_PROFILE.with(|c| c.borrow().clone())
+}
+
+/// Run `f` (a [`crate::media::FileLoader`] call on this thread) decoding a loupe's screen-level source
+/// ([`crate::media::SourceLevel::Screen`]): a raw binned 2 × 2 gets its detail back ([`restore_binned_detail`]). The job
+/// says so itself ([`crate::media::SourceRef::File`]`::screen`), not the loupe's size at decode time, which a resized
+/// window may have moved since.
+pub fn with_screen<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    // (put back by a guard: a loader that panics must not leave this thread decoding every later file as a screen source)
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SCREEN.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(SCREEN.with(|c| c.replace(on)));
+    f()
+}
+
+/// Run `f` (a [`crate::media::FileLoader`] call on this thread) and say whether what it decoded is only a stand-in for the
+/// photo (the camera's embedded JPEG of a raw that did not decode, [`note_proxy`]): such a picture is shown, but never
+/// kept as a preview of the photo.
+pub(crate) fn capture_proxy<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PROXY.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(PROXY.with(|c| c.replace(false)));
+    let r = f();
+    (r, PROXY.with(|c| c.get()))
+}
+
+/// The decode in progress (on this thread) is a stand-in for the photo, not the photo ([`capture_proxy`]).
+pub(crate) fn note_proxy() {
+    PROXY.with(|c| c.set(true));
+}
+
+pub(crate) fn screen_load() -> bool {
+    SCREEN.with(|c| c.get())
 }
 
 /// Run `f` (a [`crate::media::FileLoader`] call on this thread) decoding raws that carry a
@@ -369,9 +464,11 @@ fn load_bytes_now(
     max_edge: usize,
     own: bool,
     base: Option<std::sync::Arc<str>>,
+    screen: bool,
 ) -> Result<(Rgb32f, SourceInfo), String> {
     if lightcraft_raw::probe(&bytes).is_some() {
-        return crate::files::with_base_profile(base, || load_raw(bytes, max_edge, None, own)).map(|(img, info, _)| (img, info));
+        return with_screen(screen, || crate::files::with_base_profile(base, || load_raw(bytes, max_edge, None, own)))
+            .map(|(img, info, _)| (img, info));
     }
     load_rendered(bytes, max_edge)
 }
@@ -388,6 +485,7 @@ fn load_raw(
             Err(Ok(why)) if chart.is_some() => return Err(format!("unsupported raw ({why})")),
             Err(Ok(why)) => {
                 // show the camera's embedded JPEG (rendered, not raw) until the variant is supported
+                note_proxy();
                 return load_embedded_preview(&bytes, max_edge)
                     .map(|(img, info)| (img, info, lightcraft_color::D65))
                     .ok_or(format!("unsupported raw ({why}) without an embedded preview"));
@@ -1100,6 +1198,27 @@ pub(crate) mod tests {
         assert!(!src.raw);
         // no preview at all: a clear error, not a panic
         assert!(load_bytes(b"\0\0\0\x18ftypcrx \0\0\0\x01", 24).is_err());
+    }
+
+    /// The embedded JPEG of a raw that did not decode is a stand-in: the load says so on the thread that asked for it,
+    /// though the decode ran on a pool thread (a render worker's, like the loupe's and the read-ahead's).
+    #[test]
+    fn a_load_from_the_embedded_jpeg_says_it_is_a_stand_in_on_the_thread_that_asked() {
+        let b = cr3_with_preview(48, 32);
+        for as_vec in [false, true] {
+            let b = b.clone();
+            let (ok, proxy) = std::thread::spawn(move || {
+                let (r, proxy) = capture_proxy(|| if as_vec { load_vec(b, 24) } else { load_bytes(&b, 24) });
+                (r.is_ok(), proxy)
+            })
+            .join()
+            .unwrap();
+            assert!(ok, "it loads");
+            assert!(proxy, "load_vec: {as_vec}: the embedded JPEG is a stand-in");
+        }
+        // a plain decode is not one
+        let (_, proxy) = std::thread::spawn(|| capture_proxy(|| ())).join().unwrap();
+        assert!(!proxy);
     }
 
     /// Issue #10: a raw variant we can't decode imports as "preview only" with the decoder's

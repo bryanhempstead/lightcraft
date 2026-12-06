@@ -167,6 +167,8 @@ pub const INTERACTIVE_PRIORITY: u32 = 90;
 
 /// Neighbouring photos whose loupe render is kept as a texture ([`Slot::Ahead`]).
 pub const AHEAD_TEXTURES: usize = 3;
+/// A standard preview is the loupe's own picture only when its long edge is the asked one to within this many pixels.
+const STANDARD_SIZE_SLACK: usize = 2;
 /// Read-ahead renders (textures) running or queued at once: each is a raw decode and a render.
 pub const AHEAD_AT_ONCE: usize = 2;
 
@@ -206,6 +208,9 @@ pub struct Renderer {
     pub last_main_ms: f64,
     /// How long the last loupe render waited in the queue for a free worker.
     pub last_main_wait_ms: f64,
+    /// The loupe's picture is the photo's standard preview taken as it is (photo, job key): nothing was decoded or
+    /// rendered for it, so the warm-up of the draft stages is not started for it until he first drags something.
+    pub adopted_standard: Option<(PhotoId, u64)>,
     /// Loupe ([`Slot::Main`]) requests accepted (not already current or pending) since start.
     pub main_requests: u64,
     /// Jobs finished since start (for inspect/perf).
@@ -297,6 +302,7 @@ impl Renderer {
             tiles: HashMap::new(),
             last_main_ms: 0.0,
             last_main_wait_ms: 0.0,
+            adopted_standard: None,
             main_requests: 0,
             completed: 0,
             keep_pixels: false,
@@ -586,6 +592,45 @@ impl Renderer {
         true
     }
 
+    /// The loupe's stand-in for photo `id` (asked as quick job `quick_key`) is its standard preview at the loupe's size
+    /// (`edge` px): the finished picture, so it becomes the loupe's own ([`Slot::Main`], job key `key`) with nothing
+    /// to replace it. → whether it did. A stand-in of another look (an older edit), another size or another kind
+    /// (the embedded JPEG, a thumbnail) stays a stand-in.
+    pub fn adopt_standard(&mut self, id: PhotoId, quick_key: u64, key: u64, edge: usize) -> bool {
+        // (the exact size the loupe asks for, give or take the rounding of its two sides: a smaller picture drawn larger
+        // would be a soft one that nothing replaces)
+        let fits = |t: &Tex| {
+            t.photo == id
+                && t.key == quick_key
+                && t.quick == Some(QuickSource::Standard)
+                && t.size[0].max(t.size[1]).abs_diff(edge) <= STANDARD_SIZE_SLACK
+        };
+        if !self.textures.get(&Slot::Preview).is_some_and(fits) {
+            return false;
+        }
+        let Some(t) = self.textures.remove(&Slot::Preview) else { return false };
+        self.last_main_ms = t.ms;
+        self.last_main_wait_ms = 0.0;
+        self.drop_main();
+        self.textures.insert(Slot::Main, Tex { quick: None, key, ..t });
+        self.adopted_standard = Some((id, key));
+        // (the stand-in is gone: asking for it again later must not be turned away as "already tried")
+        self.quick_tried.remove(&Slot::Preview);
+        true
+    }
+
+    /// Is the stand-in asked as quick job `quick_key` still on its way (queued or running)?
+    pub fn quick_in_flight(&self, quick_key: u64) -> bool {
+        self.pending.get(&Slot::Preview).is_some_and(|p| p.0 == quick_key)
+    }
+
+    /// Has the stand-in asked as quick job `quick_key` for photo `id` come (or failed)? Until it has, a standard
+    /// preview that is known to exist is worth waiting for: it is what the loupe will show.
+    pub fn quick_settled(&self, id: PhotoId, quick_key: u64) -> bool {
+        self.textures.get(&Slot::Preview).is_some_and(|t| t.photo == id && t.key == quick_key)
+            || self.failed.get(&Slot::Preview).is_some_and(|f| f.0 == quick_key)
+    }
+
     /// The loupe's own render request is no longer wanted (the loupe took, or waits for, a render made ahead, or
     /// holds back for a held key): a queued one leaves the queue and a running one's result is ignored, so the
     /// photo just left no longer counts as busy work.
@@ -605,6 +650,11 @@ impl Renderer {
         self.pending.keys().any(|s| matches!(s, Slot::Ahead(_) | Slot::Cold(_)))
     }
 
+    /// The photos whose cache-only read-ahead job ([`Self::cold`]) waits or runs.
+    pub fn cold_ids(&self) -> Vec<PhotoId> {
+        self.pending.keys().filter_map(|s| if let Slot::Cold(id) = s { Some(*id) } else { None }).collect()
+    }
+
     /// Does a cache-only read-ahead job ([`Self::cold`]) wait or run?
     pub fn cold_busy(&self) -> bool {
         self.pending.keys().any(|s| matches!(s, Slot::Cold(_)))
@@ -619,6 +669,8 @@ impl Renderer {
             return false;
         }
         let Some(t) = self.textures.remove(&Slot::Ahead(id)) else { return false };
+        // (a render with its stages: the warm-up of the drag stages is not skipped for it)
+        self.adopted_standard = None;
         self.last_main_ms = t.ms;
         self.last_main_wait_ms = 0.0;
         self.drop_main();
@@ -732,6 +784,41 @@ impl Renderer {
             && t.quick.is_none()
         {
             t.key = 0;
+        }
+    }
+
+    /// A headless screenshot needs the photo textures' pixels: keep a CPU copy from now on, and ask again for the
+    /// textures made without one (what is on screen stays until the new one lands).
+    pub fn want_pixels(&mut self) {
+        if self.keep_pixels {
+            return;
+        }
+        self.keep_pixels = true;
+        // (the grid's thumbnails are not asked for again: a screenshot of the grid shows what has pixels)
+        for (_, t) in
+            self.textures.iter_mut().filter(|(s, t)| !matches!(s, Slot::Thumb(_) | Slot::ThumbQuick(_)) && t.pixels.is_none() && t.quick.is_none())
+        {
+            t.key = 0;
+        }
+        // (a detail layer at 100 % is drawn from its pieces: those made without pixels go and are cut again)
+        for v in self.tiles.values_mut().filter(|v| v.pieces.iter().any(|p| p.pixels.is_none())) {
+            v.clear();
+        }
+    }
+
+    /// The screenshot is taken: the CPU copies go (the loupe's own render keeps its copy, a picker reads it).
+    pub fn release_pixels(&mut self) {
+        if !self.keep_pixels {
+            return;
+        }
+        self.keep_pixels = false;
+        for (slot, t) in self.textures.iter_mut() {
+            if *slot != Slot::Main {
+                t.pixels = None;
+            }
+        }
+        for p in self.tiles.values_mut().flat_map(|v| v.pieces.iter_mut()) {
+            p.pixels = None;
         }
     }
 
@@ -1098,6 +1185,8 @@ impl Renderer {
                 }
             }
             if slot == Slot::Main {
+                // (a render of the loupe's own is the picture now, not a standard preview taken as it was)
+                self.adopted_standard = None;
                 self.last_main_ms = ms;
                 self.last_main_wait_ms = waited;
                 if crate::dial::log_enabled() {
@@ -1614,5 +1703,92 @@ mod thumbnail_tests {
             app.renderer.thumb(PhotoId(1)).unwrap().pixels.as_ref().unwrap().pixels.iter().flat_map(|c| c.to_array()).collect::<Vec<_>>(),
             expected.as_bytes()
         );
+    }
+    /// A standard preview becomes the loupe's own picture only at the size asked for (the two sides' rounding aside): a
+    /// smaller one drawn larger would be soft, and nothing would ever replace it.
+    #[test]
+    fn a_standard_preview_is_adopted_only_at_the_exact_size() {
+        let (mut app, _work, ctx) = fixture();
+        let stand_in = |app: &mut crate::LightcraftApp, size: [usize; 2]| {
+            let tex = ctx.load_texture("standard", egui::ColorImage::filled(size, egui::Color32::GRAY), egui::TextureOptions::LINEAR);
+            app.renderer.textures.insert(
+                Slot::Preview,
+                Tex {
+                    key: 42,
+                    photo: PhotoId(1),
+                    tex,
+                    size,
+                    histogram: None,
+                    ms: 1.0,
+                    quick: Some(QuickSource::Standard),
+                    pixels: None,
+                    hdr: None,
+                    hdr_histogram: None,
+                },
+            );
+        };
+        stand_in(&mut app, [2990, 2000]);
+        assert!(!app.renderer.adopt_standard(PhotoId(1), 42, 7, 3000), "ten pixels short is a soft picture");
+        assert!(app.renderer.textures.contains_key(&Slot::Preview), "it stays a stand-in");
+        stand_in(&mut app, [3000, 2000]);
+        assert!(!app.renderer.adopt_standard(PhotoId(1), 41, 7, 3000), "another stand-in job's picture is not this one");
+        assert!(app.renderer.adopt_standard(PhotoId(1), 42, 7, 3000));
+        let main = app.renderer.textures.get(&Slot::Main).expect("the loupe's texture");
+        assert_eq!((main.key, main.quick, main.size), (7, None, [3000, 2000]));
+        assert_eq!(app.renderer.adopted_standard, Some((PhotoId(1), 7)));
+        stand_in(&mut app, [2999, 2000]);
+        assert!(app.renderer.adopt_standard(PhotoId(1), 42, 8, 3000), "a pixel of rounding is the same size");
+        assert!(!app.renderer.quick_in_flight(42), "nothing was asked for");
+        // a step to a photo with a render made ahead: that picture has stages, so the first drag is not left to pay for them
+        assert_eq!(app.renderer.adopted_standard, Some((PhotoId(1), 8)));
+        let tex = ctx.load_texture("ahead", egui::ColorImage::filled([3000, 2000], egui::Color32::GRAY), egui::TextureOptions::LINEAR);
+        app.renderer.textures.insert(
+            Slot::Ahead(PhotoId(2)),
+            Tex {
+                key: 9,
+                photo: PhotoId(2),
+                tex,
+                size: [3000, 2000],
+                histogram: None,
+                ms: 1.0,
+                quick: None,
+                pixels: None,
+                hdr: None,
+                hdr_histogram: None,
+            },
+        );
+        assert!(app.renderer.take_ahead(PhotoId(2), 9));
+        assert_eq!(app.renderer.adopted_standard, None, "it is no standard preview taken as it was");
+    }
+
+    /// Pixels for a screenshot are made on demand: asking brings back the textures made without, but not the grid's
+    /// thumbnails, and letting go drops them again.
+    #[test]
+    fn a_screenshot_asks_for_pixels_of_the_loupe_but_not_of_the_grid() {
+        let (mut app, _work, ctx) = fixture();
+        app.renderer.keep_pixels = false;
+        let tex = |ctx: &egui::Context, key: u64| Tex {
+            key,
+            photo: PhotoId(1),
+            tex: ctx.load_texture("t", egui::ColorImage::filled([4, 4], egui::Color32::GRAY), egui::TextureOptions::LINEAR),
+            size: [4, 4],
+            histogram: None,
+            ms: 1.0,
+            quick: None,
+            pixels: None,
+            hdr: None,
+            hdr_histogram: None,
+        };
+        app.renderer.textures.insert(Slot::Main, tex(&ctx, 5));
+        app.renderer.textures.insert(Slot::Thumb(PhotoId(1)), tex(&ctx, 6));
+        app.renderer.want_pixels();
+        assert!(app.renderer.keep_pixels);
+        assert_eq!(app.renderer.textures.get(&Slot::Main).map(|t| t.key), Some(0), "the loupe's texture is asked for again, with pixels");
+        assert_eq!(app.renderer.textures.get(&Slot::Thumb(PhotoId(1))).map(|t| t.key), Some(6), "the grid is left alone");
+        app.renderer.textures.get_mut(&Slot::Thumb(PhotoId(1))).unwrap().pixels =
+            Some(Arc::new(egui::ColorImage::filled([4, 4], egui::Color32::GRAY)));
+        app.renderer.release_pixels();
+        assert!(!app.renderer.keep_pixels);
+        assert!(app.renderer.textures.get(&Slot::Thumb(PhotoId(1))).is_some_and(|t| t.pixels.is_none()));
     }
 }

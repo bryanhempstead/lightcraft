@@ -1,4 +1,6 @@
-//! Rendered thumbnails on disk: `<dir>/<2 hex>/<32 hex>.jpg`, bounded in bytes.
+//! Rendered thumbnails on disk: `<dir>/<2 hex>/<32 hex>.jpg`, bounded in bytes. A grouped cache
+//! ([`DiskCache::new_grouped`]) keeps `<dir>/<16 hex>/<32 hex>.jpg` instead: the key's top 64 bits name the folder, so
+//! everything of one photo can go at once ([`DiskCache::remove_group`]).
 //!
 //! The cache is disposable: files are written via temp + rename (readers never see partial
 //! files) but not fsynced; unreadable files are deleted and re-rendered. When the total size
@@ -19,9 +21,16 @@ use lightcraft_raster::Rgba8;
 use crate::Hash128;
 
 const QUALITY: u8 = 90;
+/// Quality of a [`DiskCache::new_hq`] cache's files: its pictures are shown as they are (4:4:4 chroma too), so the
+/// cache must not be the difference between them and a fresh render.
+const QUALITY_HQ: u8 = 95;
 
 pub struct DiskCache {
     dir: PathBuf,
+    /// High-quality files ([`QUALITY_HQ`], full chroma resolution).
+    hq: bool,
+    /// One folder per key group (the key's top 64 bits), not 256 shards.
+    grouped: bool,
     /// Bytes the cache may hold (changed in place by [`DiskCache::set_budget`]).
     budget: AtomicU64,
     /// Bytes on disk (`None` until first scanned).
@@ -33,8 +42,24 @@ pub struct DiskCache {
 
 impl DiskCache {
     pub fn new(dir: &Path, budget: u64) -> DiskCache {
+        DiskCache::build(dir, budget, false, false)
+    }
+
+    /// A cache whose files are shown as they are, not as thumbnails: [`QUALITY_HQ`], 4:4:4.
+    pub fn new_hq(dir: &Path, budget: u64) -> DiskCache {
+        DiskCache::build(dir, budget, true, false)
+    }
+
+    /// [`Self::new_hq`] with a folder per key group ([`Self::remove_group`]).
+    pub fn new_grouped(dir: &Path, budget: u64) -> DiskCache {
+        DiskCache::build(dir, budget, true, true)
+    }
+
+    fn build(dir: &Path, budget: u64, hq: bool, grouped: bool) -> DiskCache {
         DiskCache {
             dir: dir.to_path_buf(),
+            hq,
+            grouped,
             budget: AtomicU64::new(budget),
             total: Mutex::new(None),
             hits: AtomicU64::new(0),
@@ -60,7 +85,60 @@ impl DiskCache {
 
     fn path(&self, key: Hash128) -> PathBuf {
         let hex = key.to_string();
-        self.dir.join(&hex[..2]).join(format!("{hex}.jpg"))
+        let shard = if self.grouped { &hex[..16] } else { &hex[..2] };
+        self.dir.join(shard).join(format!("{hex}.jpg"))
+    }
+
+    /// Which cache directory this is (a number, for telling caches apart).
+    pub fn id(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.dir.hash(&mut h);
+        h.finish()
+    }
+
+    /// Delete every file of key group `group` (the top 64 bits of the keys) except `keep`'s: a photo's other
+    /// pictures go when it has a new one, or all of them when it leaves. Does nothing on an ungrouped cache.
+    /// → bytes freed.
+    pub fn remove_group(&self, group: u64, keep: Option<Hash128>) -> u64 {
+        if !self.grouped {
+            return 0;
+        }
+        let dir = self.dir.join(format!("{group:016x}"));
+        let Ok(rd) = std::fs::read_dir(&dir) else { return 0 };
+        let keep_name = keep.map(|k| format!("{k}.jpg"));
+        let mut freed = 0;
+        let mut left = false;
+        for f in rd.flatten() {
+            let name = f.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !is_cache_file(&format!("{group:016x}"), name) {
+                left = true;
+                continue;
+            }
+            if Some(name) == keep_name.as_deref() {
+                left = true;
+                continue;
+            }
+            // (a temp file of a write in progress is that write's: left)
+            if !name.ends_with(".jpg") {
+                left = true;
+                continue;
+            }
+            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            if std::fs::remove_file(f.path()).is_ok() {
+                freed += len;
+            } else {
+                left = true;
+            }
+        }
+        if !left {
+            let _ = std::fs::remove_dir(&dir);
+        }
+        if let Some(t) = self.total.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            *t = t.saturating_sub(freed);
+        }
+        freed
     }
 
     /// Where `key`'s file is (or would be).
@@ -114,7 +192,7 @@ impl DiskCache {
     }
 
     pub fn put(&self, key: Hash128, img: &Rgba8) {
-        let Some(bytes) = encode_jpeg(img) else { return };
+        let Some(bytes) = (if self.hq { encode_jpeg_hq(img) } else { encode_jpeg(img) }) else { return };
         let p = self.path(key);
         let Some(parent) = p.parent() else { return };
         if std::fs::create_dir_all(parent).is_err() {
@@ -123,6 +201,8 @@ impl DiskCache {
         // know the current total before adding (the first scan must not count this file twice)
         let _ = self.size();
         let tmp = p.with_extension(format!("tmp{:?}", std::thread::current().id()).replace(['(', ')'], ""));
+        // (a file written over: only the difference is new)
+        let before = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
         if std::fs::write(&tmp, &bytes).is_err() || std::fs::rename(&tmp, &p).is_err() {
             let _ = std::fs::remove_file(&tmp);
             return;
@@ -131,7 +211,7 @@ impl DiskCache {
         let over = {
             let mut t = self.total.lock().unwrap_or_else(|e| e.into_inner());
             let total = t.get_or_insert(0);
-            *total += bytes.len() as u64;
+            *total = total.saturating_sub(before) + bytes.len() as u64;
             *total > self.budget()
         };
         if over {
@@ -147,7 +227,7 @@ impl DiskCache {
         for sub in rd.flatten() {
             let sub_name = sub.file_name();
             let Some(sub_name) = sub_name.to_str() else { continue };
-            if !is_shard_name(sub_name) {
+            if !(if self.grouped { is_group_name(sub_name) } else { is_shard_name(sub_name) }) {
                 continue;
             }
             let Ok(files) = std::fs::read_dir(sub.path()) else { continue };
@@ -208,11 +288,16 @@ fn is_shard_name(s: &str) -> bool {
     s.len() == 2 && is_lower_hex(s)
 }
 
+/// A group directory name ([`DiskCache::new_grouped`]): sixteen lowercase hex digits.
+fn is_group_name(s: &str) -> bool {
+    s.len() == 16 && is_lower_hex(s)
+}
+
 /// Whether `name` inside shard directory `shard` is a file this cache wrote: `<32 hex>.jpg`
 /// (whose first two digits are the shard) or a `<32 hex>.tmp<alphanumeric>` temp file of
 /// [`DiskCache::put`]. Anything else in the cache directory belongs to someone else.
 pub fn is_cache_file(shard: &str, name: &str) -> bool {
-    if !is_shard_name(shard) {
+    if !is_shard_name(shard) && !is_group_name(shard) {
         return false;
     }
     let Some((stem, ext)) = name.split_once('.') else { return false };
@@ -224,6 +309,15 @@ pub fn is_cache_file(shard: &str, name: &str) -> bool {
 
 /// Encode a thumbnail as the cache stores it (JPEG, RGB, 4:2:0).
 pub fn encode_jpeg(img: &Rgba8) -> Option<Vec<u8>> {
+    encode(img, QUALITY, jpeg_encoder::SamplingFactor::R_4_2_0)
+}
+
+/// Encode a picture that is shown as it is ([`DiskCache::new_hq`]): quality 95, full chroma resolution.
+pub fn encode_jpeg_hq(img: &Rgba8) -> Option<Vec<u8>> {
+    encode(img, QUALITY_HQ, jpeg_encoder::SamplingFactor::R_4_4_4)
+}
+
+fn encode(img: &Rgba8, quality: u8, sampling: jpeg_encoder::SamplingFactor) -> Option<Vec<u8>> {
     if img.width == 0 || img.height == 0 || img.width > u16::MAX as usize || img.height > u16::MAX as usize {
         return None;
     }
@@ -232,8 +326,8 @@ pub fn encode_jpeg(img: &Rgba8) -> Option<Vec<u8>> {
         rgb.extend_from_slice(&p[..3]);
     }
     let mut out = Vec::new();
-    let mut enc = jpeg_encoder::Encoder::new(&mut out, QUALITY);
-    enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_2_0);
+    let mut enc = jpeg_encoder::Encoder::new(&mut out, quality);
+    enc.set_sampling_factor(sampling);
     enc.encode(&rgb, img.width as u16, img.height as u16, jpeg_encoder::ColorType::Rgb).ok()?;
     Some(out)
 }

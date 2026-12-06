@@ -313,3 +313,146 @@ fn the_decoded_sources_of_the_photos_read_ahead_are_kept_for_the_first_drag_afte
         .any(|l| matches!(h.app.session.media.source_ref(&photo, l), SourceRef::Loaded(_)));
     assert!(loaded, "the source of the photo two on is in the session's cache");
 }
+
+/// The loupe's long edge (pixels) of the picture it shows now.
+fn shown_edge(h: &Headless) -> usize {
+    h.app.renderer.textures.get(&Slot::Main).map_or(0, |t| t.size[0].max(t.size[1]))
+}
+
+/// Settle on the first photo, wait for its standard preview to be kept, walk two photos on and settle there.
+fn photo_with_its_preview_left_behind() -> (Headless, lightcraft_catalog::PhotoId, usize) {
+    let mut h = app();
+    assert!(h.settle(T), "{}", h.app.renderer.diagnose());
+    let a = active(&h);
+    let edge = shown_edge(&h);
+    assert!(edge > 0);
+    let t0 = std::time::Instant::now();
+    while !h.app.session.standard_ready(a, true, edge) {
+        assert!(t0.elapsed() < T, "its standard preview is kept: {}", h.app.renderer.diagnose());
+        h.step();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for _ in 0..2 {
+        h.app.run("library.next", json!({})).expect("library.next");
+        h.step();
+    }
+    assert_ne!(active(&h), a);
+    assert!(h.settle(T), "{}", h.app.renderer.diagnose());
+    // (nothing is kept as a texture for it any more: only the standard preview on disk and in memory)
+    h.app.renderer.retain_ahead(Some(active(&h)), &[active(&h)]);
+    assert!(!h.app.renderer.textures.contains_key(&Slot::Ahead(a)));
+    (h, a, edge)
+}
+
+#[test]
+fn a_photo_with_its_standard_preview_shows_it_as_the_final_picture_and_never_swaps() {
+    let (mut h, a, _) = photo_with_its_preview_left_behind();
+    let asked = h.app.renderer.main_requests;
+    for _ in 0..2 {
+        h.app.run("library.previous", json!({})).expect("library.previous");
+        h.step();
+    }
+    assert_eq!(active(&h), a);
+    // the picture that comes is the standard preview, and it is the loupe's own render at once
+    assert!(
+        h.step_until(T, |h| h.app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == a && t.quick.is_none())),
+        "{}",
+        h.app.renderer.diagnose()
+    );
+    let (key, first) = {
+        let t = h.app.renderer.textures.get(&Slot::Main).expect("the loupe's texture");
+        (t.key, t.pixels.clone().expect("its pixels"))
+    };
+    assert_eq!(h.app.renderer.main_requests, asked, "no render of its own was started for it");
+    // … and nothing replaces it afterwards
+    assert!(h.settle(T), "{}", h.app.renderer.diagnose());
+    for _ in 0..60 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let t = h.app.renderer.textures.get(&Slot::Main).expect("the loupe's texture");
+    assert_eq!((t.photo, t.quick, t.key), (a, None, key), "the same picture");
+    assert!(t.pixels.as_ref().is_some_and(|p| p.pixels == first.pixels), "pixel for pixel the one first shown");
+    assert_eq!(h.app.renderer.main_requests, asked, "no sharp render came after it");
+    assert_eq!(h.app.loupe_shown.map(|s| s.0), Some(a));
+}
+
+#[test]
+fn an_edit_or_a_resize_makes_the_standard_preview_no_preview_of_the_picture() {
+    let (mut h, a, edge) = photo_with_its_preview_left_behind();
+    assert!(h.app.session.standard_ready(a, true, edge));
+    // another size is another preview: a picture drawn larger than it was made would be soft, and nothing replaces it
+    assert!(!h.app.session.standard_ready(a, true, edge + 640));
+    assert!(!h.app.session.standard_ready(a, true, edge + 1), "the exact long edge, not a size class");
+    assert!(!h.app.session.standard_ready(a, true, edge - 1));
+    // an edit of the photo: its old preview is none
+    h.app.run("library.select", json!({"ids": [a.0], "active": a.0})).expect("library.select");
+    h.step();
+    h.app.run("develop.set", json!({"values": {"light.exposure": 0.7}})).expect("develop.set");
+    assert!(!h.app.session.standard_ready(a, true, edge), "the preview of the old look is not this photo's");
+    // undo: the old look is the look again, and its preview is still there
+    h.app.run("edit.undo", json!({})).expect("edit.undo");
+    assert!(h.app.session.standard_ready(a, true, edge));
+}
+
+/// The loupe has the photo's own picture, or is on its way to it (a render of its own is requested). Never neither.
+fn loupe_has_or_asks(h: &Headless, id: lightcraft_catalog::PhotoId) -> bool {
+    h.app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == id && t.quick.is_none()) || h.app.renderer.is_pending(Slot::Main)
+}
+
+#[test]
+fn stepping_back_to_a_photo_whose_standard_was_adopted_before_never_leaves_the_loupe_waiting_for_ever() {
+    let (mut h, a, _) = photo_with_its_preview_left_behind();
+    // back on `a`: its standard preview is adopted (the stand-in texture goes, the stand-in was "tried")
+    for _ in 0..2 {
+        h.app.run("library.previous", json!({})).expect("library.previous");
+        h.step();
+    }
+    assert_eq!(active(&h), a);
+    assert!(h.step_until(T, |h| loupe_has_or_asks(h, a)), "{}", h.app.renderer.diagnose());
+    assert!(h.settle(T), "{}", h.app.renderer.diagnose());
+    // one step on (a render made ahead, so no stand-in is asked for), and straight back before `a` has one made
+    let x = next_of(&mut h);
+    h.app.run("library.next", json!({})).expect("library.next");
+    h.step();
+    assert_eq!(active(&h), x);
+    h.app.run("library.previous", json!({})).expect("library.previous");
+    h.app.renderer.retain_ahead(Some(a), &[a]);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(active(&h), a);
+    assert!(h.step_until(Duration::from_secs(20), |h| loupe_has_or_asks(h, a)), "it never rendered: {}", h.app.renderer.diagnose());
+    assert!(h.settle(T), "{}", h.app.renderer.diagnose());
+    assert!(h.app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == a && t.quick.is_none()));
+}
+
+#[test]
+fn whatever_the_steps_the_loupe_ends_up_with_the_photo_or_asks_for_it() {
+    let (mut h, _, _) = photo_with_its_preview_left_behind();
+    // a walk back and forth with different pauses between the steps
+    let walk: [(&str, usize); 10] = [
+        ("library.previous", 0),
+        ("library.previous", 1),
+        ("library.next", 0),
+        ("library.next", 2),
+        ("library.next", 0),
+        ("library.previous", 5),
+        ("library.previous", 0),
+        ("library.next", 1),
+        ("library.previous", 0),
+        ("library.previous", 30),
+    ];
+    for (cmd, frames) in walk {
+        h.app.run(cmd, json!({})).expect("a step");
+        for _ in 0..frames {
+            h.step();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let id = active(&h);
+        assert!(h.step_until(Duration::from_secs(20), |h| loupe_has_or_asks(h, id)), "after {cmd}: {}", h.app.renderer.diagnose());
+    }
+    let id = active(&h);
+    assert!(h.settle(T), "{}", h.app.renderer.diagnose());
+    assert!(h.app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == id && t.quick.is_none()));
+}

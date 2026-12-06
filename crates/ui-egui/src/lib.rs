@@ -526,6 +526,9 @@ pub struct LightcraftApp {
     /// coordinates of its four corners (top-left clockwise) and the texture's pixel size (tests check
     /// that the photo is neither stretched nor squashed).
     pub reframe_drawn: std::cell::Cell<Option<(egui::Rect, [egui::Pos2; 4], [usize; 2])>>,
+    /// The loupe's render that replaced a stand-in, and when (egui time) it first showed: it fades in over the
+    /// stand-in ([`panels::detail`]). The time is -infinity for a render that came with no stand-in to fade from.
+    pub loupe_fade: std::cell::Cell<(u64, f64)>,
     /// Control requests to handle again next frame (`control::Outcome::Retry`) and how often they were.
     pub control_retry: Vec<(ControlRequest, u8)>,
     /// The host's MIDI input status for the ctrl. page ("2 inputs: Monogram…", an error).
@@ -642,6 +645,7 @@ impl LightcraftApp {
             reframe_keys: Vec::new(),
             reframe_pin: None,
             reframe_drawn: std::cell::Cell::new(None),
+            loupe_fade: std::cell::Cell::new((0, f64::NEG_INFINITY)),
             control_retry: Vec::new(),
             midi_status: String::new(),
             left_off: leftoff::Tracker::default(),
@@ -682,8 +686,8 @@ impl LightcraftApp {
 
     pub fn with_control(mut self, rx: Receiver<ControlRequest>) -> Self {
         self.control_rx = Some(rx);
-        // keep CPU copies of photo textures so `ui.screenshot {"headless": true}` can draw them
-        self.renderer.keep_pixels = true;
+        // (CPU copies of the photo textures are made only while a headless `ui.screenshot` needs them:
+        // [`render::Renderer::want_pixels`])
         self
     }
 
@@ -1020,6 +1024,9 @@ impl LightcraftApp {
     }
 
     fn push_screenshot(&mut self, path: Option<String>, headless: bool, reply: Sender<ControlResponse>) {
+        if headless && !self.headless_host {
+            self.renderer.want_pixels();
+        }
         self.screenshot_token += 1;
         let now = now_ms();
         self.pending_screenshots.push(PendingShot {
@@ -1064,6 +1071,7 @@ impl LightcraftApp {
                 s.sent_at = None;
                 s.headless = true;
                 s.deadline = now + SCREENSHOT_SETTLE_MS;
+                self.renderer.want_pixels();
             }
             s.frames += 1;
             let ready = now >= s.not_before && s.frames >= 3 && (!busy || now > s.deadline);
@@ -1086,6 +1094,10 @@ impl LightcraftApp {
         });
         shots.append(&mut self.pending_screenshots);
         self.pending_screenshots = shots;
+        // (the CPU copies are for the screenshots in the queue: none is headless any more, they go)
+        if !self.headless_host && !self.pending_screenshots.iter().any(|s| s.headless) {
+            self.renderer.release_pixels();
+        }
         if !self.pending_screenshots.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }

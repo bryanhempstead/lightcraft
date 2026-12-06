@@ -197,6 +197,8 @@ pub fn load(path: &Path) -> Result<crate::media::DecodedSource, String> {
         own_profile: false,
         base: None,
         enhanced: None,
+        screen_edge: None,
+        proxy: true,
     })
 }
 

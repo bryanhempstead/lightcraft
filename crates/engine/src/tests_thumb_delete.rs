@@ -318,3 +318,92 @@ fn no_other_command_deletes_a_tile() {
     assert!(all.iter().flatten().all(|f| f.exists()));
     cleanup(&dir);
 }
+
+/// The loupe's standard preview of `id` at `edge` px, written (with the disk write done).
+fn render_standard(s: &mut Session, id: PhotoId, edge: usize) -> PathBuf {
+    let mut job = s.standard_loupe_job(id, edge, edge).unwrap();
+    job.request.quality = lightcraft_pipeline::Quality::Full;
+    let (cache, key) = job.standard_cache.clone().unwrap();
+    assert!(job.run().rendered.is_ok());
+    let file = cache.disk().unwrap().path_of(key);
+    for _ in 0..250 {
+        if file.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(file.exists(), "the standard preview's disk write");
+    file
+}
+
+fn wait_gone(file: &Path) -> bool {
+    for _ in 0..250 {
+        if !file.exists() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
+}
+
+/// A photo's standard previews are one folder: a new one (another edit, another size) takes the older ones with it, and
+/// a photo that goes to the Trash takes the folder; other photos keep theirs.
+#[test]
+fn a_new_standard_preview_replaces_the_old_and_a_trashed_photo_takes_its_standard_previews() {
+    let dir = temp_dir("td-standard");
+    let (mut s, ids, _) = setup(&dir, 2);
+    let (a, b) = (ids[0], ids[1]);
+    let first = render_standard(&mut s, a, 64);
+    let other = render_standard(&mut s, b, 64);
+    assert_eq!(first.parent().map(|p| p.file_name().map(|n| n.len())), Some(Some(16)), "one folder per photo");
+    // another size of the same photo: the first is gone once the new one is written
+    let second = render_standard(&mut s, a, 96);
+    assert_ne!(first, second);
+    assert_eq!(first.parent(), second.parent(), "the photo's folder");
+    assert!(wait_gone(&first), "the older preview left with the newer one");
+    assert!(second.exists());
+    // an edit: the same
+    let mut set = lightcraft_develop::DevelopSettings::default();
+    set.light.exposure = 0.5;
+    s.catalog.apply(Op::SetDevelop { id: a, settings: Arc::new(set), label: "edit".into(), edited: None }).unwrap();
+    let third = render_standard(&mut s, a, 96);
+    assert_ne!(second, third);
+    assert!(wait_gone(&second), "the previous edit's preview left");
+    // trashing the photo: its folder goes, the other photo's stays
+    let dir_of_a = third.parent().unwrap().to_path_buf();
+    let r = delete_from_disk(&mut s, &[a]).unwrap();
+    assert_eq!(r["removed"], 1, "{r}");
+    assert!(!dir_of_a.exists(), "its standard previews went with it");
+    assert!(other.exists(), "other photos keep theirs");
+    let disk = s.media.standard.disk().unwrap();
+    assert_eq!(disk.size(), std::fs::metadata(&other).unwrap().len(), "the store's byte count followed the deletions");
+    cleanup(&dir);
+}
+
+/// A copy of a photo (a virtual copy shares its master's file, with edits of its own) has standard previews of its
+/// own: neither takes the other's when it writes a new one, and the one that stays keeps them when the other goes.
+#[test]
+fn a_copy_of_a_photo_keeps_its_own_standard_previews_beside_the_masters() {
+    let dir = temp_dir("td-standard-dup");
+    let (mut s, ids, _) = setup(&dir, 1);
+    // (a virtual copy: the master's very file, a photo of its own)
+    let mut vc = (**s.catalog.photo(ids[0]).unwrap()).clone();
+    vc.id = s.catalog.alloc_photo_id();
+    let dup = vc.id;
+    s.commit("add", Op::AddPhoto { photo: Box::new(vc) }).unwrap();
+    let master = render_standard(&mut s, ids[0], 64);
+    let copy = render_standard(&mut s, dup, 64);
+    assert_ne!(master.parent(), copy.parent(), "a folder each");
+    // new pictures of one (another size) leave the other's alone
+    let again = render_standard(&mut s, dup, 96);
+    assert!(wait_gone(&copy), "the copy's own older one left");
+    assert!(master.exists(), "the master's is not the copy's to replace");
+    assert!(again.exists());
+    // the master goes (its tiles are dropped, the copy stays): the copy keeps its previews
+    let gone = s.catalog.photo(ids[0]).unwrap().clone();
+    s.queue_tile_drops(&[gone]);
+    s.finish_tile_drops(true);
+    assert!(wait_gone(&master), "the master's went with it");
+    assert!(again.exists(), "the copy's stay");
+    cleanup(&dir);
+}

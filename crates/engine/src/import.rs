@@ -1278,6 +1278,8 @@ impl Session {
             cache: None,
             stages: None,
             view_cache: None,
+            standard_cache: None,
+            source_need: 0,
             lens_facts: None,
             context: None,
         };
@@ -1285,7 +1287,7 @@ impl Session {
             (Some(l), MediaKind::Raw) => Some((c.path.clone(), l.clone(), edge)),
             _ => None,
         };
-        Some(crate::media::QuickJob { request_id: 0, photo: id, key, cached: Vec::new(), embedded, small: Some(Box::new(small)) })
+        Some(crate::media::QuickJob { request_id: 0, photo: id, key, standard: None, cached: Vec::new(), embedded, small: Some(Box::new(small)) })
     }
 
     /// Use the system clock for import/edit times (native hosts).

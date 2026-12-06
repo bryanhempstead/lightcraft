@@ -307,8 +307,24 @@ pub fn set_imported_dirs(dirs: Vec<PathBuf>) {
     invalidate_profiles();
 }
 
+/// The camera profiles and looks Adobe's folders hold ([`crate::render_inputs::key`]): every `.dcp` under
+/// `CameraProfiles/` (`Camera/<model>/…` too), LightCraft's imported ones, and every look `.xmp` under `Settings/`.
+pub(crate) fn dirs_signature() -> u64 {
+    use crate::render_inputs::tree_stamp;
+    let mut h = lightcraft_preview::Hasher128::new();
+    for d in camera_raw_dirs() {
+        h.str(&d.to_string_lossy()).u64(tree_stamp(&d.join("CameraProfiles"), 4, "dcp")).u64(tree_stamp(&d.join("Settings"), 5, "xmp"));
+    }
+    let extra: Vec<PathBuf> = EXTRA_DIRS.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    for d in extra {
+        h.str(&d.to_string_lossy()).u64(tree_stamp(&d, 3, "dcp"));
+    }
+    h.finish().0 as u64
+}
+
 /// Forget the camera-profile listings (after an import or delete).
 pub fn invalidate_profiles() {
+    crate::render_inputs::bump();
     *IMPORTED.lock().unwrap_or_else(PoisonError::into_inner) = None;
     *BY_CAMERA.lock().unwrap_or_else(PoisonError::into_inner) = None;
     *PROFILES_LOADED.lock().unwrap_or_else(PoisonError::into_inner) = None;

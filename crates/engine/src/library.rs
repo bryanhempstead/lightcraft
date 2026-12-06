@@ -7,6 +7,7 @@
 //!   presets.json   view.json        (user presets + favourites; last source/sort/selection)
 //!   prefs.json     (library preferences: XMP sidecars, import defaults, cache size, last export)
 //!   thumbs/        (rendered thumbnail cache, safe to delete)
+//!   standard/      (the loupe's finished pictures, one folder per photo, 2 GB at most; safe to delete)
 //!   Originals/     (photos imported with "copy into library")
 //! ```
 //!
