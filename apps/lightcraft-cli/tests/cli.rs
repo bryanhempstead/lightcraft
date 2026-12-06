@@ -408,3 +408,30 @@ fn warnings_are_logged_on_stderr() {
     let off = run("off");
     assert!(!off.contains("names no known backend"), "{off}");
 }
+
+#[test]
+fn run_uses_todays_date_for_gallery_name_tokens() {
+    // the engine's own sessions keep a fixed clock for tests (2026-09-30); a real `run` must not
+    let base = tmp("gallery-date");
+    let _ = std::fs::remove_dir_all(&base);
+    let (store, sb, folder) = (base.join("galleries"), base.join("sb"), base.join("out"));
+    std::fs::create_dir_all(&base).unwrap();
+    let script = json!({"command": "gallery.create", "params": {"name": "{date}", "folder": folder, "export": {"longEdge": 32}}}).to_string();
+    let mut child = Command::new(BIN)
+        .args(["run", "--demo", "--script", "-"])
+        .env("LIGHTCRAFT_GALLERIES_DIR", &store)
+        .env("LIGHTCRAFT_SECOND_BRAIN_DIR", &sb)
+        .env("LIGHTCRAFT_GALLERY_PORT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let line: Value = serde_json::from_str(String::from_utf8_lossy(&o.stdout).lines().next().unwrap()).unwrap();
+    let today = lightcraft_engine::gallery_names::date_label(&lightcraft_engine::import::system_clock());
+    assert_eq!(line["result"]["record"]["name"], today.as_str(), "{line}");
+    assert_ne!(today, "30.Sep.2026", "the test would prove nothing on the fixed date");
+}

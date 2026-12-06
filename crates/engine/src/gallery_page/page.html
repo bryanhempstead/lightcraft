@@ -43,6 +43,9 @@
   .cell.dragging{opacity:.35;transform:scale(.94) rotate(-1.5deg)!important}
   .cell.over{outline:2px solid var(--ink);outline-offset:3px}
   .cell.doc{background:transparent}.cell.doc canvas,.cell.doc img{object-fit:cover}   /* the page fills its cell — no white edge */
+  .cell .playg{position:absolute;left:50%;top:50%;width:46px;height:46px;margin:-23px 0 0 -23px;border-radius:50%;background:var(--glass);pointer-events:none}
+  .cell .playg::after{content:"";position:absolute;left:18px;top:13px;border-style:solid;border-width:10px 0 10px 16px;border-color:transparent transparent transparent var(--ink)}
+  .cell.nofilm{background:#1c1a17}
   .cell .kind{position:absolute;left:8px;bottom:8px;font-size:10px;letter-spacing:.06em;padding:3px 7px;background:var(--glass);color:var(--ink);pointer-events:none}
   .cell.port{aspect-ratio:3/4}
   .cell.wide{aspect-ratio:3/2}
@@ -416,7 +419,8 @@ function flipRender(){
     el.classList.add('in');el.animate([{transform:'translate('+dx+'px,'+dy+'px) scale('+sx+')'},{transform:'none'}],{duration:420,easing:'cubic-bezier(.22,.61,.36,1)'});});
 }
 // the page only renders after the password check, so it can carry pw on data requests
-const u=(p)=>p+(p.includes('?')?'&':'?')+'k='+K+(PW?'&pw='+encodeURIComponent(PW):'')+(C?'&c='+encodeURIComponent(C):'');
+const PV=new URLSearchParams(location.search).get('preview')==='1';   // the owner looking: every request says so (never counted, and a held gallery still shows)
+const u=(p)=>p+(p.includes('?')?'&':'?')+'k='+K+(PW?'&pw='+encodeURIComponent(PW):'')+(C?'&c='+encodeURIComponent(C):'')+(PV?'&preview=1':'');
 function refreshSel(){q('#selN').textContent=sel.size;q('#barN').textContent=sel.size;q('#bar').classList.toggle('show',sel.size>0);
   document.querySelectorAll('.heart').forEach(h=>h.classList.toggle('on',sel.has(h.dataset.n)));}
 function saveSel(){fetch(u('/api/g/'+ID+'/select'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({selected:[...sel]})}).catch(()=>{});}
@@ -437,15 +441,15 @@ async function pdfThumb(n,cv){
     const v=pg.getViewport({scale:1}),vp=pg.getViewport({scale:420/Math.max(v.width,v.height)});cv.width=vp.width;cv.height=vp.height;
     const x=cv.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,cv.width,cv.height);await pg.render({canvasContext:x,viewport:vp}).promise;doc.destroy();}catch(_){}
 }
-// films in the grid play silently, on a loop, from a small cached copy (480px, 15 fps)
+// films in the grid show their poster frame with a play mark (made on the first ask and cached); a click opens the player
 function makeMediaCell(n,k){
   const c=document.createElement('div');c.className='cell'+(k==='pdf'?' doc port':'');
   if(k==='pdf'){const im=document.createElement('img');im.alt='';im.className='on';im.onload=()=>show(c);
     im.onerror=()=>{im.remove();const cv=document.createElement('canvas');c.prepend(cv);pdfThumb(n,cv).then(()=>show(c));};   // no preview made yet: draw it here
     im.src=u('/pthumb/'+ID+'/'+encPath(n))+'&v=2';c.appendChild(im);}   // v: a new preview size must not come from a cache
-  else{const v=document.createElement('video');v.muted=true;v.defaultMuted=true;v.setAttribute('muted','');v.loop=true;v.autoplay=true;v.playsInline=true;v.setAttribute('playsinline','');v.preload='auto';
-    v.poster=u('/vthumb/'+ID+'/'+encPath(n));v.src=u('/vprev/'+ID+'/'+encPath(n));
-    v.onloadedmetadata=()=>{if(v.videoHeight>v.videoWidth)c.classList.add('port');show(c);};c.appendChild(v);v.oncanplay=()=>{if(v.paused)v.play().catch(()=>{});};}
+  else{const im=document.createElement('img');im.alt='';im.className='on';im.onload=()=>{if(im.naturalHeight>im.naturalWidth)c.classList.add('port');show(c);};
+    im.onerror=()=>{im.remove();c.classList.add('nofilm');show(c);};   // no poster could be made: a plain dark tile with the play mark
+    im.src=u('/vthumb/'+ID+'/'+encPath(n));c.appendChild(im);c.insertAdjacentHTML('beforeend','<span class="playg"></span>');}
   c.insertAdjacentHTML('beforeend','<span class="kind">'+(k==='pdf'?'pdf.':'film.')+'</span>');
   c.onclick=()=>openViewer(n);wireDrag(c,n);
   if(reveal)reveal.observe(c);setTimeout(()=>show(c),4000);
@@ -459,7 +463,7 @@ function makeCell(n,big){
   im.loading='lazy';im.decoding='async';im.alt='';
   im.onload=()=>{im.classList.add('on');show(c);if(!big&&!DIMS[n]&&im.naturalHeight>im.naturalWidth)c.classList.add('port')};
   im.onerror=()=>show(c);
-  im.src=k==='gif'?u('/dl/'+ID+'/'+encPath(n))+'&view=1':u('/'+(big?'view':'thumb')+'/'+ID+'/'+encodeURIComponent(n));   // a GIF plays in its cell
+  im.src=u('/'+(big||k==='gif'?'view':'thumb')+'/'+ID+'/'+encodeURIComponent(n));   // a GIF plays in its cell (the view route sends it as it is)
   c.appendChild(im);
   c.onclick=e=>{if(e.target.closest('.heart'))return;cur=photos.indexOf(n);openLB()};
   c.querySelector('.heart').onclick=()=>toggle(n);wireDrag(c,n);
@@ -565,7 +569,7 @@ function warmLB(){
 }
 function showLB(){const n=photos[cur],im=q('#lbimg');im.classList.remove('ready');lbZoom();
   im.onload=()=>{im.classList.add('ready');warmLB();};
-  im.src=/\.gif$/i.test(n)?u('/dl/'+ID+'/'+encPath(n))+'&view=1':u('/view/'+ID+'/'+encodeURIComponent(n));   // a GIF keeps moving when it's big
+  im.src=u('/view/'+ID+'/'+encodeURIComponent(n));   // a GIF keeps moving when it's big (the view route sends it as it is)
   const h=q('#lbheart');if(h){h.classList.toggle('on',sel.has(n));h.innerHTML=IC_HEART+(sel.has(n)?' favorited':' favorite');}}
 // The photo on screen is a preview, so a plain "save image" would hand them the
 // downsized one. Long-press (or right-click) the lightbox image and it runs the

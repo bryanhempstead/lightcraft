@@ -255,7 +255,10 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                     if let Some(added) = lightcraft_engine::export::add_to_catalog(&mut app.session, &task_opts, &files) {
                         log::info!("export: added to the catalog: {added}");
                     }
-                    app.last_export_result = Some(json!({"files": files, "cancelled": cancelled}));
+                    // the same tally as the CLI / MCP report (total, exported, failed, failures)
+                    let mut result = lightcraft_engine::export::batch_report(&files, total);
+                    result["cancelled"] = json!(cancelled);
+                    app.last_export_result = Some(result);
                     m
                 }
                 Err(e) => e,

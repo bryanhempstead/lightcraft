@@ -603,6 +603,340 @@ fn gallery_sync_has_nothing_to_do_without_a_second_brain_and_never_blocks() {
     s.second_brain_dir = Some(t.0.join("sb"));
     std::fs::create_dir_all(t.0.join("sb").join("client")).unwrap();
     let r = s.execute("gallery.sync", &json!({"now": true})).unwrap();
-    assert!(["off", "in_step", "waiting"].contains(&r["state"].as_str().unwrap()), "{r}");
+    assert!(["off", "starting", "in_step", "waiting"].contains(&r["state"].as_str().unwrap()), "{r}");
     crate::gallery_sync::stop(&t.0.join("galleries"));
+}
+
+// ---------- the data and command bugs of the 12-05 tester run
+
+/// A session with real files in its library (`n` JPEGs in `<t>/<shoot>/`), its own galleries folder.
+fn files_session(t: &Tmp, shoot_name: &str, n: usize) -> (Session, Vec<u64>) {
+    let d = t.0.join(shoot_name);
+    std::fs::create_dir_all(&d).unwrap();
+    let paths: Vec<String> = (0..n)
+        .map(|i| {
+            let p = d.join(format!("P{}.jpg", i + 1));
+            std::fs::write(&p, jpeg(64, 48, [30 + 40 * i as u8, 90, 160])).unwrap();
+            p.to_string_lossy().to_string()
+        })
+        .collect();
+    let mut s = Session::new().with_fs();
+    s.galleries_dir = Some(t.0.join("galleries"));
+    s.gallery_port = Some(0);
+    s.gallery_loopback = true;
+    s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let mut ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    ids.sort_unstable();
+    assert_eq!(ids.len(), n);
+    (s, ids)
+}
+
+fn photo_names(s: &mut Session, id: &str) -> Vec<String> {
+    let g = s.execute("gallery.get", &json!({"id": id})).unwrap();
+    g["photos"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn two_galleries_of_the_same_name_never_share_a_folder() {
+    let t = tmp("dup-folder");
+    let (mut s, ids) = files_session(&t, "Shoot", 3);
+    let make = |s: &mut Session, ids: &[u64], name: &str| {
+        let mut p = json!({"ids": ids, "export": {"longEdge": 64}});
+        if !name.is_empty() {
+            p["name"] = json!(name);
+        }
+        s.execute("gallery.create", &p).unwrap()
+    };
+    let (a, b) = (make(&mut s, &ids[..1], "Dup"), make(&mut s, &ids[1..2], "Dup"));
+    let (fa, fb) = (a["folder"].as_str().unwrap().to_string(), b["folder"].as_str().unwrap().to_string());
+    assert!(fa.ends_with("/gallery/Dup"), "{fa}");
+    assert_ne!(fa, fb, "the second gallery gets a folder of its own");
+    assert!(fb.ends_with("/gallery/Dup 2"), "{fb}");
+    // each lists only its own photo
+    let (ga, gb) = (a["gallery"].as_str().unwrap(), b["gallery"].as_str().unwrap());
+    assert_eq!(photo_names(&mut s, ga).len(), 1);
+    assert_eq!(photo_names(&mut s, gb).len(), 1);
+    // the same shoot with the default name, twice, and a third "Dup"
+    let (c, d) = (make(&mut s, &ids[..1], ""), make(&mut s, &ids[1..2], ""));
+    assert_ne!(c["folder"], d["folder"]);
+    assert!(c["folder"].as_str().unwrap().ends_with("/gallery/Shoot") && d["folder"].as_str().unwrap().ends_with("/gallery/Shoot 2"));
+    let e = make(&mut s, &ids[2..], "dup");
+    assert!(e["folder"].as_str().unwrap().ends_with("/gallery/dup 3"), "a name that differs only in case is the same folder on a Mac: {e}");
+    // the folder of a deleted gallery is free again
+    s.execute("gallery.delete", &json!({"id": gb})).unwrap();
+    let f = make(&mut s, &ids[1..2], "Dup");
+    assert_eq!(f["folder"].as_str().unwrap(), fb);
+}
+
+#[test]
+fn a_reexport_goes_where_the_gallery_was_pointed() {
+    let t = tmp("reexport-moved");
+    let mut s = session(&t);
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    let a = t.0.join("A");
+    let r = s.execute("gallery.create", &json!({"ids": ids, "name": "Two", "folder": a.to_string_lossy(), "export": {"longEdge": 64}})).unwrap();
+    let gid = r["gallery"].as_str().unwrap().to_string();
+    let in_a = files_in(&a);
+    // pointed at another folder (setFolder)
+    let b = t.0.join("B");
+    std::fs::create_dir_all(&b).unwrap();
+    s.execute("gallery.setFolder", &json!({"id": gid, "folder": b.to_string_lossy()})).unwrap();
+    assert_eq!(crate::galleries::link(&s.catalog, &gid).unwrap().folder, b.to_string_lossy(), "the link follows the folder");
+    s.execute("develop.set", &json!({"ids": [ids[1]], "values": {"light.exposure": -1.0}})).unwrap();
+    let r = s.execute("gallery.reexport", &json!({"id": gid})).unwrap();
+    assert_eq!(r["exported"], 1, "{r}");
+    assert_eq!(store(&t).get(&gid).unwrap().unwrap()["folder"], b.to_string_lossy().as_ref(), "the record still shows B");
+    assert_eq!(files_in(&b).len(), 1, "the re-exported photo went into B");
+    assert_eq!(files_in(&a), in_a, "A is left alone");
+    // and the same through fromFolder
+    let c = shoot(&t, "C");
+    s.execute("gallery.fromFolder", &json!({"folder": c.to_string_lossy(), "name": "Two"})).unwrap();
+    s.execute("develop.set", &json!({"ids": [ids[0]], "values": {"light.exposure": 1.0}})).unwrap();
+    let r = s.execute("gallery.reexport", &json!({"id": gid})).unwrap();
+    assert_eq!(r["exported"], 1, "{r}");
+    assert_eq!(files_in(&c).len(), 4, "the photo joined C's own three");
+    assert_eq!(store(&t).get(&gid).unwrap().unwrap()["folder"], c.to_string_lossy().as_ref());
+}
+
+#[test]
+fn apply_picks_checks_everything_before_changing_anything() {
+    let t = tmp("apply-atomic");
+    let mut s = session(&t);
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    let folder = t.0.join("g");
+    let r = s.execute("gallery.create", &json!({"ids": ids, "name": "Ann", "folder": folder.to_string_lossy(), "export": {"longEdge": 64}})).unwrap();
+    let gid = r["gallery"].as_str().unwrap().to_string();
+    let l = crate::galleries::link(&s.catalog, &gid).unwrap();
+    let names: Vec<String> = ids.iter().map(|i| l.file_of(*i).unwrap().to_string()).collect();
+    store(&t).update(&gid, |m| drop(m.insert("selected".into(), json!(names)))).unwrap();
+    let ph = |s: &Session, i: u64| s.catalog.photo(lightcraft_catalog::PhotoId(i)).unwrap().clone();
+    let before = ph(&s, ids[0]);
+    for bad in [
+        json!({"flag": "pick", "rating": 9}),
+        json!({"flag": "pick", "rating": "five"}),
+        json!({"flag": "pick", "rating": -1}),
+        json!({"flag": "pick", "label": "mauve"}),
+        json!({"flag": "pick", "label": 5}),
+        json!({"flag": "maybe", "rating": 3}),
+    ] {
+        let mut p = json!({"id": gid});
+        p.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert!(s.execute("gallery.applyPicks", &p).is_err(), "{p}");
+        let now = ph(&s, ids[0]);
+        assert_eq!((&now.flag, &now.rating, &now.label), (&before.flag, &before.rating, &before.label), "nothing changed by {p}");
+    }
+    let ok = s.execute("gallery.applyPicks", &json!({"id": gid, "flag": "pick", "rating": 5, "label": "none"})).unwrap();
+    assert_eq!(ok["applied"]["rating"], 5);
+    assert_eq!(ph(&s, ids[0]).flag, lightcraft_catalog::Flag::Pick);
+}
+
+#[test]
+fn a_relative_folder_is_refused() {
+    let t = tmp("relative");
+    let mut s = session(&t);
+    let (id, _, _) = folder_gallery(&mut s, &t, json!({}));
+    let was = store(&t).get(&id).unwrap().unwrap()["folder"].clone();
+    let e = s.execute("gallery.setFolder", &json!({"id": id, "folder": "some/where"})).unwrap_err().to_string();
+    assert!(e.contains("absolute"), "{e}");
+    let e = s.execute("gallery.fromFolder", &json!({"folder": "some/where", "name": "X"})).unwrap_err().to_string();
+    assert!(e.contains("absolute"), "{e}");
+    // a relative folder that does exist from the test's own directory is still refused
+    let e = s.execute("gallery.fromFolder", &json!({"folder": ".", "name": "Erika & Connor"})).unwrap_err().to_string();
+    assert!(e.contains("absolute"), "{e}");
+    assert_eq!(store(&t).get(&id).unwrap().unwrap()["folder"], was, "the record keeps its folder");
+    assert_eq!(store(&t).list().unwrap().len(), 1);
+}
+
+#[test]
+fn a_folder_finds_its_gallery_by_name_in_any_script() {
+    let t = tmp("unicode-name");
+    let mut s = session(&t);
+    let one = shoot(&t, "one");
+    let two = shoot(&t, "two");
+    let a = s.execute("gallery.fromFolder", &json!({"folder": one.to_string_lossy(), "name": "Zoë Wedding"})).unwrap();
+    assert_eq!(a["updated"], false);
+    let b = s.execute("gallery.fromFolder", &json!({"folder": two.to_string_lossy(), "name": "ZOË WEDDING"})).unwrap();
+    assert_eq!(b["updated"], true, "{b}");
+    assert_eq!(a["gallery"], b["gallery"]);
+    assert_eq!(store(&t).list().unwrap().len(), 1);
+    let e = s.execute("gallery.fromFolder", &json!({"folder": two.to_string_lossy(), "name": "x".repeat(201)})).unwrap_err().to_string();
+    assert!(e.contains("200"), "{e}");
+}
+
+#[test]
+fn hiding_the_cover_moves_it_to_the_first_photo_shown() {
+    let t = tmp("cover");
+    let mut s = session(&t);
+    let (id, _, _) = folder_gallery(&mut s, &t, json!({}));
+    let cover = |t: &Tmp| store(t).get(&id).unwrap().unwrap()["cover"].as_str().unwrap().to_string();
+    assert_eq!(cover(&t), "a.jpg");
+    let r = s.execute("gallery.hide", &json!({"id": id, "names": ["a.jpg"]})).unwrap();
+    assert_eq!(r["cover"], "b.jpg", "{r}");
+    // gallery.update's hidden list does the same
+    s.execute("gallery.update", &json!({"id": id, "hidden": ["a.jpg", "b.jpg"]})).unwrap();
+    assert_eq!(cover(&t), "c.jpg");
+    // everything hidden: nothing to show, so blank; one back and it is the cover again
+    s.execute("gallery.hide", &json!({"id": id, "names": ["c.jpg"]})).unwrap();
+    assert_eq!(cover(&t), "");
+    s.execute("gallery.hide", &json!({"id": id, "names": ["b.jpg"], "hide": false})).unwrap();
+    assert_eq!(cover(&t), "b.jpg");
+    // a cover that is still shown stays put
+    s.execute("gallery.hide", &json!({"id": id, "names": ["a.jpg"], "hide": false})).unwrap();
+    assert_eq!(cover(&t), "b.jpg");
+}
+
+#[test]
+fn a_film_or_a_document_can_be_hidden_too() {
+    let t = tmp("hide-film");
+    let mut s = session(&t);
+    let (id, _, _) = folder_gallery(&mut s, &t, json!({}));
+    let folder = std::path::PathBuf::from(store(&t).get(&id).unwrap().unwrap()["folder"].as_str().unwrap());
+    std::fs::write(folder.join("clip.mp4"), [7u8; 2000]).unwrap();
+    std::fs::write(folder.join("terms.pdf"), b"%PDF-1.4").unwrap();
+    s.execute("gallery.hide", &json!({"id": id, "names": ["clip.mp4", "terms.pdf"]})).unwrap();
+    let hidden = store(&t).get(&id).unwrap().unwrap()["hidden"].clone();
+    assert_eq!(hidden, json!(["clip.mp4", "terms.pdf"]));
+    let e = s.execute("gallery.hide", &json!({"id": id, "names": ["nope.mp4"]})).unwrap_err().to_string();
+    assert!(e.contains("nope.mp4"), "{e}");
+    s.execute("gallery.hide", &json!({"id": id, "names": ["clip.mp4"], "hide": false})).unwrap();
+    assert_eq!(store(&t).get(&id).unwrap().unwrap()["hidden"], json!(["terms.pdf"]));
+}
+
+#[test]
+fn small_validation_gaps_are_closed() {
+    let t = tmp("validation");
+    let mut s = session(&t);
+    let (id, _, _) = folder_gallery(&mut s, &t, json!({}));
+    // hide: a name that isn't a photo of the gallery is an error that names it, and nothing changes
+    let e = s.execute("gallery.hide", &json!({"id": id, "names": ["a.jpg", "nope.jpg"]})).unwrap_err().to_string();
+    assert!(e.contains("nope.jpg"), "{e}");
+    assert!(store(&t).get(&id).unwrap().unwrap().get("hidden").is_none_or(|h| h.as_array().is_some_and(Vec::is_empty)));
+    assert!(s.execute("gallery.hide", &json!({"id": id, "names": [1]})).is_err());
+    // update: a blank name is refused, a name is trimmed
+    for n in ["", "   "] {
+        let e = s.execute("gallery.update", &json!({"id": id, "name": n})).unwrap_err().to_string();
+        assert!(e.contains("name"), "{e}");
+    }
+    s.execute("gallery.update", &json!({"id": id, "name": "  Spaced  "})).unwrap();
+    assert_eq!(store(&t).get(&id).unwrap().unwrap()["name"], "Spaced");
+    // stats and orders of a gallery that isn't there
+    for c in ["gallery.stats", "gallery.orders"] {
+        assert!(s.execute(c, &json!({"id": "nosuchone"})).unwrap_err().to_string().contains("no gallery"), "{c}");
+        assert!(s.execute(c, &json!({"id": id})).is_ok(), "{c}");
+    }
+    // the client book: a client needs a name, a shoot needs a client that is in the book
+    assert!(s.execute("gallery.saveClient", &json!({"client": {"phone": "1"}})).is_err());
+    assert!(s.execute("gallery.saveClient", &json!({"client": {"name": "   "}})).is_err());
+    let c = s.execute("gallery.saveClient", &json!({"client": {"name": "Ann"}})).unwrap();
+    let cid = c["client"]["id"].as_str().unwrap().to_string();
+    assert!(s.execute("gallery.saveShoot", &json!({"shoot": {"clientId": "c_missing", "type": "wedding"}})).is_err());
+    assert!(s.execute("gallery.saveShoot", &json!({"shoot": {"type": "wedding"}})).is_err());
+    let sh = s.execute("gallery.saveShoot", &json!({"shoot": {"clientId": cid, "type": "wedding"}})).unwrap();
+    // a change to a saved entry needn't repeat its name / client
+    s.execute("gallery.saveClient", &json!({"client": {"id": cid, "phone": "555"}})).unwrap();
+    s.execute("gallery.saveShoot", &json!({"shoot": {"id": sh["shoot"]["id"], "type": "portrait"}})).unwrap();
+    let book = s.execute("gallery.clientBook", &json!({})).unwrap();
+    assert_eq!(book["clients"][0]["name"], "Ann");
+    assert_eq!(book["clients"][0]["phone"], "555");
+    assert_eq!(book["shoots"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_gallery_into_an_unwritable_folder_is_an_error_naming_the_folder() {
+    let t = tmp("unwritable");
+    let mut s = session(&t);
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    std::fs::write(t.0.join("blocker"), b"a file, not a folder").unwrap();
+    let folder = t.0.join("blocker").join("sub");
+    let e = s
+        .execute("gallery.create", &json!({"ids": ids, "name": "Nope", "folder": folder.to_string_lossy(), "export": {"longEdge": 64}}))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("blocker"), "the error names the folder: {e}");
+    assert!(store(&t).list().unwrap().is_empty(), "no gallery was made");
+}
+
+#[test]
+fn a_galleries_file_whose_list_is_not_a_list_is_never_overwritten() {
+    let t = tmp("not-a-list");
+    let mut s = session(&t);
+    let dir = t.0.join("galleries");
+    std::fs::create_dir_all(&dir).unwrap();
+    let odd = json!({"galleries": {"a": {"id": "a1", "name": "A"}}}).to_string();
+    std::fs::write(dir.join("galleries.json"), &odd).unwrap();
+    let l = s.execute("gallery.list", &json!({})).unwrap();
+    assert!(l["notice"].as_str().is_some_and(|n| n.contains("damaged")), "the list says why it is empty: {l}");
+    let e = s.execute("gallery.fromFolder", &json!({"folder": shoot(&t, "x").to_string_lossy(), "name": "New"})).unwrap_err().to_string();
+    assert!(e.contains("damaged") || e.contains("overwrite"), "{e}");
+    assert_eq!(std::fs::read_to_string(dir.join("galleries.json")).unwrap(), odd, "the file is untouched");
+}
+
+#[test]
+fn the_first_sync_says_it_is_starting_not_off() {
+    let t = tmp("sync-starting");
+    let mut s = session(&t);
+    let sb = t.0.join("sb").join("client");
+    std::fs::create_dir_all(&sb).unwrap();
+    std::fs::write(sb.join("galleries.json"), json!({"galleries": []}).to_string()).unwrap();
+    s.second_brain_dir = Some(t.0.join("sb"));
+    let r = s.execute("gallery.sync", &json!({"now": true})).unwrap();
+    assert!(matches!(r["state"].as_str(), Some("starting" | "in_step")), "a Second Brain is set, so not off: {r}");
+    crate::gallery_sync::stop(&t.0.join("galleries"));
+}
+
+#[test]
+fn a_reexport_into_another_folder_never_touches_the_users_own_files() {
+    let t = tmp("reexport-own");
+    let mut s = session(&t);
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    let a = t.0.join("A");
+    let r = s.execute("gallery.create", &json!({"ids": ids, "name": "Two", "folder": a.to_string_lossy(), "export": {"longEdge": 64}})).unwrap();
+    let gid = r["gallery"].as_str().unwrap().to_string();
+    let names: Vec<String> = ids.iter().map(|i| crate::galleries::link(&s.catalog, &gid).unwrap().file_of(*i).unwrap().to_string()).collect();
+    // another folder that already holds the user's own file of the very same name
+    let b = t.0.join("B");
+    std::fs::create_dir_all(&b).unwrap();
+    let mine = b"my own picture, not LightCraft's";
+    std::fs::write(b.join(&names[1]), mine).unwrap();
+    s.execute("gallery.setFolder", &json!({"id": gid, "folder": b.to_string_lossy()})).unwrap();
+    s.execute("develop.set", &json!({"ids": [ids[1]], "values": {"light.exposure": -1.0}})).unwrap();
+    let r = s.execute("gallery.reexport", &json!({"id": gid})).unwrap();
+    assert_eq!(r["exported"], 1, "{r}");
+    assert_eq!(std::fs::read(b.join(&names[1])).unwrap(), mine, "the user's file is byte-identical");
+    assert_eq!(files_in(&b).len(), 2, "the export went in beside it: {:?}", files_in(&b));
+    // now the folder holds LightCraft's own export: edited again, it is replaced in place
+    let l = crate::galleries::link(&s.catalog, &gid).unwrap();
+    let new_name = l.file_of(ids[1]).unwrap().to_string();
+    assert_ne!(new_name, names[1]);
+    assert!(l.stale.is_empty() || !l.stale.contains(&new_name));
+    s.execute("develop.set", &json!({"ids": [ids[1]], "values": {"light.exposure": 1.0}})).unwrap();
+    s.execute("gallery.reexport", &json!({"id": gid})).unwrap();
+    assert_eq!(files_in(&b).len(), 2, "replaced in place, no -3 copy: {:?}", files_in(&b));
+    assert_eq!(std::fs::read(b.join(&names[1])).unwrap(), mine);
+}
+
+#[test]
+fn a_format_change_in_another_folder_does_not_delete_the_users_file() {
+    let t = tmp("reexport-format");
+    let mut s = session(&t);
+    let ids: Vec<u64> = s.catalog.photos().take(1).map(|p| p.id.0).collect();
+    let a = t.0.join("A");
+    let r = s.execute("gallery.create", &json!({"ids": ids, "name": "One", "folder": a.to_string_lossy(), "export": {"longEdge": 64}})).unwrap();
+    let gid = r["gallery"].as_str().unwrap().to_string();
+    let mut l = crate::galleries::link(&s.catalog, &gid).unwrap();
+    let old = l.file_of(ids[0]).unwrap().to_string();
+    let b = t.0.join("B");
+    std::fs::create_dir_all(&b).unwrap();
+    let mine = b"the user's jpeg";
+    std::fs::write(b.join(&old), mine).unwrap();
+    s.execute("gallery.setFolder", &json!({"id": gid, "folder": b.to_string_lossy()})).unwrap();
+    // the gallery's export is now PNG: the re-export names the file differently
+    l = crate::galleries::link(&s.catalog, &gid).unwrap();
+    l.export["format"] = json!("png");
+    s.apply_bookkeeping(crate::galleries::set_link(&l)).unwrap();
+    let r = s.execute("gallery.reexport", &json!({"id": gid, "all": true})).unwrap();
+    assert_eq!(r["exported"], 1, "{r}");
+    assert_eq!(std::fs::read(b.join(&old)).unwrap(), mine, "not deleted, not changed");
+    assert!(files_in(&b).iter().any(|f| f.ends_with(".png")), "{:?}", files_in(&b));
+    assert!(a.join(&old).exists(), "the old folder is left alone");
 }

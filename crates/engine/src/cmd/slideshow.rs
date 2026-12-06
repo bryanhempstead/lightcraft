@@ -14,7 +14,12 @@ use crate::gallery_store::Store;
 use crate::slideshow as show;
 use crate::slideshow_draw as draw;
 use crate::slideshow_render as render;
-use crate::{Result, Session};
+use crate::{EngineError, Result, Session};
+
+/// A render that can't go ahead or didn't finish: not a bad parameter, so it doesn't say "invalid parameters".
+fn fail(msg: impl Into<String>) -> EngineError {
+    EngineError::Other(msg.into())
+}
 
 fn store(s: &Session, c: &str) -> Result<Store> {
     galleries::store_for(s).map_err(|e| bad(c, e))
@@ -87,6 +92,7 @@ fn summary(g: &Value, folder: &str, sh: &Value, saved: bool, names: &[String]) -
 
 fn get(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "slideshow.get";
+    render::sweep_stale_once();
     let id = id_param(p, C)?.to_string();
     let (g, folder, names) = open(s, C, &id)?;
     let (sh, saved) = current(&g, &folder, &names);
@@ -135,25 +141,43 @@ fn compose(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(summary(&g, &folder, &sh, true, &names))
 }
 
-/// Start the render on a worker thread (`wait: true` waits for it, files it and answers with the result).
+/// Start the render on a worker thread (`wait: true` waits for it, files it and answers with the result;
+/// a one-shot session — `lightcraft-cli run` — waits whether it asks or not, since nothing would be left to
+/// finish it). Everything that can be wrong with the call is said before a frame is drawn.
 fn start(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "slideshow.render";
     let id = id_param(p, C)?.to_string();
+    // the call first: a bad one changes nothing
+    let scale = render::check_scale(p.get("scale")).map_err(|e| bad(C, e))?;
+    let out = match p.get("out") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v.as_str().ok_or_else(|| bad(C, "`out` is the path of an .mp4 file"))?;
+            Some(render::resolve_out(raw).map_err(|e| bad(C, e))?)
+        }
+    };
+    let draft = bool_or(p, "draft", false);
+    let wait = match (p.get("wait").and_then(Value::as_bool), render::one_shot()) {
+        (Some(false), true) => {
+            return Err(bad(
+                C,
+                "this session ends when the command does, so a render left running would never finish: pass wait=true (a one-shot run waits by default)",
+            ));
+        }
+        (Some(w), _) => w,
+        (None, one_shot) => one_shot,
+    };
     let (g, folder, names) = open(s, C, &id)?;
     let (sh, saved) = current(&g, &folder, &names);
     if show::frames(&sh).is_empty() {
         return Err(bad(C, "no slides: add some photos to the gallery first"));
     }
-    if !saved {
-        write_show(s, C, &id, &sh)?;
-    }
     if crate::video::ffmpeg().is_none() {
-        return Err(bad(
-            C,
+        return Err(fail(
             "ffmpeg isn't installed, and slideshows are encoded with it: install it (brew install ffmpeg) or point LIGHTCRAFT_FFMPEG at it",
         ));
     }
-    let scale = if bool_or(p, "draft", false) { 0.25 } else { f64_or(p, "scale", 1.0) };
+    let scale = if draft { 0.25 } else { scale };
     let name = g.get("name").and_then(Value::as_str).unwrap_or("slideshow").to_string();
     let job = render::Job {
         gallery: id.clone(),
@@ -161,24 +185,31 @@ fn start(s: &mut Session, p: &Value) -> Result<Value> {
         folder: folder.clone().into(),
         show: sh.clone(),
         cover: g.get("cover").and_then(Value::as_str).unwrap_or("").to_string(),
-        out: str_param(p, "out").map(Into::into),
+        out,
         scale,
+        draft,
     };
-    let h = render::spawn(job).map_err(|e| bad(C, e))?;
-    if bool_or(p, "wait", false) {
+    // the songs, the holds: wrong ones are an error now, before anything is saved or drawn
+    let songs = render::preflight(&job).map_err(fail)?;
+    // a show that was only composed (none saved, or settings saved before any slide) is kept as the render sees it
+    if !saved || !g.get(show::SHOW_KEY).is_some_and(|v| !show::slides(v).is_empty()) {
+        write_show(s, C, &id, &sh)?;
+    }
+    let h = render::spawn_checked(job, songs).map_err(fail)?;
+    if wait {
         let secs = f64_or(p, "timeoutSecs", 1800.0).clamp(1.0, 86_400.0);
         if !render::wait(&h, Duration::from_secs_f64(secs)) {
             h.cancel();
-            return Err(bad(C, "the render didn't finish in time (it was cancelled)"));
+            return Err(fail("the render didn't finish in time (it was cancelled)"));
         }
         render::finish(s, &h, &name);
         let st = h.json();
         if let Some(e) = st.get("error").and_then(Value::as_str) {
-            return Err(bad(C, e));
+            return Err(fail(e));
         }
         return Ok(st);
     }
-    Ok(json!({"renderId": h.id, "gallery": id, "planned": show::show_length(&sh), "frames": show::frames(&sh).len(), "scale": scale}))
+    Ok(json!({"renderId": h.id, "gallery": id, "planned": show::show_length(&sh), "frames": show::frames(&sh).len(), "scale": scale, "draft": draft}))
 }
 
 fn pick_handle(p: &Value, c: &str) -> Result<std::sync::Arc<render::Handle>> {
@@ -257,7 +288,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Render Slideshow",
             [],
             None,
-            "{id, draft?: bool (a quarter-size proof), scale?: 0.1…1, out?: path, wait?: bool} → {renderId, planned} (or the finished status with `wait`): draws the frames, encodes with ffmpeg (crf 20, 30 fps, the show's transition, the music) on a worker thread into <gallery folder>/Slideshow/<name>.mp4, then files it in the library's \"slideshow\" collection beside the gallery's album",
+            "{id, draft?: bool (a quarter-size proof, written to <name> (draft).mp4 and never filed), scale?: 0.1…1, out?: absolute path ending in .mp4 (~/ is expanded), wait?: bool (default true in a one-shot `lightcraft-cli run`, which exits when its script does)} → {renderId, planned} (or the finished status with `wait`): checks the songs and holds, draws the frames, encodes with ffmpeg (crf 20, 30 fps, whole frames, the show's transition, the music) on a worker thread into <gallery folder>/Slideshow/<name>.mp4, then files it in the library's \"slideshow\" collection beside the gallery's album (a re-render brings that record up to date)",
             always,
             start
         ),

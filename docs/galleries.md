@@ -12,7 +12,7 @@ Brain closed or not installed at all. Second Brain is optional (settled 2026-12-
   Records are `serde_json::Value`s, so keys this app doesn't know survive every edit. Writes are atomic (temp file, fsync,
   rename) with a `galleries.json.bak` of the previous file; a damaged file is set aside as `galleries.json.corrupt-<time>`
   and the `.bak` used, and with no usable `.bak` the list is empty with a notice and the file is never overwritten.
-  Beside it: `activity.json` (`{events: [...]}`: views, downloads, hearts), `orders.json`, `clients.json`, `mail.json` (the
+  Beside it: `activity.json` (`{events, totals}`: the newest 500 raw events of each gallery, and per-gallery running totals of views, viewers, downloads that never roll off), `orders.json`, `clients.json`, `mail.json` (the
   email template) and `cache/<id>/` (resized pictures, photo sizes). Code: `crates/engine/src/gallery_store.rs`.
 - **First run**: if the store was never filled, the galleries in Second Brain's
   `~/Library/Application Support/second-brain/client/galleries.json` (often a symlink onto the NAS) are copied in once, on a

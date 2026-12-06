@@ -1391,8 +1391,14 @@ impl ExportOptions {
                         return Err(bad(format!("`{k}` must be 8, 10, 16 or 32")));
                     }
                 }
-                "longEdge" | "shortEdge" | "width" | "height" | "megapixels" | "percent" => {
+                "longEdge" | "shortEdge" | "width" | "height" => {
                     num(k, v, 0.0, 1.0e9)?;
+                }
+                // (0 here would read as "full size" on the long edge; for these it is a typo)
+                "megapixels" | "percent" => {
+                    if num(k, v, 0.0, 1.0e9)? <= 0.0 {
+                        return Err(bad(format!("`{k}` must be a number greater than 0")));
+                    }
                 }
                 "resize" => {
                     let Some(r) = v.as_object() else {
@@ -1551,7 +1557,7 @@ impl ExportOptions {
             },
             add_to_catalog: p.get("addToCatalog").and_then(Value::as_bool).unwrap_or(d.add_to_catalog),
             add_to_stack: enm(p, "addToStack").or(d.add_to_stack),
-            subfolder: s("subfolder").map_or(d.subfolder, |v| v.trim().replace(['\\', ':', '\0'], "_")),
+            subfolder: s("subfolder").map_or(d.subfolder, clean_subfolder),
             conflict: enm(p, "conflict").unwrap_or(d.conflict),
             tiff_compression: match s("tiffCompression").map(str::to_ascii_lowercase).as_deref() {
                 Some("none") => TiffCompression::None,
@@ -1690,6 +1696,33 @@ impl ExportOptions {
             ExportFormat::Jxl => &[(8, "8-bit"), (16, "16-bit")],
             ExportFormat::Psd => &[(16, "16-bit"), (8, "8-bit")],
         }
+    }
+
+    /// Whether the options ask for something their format can't do, for the commands that take
+    /// them from a typed call (CLI, MCP): a `bitDepth` the format doesn't offer ([`Self::bit_depths`]:
+    /// 16 on JPEG, 10 on TIFF …) and ZIP raw data in a DNG that also embeds a JPEG preview (Adobe's DNG
+    /// SDK, which writes the preview, has no ZIP: set `dngPreview` to `none`). The desktop dialog only
+    /// offers what works, and stored settings are not checked.
+    pub fn check_combination(&self) -> Result<(), String> {
+        let name = format!("{:?}", self.format).to_lowercase();
+        if let Some(b) = self.bit_depth {
+            let offered = Self::bit_depths(self.format);
+            if !offered.iter().any(|(d, _)| *d == b) {
+                let list: Vec<&str> = offered.iter().map(|(_, l)| *l).collect();
+                return Err(format!("`bitDepth` {b} isn't possible for {name}: it writes {}", list.join(" or ")));
+            }
+        }
+        if self.format == ExportFormat::Dng
+            && self.dng_compression == DngCompression::Deflate
+            && !self.dng_lossy
+            && self.dng_preview != DngPreview::None
+            && lightcraft_dng_sdk_sys::available()
+        {
+            return Err("`dngCompression` deflate can't be combined with an embedded JPEG preview (the DNG SDK that writes the preview has \
+                no ZIP): pass `dngPreview: \"none\"` for ZIP, or use lossless"
+                .into());
+        }
+        Ok(())
     }
 
     /// Whether these options write HDR files (for photos edited in HDR): JPEG (gain map), AVIF
@@ -1842,6 +1875,17 @@ pub fn encode_image(img: &Rgba8, o: &ExportOptions) -> Result<Vec<u8>, String> {
 
 /// Like [`encode_image`], embedding `meta` (already filtered by the policy) as EXIF + XMP.
 pub fn encode_with_metadata(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Result<Vec<u8>, String> {
+    let (bytes, notices) = encode_with_notes(img, o, meta)?;
+    for n in &notices {
+        log::warn!("export: {n}");
+    }
+    Ok(bytes)
+}
+
+/// [`encode_with_metadata`], also saying what it did differently from what `o` asked (a `limitKb`
+/// that no quality can reach is written at the lowest quality: the file, with a notice).
+pub fn encode_with_notes(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Result<(Vec<u8>, Vec<String>), String> {
+    let mut notices = Vec::new();
     let mut img = finish_8bit(img, o);
     let space = o.effective_space();
     let mut profile = icc::write_named(named_space(space));
@@ -1883,20 +1927,40 @@ pub fn encode_with_metadata(img: &Rgba8, o: &ExportOptions, meta: Option<&Metada
                             hi = mid - 1;
                         }
                     }
-                    return best.ok_or_else(|| format!("cannot fit within {kb} KB"));
+                    let bytes = match best {
+                        Some(b) => b,
+                        None => {
+                            // nothing fits: the smallest this encoder makes, said out loud
+                            let b = jpeg(1).map_err(|e| e.to_string())?;
+                            notices.push(format!(
+                                "limitKb {kb} can't be reached for a {}×{} picture: written at the lowest quality (1), {} KB",
+                                img.width,
+                                img.height,
+                                b.len().div_ceil(1024)
+                            ));
+                            b
+                        }
+                    };
+                    return Ok((bytes, notices));
                 }
                 None => jpeg(o.quality),
             }
         }
+        ExportFormat::Png if img.data.iter().all(|p| p[3] == 255) => {
+            // fully opaque: three channels, not a pointless alpha plane
+            let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+            encode::encode_png(&EncodeImage::new(img.width as u32, img.height as u32, 3, Samples::U8(&rgb)), &meta)
+        }
         ExportFormat::Png => encode::encode_png(&e, &meta),
         ExportFormat::Tiff => encode::encode_tiff(&e, o.tiff_compression, &meta),
         ExportFormat::Webp => encode::encode_webp_lossless(&e, &meta),
-        ExportFormat::Avif => encode::encode_avif(&e, o.quality, 8, &meta),
+        // bitDepth 8 is a real 8-bit AV1 stream (without it AVIF is 10-bit)
+        ExportFormat::Avif => encode::encode_avif_depth(&e, o.quality, 8, o.bit_depth, &meta),
         ExportFormat::Jxl => lightcraft_codecs::encode_jxl(&e, &meta, &jxl_options(o)),
         ExportFormat::Psd => lightcraft_codecs::encode_psd(&e, &meta),
         f @ (ExportFormat::Original | ExportFormat::Dng) => return Err(format!("{f:?} export does not encode pixels")),
     };
-    r.map_err(|e| e.to_string())
+    r.map(|b| (b, notices)).map_err(|e| e.to_string())
 }
 
 /// E08: the ICC profile an export converts to (ColorMatch RGB, or a profile file), checked.
@@ -2035,9 +2099,22 @@ pub fn srgb8_in(space: OutputSpace, c: [u8; 3]) -> [u8; 3] {
 /// Encode a render according to `o`: its high-bit-depth samples when it has them (16-bit PNG/TIFF,
 /// 10-bit AVIF, 32-bit float linear TIFF), else its 8-bit image.
 pub fn encode_rendered(r: &lightcraft_pipeline::Rendered, o: &ExportOptions, meta: Option<&Metadata>) -> Result<Vec<u8>, String> {
+    let (bytes, notices) = encode_rendered_notes(r, o, meta)?;
+    for n in &notices {
+        log::warn!("export: {n}");
+    }
+    Ok(bytes)
+}
+
+/// [`encode_rendered`], also returning the notices of [`encode_with_notes`].
+pub fn encode_rendered_notes(
+    r: &lightcraft_pipeline::Rendered,
+    o: &ExportOptions,
+    meta: Option<&Metadata>,
+) -> Result<(Vec<u8>, Vec<String>), String> {
     match &r.deep {
-        Some(d) if o.effective_depth() != OutputDepth::U8 => encode_deep(d, o, meta),
-        _ => encode_with_metadata(&r.image, o, meta),
+        Some(d) if o.effective_depth() != OutputDepth::U8 => encode_deep(d, o, meta).map(|b| (b, Vec::new())),
+        _ => encode_with_notes(&r.image, o, meta),
     }
 }
 
@@ -2284,15 +2361,58 @@ pub struct Exported {
     /// Files written next to it, named like it with another extension: `(extension, bytes)` (the
     /// XMP sidecar of an `Original` export).
     pub sidecars: Vec<(&'static str, Vec<u8>)>,
+    /// Things the export did differently from what was asked (a size limit that couldn't be
+    /// reached, a preview left out): reported beside the file, never silently.
+    pub notices: Vec<String>,
 }
 
-/// Output size of photo `p` under `o` (its cropped full size when `o.resize` is `None`).
+/// Output size of photo `p` under `o` (its cropped full size when `o.resize` is `None`): what
+/// the render makes of [`render_box`]'s box, so the long edge asked for is the long edge written.
 pub fn output_size(p: &lightcraft_catalog::Photo, o: &ExportOptions) -> (usize, usize) {
     let (w, h) = lightcraft_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop);
-    match &o.resize {
+    let size = match &o.resize {
         Some(r) => r.in_pixels(o.ppi).apply(w, h),
         None => ((w.round() as usize).max(1), (h.round() as usize).max(1)),
+    };
+    fit_box(p, size).1
+}
+
+/// The `max_w × max_h` box to render photo `p` into so that the pipeline's fit (which keeps the
+/// photo's aspect inside the box) lands on `size`: see [`output_size`].
+pub fn render_box(p: &lightcraft_catalog::Photo, size: (usize, usize)) -> (usize, usize) {
+    fit_box(p, size).0
+}
+
+/// `(box, what the pipeline makes of it)` for a wanted `size`. `size` has each side rounded on its
+/// own, so as a box it can be a hair tighter than the aspect allows (5976 × 3992 at 800 on the long
+/// edge is 800 × 534, whose box fits 799 × 534): the box instead gives the binding side its exact
+/// length and the other side room to spare. When even then the short side rounds the other way
+/// (4032 × 3024 at 258 is 258 × 194 by one rounding and 258 × 193 by the pipeline's), the long
+/// edge is kept exact and the short side is the pipeline's. `size` itself when the aspect is odd.
+fn fit_box(p: &lightcraft_catalog::Photo, size: (usize, usize)) -> ((usize, usize), (usize, usize)) {
+    let (src_w, src_h) = (p.width.max(1) as usize, p.height.max(1) as usize);
+    let (w, h) = size;
+    let (nw, nh) = lightcraft_pipeline::native_output_size(src_w, src_h, &p.develop);
+    let aspect = nw / nh.max(1e-9);
+    let fit = |b: (usize, usize)| lightcraft_pipeline::output_size(src_w, src_h, &p.develop, &lightcraft_pipeline::RenderRequest::fit(b.0, b.1));
+    if !(aspect.is_finite() && aspect > 0.0) {
+        return (size, fit(size));
     }
+    // the width binds (any taller box); the height binds (any wider box)
+    let width_binds = (w, ((w as f64 / aspect).ceil() as usize).saturating_add(1).max(h));
+    let height_binds = (((h as f64 * aspect).ceil() as usize).saturating_add(1).max(w), h);
+    let first = fit(size);
+    if first == size {
+        return (size, first);
+    }
+    for b in [width_binds, height_binds] {
+        let got = fit(b);
+        if got == size {
+            return (b, got);
+        }
+    }
+    let long = if w >= h { width_binds } else { height_binds };
+    (long, fit(long))
 }
 
 /// The Export dialog's before-export preview (LightCraft): photo `id` exported small (long edge
@@ -2463,7 +2583,21 @@ fn target_dir(item_source: Option<&str>, o: &ExportOptions, to: &Destination) ->
         Some(src) => src.to_string(),
         None => to.dir.clone(),
     };
-    if o.subfolder.is_empty() { base } else { join(&base, &o.subfolder) }
+    let sub = clean_subfolder(&o.subfolder);
+    if sub.is_empty() { base } else { join(&base, &sub) }
+}
+
+/// A subfolder name that stays inside the export folder: `\`, `:` and NUL become `_` (as in file
+/// names), `/` may still nest (`Web/Small`), but empty and `.` parts drop out, `..` becomes `_`
+/// and a leading `/` is not an absolute path. So `../escape` is the folder `_/escape`.
+pub fn clean_subfolder(name: &str) -> String {
+    let flat = name.trim().replace(['\\', ':', '\0'], "_");
+    flat.split('/')
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && *part != ".")
+        .map(|part| if part == ".." { "_" } else { part })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Existing Files ▸ Ask what to do: the photos whose file (or sidecar) is already there, as
@@ -2549,10 +2683,39 @@ pub fn prepare_export(
 /// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1).
 pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::PhotoId], o: &ExportOptions) -> Result<Vec<PreparedExport>, String> {
     let guard = std::sync::Arc::new(session.original_guard());
-    // Include Video Files off: a selection's videos are left out (Lightroom's Video section)
-    let is_video = |id: &lightcraft_catalog::PhotoId| session.catalog.photo(*id).is_some_and(|p| p.kind == lightcraft_catalog::MediaKind::Video);
-    let ids: Vec<lightcraft_catalog::PhotoId> = ids.iter().copied().filter(|id| o.video.include || !is_video(id)).collect();
+    let ids = batch_ids(session, ids, o);
     ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, ids.len(), guard.clone())).collect()
+}
+
+/// The photos of a batch: `ids` less the videos when Include Video Files is off (Lightroom's
+/// Video section leaves a selection's videos out).
+fn batch_ids(session: &crate::Session, ids: &[lightcraft_catalog::PhotoId], o: &ExportOptions) -> Vec<lightcraft_catalog::PhotoId> {
+    let is_video = |id: &lightcraft_catalog::PhotoId| session.catalog.photo(*id).is_some_and(|p| p.kind == lightcraft_catalog::MediaKind::Video);
+    ids.iter().copied().filter(|id| o.video.include || !is_video(id)).collect()
+}
+
+/// [`prepare_batch`] that keeps going: one entry per photo, in order — its prepared export, or
+/// `{photo, file, error}` for one that can't be set up (an id the library doesn't have, a missing
+/// watermark graphic …) — so one bad photo doesn't stop the rest.
+pub fn prepare_each(
+    session: &mut crate::Session,
+    ids: &[lightcraft_catalog::PhotoId],
+    o: &ExportOptions,
+) -> Vec<Result<PreparedExport, serde_json::Value>> {
+    let guard = std::sync::Arc::new(session.original_guard());
+    let ids = batch_ids(session, ids, o);
+    let total = ids.len();
+    ids.iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let file = session.catalog.photo(*id).map(|p| p.file_name.clone());
+            let r = match file {
+                Some(_) => prepare_guarded(session, *id, o, i + 1, total, guard.clone()),
+                None => Err(format!("no photo with id {} in the library", id.0)),
+            };
+            r.map_err(|error| serde_json::json!({"photo": id.0, "file": file.unwrap_or_else(|| format!("#{}", id.0)), "error": error}))
+        })
+        .collect()
 }
 
 fn prepare_guarded(
@@ -2612,6 +2775,14 @@ fn prepare_guarded(
         if opts.watermark.as_ref().is_some_and(|w| w.text.trim().is_empty() && w.image.trim().is_empty()) {
             opts.watermark = None;
         }
+        // a graphic that can't be read is an error, not a photo that quietly goes out without its
+        // watermark
+        if let Some(wm) = opts.watermark.as_ref().filter(|w| !w.image.trim().is_empty()) {
+            let logo = wm.image.trim();
+            if watermark_logo(logo).is_none() {
+                return Err(format!("{}: the watermark graphic can't be read: {logo}", p.file_name));
+            }
+        }
         let gain_map = o.gain_map_output();
         // Edit In with grain held back: the same render with Grain off (its own cache key)
         let no_grain = |mut j: crate::RenderJob| {
@@ -2626,8 +2797,9 @@ fn prepare_guarded(
             }
             j
         };
-        let job = no_grain(session.export_job(id, w, h, o.effective_space(), o.effective_depth())?);
-        let hdr_job = if gain_map { Some(no_grain(session.export_job(id, w, h, o.effective_space(), OutputDepth::F32Hdr)?)) } else { None };
+        let (bw, bh) = render_box(p, (w, h));
+        let job = no_grain(session.export_job(id, bw, bh, o.effective_space(), o.effective_depth())?);
+        let hdr_job = if gain_map { Some(no_grain(session.export_job(id, bw, bh, o.effective_space(), OutputDepth::F32Hdr)?)) } else { None };
         Work::Render(Box::new(RenderWork { job, hdr_job, meta, opts }))
     } else {
         let dng = if o.format == ExportFormat::Dng { Some(Box::new(DngWork::prepare(session, id, o)?)) } else { None };
@@ -2690,20 +2862,20 @@ impl PreparedExport {
                     crate::video::VideoFormat::H264 => crate::video::export_size(&info, v.opts.quality),
                     crate::video::VideoFormat::Original => (info.width, info.height),
                 };
-                Ok(Exported { file_name, bytes: bytes?, width: w as usize, height: h as usize, sidecars: Vec::new() })
+                Ok(Exported { file_name, bytes: bytes?, width: w as usize, height: h as usize, sidecars: Vec::new(), notices: Vec::new() })
             }
             Work::Render(w) => {
                 let RenderWork { job, hdr_job, meta, opts } = *w;
                 let r = job.run().rendered?;
-                let bytes = match hdr_job {
+                let (bytes, notices) = match hdr_job {
                     Some(hj) => {
                         let hr = hj.run().rendered?;
                         let hdr = hr.deep.ok_or("the HDR render has no float samples")?;
-                        encode_gain_map_jpeg(&r.image, &hdr, &opts, meta.as_ref())?
+                        (encode_gain_map_jpeg(&r.image, &hdr, &opts, meta.as_ref())?, Vec::new())
                     }
-                    None => encode_rendered(&r, &opts, meta.as_ref())?,
+                    None => encode_rendered_notes(&r, &opts, meta.as_ref())?,
                 };
-                Ok(Exported { file_name, bytes, width: r.image.width, height: r.image.height, sidecars: Vec::new() })
+                Ok(Exported { file_name, bytes, width: r.image.width, height: r.image.height, sidecars: Vec::new(), notices })
             }
             Work::File { path, read, packet, dng, label, size } => {
                 let bytes = match &read {
@@ -2711,18 +2883,30 @@ impl PreparedExport {
                     None => std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?,
                 };
                 let Some(dng) = dng else {
-                    return Ok(Exported { file_name, bytes, width: size.0, height: size.1, sidecars: vec![("xmp", packet.into_bytes())] });
+                    return Ok(Exported {
+                        file_name,
+                        bytes,
+                        width: size.0,
+                        height: size.1,
+                        sidecars: vec![("xmp", packet.into_bytes())],
+                        notices: Vec::new(),
+                    });
                 };
                 if lightcraft_raw::probe(&bytes).is_none() {
                     return Err(format!("{label}: DNG export needs a raw photo"));
                 }
-                let raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{label}: {e}"))?;
+                let mut raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{label}: {e}"))?;
                 drop(bytes);
+                // the file's own capture data (ISO, shutter, lens …) goes into the DNG's ExifIFD,
+                // as far as the metadata policy lets it out
+                raw.metadata = dng_capture(&raw.metadata, dng.export_meta.as_ref(), dng.policy);
                 let (bytes, notice) = dng.write(&raw, packet, &label)?;
-                if let Some(n) = notice {
+                if let Some(n) = &notice {
                     log::warn!("{n}");
                 }
-                Ok(Exported { file_name, bytes, width: raw.width, height: raw.height, sidecars: Vec::new() })
+                // the size of the file as written (a lossy DNG is smaller than the sensor)
+                let (width, height) = dng_image_size(&bytes).unwrap_or((raw.width, raw.height));
+                Ok(Exported { file_name, bytes, width, height, sidecars: Vec::new(), notices: notice.into_iter().collect() })
             }
         }
     }
@@ -2755,6 +2939,68 @@ struct DngWork {
     lossy_size: u32,
     thumb_job: Option<crate::media::RenderJob>,
     preview_job: Option<crate::media::RenderJob>,
+    /// What the metadata policy lets out of the photo's catalog record ([`export_metadata_with`]).
+    export_meta: Option<Metadata>,
+    policy: MetadataPolicy,
+}
+
+/// The capture data (shutter, aperture, ISO, focal length, lens, time, position) a DNG export
+/// writes into its ExifIFD / GPS IFD: the file's own (`own`, what the camera wrote), with the
+/// catalog's filling any gap, under `policy` — all of it with All / All Except Camera Raw Data;
+/// only the capture time with All Except Camera Info; none with the copyright-only policies and
+/// None. The position is the catalog's (so Remove Location and private places hold).
+fn dng_capture(own: &Metadata, export: Option<&Metadata>, policy: MetadataPolicy) -> Metadata {
+    let mut m = own.clone();
+    m.gps = export.and_then(|e| e.gps);
+    let Some(e) = export else {
+        return Metadata { gps: None, ..clear_capture(m, true) };
+    };
+    match policy {
+        MetadataPolicy::All | MetadataPolicy::AllExceptCameraRaw => {
+            m.capture_time = m.capture_time.or(e.capture_time);
+            m.exposure_time = m.exposure_time.or(e.exposure_time);
+            m.f_number = m.f_number.or(e.f_number);
+            m.focal_length = m.focal_length.or(e.focal_length);
+            m.iso = m.iso.or(e.iso);
+            m.lens_model = m.lens_model.filter(|l| !l.is_empty()).or_else(|| e.lens_model.clone());
+            m
+        }
+        MetadataPolicy::AllExceptCamera => {
+            m.capture_time = m.capture_time.or(e.capture_time);
+            clear_capture(m, false)
+        }
+        MetadataPolicy::None | MetadataPolicy::Copyright | MetadataPolicy::CopyrightContact => Metadata { gps: None, ..clear_capture(m, true) },
+    }
+}
+
+/// `m` without its camera settings (and with `time` its capture time too).
+fn clear_capture(mut m: Metadata, time: bool) -> Metadata {
+    if time {
+        m.capture_time = None;
+    }
+    m.exposure_time = None;
+    m.f_number = None;
+    m.focal_length = None;
+    m.iso = None;
+    m.lens_make = None;
+    m.lens_model = None;
+    m.exposure_bias = None;
+    m
+}
+
+/// The width and height of a DNG's main image (its largest full-resolution IFD): the file's size
+/// as written, which differs from the sensor's for a lossy DNG.
+fn dng_image_size(bytes: &[u8]) -> Option<(usize, usize)> {
+    let opts = lightcraft_tiff::ParseOptions { max_ifds: 256, ..Default::default() };
+    let t = lightcraft_tiff::Tiff::parse_with(bytes, &opts).ok()?;
+    t.all_ifds()
+        .iter()
+        .filter(|i| i.value(lightcraft_tiff::tags::NEW_SUBFILE_TYPE).and_then(|v| v.get_u64(0)).unwrap_or(0) == 0)
+        .filter_map(|i| {
+            let dim = |tag| i.value(tag).and_then(|v| v.get_u64(0)).and_then(|v| usize::try_from(v).ok());
+            Some((dim(lightcraft_tiff::tags::IMAGE_WIDTH)?, dim(lightcraft_tiff::tags::IMAGE_LENGTH)?))
+        })
+        .max_by_key(|(w, h)| w.saturating_mul(*h))
 }
 
 impl DngWork {
@@ -2779,7 +3025,17 @@ impl DngWork {
         };
         let thumb_job = if o.dng_preview != DngPreview::None || o.dng_lossy { job(DNG_THUMB) } else { None };
         let preview_job = job(preview_edge);
-        Ok(DngWork { compression: o.dng_compression, preview: o.dng_preview, lossy: o.dng_lossy, lossy_size, thumb_job, preview_job })
+        let export_meta = export_metadata_with(Some(&session.catalog), session.catalog.photo(id).ok_or("no such photo")?, o);
+        Ok(DngWork {
+            compression: o.dng_compression,
+            preview: o.dng_preview,
+            lossy: o.dng_lossy,
+            lossy_size,
+            thumb_job,
+            preview_job,
+            export_meta,
+            policy: o.metadata,
+        })
     }
 
     /// The rendered image as 8-bit RGB (`None` when the render failed: the SDK renders instead).
@@ -2829,6 +3085,13 @@ impl DngWork {
             .map_err(|e| e.to_string())
             .and_then(|d| lightcraft_tiff::set_ifd0_tag(&d, lightcraft_tiff::tags::XMP, 1, packet.as_bytes()).map_err(|e| e.to_string()));
         match done {
+            // (the SDK has no ZIP for the raw data of a file it re-saves)
+            Ok(d) if self.compression == DngCompression::Deflate && !self.lossy => Ok((
+                d,
+                Some(format!(
+                    "{label}: ZIP raw data can't be kept with an embedded JPEG preview: stored as lossless JPEG (dngPreview none keeps ZIP)"
+                )),
+            )),
             Ok(d) => Ok((d, None)),
             Err(e) => Ok((plain, Some(format!("{label}: the DNG SDK couldn't add the preview / lossy data ({e}): written without")))),
         }
@@ -2857,7 +3120,10 @@ pub struct Destination {
     pub exact: Option<String>,
 }
 
-/// Export `ids` in order ([`prepare_batch`] + [`run_batch`]), stopping at the first error.
+/// Export `ids` in order ([`prepare_each`] + [`run_batch`]), carrying on past a photo that can't
+/// be exported: it gets a `{photo, file, error}` entry and the rest are written (as the desktop
+/// app's background export does). An error only when there is nothing to export, or every photo
+/// failed (the first error, or a count with it). See [`batch_report`] for what the CLI / MCP return.
 pub fn export_batch(
     session: &mut crate::Session,
     ids: &[lightcraft_catalog::PhotoId],
@@ -2866,8 +3132,83 @@ pub fn export_batch(
     write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
     exists: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let items = prepare_batch(session, ids, o)?;
-    run_batch(items, o, to, write, exists, true, &mut |_, _| true)
+    export_batch_resolved(session, ids, o, to, write, exists, None)
+}
+
+/// [`export_batch`] with the answers to Existing Files ▸ Ask what to do (`resolve`: photo id → conflict
+/// policy, see [`apply_resolutions`]).
+pub fn export_batch_resolved(
+    session: &mut crate::Session,
+    ids: &[lightcraft_catalog::PhotoId],
+    o: &ExportOptions,
+    to: &Destination,
+    write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
+    exists: &dyn Fn(&str) -> bool,
+    resolve: Option<&serde_json::Value>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let mut items = Vec::new();
+    let mut slots = Vec::new();
+    for r in prepare_each(session, ids, o) {
+        match r {
+            Ok(item) => {
+                items.push(item);
+                slots.push(None);
+            }
+            Err(failure) => slots.push(Some(failure)),
+        }
+    }
+    if slots.is_empty() {
+        return Err(if ids.is_empty() {
+            "no photos to export".into()
+        } else {
+            "nothing to export: the videos are left out (turn on Include Video Files)".into()
+        });
+    }
+    apply_resolutions(&mut items, resolve);
+    let mut done = run_batch(items, o, to, write, exists, false, &mut |_, _| true)?.into_iter();
+    let files: Vec<serde_json::Value> = slots.into_iter().filter_map(|slot| slot.or_else(|| done.next())).collect();
+    let errors: Vec<&str> = files.iter().filter_map(|f| f.get("error").and_then(serde_json::Value::as_str)).collect();
+    match errors.as_slice() {
+        [] => Ok(files),
+        [only] if files.len() == 1 => Err((*only).to_string()),
+        all if all.len() == files.len() => {
+            Err(format!("none of the {} photos could be exported: {} (and {} more failed)", all.len(), all[0], all.len() - 1))
+        }
+        _ => Ok(files),
+    }
+}
+
+/// What a batch export reports (CLI, MCP): the first exported file's `{path, width, height, bytes,
+/// sidecars}` at the top level (for single-photo callers), `files` (one entry per photo, see
+/// [`run_batch`]), and the tally — `total` (photos asked for), `exported`, `failed`, `skipped` —
+/// with `failures: [{id, file, error}]` for the ones that failed and the `notices` the exports
+/// came with. `ok` stays true when at least one photo was exported.
+pub fn batch_report(files: &[serde_json::Value], total: usize) -> serde_json::Value {
+    use serde_json::{Value, json};
+    let mut out = files.iter().find(|f| f.get("path").is_some()).cloned().unwrap_or_else(|| json!({}));
+    let exported = files.iter().filter(|f| f.get("path").is_some()).count();
+    let skipped = files.iter().filter(|f| f.get("skipped").is_some()).count();
+    let failures: Vec<Value> = files
+        .iter()
+        .filter_map(|f| {
+            f.get("error").map(
+                |e| json!({"id": f.get("photo").cloned().unwrap_or(Value::Null), "file": f.get("file").cloned().unwrap_or(Value::Null), "error": e}),
+            )
+        })
+        .collect();
+    let notices: Vec<Value> = files.iter().filter_map(|f| f.get("notices").and_then(Value::as_array)).flatten().cloned().collect();
+    out["files"] = json!(files);
+    out["total"] = json!(total);
+    out["exported"] = json!(exported);
+    out["failed"] = json!(failures.len());
+    out["skipped"] = json!(skipped);
+    if !failures.is_empty() {
+        out["failures"] = json!(failures);
+    }
+    if !notices.is_empty() {
+        out["notices"] = json!(notices);
+    }
+    out
 }
 
 /// Write an exported or rendered file on disk: its folder is created if needed, and the file is
@@ -2905,7 +3246,8 @@ fn sidecar_path(main: &str, ext: &str) -> String {
 /// either is taken. A path that is a catalogued original (or its sidecar) is refused whatever the
 /// policy. `progress(done, next file)` is called before each photo; returning false cancels the
 /// rest. Returns one JSON object per photo: `{path, width, height, bytes, sidecars}`,
-/// `{skipped: path}` or (unless `stop_on_error`) `{photo, file, error}`.
+/// `{skipped: path}` or (unless `stop_on_error`) `{photo, file, error}`; an exported file's entry
+/// also has `notices` when the export did something other than asked (see [`Exported::notices`]).
 pub fn run_batch(
     items: Vec<PreparedExport>,
     o: &ExportOptions,
@@ -2945,6 +3287,7 @@ pub fn run_batch(
         if no_sidecars {
             e.sidecars.clear();
         }
+        let notices = std::mem::take(&mut e.notices);
         // the exported file and its sidecars
         let group = |main: &str| std::iter::once(main.to_string()).chain(e.sidecars.iter().map(|(x, _)| sidecar_path(main, x))).collect::<Vec<_>>();
         let path = match to.exact.as_deref().filter(|_| single) {
@@ -2988,7 +3331,12 @@ pub fn run_batch(
         match written {
             Ok((path, files, sidecars)) => {
                 taken.extend(files);
-                out.push(json!({"photo": photo.0, "path": path, "width": e.width, "height": e.height, "bytes": e.bytes.len(), "sidecars": sidecars}));
+                let mut entry =
+                    json!({"photo": photo.0, "path": path, "width": e.width, "height": e.height, "bytes": e.bytes.len(), "sidecars": sidecars});
+                if !notices.is_empty() {
+                    entry["notices"] = json!(notices);
+                }
+                out.push(entry);
             }
             Err(err) if stop_on_error => return Err(err),
             Err(err) => out.push(json!({"photo": photo.0, "file": file, "error": err})),

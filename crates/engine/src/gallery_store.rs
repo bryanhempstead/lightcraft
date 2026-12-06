@@ -19,20 +19,32 @@
 //! thread with a timeout so a dead share never blocks anything; Second Brain's file is never
 //! modified. After that LightCraft doesn't need Second Brain at all.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// The galleries file.
 pub const FILE: &str = "galleries.json";
 /// Largest data file read.
 pub const MAX_FILE: u64 = 64 << 20;
-/// Most activity events kept.
-const MAX_EVENTS: usize = 4000;
+/// Most raw activity events kept per gallery (the newest). A busy gallery rolls off only its own
+/// events; the running totals ([`Tally`]) never roll off.
+const MAX_EVENTS_PER_GALLERY: usize = 500;
+/// Most raw activity events kept in all, over every gallery (the oldest roll off first, whichever
+/// gallery they belong to; the per-gallery totals never do).
+const MAX_EVENTS_TOTAL: usize = 5000;
+/// Most file names a download event carries (the event's `count` is the whole number).
+const MAX_EVENT_NAMES: usize = 20;
+/// Largest activity file looked into for the totals when it is too big to use (anything bigger is set aside unread).
+const MAX_SALVAGE: u64 = 1 << 30;
+/// Most distinct names a gallery's viewer / downloader sets hold (the counts beyond it stay right,
+/// the number of distinct people stops growing).
+const MAX_WHO: usize = 2000;
 /// How long a read of Second Brain's files may take before the drive counts as not answering.
 const READ_WAIT: Duration = Duration::from_secs(2);
 
@@ -192,6 +204,69 @@ pub struct Store {
     import_from: Option<PathBuf>,
 }
 
+/// What one gallery's clients did, counted as it happens: unlike the raw events these never roll off.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Tally {
+    views: u64,
+    /// Who looked (distinct names, `Guest` for nobody in particular).
+    viewers: BTreeSet<String>,
+    downloads: u64,
+    downloaders: BTreeSet<String>,
+}
+
+impl Tally {
+    /// Count one event (`view` / `download`; anything else is only logged).
+    fn add(&mut self, e: &Value) {
+        let who = e.get("who").and_then(Value::as_str).filter(|w| !w.is_empty()).unwrap_or("Guest");
+        let keep = |set: &mut BTreeSet<String>| {
+            if set.len() < MAX_WHO || set.contains(who) {
+                set.insert(who.to_string());
+            }
+        };
+        match e.get("kind").and_then(Value::as_str) {
+            Some("view") => {
+                self.views += 1;
+                keep(&mut self.viewers);
+            }
+            Some("download") => {
+                self.downloads += e.get("count").and_then(Value::as_u64).unwrap_or(1);
+                keep(&mut self.downloaders);
+            }
+            _ => {}
+        }
+    }
+
+    /// The totals the events give (a file from before totals were kept).
+    fn from_events(events: &[Value]) -> BTreeMap<String, Tally> {
+        let mut out: BTreeMap<String, Tally> = BTreeMap::new();
+        for e in events {
+            if let Some(g) = e.get("galleryId").and_then(Value::as_str) {
+                out.entry(g.to_string()).or_default().add(e);
+            }
+        }
+        out
+    }
+}
+
+/// The totals in an activity file that can't be used as a whole (too big, or damaged after them), skipping
+/// its events without keeping them.
+fn salvage_totals(bytes: &[u8]) -> Option<BTreeMap<String, Tally>> {
+    #[derive(Deserialize)]
+    struct OnlyTotals {
+        totals: BTreeMap<String, Tally>,
+        #[serde(default, rename = "events")]
+        _events: serde::de::IgnoredAny,
+    }
+    serde_json::from_slice::<OnlyTotals>(bytes).ok().map(|t| t.totals)
+}
+
+#[derive(Default)]
+struct Activity {
+    events: Vec<Value>,
+    totals: BTreeMap<String, Tally>,
+}
+
 fn empty_root() -> Value {
     json!({"galleries": []})
 }
@@ -226,9 +301,16 @@ impl Store {
     /// set aside and the `.bak` used; both damaged is an error that names the file.
     fn read_root(&self) -> Result<Value, String> {
         let path = self.file();
-        let ok = |v: &Value| v.is_object();
+        // a file whose `galleries` isn't a list is as damaged as invalid JSON: reading it as empty would
+        // let the next write replace it
+        let check = |v: &Value| match v.as_object() {
+            None => Err("not an object".to_string()),
+            Some(o) if o.get("galleries").is_some_and(|g| !g.is_array()) => Err("`galleries` is not a list".to_string()),
+            Some(_) => Ok(()),
+        };
         let parse = |bytes: &[u8]| {
-            serde_json::from_slice::<Value>(bytes).map_err(|e| e.to_string()).and_then(|v| if ok(&v) { Ok(v) } else { Err("not an object".into()) })
+            let v = serde_json::from_slice::<Value>(bytes).map_err(|e| e.to_string())?;
+            check(&v).map(|()| v)
         };
         let bytes = match std::fs::File::open(&path) {
             Ok(f) => {
@@ -299,10 +381,8 @@ impl Store {
         let mut root = self.read_root()?;
         let obj = root.as_object_mut().ok_or("galleries.json is not an object")?;
         let entry = obj.entry("galleries").or_insert_with(|| json!([]));
-        if !entry.is_array() {
-            *entry = json!([]);
-        }
-        let Some(list) = entry.as_array_mut() else { return Err("galleries.json has no list".into()) };
+        // (`read_root` refuses a file whose `galleries` isn't a list: never replace one silently)
+        let Some(list) = entry.as_array_mut() else { return Err("galleries.json has no list (LightCraft won't overwrite it)".into()) };
         let before = if stamp { list.clone() } else { Vec::new() };
         let (r, write) = f(list);
         if stamp {
@@ -417,77 +497,135 @@ impl Store {
         Ok(added)
     }
 
-    // ---------- activity (activity.json)
+    // ---------- activity (activity.json: {events, totals})
 
     fn activity_file(&self) -> PathBuf {
         self.dir.join("activity.json")
     }
 
-    fn read_events(&self) -> Vec<Value> {
-        let Ok(bytes) = std::fs::read(self.activity_file()) else { return Vec::new() };
-        if bytes.len() as u64 > MAX_FILE {
-            return Vec::new();
+    /// The activity file: the newest raw events (per gallery) and each gallery's running totals.
+    /// A file from before the totals existed (`{events}` only) starts its totals from the counts
+    /// its events give now; the first write after that keeps them.
+    fn read_activity(&self) -> Activity {
+        let path = self.activity_file();
+        let Ok(meta) = std::fs::metadata(&path) else { return Activity::default() };
+        if meta.len() > MAX_FILE {
+            // too big to use (it would be read as "nothing" and the next write would wipe it): set it aside,
+            // keeping the totals when the file still holds them
+            let totals = if meta.len() <= MAX_SALVAGE { std::fs::read(&path).ok().and_then(|b| salvage_totals(&b)) } else { None };
+            self.set_activity_aside(&path);
+            return Activity { events: Vec::new(), totals: totals.unwrap_or_default() };
         }
-        serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| v.get("events").and_then(Value::as_array).cloned()).unwrap_or_default()
+        let Ok(bytes) = std::fs::read(&path) else { return Activity::default() };
+        let v = match serde_json::from_slice::<Value>(&bytes) {
+            Ok(v) if v.is_object() => v,
+            _ => {
+                let totals = salvage_totals(&bytes);
+                self.set_activity_aside(&path);
+                return Activity { events: Vec::new(), totals: totals.unwrap_or_default() };
+            }
+        };
+        let events: Vec<Value> = v.get("events").and_then(Value::as_array).cloned().unwrap_or_default();
+        let totals = v
+            .get("totals")
+            .filter(|t| t.is_object())
+            .and_then(|t| serde_json::from_value::<BTreeMap<String, Tally>>(t.clone()).ok())
+            .unwrap_or_else(|| Tally::from_events(&events));
+        Activity { events, totals }
+    }
+
+    /// Rename an unusable activity file to `activity.json.corrupt-<ms>` so nothing is lost when fresh
+    /// activity is written in its place.
+    fn set_activity_aside(&self, path: &Path) {
+        let mut to = self.dir.join(format!("activity.json.corrupt-{}", now_ms()));
+        let mut n = 1;
+        while to.exists() {
+            to = self.dir.join(format!("activity.json.corrupt-{}-{n}", now_ms()));
+            n += 1;
+        }
+        if let Err(e) = std::fs::rename(path, &to) {
+            log::warn!("galleries: couldn't set aside {}: {e}", path.display());
+        } else {
+            log::warn!("galleries: {} was unusable; kept as {}", path.display(), to.display());
+        }
+    }
+
+    fn write_activity(&self, a: &Activity) {
+        let totals = serde_json::to_value(&a.totals).unwrap_or(Value::Null);
+        let _ = write_atomic(&self.activity_file(), json!({"events": a.events, "totals": totals}).to_string().as_bytes(), false);
     }
 
     /// Record one client hit: `{galleryId, at, ...ev}` (`ev`: kind, who, what, count, names).
     pub fn log_event(&self, gallery: &str, ev: Value) {
+        self.log_event_capped(gallery, ev, MAX_EVENTS_PER_GALLERY);
+    }
+
+    /// [`Store::log_event`] keeping at most `cap` raw events of this gallery. The gallery's totals
+    /// count the event whatever the cap, and no other gallery's events or totals are touched.
+    fn log_event_capped(&self, gallery: &str, ev: Value, cap: usize) {
+        self.log_event_caps(gallery, ev, cap, MAX_EVENTS_TOTAL);
+    }
+
+    /// [`Store::log_event_capped`] with the cap over all galleries together given too.
+    fn log_event_caps(&self, gallery: &str, ev: Value, cap: usize, total_cap: usize) {
         if gallery.is_empty() {
             return;
         }
         let _g = lock();
-        let mut events = self.read_events();
+        let mut act = self.read_activity();
         let mut e = json!({"galleryId": gallery, "at": now_ms()});
         if let (Some(o), Some(extra)) = (e.as_object_mut(), ev.as_object()) {
             for (k, v) in extra {
                 o.insert(k.clone(), v.clone());
             }
         }
-        events.push(e);
-        if events.len() > MAX_EVENTS {
-            let cut = events.len() - MAX_EVENTS;
-            events.drain(..cut);
+        // a download lists at most a few names (its `count` is the whole number): the file stays small
+        if let Some(names) = e.get_mut("names").and_then(Value::as_array_mut) {
+            names.truncate(MAX_EVENT_NAMES);
         }
-        let _ = write_atomic(&self.activity_file(), json!({"events": events}).to_string().as_bytes(), false);
+        act.totals.entry(gallery.to_string()).or_default().add(&e);
+        act.events.push(e);
+        let of_this = |e: &Value| e.get("galleryId").and_then(Value::as_str) == Some(gallery);
+        let mut excess = act.events.iter().filter(|e| of_this(e)).count().saturating_sub(cap);
+        if excess > 0 {
+            act.events.retain(|e| {
+                if excess > 0 && of_this(e) {
+                    excess -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if act.events.len() > total_cap {
+            // all galleries together: the oldest go first (their totals stay)
+            let over = act.events.len() - total_cap;
+            act.events.drain(..over);
+        }
+        self.write_activity(&act);
     }
 
-    /// `{views, viewers, downloads, downloaders, events: [newest 200 first]}` for one gallery.
+    /// `{views, viewers, downloads, downloaders, events: [newest 200 first]}` for one gallery
+    /// (the counts are the running totals, not what is left of the raw events).
     pub fn stats_for(&self, gallery: &str) -> Value {
-        let evs: Vec<Value> = self.read_events().into_iter().filter(|e| e.get("galleryId").and_then(Value::as_str) == Some(gallery)).collect();
-        let kind = |e: &Value, k: &str| e.get("kind").and_then(Value::as_str) == Some(k);
-        let who = |e: &Value| e.get("who").and_then(Value::as_str).filter(|w| !w.is_empty()).unwrap_or("Guest").to_string();
-        let views: Vec<&Value> = evs.iter().filter(|e| kind(e, "view")).collect();
-        let dls: Vec<&Value> = evs.iter().filter(|e| kind(e, "download")).collect();
-        let uniq = |l: &[&Value]| l.iter().map(|e| who(e)).collect::<HashSet<_>>().len();
-        let downloads: u64 = dls.iter().map(|e| e.get("count").and_then(Value::as_u64).unwrap_or(1)).sum();
-        let recent: Vec<Value> = evs.iter().rev().take(200).cloned().collect();
-        json!({"views": views.len(), "viewers": uniq(&views), "downloads": downloads, "downloaders": uniq(&dls), "events": recent})
+        let act = self.read_activity();
+        let t = act.totals.get(gallery).cloned().unwrap_or_default();
+        let recent: Vec<&Value> = act.events.iter().filter(|e| e.get("galleryId").and_then(Value::as_str) == Some(gallery)).rev().take(200).collect();
+        json!({"views": t.views, "viewers": t.viewers.len(), "downloads": t.downloads, "downloaders": t.downloaders.len(), "events": recent})
     }
 
     /// Per gallery: (views, viewers, downloads), from one read of the activity file.
     pub fn activity_counts(&self) -> HashMap<String, (u64, u64, u64)> {
-        let mut views: HashMap<String, (u64, HashSet<String>, u64)> = HashMap::new();
-        for e in self.read_events() {
-            let Some(g) = e.get("galleryId").and_then(Value::as_str) else { continue };
-            let row = views.entry(g.to_string()).or_default();
-            match e.get("kind").and_then(Value::as_str) {
-                Some("view") => {
-                    row.0 += 1;
-                    row.1.insert(e.get("who").and_then(Value::as_str).unwrap_or("Guest").to_string());
-                }
-                Some("download") => row.2 += e.get("count").and_then(Value::as_u64).unwrap_or(1),
-                _ => {}
-            }
-        }
-        views.into_iter().map(|(k, (v, who, d))| (k, (v, who.len() as u64, d))).collect()
+        self.read_activity().totals.into_iter().map(|(k, t)| (k, (t.views, t.viewers.len() as u64, t.downloads))).collect()
     }
 
     /// Forget a gallery's activity (when it is deleted).
     pub fn clear_events(&self, gallery: &str) {
         let _g = lock();
-        let events: Vec<Value> = self.read_events().into_iter().filter(|e| e.get("galleryId").and_then(Value::as_str) != Some(gallery)).collect();
-        let _ = write_atomic(&self.activity_file(), json!({"events": events}).to_string().as_bytes(), false);
+        let mut act = self.read_activity();
+        act.events.retain(|e| e.get("galleryId").and_then(Value::as_str) != Some(gallery));
+        act.totals.remove(gallery);
+        self.write_activity(&act);
     }
 
     // ---------- print orders (orders.json: the page's order route isn't served here, these are read)
@@ -564,6 +702,22 @@ impl Store {
         if let Some(m) = entry.as_object_mut() {
             m.insert("id".into(), json!(id));
             m.remove("shoots");
+        }
+        // what the saved entry will hold (a change of an entry already there keeps its other fields)
+        {
+            let has_id = |x: &&Value| x.get("id").and_then(Value::as_str) == Some(id.as_str());
+            let existing = book.get(list).and_then(Value::as_array).and_then(|a| a.iter().find(has_id));
+            let field = |k: &str| entry.get(k).or_else(|| existing.and_then(|x| x.get(k))).and_then(Value::as_str).map(str::trim).unwrap_or("");
+            if list == "clients" && field("name").is_empty() {
+                return Err("a client needs a name".into());
+            }
+            if list == "shoots" {
+                let cid = field("clientId");
+                let known = book.get("clients").and_then(Value::as_array).is_some_and(|c| c.iter().any(|x| x.get("id").and_then(Value::as_str) == Some(cid)));
+                if cid.is_empty() || !known {
+                    return Err(if cid.is_empty() { "a shoot needs a `clientId` (a client in the book)".to_string() } else { format!("no client {cid} in the book") });
+                }
+            }
         }
         let arr = book.get_mut(list).and_then(Value::as_array_mut).ok_or("the client book has no such list")?;
         match arr.iter_mut().find(|x| x.get("id").and_then(Value::as_str) == Some(id.as_str())) {
@@ -709,6 +863,158 @@ mod tests {
         assert_eq!(st.activity_counts()["g2"], (1, 1, 0));
         st.clear_events("g1");
         assert_eq!(st.stats_for("g1")["views"], 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_busy_gallery_rolls_off_only_its_own_events_and_no_total() {
+        let d = tmp("busy");
+        let st = Store::new(&d);
+        st.log_event("quiet", json!({"kind": "view", "who": "Ann"}));
+        st.log_event("quiet", json!({"kind": "download", "who": "Ann", "count": 7}));
+        for i in 0..40 {
+            st.log_event_capped("busy", json!({"kind": "view", "who": format!("v{}", i % 10)}), 12);
+            st.log_event_capped("busy", json!({"kind": "download", "who": "Bo", "count": 2}), 12);
+        }
+        let raw: Value = serde_json::from_slice(&std::fs::read(d.join("activity.json")).unwrap()).unwrap();
+        let of = |g: &str| raw["events"].as_array().unwrap().iter().filter(|e| e["galleryId"] == g).count();
+        assert_eq!(of("busy"), 12, "the raw log of a gallery is capped on its own");
+        assert_eq!(of("quiet"), 2, "another gallery's events stay");
+        let b = st.stats_for("busy");
+        assert_eq!((b["views"].as_u64(), b["viewers"].as_u64(), b["downloads"].as_u64(), b["downloaders"].as_u64()), (Some(40), Some(10), Some(80), Some(1)));
+        assert_eq!(b["events"].as_array().unwrap().len(), 12);
+        let q = st.stats_for("quiet");
+        assert_eq!((q["views"].as_u64(), q["downloads"].as_u64()), (Some(1), Some(7)));
+        let counts = st.activity_counts();
+        assert_eq!(counts["busy"], (40, 10, 80));
+        assert_eq!(counts["quiet"], (1, 1, 7));
+        // a deleted gallery's totals go with it
+        st.clear_events("busy");
+        assert!(!st.activity_counts().contains_key("busy"));
+        assert_eq!(st.stats_for("busy")["views"], 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_whole_log_is_capped_oldest_first_and_a_download_keeps_a_few_names() {
+        let d = tmp("totalcap");
+        let st = Store::new(&d);
+        for i in 0..25 {
+            st.log_event(&format!("g{}", i % 5), json!({"kind": "view", "who": format!("v{i}"), "n": i}));
+        }
+        let names: Vec<String> = (0..300).map(|i| format!("p{i}.jpg")).collect();
+        st.log_event("g0", json!({"kind": "download", "who": "Ann", "what": "whole gallery", "count": 300, "names": names}));
+        let raw: Value = serde_json::from_slice(&std::fs::read(d.join("activity.json")).unwrap()).unwrap();
+        let ev = raw["events"].as_array().unwrap();
+        assert_eq!(ev.len(), 26, "the real cap is 5000: this one is under it");
+        let big = ev.last().unwrap();
+        assert_eq!(big["names"].as_array().unwrap().len(), MAX_EVENT_NAMES, "{big}");
+        assert_eq!(big["count"], 300);
+        assert_eq!(st.stats_for("g0")["downloads"], 300);
+        // the cap over every gallery together: the oldest events go, whichever gallery they were in
+        st.log_event_caps("g1", json!({"kind": "view", "who": "late"}), 500, 20);
+        let raw: Value = serde_json::from_slice(&std::fs::read(d.join("activity.json")).unwrap()).unwrap();
+        let ev = raw["events"].as_array().unwrap();
+        assert_eq!(ev.len(), 20);
+        assert_eq!(ev.last().unwrap()["who"], "late");
+        assert!(ev.iter().all(|e| e["n"].as_u64().is_none_or(|n| n >= 7)), "the oldest are gone: {ev:?}");
+        // ...and the totals of every gallery are whole
+        assert_eq!(st.activity_counts()["g0"], (5, 5, 300));
+        assert_eq!(st.activity_counts()["g1"], (6, 6, 0));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_unusable_activity_file_is_set_aside_not_wiped_and_its_totals_kept() {
+        let d = tmp("corrupt");
+        let st = Store::new(&d);
+        let g = |n: u64| json!({"views": n, "viewers": ["Ann"], "downloads": 2, "downloaders": ["Ann"]});
+        // (a) damaged JSON, totals out of reach
+        std::fs::write(d.join("activity.json"), b"{\"events\": [{\"galleryId\": \"g1\"").unwrap();
+        st.log_event("g1", json!({"kind": "view", "who": "Bo"}));
+        let aside: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("activity.json.corrupt-")).collect();
+        assert_eq!(aside.len(), 1, "the damaged file is kept beside the fresh one");
+        assert_eq!(std::fs::read(aside[0].path()).unwrap(), b"{\"events\": [{\"galleryId\": \"g1\"");
+        assert_eq!(st.stats_for("g1")["views"], 1, "a fresh start");
+        // (b) a file over the read cap whose totals can still be read: they are kept
+        let mut events = String::new();
+        let one = json!({"galleryId": "g1", "at": 1, "kind": "view", "who": "x", "pad": "y".repeat(900)}).to_string();
+        while (events.len() as u64) < MAX_FILE + (1 << 20) {
+            events.push_str(&one);
+            events.push(',');
+        }
+        events.push_str(&one);
+        let big = format!("{{\"events\":[{events}],\"totals\":{{\"g1\":{}}}}}", g(77));
+        std::fs::write(d.join("activity.json"), big).unwrap();
+        st.log_event("g1", json!({"kind": "view", "who": "Cy"}));
+        assert_eq!(st.stats_for("g1")["views"], 78, "the old totals plus this one");
+        assert_eq!(st.stats_for("g1")["downloads"], 2);
+        let aside = std::fs::read_dir(&d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("activity.json.corrupt-")).count();
+        assert_eq!(aside, 2, "the oversized file is kept too");
+        assert!(std::fs::metadata(d.join("activity.json")).unwrap().len() < 10_000, "a small fresh file");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn totals_start_from_what_an_old_activity_file_holds() {
+        let d = tmp("migrate");
+        let st = Store::new(&d);
+        // the file as it was before totals: events only, two galleries
+        let mut events = vec![];
+        for i in 0..9 {
+            events.push(json!({"galleryId": "old", "at": i, "kind": "view", "who": format!("w{}", i % 3)}));
+        }
+        events.push(json!({"galleryId": "old", "at": 10, "kind": "download", "who": "Cy", "count": 5}));
+        events.push(json!({"galleryId": "other", "at": 11, "kind": "view", "who": ""}));
+        std::fs::write(d.join("activity.json"), json!({"events": events}).to_string()).unwrap();
+        // read as it is: the counts the buffer gives
+        assert_eq!(st.activity_counts()["old"], (9, 3, 5));
+        assert_eq!(st.activity_counts()["other"], (1, 1, 0));
+        // the next hit keeps them and goes on from there, even when the raw log is then cut short
+        st.log_event_capped("old", json!({"kind": "view", "who": "w9"}), 4);
+        assert_eq!(st.stats_for("old")["views"], 10);
+        assert_eq!(st.stats_for("old")["viewers"], 4);
+        assert_eq!(st.stats_for("old")["downloads"], 5);
+        assert_eq!(st.stats_for("old")["events"].as_array().unwrap().len(), 4);
+        assert_eq!(st.activity_counts()["other"], (1, 1, 0), "the other gallery's counts survive the cut");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_list_that_is_not_a_list_is_damage_like_invalid_json() {
+        let d = tmp("notlist");
+        let st = Store::new(&d);
+        let odd = json!({"galleries": {"x": 1}}).to_string();
+        std::fs::write(st.file(), &odd).unwrap();
+        assert!(st.list().unwrap_err().contains("damaged"));
+        assert!(st.edit(|l| l.push(json!({"id": "n"}))).is_err());
+        assert!(st.update("n", |_| {}).is_err());
+        assert_eq!(std::fs::read_to_string(st.file()).unwrap(), odd, "never overwritten");
+        // with a good .bak it is set aside and the .bak used, as for invalid JSON
+        std::fs::write(d.join("galleries.json.bak"), json!({"galleries": [{"id": "g1"}]}).to_string()).unwrap();
+        assert_eq!(st.list().unwrap().len(), 1);
+        assert!(std::fs::read_dir(&d).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains(".corrupt-")));
+        // a file with no `galleries` key at all is just empty
+        std::fs::write(st.file(), b"{}").unwrap();
+        assert!(st.list().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_client_needs_a_name_and_a_shoot_needs_a_client() {
+        let d = tmp("book");
+        let st = Store::new(&d);
+        assert!(st.save_book_entry(None, "clients", json!({"phone": "1"})).is_err());
+        assert!(st.save_book_entry(None, "clients", json!({"name": "  "})).is_err());
+        let c = st.save_book_entry(None, "clients", json!({"name": "Ann"})).unwrap();
+        let cid = c["id"].as_str().unwrap().to_string();
+        assert!(st.save_book_entry(None, "shoots", json!({"clientId": "nobody"})).unwrap_err().contains("nobody"));
+        assert!(st.save_book_entry(None, "shoots", json!({"type": "x"})).is_err());
+        let s = st.save_book_entry(None, "shoots", json!({"clientId": cid, "type": "x"})).unwrap();
+        // an entry already there may change without repeating its name / client
+        assert!(st.save_book_entry(None, "clients", json!({"id": cid, "phone": "5"})).is_ok());
+        assert!(st.save_book_entry(None, "shoots", json!({"id": s["id"], "type": "y"})).is_ok());
+        assert_eq!(st.clientbook(None)["clients"][0]["name"], "Ann");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

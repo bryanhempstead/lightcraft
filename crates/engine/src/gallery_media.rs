@@ -74,11 +74,8 @@ pub fn scan_with(folder: &str, keep: impl Fn(&str) -> bool) -> Vec<String> {
         if name.starts_with('.') || !keep(&name) {
             continue;
         }
-        let is_file = match e.file_type() {
-            Ok(t) if t.is_symlink() => std::fs::metadata(e.path()).is_ok_and(|m| m.is_file()),
-            Ok(t) => t.is_file(),
-            Err(_) => false,
-        };
+        // a symlink is never listed: its target may be anywhere on this Mac (the client could read it)
+        let is_file = e.file_type().is_ok_and(|t| t.is_file());
         if is_file {
             v.push(name);
             if v.len() >= MAX_LIST {
@@ -134,11 +131,14 @@ pub fn live_folder(folder: &str) -> String {
 /// A name a client may ask for: a file directly in `folder`, not a dot file, no path in it.
 /// Blocks `../`, absolute paths and sub-folders from whoever holds a link.
 pub fn safe_any(folder: &str, name: &str) -> Option<PathBuf> {
-    if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\', '\0']) || name.contains("..") || name.len() > 255 {
+    // `..` is only a problem as a whole name (a path separator can't get in): `a..b.jpg` is a fine name.
+    // A leading dot (so `.` and `..` too) is refused as a dot file.
+    if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\', '\0']) || name.len() > 255 {
         return None;
     }
     let p = Path::new(folder).join(name);
-    std::fs::metadata(&p).ok().filter(std::fs::Metadata::is_file).map(|_| p)
+    // symlink_metadata: a link to a file outside the folder is not a file of this gallery
+    std::fs::symlink_metadata(&p).ok().filter(|m| m.is_file() && !m.file_type().is_symlink()).map(|_| p)
 }
 
 /// [`safe_any`] for photos.
@@ -352,9 +352,128 @@ pub fn cached_jpeg(cache: &Path, folder: &str, name: &str, px: u32) -> Result<Pa
     }
     let mut bytes = Vec::new();
     std::fs::File::open(&src).and_then(|f| f.take(400 << 20).read_to_end(&mut bytes)).map_err(|e| format!("{}: {e}", src.display()))?;
-    let jpeg = resize_jpeg(&bytes, px)?;
+    let jpeg = match resize_jpeg(&bytes, px) {
+        Ok(j) => j,
+        // HEIC / HEIF / AVIF have no decoder of ours: macOS converts them (a corrupt file fails there too)
+        Err(e) if matches!(ext_of(name).as_str(), "heic" | "heif" | "avif") => {
+            sips_jpeg(&src, cache, px).ok_or(e).and_then(|b| resize_jpeg(&b, px))?
+        }
+        Err(e) => return Err(e),
+    };
     crate::gallery_store::write_atomic(&out, &jpeg, false)?;
     Ok(out)
+}
+
+/// A JPEG made by macOS's `sips` from a picture we can't decode ourselves (HEIC…), long edge at most
+/// `px`; `None` where `sips` isn't (not macOS) or it can't read the file.
+fn sips_jpeg(src: &Path, cache: &Path, px: u32) -> Option<Vec<u8>> {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let sips = Path::new("/usr/bin/sips");
+    if !sips.is_file() {
+        return None;
+    }
+    let dir = cache.join("tmp");
+    std::fs::create_dir_all(&dir).ok()?;
+    let tmp = dir.join(format!("sips-{}-{}.jpg", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let _permit = Permit::take();
+    let mut child = std::process::Command::new(sips)
+        .args(["-s", "format", "jpeg", "-Z", &px.to_string()])
+        .arg(src)
+        .arg("--out")
+        .arg(&tmp)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let t0 = std::time::Instant::now();
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s.success(),
+            Ok(None) if t0.elapsed() > std::time::Duration::from_secs(60) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(_) => break false,
+        }
+    };
+    let bytes = if ok { std::fs::read(&tmp).ok().filter(|b| !b.is_empty()) } else { None };
+    let _ = std::fs::remove_file(&tmp);
+    bytes
+}
+
+/// The file starts like an AVIF picture (a browser can show those itself).
+pub fn looks_like_avif(path: &Path) -> bool {
+    let mut b = [0u8; 12];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut b)).is_ok()
+        && b.get(4..8) == Some(b"ftyp")
+        && matches!(b.get(8..12), Some(b"avif" | b"avis"))
+}
+
+/// The poster picture of a film → `<cache>/poster/<px>/<name>.jpg`: a frame a second in (the first
+/// when it is shorter), made by ffmpeg or macOS's own video reader, cached like the photo resizes.
+pub fn cached_poster(cache: &Path, folder: &str, name: &str, px: u32) -> Result<PathBuf, String> {
+    let src = if is_video(name) { safe_any(folder, name) } else { None }.ok_or("no such film")?;
+    let out = cache.join("poster").join(px.to_string()).join(format!("{name}.jpg"));
+    if let (Some(a), Some(b)) = (mtime_ms(&out), mtime_ms(&src))
+        && a >= b
+    {
+        return Ok(out);
+    }
+    let png = {
+        let _permit = Permit::take();
+        crate::video::frame_png(&src.to_string_lossy(), 1.0, px as usize)?
+    };
+    let jpeg = resize_jpeg(&png, px)?;
+    crate::gallery_store::write_atomic(&out, &jpeg, false)?;
+    Ok(out)
+}
+
+/// A quoted `Content-Disposition: attachment` value: a plain ASCII `filename=` for old clients and
+/// the real name in `filename*=` (RFC 5987), so an accented or non-Latin name survives.
+pub fn attachment_header(name: &str) -> String {
+    let clean: String = name.chars().map(|c| if c.is_control() || matches!(c, '/' | '\\' | '"') { '_' } else { c }).collect();
+    let ascii: String = clean
+        .chars()
+        .flat_map(|c| crate::gallery_server::fold(c).chars().collect::<Vec<_>>())
+        .map(|c| if c.is_ascii() && !c.is_ascii_control() && c != '"' && c != '\\' && c != '%' { c } else { '_' })
+        .collect();
+    format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{}", crate::gallery_html::encode_uri_component(&clean))
+}
+
+/// MS-DOS time and date words of a Unix time (UTC), clamped to what the format can say (1980–2107).
+fn dos_from_unix(secs: u64) -> (u16, u16) {
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    if y < 1980 {
+        return (0, 0x0021); // 1980-01-01 00:00
+    }
+    let (y, m, d, rem) = if y > 2107 { (2107, 12, 31, 86_398) } else { (y, m, d, rem) };
+    let time = ((rem / 3600) << 11) | ((rem % 3600 / 60) << 5) | (rem % 60 / 2);
+    let date = (((y - 1980) as u64) << 9) | ((m as u64) << 5) | d as u64;
+    (time as u16, date as u16)
+}
+
+/// The same, as the wall clock read on this Mac at that moment: a zip's DOS stamps have no time zone, and
+/// whoever opens the zip reads them as local time.
+fn dos_local(secs: u64, offset: i64) -> (u16, u16) {
+    dos_from_unix(u64::try_from(i64::try_from(secs).unwrap_or(i64::MAX).saturating_add(offset)).unwrap_or(0))
+}
+
+fn dos_stamp(path: &Path) -> (u16, u16) {
+    let secs =
+        std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    dos_local(secs, lightcraft_sysmem::local_utc_offset_secs(i64::try_from(secs).unwrap_or(0)))
 }
 
 pub fn mime_of(name: &str) -> &'static str {
@@ -453,7 +572,9 @@ impl ZipPlan {
             head.extend_from_slice(&[20, 0]); // version needed
             head.extend_from_slice(&0x0800u16.to_le_bytes()); // names are UTF-8
             head.extend_from_slice(&[0, 0]); // stored
-            head.extend_from_slice(&[0, 0, 0x21, 0]); // 1980-01-01 00:00
+            let (dtime, ddate) = dos_stamp(path);
+            head.extend_from_slice(&dtime.to_le_bytes()); // the file's own modification time
+            head.extend_from_slice(&ddate.to_le_bytes());
             head.extend_from_slice(&crc.to_le_bytes());
             head.extend_from_slice(&size.to_le_bytes());
             head.extend_from_slice(&size.to_le_bytes());
@@ -465,7 +586,9 @@ impl ZipPlan {
             central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
             central.extend_from_slice(&[20, 0, 20, 0]);
             central.extend_from_slice(&0x0800u16.to_le_bytes());
-            central.extend_from_slice(&[0, 0, 0, 0, 0x21, 0]);
+            central.extend_from_slice(&[0, 0]); // stored
+            central.extend_from_slice(&dtime.to_le_bytes());
+            central.extend_from_slice(&ddate.to_le_bytes());
             central.extend_from_slice(&crc.to_le_bytes());
             central.extend_from_slice(&size.to_le_bytes());
             central.extend_from_slice(&size.to_le_bytes());
@@ -520,9 +643,33 @@ mod tests {
         for bad in ["", ".h.jpg", "../a.jpg", "sub/b.jpg", "/etc/passwd", "a.jpg/..", "..", "sub", "x\0.jpg", "..\\a.jpg", "nope.jpg", "a.jpg.txt"] {
             assert!(safe_photo(&f, bad).is_none(), "{bad:?}");
         }
-        assert_eq!(scan_photos(&f), ["a.jpg"], "no dot files, no sub-folder contents");
+        std::fs::write(d.join("a..b.jpg"), b"x").unwrap();
+        assert!(safe_photo(&f, "a..b.jpg").is_some(), "two dots inside a name are a name");
+        assert!(safe_photo(&f, "a..").is_none() && safe_photo(&f, "...jpg").is_none());
+        assert_eq!(scan_photos(&f), ["a..b.jpg", "a.jpg"], "no dot files, no sub-folder contents");
         assert!(scan_photos("/definitely/not/here").is_empty());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn dos_dates_come_from_the_unix_time_and_stay_in_range() {
+        // 2021-06-15 12:34:56 UTC
+        assert_eq!(dos_from_unix(1_623_760_496), ((12 << 11) | (34 << 5) | 28, ((2021 - 1980) << 9) | (6 << 5) | 15));
+        assert_eq!(dos_from_unix(0), (0, 0x0021), "before 1980: the format's first day");
+        // the stamp is local wall-clock time: 12:34:56 UTC in a zone five hours behind reads 07:34:56 (and in one ahead, the next day)
+        assert_eq!(dos_local(1_623_760_496, -5 * 3600), ((7 << 11) | (34 << 5) | 28, ((2021 - 1980) << 9) | (6 << 5) | 15));
+        assert_eq!(dos_local(1_623_760_496, 13 * 3600), ((1 << 11) | (34 << 5) | 28, ((2021 - 1980) << 9) | (6 << 5) | 16));
+        assert_eq!(dos_local(100, -3600), (0, 0x0021), "never before the format's start");
+        let (_, date) = dos_from_unix(u64::MAX / 4);
+        assert_eq!(date >> 9, 2107 - 1980, "after 2107: the last year it can say");
+        // 2024-02-29 00:00:00 UTC, a leap day
+        assert_eq!(dos_from_unix(1_709_164_800).1, ((2024 - 1980) << 9) | (2 << 5) | 29);
+    }
+
+    #[test]
+    fn attachment_names_keep_their_letters_in_the_utf8_form() {
+        assert_eq!(attachment_header("Zoë \"x\".zip"), "attachment; filename=\"Zoe _x_.zip\"; filename*=UTF-8''Zo%C3%AB%20_x_.zip");
+        assert!(attachment_header("日本.zip").contains("filename*=UTF-8''%E6%97%A5%E6%9C%AC.zip"));
     }
 
     #[test]

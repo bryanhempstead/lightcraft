@@ -464,7 +464,8 @@ fn resolve(file: &Path) -> Option<PathBuf> {
 /// How it is going, for the `sync.` chip.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Status {
-    /// `off` (no Second Brain: show nothing), `syncing`, `in_step`, `waiting`, `problem`.
+    /// `off` (no Second Brain: show nothing), `starting` (the first pass hasn't finished), `in_step`,
+    /// `waiting`, `problem`.
     pub state: &'static str,
     /// The words for the chip: "in step", "waiting for LOT48 …", the problem.
     pub note: String,
@@ -532,7 +533,8 @@ pub fn start(store: &Store, sb_file: PathBuf) {
 
 pub fn start_with(store: &Store, sb_file: PathBuf, timing: Timing) {
     let shared = Arc::new(Shared {
-        status: Mutex::new(Status::default()),
+        // until its first pass says otherwise: not `off` (that means no Second Brain here)
+        status: Mutex::new(Status { state: "starting", note: "starting…".into(), ..Status::default() }),
         kick: AtomicBool::new(false),
         stop: AtomicBool::new(false),
         runs: AtomicU64::new(0),

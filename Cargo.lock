@@ -3033,6 +3033,7 @@ dependencies = [
  "lightcraft-raw",
  "lightcraft-scenes",
  "lightcraft-segment",
+ "lightcraft-sysmem",
  "lightcraft-tiff",
  "lightcraft-vision",
  "log",
@@ -3041,6 +3042,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "ttf-parser",
  "web-time",
 ]
 

@@ -394,6 +394,46 @@ fn export_with_several_presets() {
     assert!(h.app.run("app.export", json!({"presets": []})).is_err());
 }
 
+/// A foreground export carries on past a photo that can't be exported (its error is in the report, the others are
+/// written), and the background export's `last` carries the same tally (what `ui.inspect` hands Second Brain).
+#[test]
+fn export_carries_on_past_a_bad_photo_and_reports_the_tally() {
+    let dir = temp("export-tally");
+    let mut h = headless(import_pngs(&dir.0, 3));
+    let ids: Vec<_> = h.app.session.visible_cloned();
+    assert_eq!(ids.len(), 3);
+    // the middle photo's file disappears after it was imported
+    let gone = match &h.app.session.catalog.photo(ids[1]).unwrap().source {
+        lightcraft_engine::catalog::Source::File { path } => path.clone(),
+        other => panic!("{other:?}"),
+    };
+    std::fs::remove_file(&gone).unwrap();
+    let out = dir.0.join("out");
+    let params = json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "dir": out.to_string_lossy(), "format": "jpeg", "longEdge": 16});
+    let r = h.app.run("app.export", params.clone()).unwrap();
+    assert_eq!((r["total"].as_u64(), r["exported"].as_u64(), r["failed"].as_u64()), (Some(3), Some(2), Some(1)), "{r}");
+    assert_eq!(r["failures"][0]["id"], ids[1].0, "{r}");
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2, "the other two are written");
+    // in the background: the same tally in `last`
+    let mut bg = params;
+    bg["dir"] = json!(dir.0.join("out-bg").to_string_lossy());
+    bg["background"] = json!(true);
+    // `background` only takes when the app has a shared writer for the worker thread (else it runs in the foreground)
+    h.app.services.write_shared = Some(std::sync::Arc::new(|p: &str, b: &[u8]| lightcraft_engine::export::write_file(p, b)));
+    let started = h.app.run("app.export", bg).unwrap();
+    assert_eq!(started["background"], true, "{started}");
+    let t0 = std::time::Instant::now();
+    while (h.app.export.is_some() || h.app.last_export_result.is_none()) && t0.elapsed() < std::time::Duration::from_secs(60) {
+        h.step();
+    }
+    let last = h.app.last_export_result.clone().expect("a finished background export leaves its result");
+    assert_eq!((last["total"].as_u64(), last["exported"].as_u64(), last["failed"].as_u64()), (Some(3), Some(2), Some(1)), "{last}");
+    assert!(last["failures"].as_array().is_some_and(|f| f.len() == 1), "{last}");
+    assert_eq!(last["cancelled"], false);
+    let insp = h.request("ui.inspect", json!({}), T);
+    assert_eq!(insp["result"]["export"]["last"]["failed"], 1, "{insp}");
+}
+
 /// L18: ⌘J opens the grid's view options; the index number shows in Square Grid captions.
 #[test]
 fn grid_view_options() {

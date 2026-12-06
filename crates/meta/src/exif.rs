@@ -340,7 +340,6 @@ pub fn write_exif(meta: &Metadata) -> Vec<u8> {
 /// [`write_exif`] with the Exif `ColorSpace` tag (0xA001) of the pixels it goes with: 1 = sRGB,
 /// 0xFFFF = uncalibrated (any other space; its ICC profile says which), as Lightroom writes it.
 pub fn write_exif_with(meta: &Metadata, color_space: Option<u16>) -> Vec<u8> {
-    use lightcraft_tiff::writer::{rational, srational};
     use lightcraft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value};
     let ascii = |s: &Option<String>| s.as_ref().filter(|v| !v.is_empty()).map(|v| Value::Ascii(v.clone()));
     let mut ifd0 = IfdBuilder::new();
@@ -358,6 +357,21 @@ pub fn write_exif_with(meta: &Metadata, color_space: Option<u16>) -> Vec<u8> {
             ifd0.set(tag, v);
         }
     }
+    let (ex, gps) = exif_ifds(meta, color_space);
+    ifd0.set_child(t::EXIF_IFD, ex);
+    if let Some(gps) = gps {
+        ifd0.set_child(t::GPS_IFD, gps);
+    }
+    TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap_or_default()
+}
+
+/// The Exif sub-IFD (capture time, exposure, aperture, ISO, focal length, lens) and, when the
+/// photo has a position, the GPS sub-IFD of `meta`, to hang under IFD0 of any TIFF-based file
+/// (a DNG's capture data travels this way). The Exif IFD always holds at least its version.
+pub fn exif_ifds(meta: &Metadata, color_space: Option<u16>) -> (lightcraft_tiff::IfdBuilder, Option<lightcraft_tiff::IfdBuilder>) {
+    use lightcraft_tiff::writer::{rational, srational};
+    use lightcraft_tiff::{IfdBuilder, Value};
+    let ascii = |s: &Option<String>| s.as_ref().filter(|v| !v.is_empty()).map(|v| Value::Ascii(v.clone()));
     let mut ex = IfdBuilder::new();
     ex.set(t::EXIF_VERSION, Value::Undefined(b"0232".to_vec()));
     if let Some(cs) = color_space {
@@ -378,8 +392,7 @@ pub fn write_exif_with(meta: &Metadata, color_space: Option<u16>) -> Vec<u8> {
             ex.set(tag, v);
         }
     }
-    ifd0.set_child(t::EXIF_IFD, ex);
-    if let Some(g) = meta.gps {
+    let gps = meta.gps.map(|g| {
         let dms = |v: f64| {
             let v = v.abs();
             let d = v.floor();
@@ -397,9 +410,9 @@ pub fn write_exif_with(meta: &Metadata, color_space: Option<u16>) -> Vec<u8> {
             gps.set(t::GPS_ALTITUDE_REF, Value::Byte(vec![u8::from(a < 0.0)]));
             gps.set(t::GPS_ALTITUDE, Value::Rational(vec![rational(a.abs())]));
         }
-        ifd0.set_child(t::GPS_IFD, gps);
-    }
-    TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap_or_default()
+        gps
+    });
+    (ex, gps)
 }
 
 #[cfg(test)]

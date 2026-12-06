@@ -127,23 +127,46 @@ fn picks(s: &mut Session, p: &Value) -> Result<Value> {
 fn apply_picks(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "gallery.applyPicks";
     let id = id_param(p, C)?.to_string();
+    // every setting is checked before any is applied (a bad rating must not leave the flags changed)
+    let flag = match p.get("flag").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(
+            v.as_str()
+                .filter(|f| lightcraft_catalog::Flag::parse(f).is_some())
+                .ok_or_else(|| bad(C, "flag must be pick|reject|none"))?
+                .to_string(),
+        ),
+    };
+    let rating = match p.get("rating").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(v.as_u64().filter(|r| *r <= 5).ok_or_else(|| bad(C, "rating must be 0..5"))?),
+    };
+    let label = match p.get("label").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(
+            v.as_str()
+                .filter(|l| *l == "none" || lightcraft_catalog::ColorLabel::parse(l).is_some())
+                .ok_or_else(|| bad(C, "label is red|yellow|green|blue|purple|none"))?
+                .to_string(),
+        ),
+    };
     let mut l =
         galleries::link(&s.catalog, &id).ok_or_else(|| bad(C, "this gallery wasn't made in LightCraft, so its photos don't map to the library"))?;
     let got = picks(s, &json!({"id": id, "pull": p.get("pull").cloned().unwrap_or(json!(true))}))?;
     let ids: Vec<u64> = got.get("photos").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
     let mut done = serde_json::Map::new();
     if !ids.is_empty() {
-        if let Some(f) = p.get("flag").and_then(Value::as_str) {
+        if let Some(f) = &flag {
             s.execute("photo.flag", &json!({"flag": f, "ids": ids}))?;
             done.insert("flag".into(), json!(f));
         }
-        if let Some(r) = p.get("rating").and_then(Value::as_u64) {
+        if let Some(r) = rating {
             s.execute("photo.rate", &json!({"rating": r, "ids": ids}))?;
             done.insert("rating".into(), json!(r));
         }
-        if let Some(lb) = p.get("label").filter(|v| !v.is_null()) {
+        if let Some(lb) = &label {
             s.execute("photo.label", &json!({"label": lb, "ids": ids}))?;
-            done.insert("label".into(), lb.clone());
+            done.insert("label".into(), json!(lb));
         }
     }
     let album = if p.get("collection").and_then(Value::as_bool).unwrap_or(true) {
@@ -184,8 +207,12 @@ fn from_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let folder = str_param(p, "folder").map(str::trim).filter(|f| !f.is_empty()).ok_or_else(|| bad(C, "missing `folder`"))?;
     let name = str_param(p, "name").map(str::trim).unwrap_or("");
     let mut v = galleries::from_folder(&store(s, C)?, folder, name).map_err(|e| bad(C, e))?;
-    // settings given with it go onto the record (client, password…)
     let id = v.get("gallery").and_then(Value::as_str).unwrap_or("").to_string();
+    if v.get("updated").and_then(Value::as_bool) == Some(true) {
+        // a gallery made here follows its folder (a re-export goes where it shows now)
+        galleries::relink_folder(s, &id, folder)?;
+    }
+    // settings given with it go onto the record (client, password…)
     let extra: serde_json::Map<String, Value> = ["clientName", "clientEmail", "password", "expires", "allowDownload", "allowPrints", "layout"]
         .iter()
         .filter_map(|k| p.get(*k).map(|x| ((*k).to_string(), x.clone())))
@@ -275,9 +302,15 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 const C: &str = "gallery.setFolder";
                 let id = id_param(p, C)?;
-                let f =
-                    str_param(p, "folder").filter(|f| std::path::Path::new(f).is_dir()).ok_or_else(|| bad(C, "`folder` is an existing folder"))?;
+                let f = str_param(p, "folder").ok_or_else(|| bad(C, "missing `folder`"))?;
+                if !std::path::Path::new(f).is_absolute() {
+                    return Err(bad(C, "`folder` is an absolute path"));
+                }
+                if !std::path::Path::new(f).is_dir() {
+                    return Err(bad(C, "`folder` is an existing folder"));
+                }
                 let rec = galleries::recount(&store(s, C)?, id, Some(f)).map_err(|e| bad(C, e))?;
+                galleries::relink_folder(s, id, f)?;
                 Ok(json!({"gallery": annotate(s, galleries::public_record(rec))}))
             }
         ),
@@ -312,7 +345,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sync Galleries with Second Brain",
             [],
             None,
-            "{now?: bool (sync right away instead of at the next turn)} → {state: off|in_step|waiting|problem, note, lastSyncAt, generation}: keeps LightCraft's galleries and Second Brain's in step both ways (changes merged per gallery and field, newer wins, nothing deleted that the other side changed); `off` = no Second Brain here. Returns at once: the work runs in the background, a dead LOT48 only shows as `waiting`",
+            "{now?: bool (sync right away instead of at the next turn)} → {state: off|starting|in_step|waiting|problem, note, lastSyncAt, generation}: keeps LightCraft's galleries and Second Brain's in step both ways (changes merged per gallery and field, newer wins, nothing deleted that the other side changed); `off` = no Second Brain here, `starting` = the first pass is still running. Returns at once: the work runs in the background, a dead LOT48 only shows as `waiting`",
             always,
             |s, p| {
                 galleries::sync_with_second_brain(s, p.get("now").and_then(Value::as_bool).unwrap_or(false)).map_err(|e| bad("gallery.sync", e))
@@ -338,7 +371,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let names: Vec<String> = p
                 .get("names")
                 .and_then(Value::as_array)
-                .filter(|a| a.len() <= 5000)
+                .filter(|a| a.len() <= 5000 && a.iter().all(Value::is_string))
                 .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
                 .ok_or_else(|| bad(C, "missing `names` (a list of file names)"))?;
             galleries::set_hidden(&store(s, C)?, id, &names, p.get("hide").and_then(Value::as_bool).unwrap_or(true)).map_err(|e| bad(C, e))
@@ -373,12 +406,16 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "gallery.stats", "Gallery Activity", [], None, "{id} → {views, viewers, downloads, downloaders, events}", always, |s, p| {
             const C: &str = "gallery.stats";
             let id = id_param(p, C)?;
-            Ok(store(s, C)?.stats_for(id))
+            let st = store(s, C)?;
+            st.get(id).map_err(|e| bad(C, e))?.ok_or_else(|| bad(C, format!("no gallery {id}")))?;
+            Ok(st.stats_for(id))
         }),
         cmd!(query "gallery.orders", "Gallery Print Orders", [], None, "{id} → {orders} (print orders aren't taken by the page yet; this lists what is on file)", always, |s, p| {
             const C: &str = "gallery.orders";
             let id = id_param(p, C)?;
-            let orders: Vec<Value> = store(s, C)?.orders().into_iter().filter(|o| o.get("galleryId").and_then(Value::as_str) == Some(id)).collect();
+            let st = store(s, C)?;
+            st.get(id).map_err(|e| bad(C, e))?.ok_or_else(|| bad(C, format!("no gallery {id}")))?;
+            let orders: Vec<Value> = st.orders().into_iter().filter(|o| o.get("galleryId").and_then(Value::as_str) == Some(id)).collect();
             Ok(json!({"orders": orders}))
         }),
         cmd!("gallery.orderStatus", "Set Print Order Status", [], None, "{orderId, status}", always, |s, p| {

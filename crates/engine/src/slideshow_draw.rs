@@ -9,17 +9,23 @@
 //!
 //! Text is drawn with `ab_glyph` and real letter-spacing, in the show's typeface when this Mac has
 //! it (Georgia, Garamond, Didot… read at run time from the system's folders, never copied), else
-//! the embedded Inter, with the craft-fonts CJK faces behind it for Japanese / Chinese.
+//! the embedded Inter, with the craft-fonts CJK faces behind it for Japanese / Chinese. What none of
+//! those has — kana and Han without craft-fonts, Hangul, Arabic and Hebrew, symbols, emoji — is read
+//! from the system's own fonts the first time a character needs it ([`Fonts`]). Text is composed
+//! (NFC) first, so a decomposed `é` is the one glyph; Arabic and Hebrew runs are shaped by `harfrust`
+//! (joined letters, right to left) and the colour emoji are the system font's bitmaps.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
-use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont, point};
 use lightcraft_raster::resample::{Filter, resize};
 use lightcraft_raster::{Image, Rgba8};
 use serde_json::Value;
 
 use crate::slideshow::{self as show, Entry, FrameKind, Look, Rect};
+
+pub(crate) mod nfc;
 
 /// Inter (OFL, `assets/ATTRIBUTION.md`): the typeface every machine has.
 static INTER_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
@@ -58,9 +64,192 @@ pub fn font_choices() -> Vec<(String, String)> {
     v
 }
 
-/// The faces text is drawn with, in order: the show's own, Inter, then the CJK faces.
+/// The system's own fonts for what the faces above lack, tried by script (each is read the first time a
+/// character needs it, and shared between renders while one holds it): the files that hold it, in order.
+const FALLBACKS: [&[&str]; 7] = [
+    &["/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc", "/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc"],
+    &["/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/Hiragino Sans GB.ttc", "/System/Library/Fonts/Supplemental/Songti.ttc"],
+    &["/System/Library/Fonts/AppleSDGothicNeo.ttc"],
+    &["/System/Library/Fonts/GeezaPro.ttc", "/System/Library/Fonts/SFArabic.ttf"],
+    &["/System/Library/Fonts/Supplemental/Arial Unicode.ttf"],
+    &["/System/Library/Fonts/Apple Symbols.ttf", "/System/Library/Fonts/CJKSymbolsFallback.ttc"],
+    &["/System/Library/Fonts/Apple Color Emoji.ttc"],
+];
+const JAPANESE: usize = 0;
+const CHINESE: usize = 1;
+const KOREAN: usize = 2;
+const ARABIC: usize = 3;
+const WIDE: usize = 4;
+const SYMBOLS: usize = 5;
+const EMOJI: usize = 6;
+
+/// A system face, held by the renders that use it (and dropped with the last of them).
+struct SysFace {
+    font: FontArc,
+}
+
+static SHARED: Mutex<Vec<Weak<SysFace>>> = Mutex::new(Vec::new());
+
+/// Fallback `i`, read from disk unless another render holds it already.
+fn shared_face(i: usize) -> Option<Arc<SysFace>> {
+    let held = {
+        let mut cache = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.len() < FALLBACKS.len() {
+            cache.resize_with(FALLBACKS.len(), Weak::new);
+        }
+        cache.get(i).and_then(Weak::upgrade)
+    };
+    if held.is_some() {
+        return held;
+    }
+    let font = FALLBACKS.get(i)?.iter().find_map(|p| std::fs::read(p).ok().and_then(|b| FontArc::try_from_vec(b).ok()))?;
+    let face = Arc::new(SysFace { font });
+    if let Some(slot) = SHARED.lock().unwrap_or_else(PoisonError::into_inner).get_mut(i) {
+        *slot = Arc::downgrade(&face);
+    }
+    Some(face)
+}
+
+/// Emoji and pictographs: drawn from the colour emoji font when no text face has them.
+fn is_emoji(c: u32) -> bool {
+    matches!(c, 0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2B50 | 0x2B55 | 0x2B1B | 0x2B1C | 0x231A | 0x231B | 0x23E9..=0x23F3 | 0x23F8..=0x23FA)
+}
+
+/// The system fonts to try for `c`, in order. A text with Han and no kana or Hangul is Chinese: its Han
+/// come from the Chinese face first.
+fn fallback_order(c: u32, chinese: bool) -> &'static [usize] {
+    match c {
+        0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF => &[ARABIC, WIDE],
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF => &[KOREAN, WIDE],
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3FFFF => {
+            if chinese {
+                &[CHINESE, JAPANESE]
+            } else {
+                &[JAPANESE, CHINESE]
+            }
+        }
+        0x3000..=0x33FF | 0xFF00..=0xFFEF => {
+            if chinese {
+                &[CHINESE, JAPANESE, SYMBOLS]
+            } else {
+                &[JAPANESE, CHINESE, SYMBOLS]
+            }
+        }
+        c if is_emoji(c) => &[EMOJI, SYMBOLS],
+        0x2000..=0x2BFF => &[SYMBOLS, WIDE, JAPANESE],
+        _ => &[WIDE, SYMBOLS, EMOJI],
+    }
+}
+
+/// Letters of right-to-left scripts (Hebrew, Arabic, Syriac, Thaana…).
+fn is_rtl(c: char) -> bool {
+    matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
+}
+
+/// Characters that draw nothing: joiners, variation selectors and skin-tone modifiers (a joined or toned
+/// emoji is drawn as its parts side by side, not with a stray box beside it).
+fn invisible(c: char) -> bool {
+    c.is_control() || matches!(c as u32, 0x200B..=0x200F | 0x202A..=0x202E | 0x2060 | 0xFE00..=0xFE0F | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F)
+}
+
+/// Chinese text: it has Han and neither kana nor Hangul.
+fn prefers_chinese(text: &str) -> bool {
+    let (mut han, mut other) = (false, false);
+    for c in text.chars() {
+        match c as u32 {
+            0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF => han = true,
+            0x3040..=0x30FF | 0x31F0..=0x31FF | 0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7FF => other = true,
+            _ => {}
+        }
+    }
+    han && !other
+}
+
+/// `text` as runs in visual order, left to right: (right to left?, the run). Left-to-right text is one run.
+/// A paragraph that starts with a right-to-left letter runs right to left, so its runs come in reverse.
+fn bidi_runs(text: &str) -> Vec<(bool, String)> {
+    if !text.chars().any(is_rtl) {
+        return vec![(false, text.to_string())];
+    }
+    let para_rtl = text.chars().find(|c| is_rtl(*c) || c.is_alphabetic()).is_some_and(is_rtl);
+    // strong runs and the neutral stretches (spaces, digits, punctuation) between them
+    let mut toks: Vec<(Option<bool>, String)> = Vec::new();
+    for c in text.chars() {
+        let d = if is_rtl(c) {
+            Some(true)
+        } else if c.is_alphabetic() {
+            Some(false)
+        } else {
+            None
+        };
+        match toks.last_mut() {
+            Some((td, run)) if *td == d => run.push(c),
+            _ => toks.push((d, c.to_string())),
+        }
+    }
+    // a neutral stretch goes with the letters on both sides when they agree, else with the paragraph
+    let dirs: Vec<bool> = (0..toks.len())
+        .map(|i| match toks.get(i).and_then(|t| t.0) {
+            Some(d) => d,
+            None => {
+                let before = toks.get(..i).and_then(|t| t.iter().rev().find_map(|x| x.0));
+                let after = toks.get(i + 1..).and_then(|t| t.iter().find_map(|x| x.0));
+                match (before, after) {
+                    (Some(a), Some(b)) if a == b => a,
+                    _ => para_rtl,
+                }
+            }
+        })
+        .collect();
+    let mut runs: Vec<(bool, String)> = Vec::new();
+    for ((_, text), d) in toks.into_iter().zip(dirs) {
+        match runs.last_mut() {
+            Some((rd, run)) if *rd == d => run.push_str(&text),
+            _ => runs.push((d, text)),
+        }
+    }
+    if para_rtl {
+        runs.reverse();
+    }
+    runs
+}
+
+/// A right-to-left run cut into what is shaped (the text) and what keeps its left-to-right order (the
+/// numbers in it), as (shaped?, text) in the order they are drawn: last read, first drawn.
+fn rtl_segments(run: &str) -> Vec<(bool, String)> {
+    let mut segs: Vec<(bool, String)> = Vec::new();
+    for c in run.chars() {
+        let digit = c.is_numeric();
+        match segs.last_mut() {
+            Some((shaped, seg)) if *shaped != digit => seg.push(c),
+            _ => segs.push((!digit, c.to_string())),
+        }
+    }
+    segs.reverse();
+    segs
+}
+
+/// A glyph placed on a line: which face, which glyph, where (from the line's start), and for an emoji the
+/// side of its bitmap.
+struct Placed {
+    font: FontArc,
+    id: GlyphId,
+    x: f32,
+    y: f32,
+    emoji: Option<f32>,
+}
+
+/// A line of text laid out: its glyphs and how wide it is.
+struct Layout {
+    glyphs: Vec<Placed>,
+    width: f32,
+}
+
+/// The faces text is drawn with, in order: the show's own, Inter, then the craft-fonts CJK faces; for a
+/// character none of them has, the system's own fonts by script ([`FALLBACKS`]).
 pub struct Fonts {
     faces: Vec<FontArc>,
+    system: [OnceLock<Option<Arc<SysFace>>>; FALLBACKS.len()],
 }
 
 impl Fonts {
@@ -90,26 +279,96 @@ impl Fonts {
                 faces.push(f);
             }
         }
-        Fonts { faces }
+        Fonts { faces, system: std::array::from_fn(|_| OnceLock::new()) }
     }
 
-    /// The first face that has `ch` (the first face at all when none does).
-    fn face_for(&self, ch: char) -> Option<&FontArc> {
-        self.faces.iter().find(|f| f.glyph_id(ch).0 != 0).or_else(|| self.faces.first())
+    /// System fallback `i`, read on first use.
+    fn system(&self, i: usize) -> Option<&FontArc> {
+        self.system.get(i)?.get_or_init(|| shared_face(i)).as_ref().map(|f| &f.font)
+    }
+
+    /// The face that draws `ch` and whether it draws it as a colour bitmap: the first of the show's faces
+    /// that has it, else the system's for its script (the first face at all — the missing-glyph box — when
+    /// nothing has it).
+    fn pick(&self, ch: char, chinese: bool) -> Option<(&FontArc, bool)> {
+        if let Some(f) = self.faces.iter().find(|f| f.glyph_id(ch).0 != 0) {
+            return Some((f, false));
+        }
+        for &i in fallback_order(ch as u32, chinese) {
+            if let Some(f) = self.system(i)
+                && f.glyph_id(ch).0 != 0
+            {
+                return Some((f, i == EMOJI));
+            }
+        }
+        self.faces.first().map(|f| (f, false))
+    }
+
+    /// Shape a right-to-left run with `harfrust` (joined forms, ligatures, right-to-left order): its
+    /// glyphs left to right, and its width.
+    fn shape_rtl(&self, run: &str, px: f32, chinese: bool) -> Option<(Vec<Placed>, f32)> {
+        let (face, _) = self.pick(run.chars().find(|c| is_rtl(*c))?, chinese)?;
+        let hb = harfrust::FontRef::from_index(face.font_data(), 0).ok()?;
+        let data = harfrust::ShaperData::new(&hb);
+        let mut buf = harfrust::UnicodeBuffer::new();
+        for (i, c) in run.chars().enumerate() {
+            buf.add(c, u32::try_from(i).unwrap_or(0));
+        }
+        buf.set_direction(harfrust::Direction::RightToLeft);
+        buf.guess_segment_properties();
+        let shaped = data.shaper(&hb).build().shape(buf, harfrust::ShapeOptions::new());
+        let k = face.as_scaled(PxScale::from(px)).h_scale_factor();
+        let mut pen = 0.0f32;
+        let mut out = Vec::new();
+        // the shaper answers left to right already (a right-to-left run comes back in visual order)
+        for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
+            let id = GlyphId(u16::try_from(info.glyph_id).unwrap_or(0));
+            out.push(Placed { font: face.clone(), id, x: pen + pos.x_offset as f32 * k, y: -(pos.y_offset as f32) * k, emoji: None });
+            pen += pos.x_advance as f32 * k;
+        }
+        (!out.is_empty()).then_some((out, pen))
+    }
+
+    /// `text` laid out at `px` with `track` ems between letters.
+    fn layout(&self, text: &str, px: f32, track: f32) -> Layout {
+        let text = nfc::nfc(text);
+        let chinese = prefers_chinese(&text);
+        let mut glyphs = Vec::new();
+        let mut pen = 0.0f32;
+        let mut units = 0usize;
+        for (rtl, run) in bidi_runs(&text) {
+            // a right-to-left run reads right to left, but the numbers in it read left to right
+            let segments: Vec<(bool, String)> = if rtl { rtl_segments(&run) } else { vec![(false, run)] };
+            for (rtl, seg) in segments {
+                if rtl && let Some((placed, width)) = self.shape_rtl(&seg, px, chinese) {
+                    glyphs.extend(placed.into_iter().map(|g| Placed { x: g.x + pen, ..g }));
+                    // letter-spacing would break the joins: one gap after the whole stretch
+                    pen += width + track * px;
+                    units += 1;
+                    continue;
+                }
+                for ch in seg.chars().filter(|c| !invisible(*c)) {
+                    let Some((face, bitmap)) = self.pick(ch, chinese) else { continue };
+                    if bitmap {
+                        let side = px * 0.95;
+                        glyphs.push(Placed { font: face.clone(), id: face.glyph_id(ch), x: pen, y: 0.0, emoji: Some(side) });
+                        pen += side * 1.12 + track * px;
+                    } else {
+                        let sf = face.as_scaled(PxScale::from(px));
+                        let id = sf.glyph_id(ch);
+                        glyphs.push(Placed { font: face.clone(), id, x: pen, y: 0.0, emoji: None });
+                        pen += sf.h_advance(id) + track * px;
+                    }
+                    units += 1;
+                }
+            }
+        }
+        Layout { glyphs, width: if units == 0 { 0.0 } else { (pen - track * px).max(0.0) } }
     }
 
     /// How wide `text` draws at `px` with `track` ems between letters.
     pub fn width(&self, text: &str, px: f32, track: f32) -> f32 {
-        let mut x = 0.0f32;
-        let mut n = 0usize;
-        for ch in text.chars() {
-            if let Some(face) = self.face_for(ch) {
-                let sf = face.as_scaled(PxScale::from(px));
-                x += sf.h_advance(sf.glyph_id(ch));
-                n += 1;
-            }
-        }
-        x + track * px * n.saturating_sub(1) as f32
+        self.layout(text, px, track).width
     }
 }
 
@@ -205,11 +464,13 @@ pub struct Source {
     /// Decode no larger than this (the frame's long side).
     pub edge: u32,
     cache: Vec<(String, Arc<Rgba8>)>,
+    /// What was wrong with a photo that did decode (a file that ends early), said in the render's result.
+    pub notes: Vec<String>,
 }
 
 impl Source {
     pub fn new(folder: &Path, edge: u32) -> Source {
-        Source { folder: folder.to_path_buf(), edge: edge.max(64), cache: Vec::new() }
+        Source { folder: folder.to_path_buf(), edge: edge.max(64), cache: Vec::new(), notes: Vec::new() }
     }
 
     /// A photo of the gallery (a film's first frame for a video), `None` when it can't be read.
@@ -226,6 +487,9 @@ impl Source {
             std::fs::File::open(&path).ok()?.take(300 << 20).read_to_end(&mut buf).ok()?;
             buf
         };
+        if cut_off(&bytes) {
+            self.notes.push(format!("{name} is cut off (the file ends early), so it is drawn as far as it could be read"));
+        }
         let t = lightcraft_codecs::decode_thumbnail(&bytes, self.edge).ok()?;
         let img = Arc::new(t.image.into_oriented(lightcraft_geom::Orientation::from_exif(t.orientation)));
         if self.cache.len() >= 10 {
@@ -234,6 +498,20 @@ impl Source {
         self.cache.push((name.to_string(), img.clone()));
         Some(img)
     }
+}
+
+/// Whether a JPEG or PNG ends before its end marker (a copy that stopped half way): the decoders draw
+/// what they got, so nothing else says so. Other formats pass.
+fn cut_off(bytes: &[u8]) -> bool {
+    // the end of image marker is somewhere in the last few KB of a JPEG (a camera may add a trailer after it)
+    let tail = |n: usize| bytes.get(bytes.len().saturating_sub(n)..).unwrap_or(&[]);
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        return !tail(4096).windows(2).any(|w| w == [0xFF, 0xD9]);
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return !tail(16).windows(4).any(|w| w == b"IEND");
+    }
+    false
 }
 
 /// What a frame needs besides the show: where the photos are and what to draw text with.
@@ -262,16 +540,19 @@ impl Ctx {
 
 // ---------- text
 
-/// Draw `text` with its top-left at (x, y): the face's ascent puts the baseline. Returns the width.
+/// Draw `text` with its top-left at (x, y): the first face's ascent puts the baseline every face's glyphs
+/// sit on. Returns the width.
 #[allow(clippy::too_many_arguments)]
 fn text_at(img: &mut Rgba8, fonts: &Fonts, text: &str, px: f32, x: f32, y: f32, c: [u8; 3], alpha: f32, track: f32) -> f32 {
-    let mut pen = x;
-    for ch in text.chars() {
-        let Some(face) = fonts.face_for(ch) else { continue };
-        let sf = face.as_scaled(PxScale::from(px));
-        let id = sf.glyph_id(ch);
-        let glyph = id.with_scale_and_position(PxScale::from(px), point(pen, y + sf.ascent()));
-        if let Some(o) = face.outline_glyph(glyph) {
+    let line = fonts.layout(text, px, track);
+    let base = fonts.faces.first().map_or(px * 0.8, |f| f.as_scaled(PxScale::from(px)).ascent());
+    for g in &line.glyphs {
+        if let Some(side) = g.emoji {
+            draw_emoji(img, &g.font, g.id, x + g.x, y + px * 0.5 - side / 2.0, side, alpha);
+            continue;
+        }
+        let glyph = g.id.with_scale_and_position(PxScale::from(px), point(x + g.x, y + base + g.y));
+        if let Some(o) = g.font.outline_glyph(glyph) {
             let b = o.px_bounds();
             o.draw(|gx, gy, cov| {
                 let (xx, yy) = (b.min.x as i64 + i64::from(gx), b.min.y as i64 + i64::from(gy));
@@ -285,9 +566,24 @@ fn text_at(img: &mut Rgba8, fonts: &Fonts, text: &str, px: f32, x: f32, y: f32, 
                 }
             });
         }
-        pen += sf.h_advance(id) + track * px;
     }
-    pen - x - track * px
+    line.width
+}
+
+/// A colour emoji: the system font's bitmap for the glyph (its largest strike), a `side` px square with its
+/// top-left at (x, top).
+fn draw_emoji(img: &mut Rgba8, font: &FontArc, id: GlyphId, x: f32, top: f32, side: f32, alpha: f32) {
+    let Ok(face) = ttf_parser::Face::parse(font.font_data(), 0) else { return };
+    let Some(raster) = face.glyph_raster_image(ttf_parser::GlyphId(id.0), 256) else { return };
+    if raster.format != ttf_parser::RasterImageFormat::PNG {
+        return;
+    }
+    let Ok(t) = lightcraft_codecs::decode_thumbnail(raster.data, 1024) else { return };
+    let src = t.image;
+    let k = side / src.width.max(src.height).max(1) as f32;
+    let (w, h) = (((src.width as f32 * k).round() as usize).max(1), ((src.height as f32 * k).round() as usize).max(1));
+    let pic = resample(&src, 0, 0, src.width, src.height, w, h);
+    paste(img, &pic, (x + (side - w as f32) / 2.0).round() as i64, (top + (side - h as f32) / 2.0).round() as i64, alpha);
 }
 
 /// How text sits at its x.
@@ -496,6 +792,12 @@ fn draw_title(show_v: &Value, look: &Look, w: usize, h: usize, ctx: &mut Ctx) ->
     };
     let mut img = if l.photo == "full" { solid(w, h, look.bg) } else { background(show_v, look, w, h, ctx.assets.as_deref()) };
     let photo = if l.photo == "none" || image.is_empty() { None } else { ctx.src.get(&image) };
+    if photo.is_none() && l.photo != "none" && !image.is_empty() {
+        let n = format!("the title photo {image} could not be read");
+        if !ctx.notes.contains(&n) {
+            ctx.notes.push(n);
+        }
+    }
     let size = clampf(t.get("size"), 0.5, 2.0, 1.0);
     let gh = clampf(t.get("gapHead"), 0.0, 4.0, 1.0);
     let gs = clampf(t.get("gapSub"), 0.0, 4.0, 1.0);
@@ -829,6 +1131,72 @@ mod tests {
         let img = draw_frame(&sh, &FrameKind::Slide(0), 640, 360, &mut ctx);
         let red = img.data.iter().filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60).count();
         assert!(red > 100, "the text is red on the photo: {red}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn right_to_left_runs_are_ordered_and_arabic_is_shaped() {
+        assert_eq!(bidi_runs("abc"), vec![(false, "abc".to_string())]);
+        // an Arabic paragraph: the Latin word is a run of its own, to the left of the Arabic
+        assert_eq!(bidi_runs("مرحبا Hello"), vec![(false, "Hello".to_string()), (true, "مرحبا ".to_string())]);
+        // a Latin paragraph with an Arabic word in it
+        assert_eq!(bidi_runs("Hello مرحبا"), vec![(false, "Hello ".to_string()), (true, "مرحبا".to_string())]);
+        // numbers in a right-to-left run keep their order and sit where they are read
+        assert_eq!(rtl_segments("ab 12 cd"), vec![(true, " cd".to_string()), (false, "12".to_string()), (true, "ab ".to_string())]);
+        assert_eq!(rtl_segments(" 123"), vec![(false, "123".to_string()), (true, " ".to_string())]);
+        if !Path::new("/System/Library/Fonts/GeezaPro.ttc").exists() {
+            return;
+        }
+        // beh + alef, drawn: the tall alef (the last letter read) is the leftmost, the low beh on the right
+        let dir = folder("rtl", &[("k.jpg", 16, 16, [0, 0, 0])]);
+        let sh = json!({"font": "inter", "bg": "#000000", "pad": 30, "slides": [{"photos": ["k.jpg"], "texts": [{"t": "با", "x": 0.5, "y": 0.5, "s": 4, "c": "#ffffff"}]}]});
+        let mut ctx = Ctx::new(&dir, &Look::of(&sh), "");
+        let img = draw_frame(&sh, &FrameKind::Slide(0), 960, 270, &mut ctx);
+        let lit = |x: usize, y: usize| img.data.get(y * img.width + x).is_some_and(|p| p[0] > 100);
+        let cols: Vec<usize> = (0..img.width).filter(|x| (0..img.height).any(|y| lit(*x, y))).collect();
+        let (lo, hi) = (cols.first().copied().unwrap_or(0), cols.last().copied().unwrap_or(0));
+        assert!(hi > lo + 10, "something was drawn");
+        let top = |a: usize, b: usize| (0..img.height).find(|y| (a..b).any(|x| lit(x, *y))).unwrap_or(usize::MAX);
+        let mid = (lo + hi) / 2;
+        assert!(top(lo, mid) < top(mid, hi + 1), "alef (tall) on the left: {} vs {}", top(lo, mid), top(mid, hi + 1));
+        let _ = std::fs::remove_dir_all(&dir);
+        // the letters are joined forms, not isolated ones
+        let f = Fonts::load("inter");
+        assert!(f.layout("مرحبا", 40.0, 0.0).glyphs.len() >= 4);
+        assert!(f.width("مرحبا", 40.0, 0.0) > 40.0);
+    }
+
+    #[test]
+    fn joiners_and_selectors_draw_nothing_and_emoji_and_kana_are_not_boxes() {
+        let f = Fonts::load("inter");
+        assert_eq!(f.width("a\u{200D}\u{FE0F}", 40.0, 0.0), f.width("a", 40.0, 0.0));
+        assert_eq!(f.width("", 40.0, 0.2), 0.0);
+        if Path::new("/System/Library/Fonts/Apple Color Emoji.ttc").exists() {
+            let l = f.layout("🎉", 40.0, 0.0);
+            assert!(l.glyphs.first().is_some_and(|g| g.emoji.is_some() && g.id.0 != 0), "an emoji is a bitmap glyph");
+        }
+        if Path::new("/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc").exists() {
+            let l = f.layout("あ日", 40.0, 0.0);
+            assert!(l.glyphs.len() == 2 && l.glyphs.iter().all(|g| g.id.0 != 0));
+        }
+    }
+
+    #[test]
+    fn a_photo_that_ends_early_is_noted() {
+        let whole = jpeg(64, 48, |x, y| [x as u8, y as u8, 90]);
+        assert!(!cut_off(&whole));
+        assert!(cut_off(&whole[..whole.len() / 2]));
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&solid(8, 8, [1, 2, 3])), &Default::default()).unwrap();
+        assert!(!cut_off(&png) && cut_off(&png[..png.len() - 20]));
+        assert!(!cut_off(b"II*\0 a tiff or a raw is nothing to check"));
+        let dir = folder("cut", &[]);
+        std::fs::write(dir.join("ok.jpg"), &whole).unwrap();
+        std::fs::write(dir.join("half.jpg"), &whole[..whole.len() / 2]).unwrap();
+        let mut src = Source::new(&dir, 256);
+        src.get("ok.jpg");
+        assert!(src.notes.is_empty(), "{:?}", src.notes);
+        src.get("half.jpg");
+        assert!(src.notes.iter().any(|n| n.contains("half.jpg")), "{:?}", src.notes);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

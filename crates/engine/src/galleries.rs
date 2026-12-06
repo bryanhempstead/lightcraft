@@ -27,7 +27,7 @@
 //! brings the client's hearts home. The NAS is [`nas_config`]; without one `pub.` says "no NAS set up"
 //! and the links stay local / LAN. Every NAS call can block on a dead share: workers only.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use lightcraft_catalog::{Catalog, Op, PhotoId};
@@ -67,12 +67,21 @@ pub struct GalleryLink {
     pub source_album: Option<u64>,
     /// When the files were last written (ISO 8601).
     pub at: String,
+    /// Names in [`files`](Self::files) that were written into an EARLIER folder (the gallery was
+    /// pointed elsewhere since): LightCraft doesn't know it wrote the same-named file in the
+    /// current folder, so a re-export never replaces or deletes it.
+    pub stale: BTreeSet<String>,
 }
 
 impl GalleryLink {
     /// The file a photo was exported to, when it was.
     pub fn file_of(&self, photo: u64) -> Option<&str> {
         self.files.iter().find(|(_, p)| **p == photo).map(|(f, _)| f.as_str())
+    }
+
+    /// The file a photo was exported to INTO THE CURRENT FOLDER (not an earlier one).
+    pub fn own_file_of(&self, photo: u64) -> Option<&str> {
+        self.file_of(photo).filter(|f| !self.stale.contains(*f))
     }
 }
 
@@ -94,17 +103,52 @@ pub(crate) fn drop_link(gallery: &str) -> Op {
 
 // ---------- where the data and the server are
 
-fn env_dir(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name).filter(|d| !d.is_empty()).map(PathBuf::from)
+/// An environment variable that names a folder. `Empty` (set, to nothing) is its own case: a script
+/// that meant to point somewhere else must never end up on the real data.
+#[derive(Clone, Debug, PartialEq)]
+enum EnvDir {
+    Unset,
+    Empty,
+    Dir(PathBuf),
+}
+
+impl EnvDir {
+    fn of(v: Option<std::ffi::OsString>) -> EnvDir {
+        match v {
+            None => EnvDir::Unset,
+            Some(d) if d.is_empty() => EnvDir::Empty,
+            Some(d) => EnvDir::Dir(PathBuf::from(d)),
+        }
+    }
+
+    /// Set at all (even to nothing).
+    fn is_set(&self) -> bool {
+        *self != EnvDir::Unset
+    }
+}
+
+fn env_dir_state(name: &str) -> EnvDir {
+    EnvDir::of(std::env::var_os(name))
+}
+
+/// The folder the galleries are kept in: the session's, else the environment's, else the usual
+/// place. A `LIGHTCRAFT_GALLERIES_DIR` that is set but empty is an error, never the usual place.
+fn pick_store_dir(session: Option<PathBuf>, env: EnvDir, usual: impl FnOnce() -> Option<PathBuf>) -> Result<PathBuf, String> {
+    match (session, env) {
+        (Some(d), _) | (None, EnvDir::Dir(d)) => Ok(d),
+        (None, EnvDir::Empty) => Err("LIGHTCRAFT_GALLERIES_DIR is set but empty: give it a folder, or unset it".into()),
+        (None, EnvDir::Unset) => usual().ok_or_else(|| "no settings folder to keep the galleries in".to_string()),
+    }
 }
 
 /// The folder the galleries are kept in: the session's `galleries_dir` (tests, scripts), else
-/// `LIGHTCRAFT_GALLERIES_DIR`, else `<settings>/galleries`.
+/// `LIGHTCRAFT_GALLERIES_DIR`, else `<settings>/galleries`. `None` when there is none (a
+/// `LIGHTCRAFT_GALLERIES_DIR` set to nothing counts: [`store_for`] says why).
 pub fn store_dir(s: &crate::Session) -> Option<PathBuf> {
-    s.galleries_dir
-        .clone()
-        .or_else(|| env_dir("LIGHTCRAFT_GALLERIES_DIR"))
-        .or_else(|| crate::camera_profiles::config_dir().map(|d| d.join("galleries")))
+    pick_store_dir(s.galleries_dir.clone(), env_dir_state("LIGHTCRAFT_GALLERIES_DIR"), || {
+        crate::camera_profiles::config_dir().map(|d| d.join("galleries"))
+    })
+    .ok()
 }
 
 /// The gallery store of this session. On a store that was never filled it also copies Second
@@ -112,18 +156,30 @@ pub fn store_dir(s: &crate::Session) -> Option<PathBuf> {
 /// `LIGHTCRAFT_SECOND_BRAIN_DIR`, else Second Brain's usual place, the last only when the store is
 /// in its usual place too (a session pointed at a folder of its own never reads the real one).
 pub fn store_for(s: &crate::Session) -> Result<Store, String> {
-    let dir = store_dir(s).ok_or("no settings folder to keep the galleries in")?;
+    let dir = pick_store_dir(s.galleries_dir.clone(), env_dir_state("LIGHTCRAFT_GALLERIES_DIR"), || {
+        crate::camera_profiles::config_dir().map(|d| d.join("galleries"))
+    })?;
     Ok(Store::new(dir).with_import(second_brain_for_galleries(s)))
+}
+
+/// A session pointed at a folder of its own (its `galleries_dir`, or `LIGHTCRAFT_GALLERIES_DIR` set,
+/// even to nothing) never touches the real store, Second Brain or NAS.
+fn isolated(session_dir: bool, env: &EnvDir) -> bool {
+    session_dir || env.is_set()
 }
 
 /// The Second Brain folder this session's galleries are copied from and kept in step with, by the
 /// same rule as [`store_for`]: the session's / the environment's, else the usual place only for a
 /// session on the real store (a session pointed at a folder of its own never touches the real one).
 pub fn second_brain_for_galleries(s: &crate::Session) -> Option<PathBuf> {
-    let explicit = s.galleries_dir.is_some() || env_dir("LIGHTCRAFT_GALLERIES_DIR").is_some();
+    let explicit = isolated(s.galleries_dir.is_some(), &env_dir_state("LIGHTCRAFT_GALLERIES_DIR"));
+    let sb_env = env_dir_state("LIGHTCRAFT_SECOND_BRAIN_DIR");
     if cfg!(target_arch = "wasm32") {
         None
-    } else if s.second_brain_dir.is_some() || env_dir("LIGHTCRAFT_SECOND_BRAIN_DIR").is_some() {
+    } else if s.second_brain_dir.is_none() && sb_env == EnvDir::Empty {
+        // set to nothing: "no Second Brain here", not the usual place
+        None
+    } else if s.second_brain_dir.is_some() || sb_env.is_set() {
         crate::sb_api::sb_dir(s.second_brain_dir.as_deref())
     } else if explicit || cfg!(test) {
         None
@@ -195,7 +251,7 @@ pub fn nas_config(s: &crate::Session) -> Option<NasConfig> {
     if let Some(c) = &s.gallery_nas {
         return Some(c.clone());
     }
-    if cfg!(target_arch = "wasm32") || s.galleries_dir.is_some() || env_dir("LIGHTCRAFT_GALLERIES_DIR").is_some() {
+    if cfg!(target_arch = "wasm32") || isolated(s.galleries_dir.is_some(), &env_dir_state("LIGHTCRAFT_GALLERIES_DIR")) {
         return None;
     }
     NasConfig::discover()
@@ -362,6 +418,9 @@ pub fn fetch_gallery(store: &Store, id: &str) -> Result<Value, String> {
 /// Make the record of a new gallery: Second Brain's `create()` field for field (a 10-hex id, a
 /// 16-hex link key, layout `editorial`, `host` frozen from the name) and put it first in the list.
 fn new_record(store: &Store, n: &NewGallery, folder: &str, lightcraft: Option<Value>) -> Result<Value, String> {
+    if !Path::new(folder).is_absolute() {
+        return Err("`folder` is an absolute path".into());
+    }
     if !Path::new(folder).is_dir() {
         return Err("folder not found".into());
     }
@@ -406,6 +465,9 @@ fn new_record(store: &Store, n: &NewGallery, folder: &str, lightcraft: Option<Va
 /// Re-count a gallery's folder (after photos were written into it, or it was pointed elsewhere).
 pub fn recount(store: &Store, id: &str, folder: Option<&str>) -> Result<Value, String> {
     let cur = store.get(id)?.ok_or_else(|| format!("no gallery {id}"))?;
+    if folder.is_some_and(|f| !Path::new(f).is_absolute()) {
+        return Err("`folder` is an absolute path".into());
+    }
     let folder = folder.map(str::to_string).unwrap_or_else(|| media::live_folder(str_of(&cur, "folder")));
     let (photos, films) = (media::scan_photos(&folder), media::scan_videos(&folder).len());
     store
@@ -414,9 +476,10 @@ pub fn recount(store: &Store, id: &str, folder: Option<&str>) -> Result<Value, S
             g.insert("count".into(), json!(photos.len()));
             g.insert("films".into(), json!(films));
             let cover = g.get("cover").and_then(Value::as_str).unwrap_or("").to_string();
-            if cover.is_empty() || !photos.contains(&cover) {
-                g.insert("cover".into(), json!(photos.first().cloned().unwrap_or_default()));
+            if !cover.is_empty() && !photos.contains(&cover) {
+                g.insert("cover".into(), json!(""));
             }
+            pick_cover(g, &photos);
         })?
         .ok_or_else(|| format!("no gallery {id}"))
 }
@@ -431,10 +494,17 @@ pub fn checked_patch(p: &Value, folder: &str) -> Result<serde_json::Map<String, 
             Some(_) => Err(format!("`{k}` is text of at most {max} characters")),
         }
     };
-    for (k, max) in [("name", 200), ("clientName", 200), ("clientEmail", 320), ("password", 200), ("subtitle", 300)] {
+    for (k, max) in [("clientName", 200), ("clientEmail", 320), ("password", 200), ("subtitle", 300)] {
         if let Some(v) = text(k, max)? {
             patch.insert(k.into(), v);
         }
+    }
+    if let Some(v) = text("name", 200)? {
+        let name = v.as_str().unwrap_or("").trim().to_string();
+        if name.is_empty() {
+            return Err("`name` can't be empty".into());
+        }
+        patch.insert("name".into(), json!(name));
     }
     for k in ["allowDownload", "allowPrints"] {
         match p.get(k) {
@@ -497,8 +567,23 @@ pub fn checked_patch(p: &Value, folder: &str) -> Result<serde_json::Map<String, 
     Ok(patch)
 }
 
+/// A cover that is blank or hidden needs another.
+fn cover_needs_pick(cover: &str, hidden: &[String]) -> bool {
+    cover.is_empty() || hidden.iter().any(|h| h == cover)
+}
+
+/// A blank or hidden cover becomes the first of `photos` that is shown (blank only when none is: a
+/// hidden photo can't stay the cover, or the gallery opens on a 404).
+fn pick_cover(g: &mut serde_json::Map<String, Value>, photos: &[String]) {
+    let hidden = strings(g.get("hidden"));
+    if cover_needs_pick(g.get("cover").and_then(Value::as_str).unwrap_or(""), &hidden) {
+        let first = photos.iter().find(|p| !hidden.contains(p)).cloned().unwrap_or_default();
+        g.insert("cover".into(), json!(first));
+    }
+}
+
 /// `gallery.update`: apply a checked patch; the first rename also freezes the address the gallery
-/// has now (so a link already sent keeps working), and a hidden cover is dropped.
+/// has now (so a link already sent keeps working), and a hidden cover gives way to the first photo shown.
 pub fn update_gallery(store: &Store, id: &str, p: &Value) -> Result<Value, String> {
     let cur = store.get(id)?.ok_or_else(|| format!("no gallery {id}"))?;
     let folder = media::live_folder(str_of(&cur, "folder"));
@@ -508,6 +593,13 @@ pub fn update_gallery(store: &Store, id: &str, p: &Value) -> Result<Value, Strin
             "nothing to change (name, clientName, clientEmail, password, expires, allowDownload, allowPrints, layout, cover, highlights, hidden, sizes, subtitle, heroText)".into(),
         );
     }
+    // a cover that is (or turns) hidden or blank gets the first photo that is shown
+    let eff = |k: &str| patch.get(k).or_else(|| cur.get(k));
+    let photos = if cover_needs_pick(eff("cover").and_then(Value::as_str).unwrap_or(""), &strings(eff("hidden"))) {
+        media::scan_photos(&folder)
+    } else {
+        Vec::new()
+    };
     let rec = store
         .update(id, |g| {
             if str_of(&Value::Object(g.clone()), "host").is_empty() {
@@ -517,34 +609,54 @@ pub fn update_gallery(store: &Store, id: &str, p: &Value) -> Result<Value, Strin
             for (k, v) in &patch {
                 g.insert(k.clone(), v.clone());
             }
-            // a hidden photo can't stay the cover, or the gallery opens on a 404
-            let hidden = strings(g.get("hidden"));
-            if g.get("cover").and_then(Value::as_str).is_some_and(|c| hidden.iter().any(|h| h == c)) {
-                g.insert("cover".into(), json!(""));
-            }
+            pick_cover(g, &photos);
         })?
         .ok_or_else(|| format!("no gallery {id}"))?;
     Ok(public_record(rec))
 }
 
 /// Take photos out of the client's gallery (`hide`) or put them back. The files are never touched.
+/// Names that aren't photos of the gallery can't be hidden (an error naming them, nothing changes);
+/// a cover that gets hidden gives way to the first photo shown.
 pub fn set_hidden(store: &Store, id: &str, names: &[String], hide: bool) -> Result<Value, String> {
+    let cur = store.get(id)?.ok_or_else(|| format!("no gallery {id}"))?;
+    let folder = media::live_folder(str_of(&cur, "folder"));
+    let hidden_now = strings(cur.get("hidden"));
+    let mut photos: Option<Vec<String>> = None;
+    if hide {
+        let have = media::scan_photos(&folder);
+        // a film or a document can be taken out too: any file the gallery lists
+        let mut listed: HashSet<String> = have.iter().cloned().collect();
+        listed.extend(media::scan_videos(&folder));
+        listed.extend(media::scan_files(&folder));
+        let unknown: Vec<&str> = names.iter().filter(|n| !listed.contains(*n) && !hidden_now.contains(n)).map(String::as_str).collect();
+        if !unknown.is_empty() {
+            let shown: Vec<String> = unknown.iter().take(5).map(|n| format!("“{n}”")).collect();
+            let more = if unknown.len() > 5 { format!(" and {} more", unknown.len() - 5) } else { String::new() };
+            return Err(format!("no such photo in this gallery: {}{more}", shown.join(", ")));
+        }
+        photos = Some(have);
+    }
+    let mut after = hidden_now;
+    for n in names {
+        if hide {
+            if !after.contains(n) {
+                after.push(n.clone());
+            }
+        } else {
+            after.retain(|x| x != n);
+        }
+    }
+    // the cover gets a new pick when it is (or turns) hidden or blank; a scan only then
+    let photos = match photos {
+        Some(p) => p,
+        None if cover_needs_pick(str_of(&cur, "cover"), &after) => media::scan_photos(&folder),
+        None => Vec::new(),
+    };
     let rec = store
         .update(id, |g| {
-            let mut set: Vec<String> = strings(g.get("hidden"));
-            for n in names {
-                if hide {
-                    if !set.contains(n) {
-                        set.push(n.clone());
-                    }
-                } else {
-                    set.retain(|x| x != n);
-                }
-            }
-            if hide && g.get("cover").and_then(Value::as_str).is_some_and(|c| set.iter().any(|h| h == c)) {
-                g.insert("cover".into(), json!(""));
-            }
-            g.insert("hidden".into(), json!(set));
+            g.insert("hidden".into(), json!(after));
+            pick_cover(g, &photos);
         })?
         .ok_or_else(|| format!("no gallery {id}"))?;
     Ok(json!({"hidden": rec.get("hidden"), "cover": rec.get("cover")}))
@@ -860,6 +972,28 @@ pub fn gallery_folder_for(paths: &[String], name: &str, fallback: &Path) -> Path
     common.join("gallery").join(safe)
 }
 
+/// A folder as galleries are compared by (a Mac's disks don't tell `Dup` from `dup`).
+fn folder_key(f: &str) -> String {
+    let t = f.trim().trim_end_matches('/');
+    t.to_lowercase()
+}
+
+/// The folders the galleries in `store` use now.
+fn folders_in_use(store: &Store) -> Result<HashSet<String>, String> {
+    Ok(store.list()?.iter().map(|g| folder_key(str_of(g, "folder"))).filter(|f| !f.is_empty()).collect())
+}
+
+/// `folder` itself, or the first of `<name> 2`, `<name> 3`, … beside it that no gallery uses.
+fn unique_folder(folder: PathBuf, used: &HashSet<String>) -> PathBuf {
+    let taken = |p: &Path| used.contains(&folder_key(&p.to_string_lossy()));
+    if !taken(&folder) {
+        return folder;
+    }
+    let name = folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let beside = |n: &str| folder.with_file_name(n);
+    (2..10_000).map(|n| beside(&format!("{name} {n}"))).find(|p| !taken(p)).unwrap_or_else(|| beside(&format!("{name} {}", random_hex(4))))
+}
+
 fn safe_name(s: &str) -> String {
     let t: String = s.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '\0') || c.is_control() { '-' } else { c }).collect();
     let t = t.trim().trim_matches('.').trim().to_string();
@@ -1006,6 +1140,8 @@ pub fn prepare_create(s: &mut crate::Session, p: &Value) -> Result<CreateJob, St
         name
     };
     let name = if name.is_empty() { default_name(s, &ids) } else { name };
+    // exportOnly: just the files, no gallery record
+    let store = if p.get("exportOnly").and_then(Value::as_bool).unwrap_or(false) { None } else { Some(store_for(s)?) };
     let folder = match str_of(p, "folder").trim() {
         "" => {
             // photos that share no shoot folder (demo photos, several disks): ~/Pictures
@@ -1013,7 +1149,13 @@ pub fn prepare_create(s: &mut crate::Session, p: &Value) -> Result<CreateJob, St
                 .filter(|h| !h.is_empty())
                 .map(|h| PathBuf::from(h).join("Pictures").join("LightCraft Galleries"))
                 .unwrap_or_else(|| std::env::temp_dir().join("LightCraft Galleries"));
-            gallery_folder_for(&file_paths(s, &ids), &name, &fallback)
+            let folder = gallery_folder_for(&file_paths(s, &ids), &name, &fallback);
+            // a second gallery of the same name (or the same shoot) never shares a folder with the first:
+            // each client sees only their own photos
+            match &store {
+                Some(st) => unique_folder(folder, &folders_in_use(st)?),
+                None => folder,
+            }
         }
         f => PathBuf::from(f),
     };
@@ -1041,8 +1183,6 @@ pub fn prepare_create(s: &mut crate::Session, p: &Value) -> Result<CreateJob, St
         allow_download: p.get("allowDownload").and_then(Value::as_bool).unwrap_or(true),
         allow_prints: p.get("allowPrints").and_then(Value::as_bool).unwrap_or(false),
     };
-    // exportOnly: just the files, no gallery record
-    let store = if p.get("exportOnly").and_then(Value::as_bool).unwrap_or(false) { None } else { Some(store_for(s)?) };
     let facts = ids.iter().filter_map(|id| s.catalog.photo(*id).map(|ph| (id.0, (crate::publish::fingerprint(ph), None)))).collect();
     let items = crate::export::prepare_batch(s, &ids, &opts)?;
     // the collection it was made from: named, or the one the grid shows
@@ -1062,6 +1202,16 @@ pub fn prepare_reexport(s: &mut crate::Session, gallery: &str, add: &[PhotoId], 
     let l = link(&s.catalog, gallery).ok_or_else(|| format!("gallery {gallery} wasn't made in LightCraft (no photos to re-export)"))?;
     let mut ids: Vec<PhotoId> = Vec::new();
     let mut facts = HashMap::new();
+    let store = store_for(s)?;
+    // where the gallery shows now (`gallery.setFolder` / `gallery.fromFolder` move it), not where it was made
+    let folder = store.get(gallery)?.map(|g| media::live_folder(str_of(&g, "folder"))).filter(|f| !f.is_empty()).unwrap_or_else(|| l.folder.clone());
+    // The file map names files of the folder the gallery was made in. In another folder none of
+    // those names is known to be LightCraft's: a same-named file there is the user's own and must
+    // never be replaced or removed (the conflict policy numbers the new file instead).
+    let mut l = l;
+    if folder != l.folder {
+        l.stale = l.files.keys().cloned().collect();
+    }
     let mut members: Vec<u64> = l.files.values().copied().collect();
     members.extend(add.iter().map(|a| a.0));
     members.sort_unstable();
@@ -1069,27 +1219,26 @@ pub fn prepare_reexport(s: &mut crate::Session, gallery: &str, add: &[PhotoId], 
     for id in members {
         let Some(ph) = s.catalog.photo(PhotoId(id)).filter(|p| p.in_library()) else { continue };
         let fp = crate::publish::fingerprint(ph);
-        let own = l.file_of(id).map(str::to_string);
-        let changed = l.fingerprints.get(&id) != Some(&fp) || own.is_none();
+        let own = l.own_file_of(id).map(str::to_string);
+        let changed = l.fingerprints.get(&id) != Some(&fp) || l.file_of(id).is_none();
         if all || changed {
             ids.push(PhotoId(id));
             facts.insert(id, (fp, own));
         }
     }
-    let others: HashSet<String> = l.files.iter().filter(|(_, p)| !facts.contains_key(p)).map(|(f, _)| f.clone()).collect();
+    let others: HashSet<String> = l.files.iter().filter(|(f, p)| !facts.contains_key(*p) && !l.stale.contains(*f)).map(|(f, _)| f.clone()).collect();
     let opts = export_options(&l.export)?;
     let items = crate::export::prepare_batch(s, &ids, &opts)?;
-    let store = Some(store_for(s)?);
     Ok(CreateJob {
         existing: Some(gallery.to_string()),
         new: NewGallery { name: l.name.clone(), ..Default::default() },
-        folder: PathBuf::from(&l.folder),
+        folder: PathBuf::from(folder),
         items,
         opts,
         params: l.export.clone(),
         facts,
         others,
-        store,
+        store: Some(store),
         at: (s.clock)(),
         source_album: None,
     })
@@ -1183,6 +1332,13 @@ impl CreateJob {
 /// Step 3: record which photo each file is (bookkeeping, not an undo step) →
 /// `{gallery, folder, exported, errors, registered}`.
 pub fn finish_create(s: &mut crate::Session, out: CreateOutcome) -> crate::Result<Value> {
+    // nothing could be written (an unwritable folder, every photo failing) is an error, not an "ok" with a note
+    if out.written.is_empty()
+        && let Some(first) = out.errors.first()
+    {
+        let why = first.get("error").and_then(Value::as_str).unwrap_or("the photos could not be exported");
+        return Err(crate::EngineError::Other(format!("nothing was exported into {}: {why}", out.folder)));
+    }
     let gallery_id = match (&out.existing, &out.registered) {
         (Some(id), _) => Some(id.clone()),
         (None, Some(Ok(g))) => g.get("id").and_then(Value::as_str).map(str::to_string),
@@ -1210,12 +1366,23 @@ pub fn finish_create(s: &mut crate::Session, out: CreateOutcome) -> crate::Resul
         export: out.params.clone(),
         ..Default::default()
     });
+    if out.existing.is_some() && !out.folder.is_empty() && l.folder != out.folder {
+        // the files so far are in another folder than this one
+        l.stale = l.files.keys().cloned().collect();
+    }
     for (photo, fp, name) in &out.written {
         l.files.retain(|_, p| p != photo);
         l.files.insert(name.clone(), *photo);
         l.fingerprints.insert(*photo, *fp);
+        // written into THIS folder just now
+        l.stale.remove(name);
     }
+    l.stale.retain(|n| l.files.contains_key(n));
     l.at = out.at.clone();
+    if out.existing.is_some() && !out.folder.is_empty() {
+        // a re-export goes into the folder the gallery shows now
+        l.folder = out.folder.clone();
+    }
     if out.source_album.is_some() {
         l.source_album = out.source_album;
     }
@@ -1242,6 +1409,9 @@ pub fn finish_create(s: &mut crate::Session, out: CreateOutcome) -> crate::Resul
 /// folder's own name): the gallery that has the name is pointed at the folder (its link, password
 /// and client picks stay), else a new one is made. → `{gallery: id, updated, record}`.
 pub fn from_folder(store: &Store, folder: &str, name: &str) -> Result<Value, String> {
+    if !Path::new(folder).is_absolute() {
+        return Err("`folder` is an absolute path".into());
+    }
     if !Path::new(folder).is_dir() {
         return Err(format!("{folder}: no such folder"));
     }
@@ -1253,7 +1423,12 @@ pub fn from_folder(store: &Store, folder: &str, name: &str) -> Result<Value, Str
     if name.is_empty() {
         return Err("missing gallery `name`".into());
     }
-    let found = store.list()?.into_iter().find(|g| str_of(g, "name").trim().eq_ignore_ascii_case(&name)).map(|g| str_of(&g, "id").to_string());
+    if name.chars().count() > 200 {
+        return Err("`name` is text of at most 200 characters".into());
+    }
+    // compared without case, in any script (ZOË matches Zoë)
+    let want = name.to_lowercase();
+    let found = store.list()?.into_iter().find(|g| str_of(g, "name").trim().to_lowercase() == want).map(|g| str_of(&g, "id").to_string());
     match found {
         Some(id) => {
             let rec = recount(store, &id, Some(folder))?;
@@ -1263,6 +1438,20 @@ pub fn from_folder(store: &Store, folder: &str, name: &str) -> Result<Value, Str
             let g = new_record(store, &NewGallery { name, allow_download: true, ..Default::default() }, folder, None)?;
             Ok(json!({"gallery": str_of(&g, "id"), "updated": false, "record": public_record(g)}))
         }
+    }
+}
+
+/// A gallery made in LightCraft that was pointed at another folder remembers it (bookkeeping, not
+/// an undo step), so a re-export goes where the gallery shows now. A gallery made elsewhere has no link.
+pub fn relink_folder(s: &mut crate::Session, id: &str, folder: &str) -> crate::Result<()> {
+    match link(&s.catalog, id) {
+        Some(mut l) if l.folder != folder => {
+            l.folder = folder.to_string();
+            // the file names were written into the old folder: not known to be this one's files
+            l.stale = l.files.keys().cloned().collect();
+            s.apply_bookkeeping(set_link(&l))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1330,6 +1519,29 @@ mod tests {
         assert_eq!(gallery_folder_for(&p(&["/Users/b/Shoots/Ann/a.jpg"]), "A/B", fb), PathBuf::from("/Users/b/Shoots/Ann/gallery/A-B"));
         assert_eq!(gallery_folder_for(&p(&["/a.jpg", "/Volumes/Y/b.jpg"]), "G", fb), PathBuf::from("/fallback/G"));
         assert_eq!(gallery_folder_for(&[], "", fb), PathBuf::from("/fallback/Gallery"));
+    }
+
+    #[test]
+    fn a_gallery_folder_nobody_uses_is_found() {
+        let used: HashSet<String> = ["/s/gallery/dup", "/s/gallery/dup 2"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(unique_folder(PathBuf::from("/s/gallery/Other"), &used), PathBuf::from("/s/gallery/Other"));
+        assert_eq!(unique_folder(PathBuf::from("/s/gallery/Dup"), &used), PathBuf::from("/s/gallery/Dup 3"));
+        assert_eq!(unique_folder(PathBuf::from("/s/gallery/DUP/"), &used), PathBuf::from("/s/gallery/DUP 3"));
+    }
+
+    #[test]
+    fn an_empty_galleries_dir_variable_never_means_the_real_data() {
+        let usual = || Some(PathBuf::from("/real/galleries"));
+        assert_eq!(EnvDir::of(Some("".into())), EnvDir::Empty);
+        assert_eq!(EnvDir::of(None), EnvDir::Unset);
+        assert_eq!(EnvDir::of(Some("/x".into())), EnvDir::Dir(PathBuf::from("/x")));
+        assert_eq!(pick_store_dir(None, EnvDir::Unset, usual), Ok(PathBuf::from("/real/galleries")));
+        assert_eq!(pick_store_dir(None, EnvDir::Dir("/x".into()), usual), Ok(PathBuf::from("/x")));
+        assert!(pick_store_dir(None, EnvDir::Empty, usual).unwrap_err().contains("LIGHTCRAFT_GALLERIES_DIR"));
+        assert_eq!(pick_store_dir(Some("/mine".into()), EnvDir::Empty, usual), Ok(PathBuf::from("/mine")), "the session's own folder wins");
+        // set (even to nothing) = a session of its own: no real NAS, no real Second Brain
+        assert!(isolated(false, &EnvDir::Empty) && isolated(false, &EnvDir::Dir("/x".into())) && isolated(true, &EnvDir::Unset));
+        assert!(!isolated(false, &EnvDir::Unset));
     }
 
     #[test]

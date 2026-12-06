@@ -1545,6 +1545,8 @@ mod tests_enhance;
 #[cfg(test)]
 mod tests_export;
 #[cfg(test)]
+mod tests_export_fixes;
+#[cfg(test)]
 mod tests_export_formats;
 #[cfg(test)]
 mod tests_export_icc;
@@ -1564,6 +1566,8 @@ mod tests_folders;
 mod tests_forget_local;
 #[cfg(test)]
 mod tests_galleries;
+#[cfg(test)]
+mod tests_gallery_server;
 #[cfg(test)]
 mod tests_genremove;
 #[cfg(test)]

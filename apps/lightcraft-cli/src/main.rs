@@ -532,7 +532,8 @@ fn merge(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let mut s = Session::new().with_fs();
+    // real sessions run on today's date (imports, history, {date} in names); `Session::new` keeps a fixed one for tests
+    let mut s = Session::new().with_fs().with_system_clock();
     let paths = expand_paths(&files);
     let r = s.execute("library.import", &json!({"paths": paths})).map_err(|e| e.to_string())?;
     let mut ids: Vec<u64> = r["imported"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
@@ -770,7 +771,7 @@ fn migrate_lightroom(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let dry = p["dryRun"] == json!(true);
-    let mut session = Session::new().with_fs();
+    let mut session = Session::new().with_fs().with_system_clock();
     match &library {
         Some(dir) => {
             session.open_library(dir, false).map_err(|e| library_error(dir, e))?;
