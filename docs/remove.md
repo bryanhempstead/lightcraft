@@ -156,18 +156,33 @@ same upright size, captured within 12 h, f/5.6 or narrower and within two stops 
 nearest in time first, a raw and its JPEG count once, copies and merges never) the background search also runs the
 finder on each frame with looser texture rules (`Tuning::LOOSE`: a seed 2.5× its block's grain instead of 5×, a ring 2×
 quieter than the blob instead of 8×; round single blobs only, the strongest 150), puts every candidate at the upright
-sensor position (the photo's rotation undone; the render is the uncropped photo, so a crop doesn't move it) and keeps those
-that recur: centres within 0.2 radii + 0.2 % of the long edge, sizes within 1.7×, in at least a quarter of the frames and
-three at least (`crates/pipeline/src/dust_shoot.rs`). Those spots count in the dust. card and `remove.dustCount` for every
-photo of the shoot and `remove.detect` / `spot.findDust` list them (extra candidates, same heal), unless the photo's own
-search already found them or a heal spot of its own covers them. The photo's own results are untouched when the shoot
-finds nothing. Frames are searched a few at a time in the background after the photo's own count (never on the UI
-thread), once per frame and version of its settings.
-Limits: the camera's EXIF rotation isn't in the catalog, so only frames with the same upright size are compared (portraits
-held the other way round don't match); a tripod shoot of a static scene recurs too (a dark rock in the same place every
-frame is a "spot"; the looser rules still reject sharp edges, coloured blobs and anything beside strong edges); the
-frames need a smooth enough sky to show the smudge to the looser finder at all (on the synthetic cloud set at least half
-do, which is enough).
+sensor position (the photo's rotation and the camera's EXIF rotation, read from the file in the background job, undone; the
+render is the uncropped photo, so a crop doesn't move it) and keeps those that recur: centres within 0.2 radii + 0.2 % of the
+long edge, sizes within 1.7×, in at least a quarter of the frames and three at least (`crates/pipeline/src/dust_shoot.rs`).
+Those spots count in the dust. card and `remove.dustCount` for every photo of the shoot and `remove.detect` /
+`spot.findDust` list them (extra candidates, same heal), unless the photo's own search already found them or a heal spot of
+its own covers them. The photo's own results are untouched when the shoot finds nothing.
+Guards against a wrong heal: a frame whose geometry isn't the sensor's (Upright, any transform: vertical, horizontal,
+rotate, aspect, scale, offset; a manual distortion, or a lens profile that corrects distortion, which every DNG with an
+embedded lens profile has on by default) is no evidence and lists nothing, and a frame whose EXIF rotation can't be read
+likewise; and a photo lists a confirmed spot only when its own picture shows the speck there (its own search saw a blob at
+the place, or its picture measures at least 10 % darker inside the spot than in the ring around it, on the small grey map
+the search kept: `LumaMap::dimming`; the 10 % was swept against wrong extras, see Limits). A heal spot of a frame at a place counts as the speck having been there, so healing
+some frames doesn't drop the spot from the rest. Frames are searched a few at a time in the background after the photo's own
+count (never on the UI thread; the peer list is kept until the catalog's photos or metadata change, and an idle Develop view
+asks nothing), once per frame and version of its settings; `remove.dustCount {compute}` still renders only its own photo,
+`remove.dustShoot {compute}` renders the shoot.
+Limits: a tripod shoot of a static scene recurs too (a dark rock in the same place every frame is a "spot"; the looser rules
+still reject sharp edges, coloured blobs and anything beside strong edges); portrait and landscape frames are never compared
+(their upright sizes differ); the dimming check cannot tell a 5.5 % smudge from mottled cloud on one frame, so it is only
+a small extra and set high on purpose (Bryan has no false dust hits to spare). Swept on synthetic mottled cloud (240 smudged
+frames, 960 clean places; true = share of the frames whose own finder missed the smudge that still list it, clean = share of
+clean places that wrongly pass): 3 % passes 25 % of clean places, 6 % 4.8 % (true 44 %), 8 % 1.4 % (25 %), 10 % 0.1 % (11 %),
+12 % 0 % (5.5 %); a contrast-to-noise rule (dimming at least 2 x the ring's spread) did worse than the plain percentage
+(1.6 % clean for 16 % true). The main protection is the other rule: the photo's own search saw a blob at the spot. On a
+smooth sky that happens in nearly every frame; on mottled cloud some real frames lose their extra, which is the price of
+keeping clean frames out. The frames need a smooth enough sky to show the smudge to the looser finder at all (on the synthetic cloud set about
+half do, which is enough).
 
 Commands: `remove.detect {people?, wires?, dust?, sensitivity?}` → candidates (a dust-only search keeps the people and
 wires already found), `remove.candidates`, `remove.apply {indices | all, generative?, sync?}`, `remove.clearCandidates`;
