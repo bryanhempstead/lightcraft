@@ -76,7 +76,13 @@ pub fn params_of(kind: &MergeKind, finish: &MergeFinish) -> Value {
             pano(&mut v, p);
             put(&mut v, "bracket", json!(bracket));
         }
-        MergeKind::Focus { focus } => put(&mut v, "align", json!(focus.align)),
+        MergeKind::Focus { focus } => {
+            put(&mut v, "align", json!(focus.align));
+            // (the faces picked for a stack stay picked in a merge made again; absent when none, as in recipes made before it)
+            if !focus.swaps.is_empty() {
+                put(&mut v, "swaps", serde_json::to_value(&focus.swaps).unwrap_or(json!([])));
+            }
+        }
         MergeKind::Take { take } => {
             put(&mut v, "base", json!(take.base));
             put(&mut v, "swaps", serde_json::to_value(&take.swaps).unwrap_or(json!([])));

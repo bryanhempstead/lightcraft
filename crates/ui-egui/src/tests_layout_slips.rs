@@ -115,10 +115,11 @@ fn merge_app(size: [f32; 2], people: &[&str]) -> (Headless, std::path::PathBuf) 
 /// The Merge dialog's two columns audited as DESIGN.md §15 says: nothing within 8 px of the window's edges, no
 /// overlaps, neighbours in a row 8 px apart and one height, stacked controls 10 px apart. The left column (preview
 /// pane, keep. strip) and the right (kinds, options, footer) are judged apart: they only share rows by accident.
-fn audit_merge_dialog(h: &mut Headless, what: &str) -> Vec<String> {
+pub(crate) fn audit_merge_dialog(h: &mut Headless, what: &str) -> Vec<String> {
     let all = collect(h);
     let win = rect(&all, "dialog:window");
-    let split = rect(&all, "button:mergeKind-merge.hdr").left() - 4.0;
+    // (the first kind chip, panorama, starts the right column)
+    let split = rect(&all, "button:mergeKind-merge.panorama").left() - 4.0;
     let list = all.iter().find(|(i, _)| i == "scroll:takePeople").map(|(_, r)| *r);
     // each control once (a widget is often registered under two ids), no painted-only pieces, no nested ones
     let control = |id: &str, r: Rect| {

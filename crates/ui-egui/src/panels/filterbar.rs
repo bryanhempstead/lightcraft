@@ -244,7 +244,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         .into_iter()
         .map(|(l, v, k)| (l.to_string(), json!({"kind": v, "merged": null}), f.kind == k && f.merged.is_none()))
         .chain(
-            [("HDR", "hdr"), ("Panoramas", "panorama"), ("HDR Panoramas", "hdrPanorama")]
+            [("Panoramas", "panorama"), ("HDR", "hdr"), ("HDR Panoramas", "hdrPanorama")]
                 .into_iter()
                 .map(|(l, m)| (l.to_string(), json!({"kind": null, "merged": m}), f.merged.as_deref() == Some(m))),
         )

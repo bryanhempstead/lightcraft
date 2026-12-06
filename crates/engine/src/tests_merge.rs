@@ -230,3 +230,152 @@ fn best_take_finds_tagged_people_and_swaps_a_face() {
     assert!(s.execute("merge.take", &json!({"ids": ids, "swaps": "nope"})).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Three frames of one scene with two people (A left, B right) whose faces look different in each frame
+/// (textures `id`): written as DNGs, imported, both faces tagged on every frame (as Lightroom's People
+/// writes them). Returns (session, dir, ids, the frames' decoded pixels).
+fn three_frames_two_people(tag: &str) -> (Session, std::path::PathBuf, Vec<u64>, Vec<lightcraft_raster::Rgb32f>) {
+    use lightcraft_raster::Rgb32f;
+    let (w, h) = (320usize, 240usize);
+    let people = [((100.0, 110.0), "Ann"), ((220.0, 120.0), "Bea")];
+    let dir = temp_dir(tag);
+    let mut paths = Vec::new();
+    let color = lightcraft_merge::Frame::from_linear_rec2020(Rgb32f::new(2, 2), None).color;
+    for f in 0..3 {
+        let mut img = Rgb32f::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let mut v = 0.2 + 0.05 * (((x / 3) + (y / 5)) % 2) as f32;
+                for (pi, ((cx, cy), _)) in people.iter().enumerate() {
+                    let (dx, dy) = (x as f64 - cx, y as f64 - cy);
+                    if dx * dx + dy * dy < 24.0 * 24.0 {
+                        let id = (f * 2 + pi) as f64;
+                        v = 0.55 + 0.2 * ((dx * (0.30 + 0.07 * id)).sin() * (dy * 0.25).cos()) as f32;
+                    }
+                }
+                img.data[y * w + x] = [v, v, v];
+            }
+        }
+        let meta = lightcraft_meta::Metadata { make: Some("LightCraft".into()), model: Some("Synthetic".into()), ..Default::default() };
+        let dng =
+            lightcraft_merge::write_linear_dng(&img, &color, lightcraft_geom::Orientation::Normal, &meta, 0.0, lightcraft_merge::DngSamples::U16)
+                .unwrap();
+        let p = dir.join(format!("IMG_{f}.dng"));
+        std::fs::write(&p, dng).unwrap();
+        paths.push(p.to_string_lossy().to_string());
+    }
+    let mut s = Session::new().with_fs();
+    let ids = import(&mut s, paths.clone());
+    assert_eq!(ids.len(), 3);
+    for id in &ids {
+        let id = lightcraft_catalog::PhotoId(*id);
+        let mut m = s.catalog.photo(id).unwrap().meta.clone();
+        m.regions = people
+            .iter()
+            .map(|((cx, cy), name)| lightcraft_meta::Region {
+                rect: lightcraft_geom::Rect {
+                    x0: (cx - 26.0) / w as f64,
+                    y0: (cy - 26.0) / h as f64,
+                    x1: (cx + 26.0) / w as f64,
+                    y1: (cy + 26.0) / h as f64,
+                },
+                kind: lightcraft_meta::RegionKind::Face,
+                name: Some((*name).into()),
+                description: None,
+                rejected: Vec::new(),
+                drawn: false,
+            })
+            .collect();
+        s.commit("t", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(m) }).unwrap();
+    }
+    let decoded = paths.iter().map(|p| lightcraft_merge::load_frame(&std::fs::read(p).unwrap(), None, true).unwrap().image).collect();
+    (s, dir, ids, decoded)
+}
+
+fn decoded_result(s: &Session, r: &serde_json::Value) -> lightcraft_raster::Rgb32f {
+    let id = lightcraft_catalog::PhotoId(r["id"].as_u64().unwrap());
+    let path = match &s.catalog.photo(id).unwrap().source {
+        lightcraft_catalog::Source::File { path } => path.clone(),
+        _ => panic!("not a file"),
+    };
+    lightcraft_merge::load_frame(&std::fs::read(path).unwrap(), None, true).unwrap().image
+}
+
+/// The mean |difference| of two pictures inside the box `(cx, cy, r)` (px), green channel.
+fn box_diff(a: &lightcraft_raster::Rgb32f, b: &lightcraft_raster::Rgb32f, (cx, cy, r): (usize, usize, usize)) -> f32 {
+    let mut sum = 0.0;
+    let mut n = 0;
+    for y in cy - r..=cy + r {
+        for x in cx - r..=cx + r {
+            sum += (a.get(x, y)[1] - b.get(x, y)[1]).abs();
+            n += 1;
+        }
+    }
+    sum / n as f32
+}
+
+/// Best Take on a group of three frames with two people: pick person 2 from frame 3 → the result has frame 3's face
+/// at person 2's box and the base frame's pixels everywhere else (pixel check); the recipe keeps the pick and
+/// `merge.remerge` makes the same picture again.
+#[test]
+fn best_take_puts_the_picked_face_in_and_the_recipe_keeps_the_pick() {
+    let (mut s, dir, ids, frames) = three_frames_two_people("take3");
+    let f = s.execute("merge.faces", &json!({"ids": ids})).unwrap();
+    let people = f["people"].as_array().unwrap();
+    assert_eq!(people.len(), 2, "{f}");
+    let (ann, bea) = (&people[0], &people[1]);
+    assert_eq!((ann["name"].as_str(), bea["name"].as_str()), (Some("Ann"), Some("Bea")), "{f}");
+    // person 2 (Bea) from frame 3; frame 1 is the base
+    let swaps = json!([{"donor": 2, "baseBox": bea["boxes"][0], "donorBox": bea["boxes"][2]}]);
+    let r = s.execute("merge.take", &json!({"ids": ids, "base": 0, "swaps": swaps, "autoSettings": false})).unwrap();
+    let out = decoded_result(&s, &r);
+    let (a_box, b_box) = ((100, 110, 14), (220, 120, 14));
+    assert!(box_diff(&out, &frames[2], b_box) < 0.02, "Bea's face is frame 3's: {}", box_diff(&out, &frames[2], b_box));
+    assert!(box_diff(&out, &frames[0], b_box) > 0.05, "and not the base frame's");
+    assert!(box_diff(&out, &frames[0], a_box) < 0.02, "Ann is still the base frame's: {}", box_diff(&out, &frames[0], a_box));
+    for corner in [(20, 20, 10), (300, 20, 10), (20, 220, 10), (160, 200, 10), (160, 20, 10)] {
+        assert!(box_diff(&out, &frames[0], corner) < 0.02, "base pixels elsewhere {corner:?}");
+    }
+    // the recipe keeps the pick …
+    let rec = s.execute("merge.recipe", &json!({"id": r["id"]})).unwrap();
+    assert_eq!(rec["params"]["swaps"], swaps, "{rec}");
+    // … so merging again repeats it: the very same file (the library says so), and dropping the pick gives the plain base
+    let same = s.execute("merge.remerge", &json!({"id": r["id"]})).unwrap_err().to_string();
+    assert!(same.contains("already in the library"), "the remerge kept the pick: {same}");
+    let again = s.execute("merge.remerge", &json!({"id": r["id"], "options": {"swaps": []}})).unwrap();
+    assert_ne!(again["id"], r["id"]);
+    let out2 = decoded_result(&s, &again);
+    assert!(box_diff(&out2, &frames[0], b_box) < 0.02, "without the pick Bea is the base frame's again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A focus stack of the same three frames: the same pick (person 2 from frame 3) goes onto the stack; person 1 and
+/// the rest are what the plain stack made; the recipe keeps the pick and remerge repeats it; a bad swap is an error.
+#[test]
+fn a_focus_stack_takes_the_picked_face_too_and_remembers_it() {
+    let (mut s, dir, ids, frames) = three_frames_two_people("focus3");
+    let f = s.execute("merge.faces", &json!({"ids": ids})).unwrap();
+    let bea = f["people"][1].clone();
+    let plain = s.execute("merge.focus", &json!({"ids": ids, "align": false, "autoSettings": false})).unwrap();
+    let plain_img = decoded_result(&s, &plain);
+    let swaps = json!([{"donor": 2, "baseBox": bea["boxes"][0], "donorBox": bea["boxes"][2]}]);
+    let r = s.execute("merge.focus", &json!({"ids": ids, "align": false, "autoSettings": false, "swaps": swaps})).unwrap();
+    let out = decoded_result(&s, &r);
+    let (a_box, b_box) = ((100, 110, 14), (220, 120, 14));
+    assert!(box_diff(&out, &frames[2], b_box) < 0.02, "Bea's face is frame 3's: {}", box_diff(&out, &frames[2], b_box));
+    assert!(box_diff(&out, &plain_img, a_box) < 0.005, "Ann is what the plain stack made");
+    for corner in [(20, 20, 10), (300, 20, 10), (20, 220, 10), (160, 200, 10)] {
+        assert!(box_diff(&out, &plain_img, corner) < 0.005, "the stack elsewhere {corner:?}");
+    }
+    let rec = s.execute("merge.recipe", &json!({"id": r["id"]})).unwrap();
+    assert_eq!(rec["params"]["swaps"], swaps, "{rec}");
+    let same = s.execute("merge.remerge", &json!({"id": r["id"]})).unwrap_err().to_string();
+    assert!(same.contains("already in the library"), "the remerge kept the pick: {same}");
+    // a stack without picks has no `swaps` in its recipe; bad ones are errors, never a panic
+    let plain_rec = s.execute("merge.recipe", &json!({"id": plain["id"]})).unwrap();
+    assert!(plain_rec["params"].get("swaps").is_none(), "{plain_rec}");
+    let bad = json!([{"donor": 9, "baseBox": bea["boxes"][0], "donorBox": bea["boxes"][2]}]);
+    assert!(s.execute("merge.focus", &json!({"ids": ids, "align": false, "swaps": bad})).is_err());
+    assert!(s.execute("merge.focus", &json!({"ids": ids, "swaps": "nope"})).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}

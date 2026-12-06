@@ -137,12 +137,59 @@ pub fn match_people(frames: &[Vec<(FaceBox, Option<String>)>]) -> Vec<TakePerson
     people
 }
 
+/// Faces looked for off the UI thread: [`Session::plan_take_faces`] gathers what is tagged and sets up
+/// the renders Vision needs; [`FacesJob::run`] does the slow part (renders, face finder).
+pub struct FacesJob {
+    /// Per photo: its tagged faces (replaced by Vision's where it has none).
+    frames: Vec<Vec<(FaceBox, Option<String>)>>,
+    /// The photos with no tagged face: (index, upright uncropped render at 1600 px).
+    need: Vec<(usize, crate::media::RenderJob)>,
+}
+
+impl FacesJob {
+    /// Find the faces (blocking: run it on a worker) and group them into people.
+    pub fn run(self) -> Result<Vec<TakePerson>, String> {
+        let FacesJob { mut frames, need } = self;
+        if !need.is_empty() {
+            // upright, uncropped renders for Vision (the frame the merge works in)
+            let dir = std::env::temp_dir().join(format!("lc-faces-{}-{:?}", std::process::id(), std::thread::current().id()));
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let order: Vec<usize> = need.iter().map(|(i, _)| *i).collect();
+            let dir_ref = &dir;
+            let found = (move || {
+                let mut paths = Vec::new();
+                for (i, job) in need {
+                    let r = job.run();
+                    let img = r.rendered?.image;
+                    let jpg = lightcraft_codecs::encode_jpeg(
+                        &lightcraft_codecs::EncodeImage::rgba8(&img),
+                        88,
+                        lightcraft_codecs::ChromaSubsampling::S420,
+                        &lightcraft_codecs::EncodeMeta::default(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let path = dir_ref.join(format!("{i}.jpg"));
+                    std::fs::write(&path, jpg).map_err(|e| e.to_string())?;
+                    paths.push(path);
+                }
+                vision(&paths)
+            })();
+            let _ = std::fs::remove_dir_all(&dir);
+            for (i, faces) in order.into_iter().zip(found?) {
+                if let Some(f) = frames.get_mut(i) {
+                    *f = faces.into_iter().map(|b| (b, None)).collect();
+                }
+            }
+        }
+        Ok(match_people(&frames))
+    }
+}
+
 impl Session {
-    /// The faces in each of `ids` (tagged faces where a photo has them, else Vision's), grouped
-    /// into people.
-    pub fn take_faces(&mut self, ids: &[PhotoId]) -> Result<Vec<TakePerson>, String> {
+    /// The tagged faces of `ids` and the renders for the rest, ready to [`FacesJob::run`] on a worker.
+    pub fn plan_take_faces(&mut self, ids: &[PhotoId]) -> Result<FacesJob, String> {
         let mut frames: Vec<Vec<(FaceBox, Option<String>)>> = Vec::new();
-        let mut need: Vec<(usize, PhotoId)> = Vec::new();
+        let mut need: Vec<(usize, crate::media::RenderJob)> = Vec::new();
         for (i, id) in ids.iter().enumerate() {
             let p = self.catalog.photo(*id).ok_or("no such photo")?;
             let tagged: Vec<(FaceBox, Option<String>)> = p
@@ -154,41 +201,17 @@ impl Session {
                 .filter(|(b, _)| b[2] > 0.0 && b[3] > 0.0)
                 .collect();
             if tagged.is_empty() {
-                need.push((i, *id));
+                need.push((i, self.render_job(*id, 1600, 1600, false, false).ok_or("no such photo")?));
             }
             frames.push(tagged);
         }
-        if !need.is_empty() {
-            // upright, uncropped renders for Vision (the frame the merge works in)
-            let dir = std::env::temp_dir().join(format!("lc-faces-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let mut paths = Vec::new();
-            for (i, id) in &need {
-                let job = self.render_job(*id, 1600, 1600, false, false).ok_or("no such photo")?;
-                let r = job.run();
-                self.accept(&r);
-                let img = r.rendered?.image;
-                let jpg = lightcraft_codecs::encode_jpeg(
-                    &lightcraft_codecs::EncodeImage::rgba8(&img),
-                    88,
-                    lightcraft_codecs::ChromaSubsampling::S420,
-                    &lightcraft_codecs::EncodeMeta::default(),
-                )
-                .map_err(|e| e.to_string())?;
-                let path = dir.join(format!("{i}.jpg"));
-                std::fs::write(&path, jpg).map_err(|e| e.to_string())?;
-                paths.push(path);
-            }
-            let found = vision(&paths);
-            let _ = std::fs::remove_dir_all(&dir);
-            let found = found?;
-            for ((i, _), faces) in need.iter().zip(found) {
-                if let Some(f) = frames.get_mut(*i) {
-                    *f = faces.into_iter().map(|b| (b, None)).collect();
-                }
-            }
-        }
-        Ok(match_people(&frames))
+        Ok(FacesJob { frames, need })
+    }
+
+    /// The faces in each of `ids` (tagged faces where a photo has them, else Vision's), grouped
+    /// into people.
+    pub fn take_faces(&mut self, ids: &[PhotoId]) -> Result<Vec<TakePerson>, String> {
+        self.plan_take_faces(ids)?.run()
     }
 }
 

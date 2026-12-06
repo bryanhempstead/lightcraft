@@ -717,6 +717,11 @@ fn best_take_dialog_lists_people_and_builds_swaps() {
     exec(&mut h, "library.select", json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()}));
     h.app.session.selection.active = Some(ids[0]);
     exec(&mut h, "dialog.mergeTake", json!({}));
+    // (the faces are looked for on a worker, shown as … until they are there)
+    assert!(
+        h.step_until(Duration::from_secs(60), |h| matches!(&h.app.ui.dialog, Some(crate::state::Dialog::Merge { opts }) if !opts.people.is_empty())),
+        "the faces were found"
+    );
     let Some(crate::state::Dialog::Merge { opts }) = h.app.ui.dialog.clone() else { panic!("no merge dialog") };
     assert_eq!(opts.command, "merge.take");
     assert_eq!((opts.base, opts.people.len()), (0, 1));

@@ -352,7 +352,7 @@ fn base_specs() -> Vec<CommandSpec> {
             "Focus Stack Merge",
             [],
             None,
-            "{ids?, align=true, autoSettings=true, stack=false, keep?: [photo ids that stay visible, out of the stack], preview=false, previewPath?} — photos focused at different distances → one DNG sharp throughout (`<name>-Focus.dng`)",
+            "{ids?, align=true, swaps?: [{donor: photo index, baseBox: [x, y, w, h] (the face in the FIRST photo, the stack's base), donorBox}] (boxes from merge.faces: each person's face taken from the photo picked for them, placed and blended as Best Take does; the recipe keeps them, so merge.remerge makes the same picks), autoSettings=true, stack=false, keep?: [photo ids that stay visible, out of the stack], preview=false, previewPath?} — photos focused at different distances → one DNG sharp throughout (`<name>-Focus.dng`)",
             can_merge,
             |s, p| run(s, "merge.focus", p)
         ),

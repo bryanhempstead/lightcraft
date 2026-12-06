@@ -136,35 +136,27 @@ fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Put each picked face onto the base frame.
-pub fn best_take(mut frames: Vec<Frame>, opts: &TakeOptions, progress: &Progress) -> Result<TakeResult> {
-    let n = frames.len();
-    if n < 2 {
-        return Err(MergeError::TooFew(n, 2));
-    }
-    for f in frames.iter_mut() {
-        f.orient();
-    }
-    if opts.base >= n {
-        return Err(MergeError::Mismatch(format!("no photo {} to start from", opts.base + 1)));
-    }
-    let mut out = frames[opts.base].image.clone();
+/// Put each swap's face from its donor onto `out` (the picture the faces go on: a base frame, or a
+/// merged result in the base frame's geometry). `donors[i]` is the picture `FaceSwap::donor == i`
+/// takes from, upright like `out` (`None`: that photo isn't there). `span` is the part of the
+/// progress this takes. Returns, per swap done, how far the patch search moved the face from where
+/// the boxes put it (px, at full size).
+pub fn apply_swaps(out: &mut Rgb32f, donors: &[Option<&Rgb32f>], swaps: &[FaceSwap], progress: &Progress, span: (f32, f32)) -> Result<Vec<[f64; 2]>> {
     let (w, h) = (out.width as f64, out.height as f64);
+    // (faces are matched against the picture as it was, so one swap never moves another's search)
+    let reference = out.clone();
     let mut shifts = Vec::new();
-    for (k, sw) in opts.swaps.iter().enumerate() {
-        check(progress, 0.05 + 0.9 * k as f32 / opts.swaps.len().max(1) as f32, "Placing faces")?;
-        let Some(donor) = frames.get(sw.donor).map(|f| &f.image) else {
+    for (k, sw) in swaps.iter().enumerate() {
+        check(progress, span.0 + (span.1 - span.0) * k as f32 / swaps.len().max(1) as f32, "Placing faces")?;
+        let Some(donor) = donors.get(sw.donor).copied().flatten() else {
             return Err(MergeError::Mismatch(format!("no photo {} to take a face from", sw.donor + 1)));
         };
-        if sw.donor == opts.base {
-            continue;
-        }
         if !valid_box(&sw.base_box) || !valid_box(&sw.donor_box) {
             return Err(MergeError::Mismatch("a face box is empty or out of range".into()));
         }
         let bb = sw.base_box;
         let first = place(&bb, &sw.donor_box, (w, h), (donor.width as f64, donor.height as f64));
-        let p = refine(&frames[opts.base].image, donor, &bb, first);
+        let p = refine(&reference, donor, &bb, first);
         shifts.push([p.tx - first.tx, p.ty - first.ty]);
         // the oval a little bigger than the face box, feathered; the ring outside it for colour
         let (cx, cy) = ((bb[0] + bb[2] / 2.0) * w, (bb[1] + bb[3] / 2.0) * h);
@@ -207,6 +199,26 @@ pub fn best_take(mut frames: Vec<Frame>, opts: &TakeOptions, progress: &Progress
             }
         }
     }
+    Ok(shifts)
+}
+
+/// Put each picked face onto the base frame.
+pub fn best_take(mut frames: Vec<Frame>, opts: &TakeOptions, progress: &Progress) -> Result<TakeResult> {
+    let n = frames.len();
+    if n < 2 {
+        return Err(MergeError::TooFew(n, 2));
+    }
+    for f in frames.iter_mut() {
+        f.orient();
+    }
+    if opts.base >= n {
+        return Err(MergeError::Mismatch(format!("no photo {} to start from", opts.base + 1)));
+    }
+    let mut out = frames[opts.base].image.clone();
+    let donors: Vec<Option<&Rgb32f>> = frames.iter().map(|f| Some(&f.image)).collect();
+    // (a face from the start photo itself is already there)
+    let swaps: Vec<FaceSwap> = opts.swaps.iter().filter(|s| s.donor != opts.base || s.donor >= n).cloned().collect();
+    let shifts = apply_swaps(&mut out, &donors, &swaps, progress, (0.05, 0.95))?;
     check(progress, 0.97, "Finishing")?;
     let rf = &frames[opts.base];
     Ok(TakeResult {

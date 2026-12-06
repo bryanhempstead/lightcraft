@@ -1140,3 +1140,49 @@ fn the_tile_header_lines_are_ten_px_apart() {
     let gap = std::hint::black_box(crate::merges::HEAD_LINE_GAP);
     assert!(gap >= 10.0, "{gap}");
 }
+
+/// A found group merged as a stack has a `faces.` section in the right panel: each person found in two frames or more,
+/// a click picks that frame's face; the pick is kept for the group and goes into the Merge box opened on it and into
+/// the merge. queued for it.
+#[test]
+fn a_stack_group_has_a_faces_section_and_its_picks_reach_the_merge() {
+    use crate::merge::FacesEntry;
+    let (mut h, dir, _pano, hdr) = page("faces");
+    h.app.run("merge.setKind", json!({"id": hdr.id, "kind": "stack"})).unwrap();
+    h.settle(SETTLE);
+    let ids: Vec<u64> = hdr.photos.iter().map(|p| p.0).collect();
+    h.app.run("library.select", json!({"ids": ids})).unwrap();
+    h.settle(SETTLE);
+    // (the finder's answer, put in the way a finished search leaves it)
+    let people = vec![lightcraft_engine::faces::TakePerson {
+        name: "Kate".into(),
+        boxes: vec![Some([0.30, 0.30, 0.15, 0.2]), Some([0.31, 0.30, 0.15, 0.2]), Some([0.32, 0.30, 0.15, 0.2])],
+    }];
+    h.app.merge.faces.insert(ids.clone(), FacesEntry::Done(Ok(people.clone())));
+    h.settle(SETTLE);
+    assert!(has(&h, "fold:mergePage.faces"), "the faces. section");
+    for fi in 0..3 {
+        assert!(has(&h, &format!("mergePageFace-0-{fi}")), "Kate's face from frame {fi}");
+    }
+    // (the frames. section's big pictures push faces. below the panel's fold: fold it so the faces are in view)
+    click(&mut h, "fold:mergePage.frames");
+    audit(&h, "stack faces on the page");
+    shot(&mut h, "mergepage-4-faces.png");
+    click(&mut h, "mergePageFace-0-1");
+    assert_eq!(h.app.merge.group_picks.get(&hdr.id).map(|p| p[0].from), Some(1), "frame 2's face");
+    // the Merge box opened on the group carries the pick
+    h.app.run("merge.openGroups", json!({"ids": [hdr.id]})).unwrap();
+    // (opening a box starts the face search over: put the finder's answer back, as the real search would find it)
+    h.app.merge.faces.insert(ids.clone(), FacesEntry::Done(Ok(people)));
+    h.settle(SETTLE);
+    let Some(crate::state::Dialog::Merge { opts }) = h.app.ui.dialog.clone() else { panic!("no Merge box") };
+    assert_eq!((opts.command.as_str(), opts.people.first().map(|p| p.from)), ("merge.focus", Some(1)), "{opts:?}");
+    assert_eq!(opts.params()["swaps"][0]["donor"], 1);
+    h.app.ui.dialog = None;
+    // merge.now. queues the group with its pick
+    h.app.run("merge.mergeGroups", json!({"ids": [hdr.id]})).unwrap();
+    let task = h.app.merge.final_task.as_ref().expect("the group's merge started");
+    assert_eq!(task.options.people.first().map(|p| p.from), Some(1), "the pick went to the merge");
+    assert_eq!(task.options.params()["swaps"][0]["donor"], 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
