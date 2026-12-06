@@ -633,7 +633,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     "range" => range_anchor.map(|a| (a, s.selection.active)),
                     _ => first.map(|id| (id, s.selection.active)),
                 };
-                s.sync_from = if mode == "replace" { s.selection.active } else { before.or(s.selection.active) };
+                // Sync Settings' reference: the first photo of a replaced selection. A ⇧-wheel run lists its
+                // anchor first while `active` is the photo stepped to; the anchor stays the reference, not the
+                // photo on screen (which would then be copied onto the anchor)
+                s.sync_from = if mode == "replace" { first.or(s.selection.active) } else { before.or(s.selection.active) };
                 s.active_mask = None;
                 s.active_spot = None;
                 Ok(json!({"selected": s.selection.ids.len()}))
