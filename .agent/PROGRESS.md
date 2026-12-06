@@ -1,5 +1,10 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-05 19:25 — main session: loupe read-ahead LIVE (main 5d11ec6bd, installed ~/Applications/LightCraft.app)
+- Bryan: photo-to-photo previews slow. Read-ahead renders +1/+2/-1 with the loupe's exact job key; reviewer found no stale path; all 7 review items fixed + stale-case test.
+- Real library check (load ~20 from another session's pay.load tests): dwell 2 s → sharp median 2 ms, worst 389 ms; dwell 1 s → sharp median 177 ms, some not sharp before leaving; before was ~2.2 s median. Longest update 57 ms.
+- Left: memory.ahead still reports cpuCopyBytes ≈ texture bytes (engineer said no CPU copy — check); quick stepping (<1 s) still waits for renders. Benches: tools/preview-{step,drag,thumb}-bench.py (refuse 7980).
+
 ## 12-05 15:45 — main session: crop opens at Fit with room round it (main ebd485cec, installed in ~/Applications/LightCraft.app)
 - Bryan: crop frame cut off top/bottom; punched-in crop wouldn't slide to cut-off edges until he zoomed. Cause: crop tool kept the loupe's zoom (he was at 35.6%), so the photo overran the canvas and trackpad scroll panned the loupe instead of the crop.
 - Fix: opening Crop (any way in) saves zoom+pan, switches to Fit with CROP_MARGIN 48px; closing restores. Fill inside the tool lays out as Fit. tests_crop_margin.rs (3 tests). Mouse-drag-at-Fit "won't move" never reproduced — if he still sees it, ask whether it's trackpad or mouse and at what zoom.
