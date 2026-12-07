@@ -218,6 +218,8 @@ mod tests_suggest;
 #[cfg(test)]
 mod tests_suggest_shoot;
 #[cfg(test)]
+mod tests_folder_done;
+#[cfg(test)]
 mod tests_sync_source;
 #[cfg(test)]
 mod tests_switch_library;

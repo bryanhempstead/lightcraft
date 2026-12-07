@@ -57,6 +57,7 @@
 //! | 12 | merges. — found photo merges, merged photos and their hidden frames (fork) | `Op::SetMerge`, `Photo.merge`, `Meta.exposure_bias` / `focus_distance` (merge groups are `merge.group.*` records) |
 //! | 13 | camera time sync (fork) | `Meta.serial`, `Photo.captured_original` |
 //! | 14 | multi.exposure. — layered multiple exposure (fork) | `MergeType::MultiExposure` (a strict enum in `Photo.merge.kind` / `Op::SetMerge`: an older build can't read it) |
+//! | 15 | folders marked done (fork) | `FolderRecord.done` (`folder.markDone`) |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -83,7 +84,7 @@ pub const LOG: &str = "catalog.log";
 const FORMAT: &str = "lightcraft-catalog";
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
