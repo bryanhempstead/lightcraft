@@ -3,6 +3,37 @@
 The Remove panel (Develop ▸ Remove) has Lightroom Classic's Remove / Fill / Heal / Clone spots (`docs/parity.md`,
 section I). This page is about its AI side.
 
+## Spots on the photo (the Remove tool like Lightroom's)
+
+While the Remove tool is open every spot is on the photo: its **destination** (a circle for a click, the union outline
+of the stroke for a brushed spot, one clean edge however the dabs overlap), and for heal / clone / rem. its **source**
+outline joined by a thin line (an arrow on the picked ones). Fill and generative spots have no source and show none.
+Each spot has a pin; the **picked** spots are lime and thicker with a faint tint, the one **under the pointer** (or its
+row of the spots. list) is white, the rest quiet grey. The photo's `pins.` chip (= `view.pinsMode` / `view.toolOverlay`,
+Lightroom's Tool Overlay) decides when: **auto.** while the pointer is over the photo, and the picked spots stay in view
+while you work the sliders; **always.**; **selected.** (only the picked); **never.**. **H** toggles always ⇄ never. A
+spot cropped out of the picture is not drawn.
+
+- **Hover** an outline, a brushed spot anywhere along its stroke, a pin or a source: it lights up and the cursor is a
+  hand. Where spots overlap the picked one, then the later (= on top) one gets it.
+- **Pick**: click = just this one, **⌘-click** adds or removes one, **⇧-click** the run from the last click, **⌘A**
+  every spot, **all.** / **none.** (`spot.select {index | indices | all, mode: set|add|toggle|range}`). The panel shows
+  the spot you clicked last (Feather / Opacity and the kind chips edit **every** picked spot: `spot.update
+  {selected: true}`; rem. / fill. / heal. / clone. show the kind of the shown spot). The brush Size stays the brush's
+  (Bryan 2026-11-30).
+- **Drag** a spot's body or pin: it moves, **every picked spot moves with it** (`spot.move`), and the photo is drawn
+  again while it moves (one draft per frame, `ui.inspect` → `perf.rendersDone`); a picked spot's source drags alone;
+  the edge of the shown spot resizes it; one drag = one undo step. Painting on empty photo adds a spot; a brush stroke
+  keeps the point where the button went down.
+- **Delete**: ⌫ / Delete removes every picked spot (`spot.delete`, one undo step), ⌥-click one spot, ⌥-drag a marquee,
+  **del.** on a row. **/** picks another source for the shown spot.
+- **spots.** list (Remove panel): one row per spot in the order they are applied — number, kind (rem. / fill. / heal. /
+  clone. / gen.ai. with "1 of 3"), an ⓘ (hover: size, feather, opacity, dabs, source), **del.**; a fixed five rows
+  tall, scrolling inside, a quiet "no spots yet." when empty. Click = just this one, ⌘-click add / remove, ⇧-click the
+  run, hover a row = that spot lights on the photo (`spot.hover {index}`). **up.** / **down.** (`spot.reorder`) move the
+  picked spot in the stack: spots compose in order, each on the result of those before it, so the later one is on top.
+- Visualize Spots (A) keeps the overlays; the threshold slider is the panel's.
+
 ## Generative Remove (Use Generative AI)
 
 **generative.ai.** in the Remove panel (Lightroom: *Use Generative AI*, ⌥⇧G) makes every new Remove or Fill stroke a

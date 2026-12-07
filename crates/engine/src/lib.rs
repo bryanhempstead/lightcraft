@@ -416,6 +416,11 @@ pub struct Session {
     pub people_cache: people::PeopleCache,
     /// Selected spot (Remove panel), by index into the active photo's spots.
     pub active_spot: Option<usize>,
+    /// Every picked spot (⌘-click adds, ⇧-click a run, `spots.` list): kept in step with `active_spot`, which is
+    /// the one the panel shows. Read it through [`Session::spot_selection`], which ignores a stale list.
+    pub spot_sel: Vec<usize>,
+    /// The spot ⇧-click runs from (the last one clicked).
+    pub spot_anchor: Option<usize>,
     /// The persistent library this session writes to (`None` = in-memory only).
     pub library: Option<library::Library>,
     /// XMP sidecar preferences (persisted with the library).
@@ -614,6 +619,8 @@ impl Session {
             vision: vision::Vision::default(),
             people_cache: people::PeopleCache::default(),
             active_spot: None,
+            spot_sel: Vec::new(),
+            spot_anchor: None,
             library: None,
             xmp: sidecar::XmpPrefs::default(),
             last_export: None,
@@ -1070,6 +1077,21 @@ impl Session {
     /// still selected; else the active photo.
     pub fn sync_source(&self) -> Option<PhotoId> {
         self.sync_from.filter(|r| self.selection.contains(*r)).or_else(|| self.active())
+    }
+
+    /// The picked spots of the active photo, ascending: `spot_sel` while it still holds the selected spot (and only
+    /// spots that exist), else just the selected spot, else none. Code that sets `active_spot` alone therefore
+    /// still gives a one-spot selection.
+    pub fn spot_selection(&self) -> Vec<usize> {
+        let n = self.active().and_then(|id| self.develop_of(id)).map_or(0, |d| d.spots.len());
+        let Some(a) = self.active_spot.filter(|a| *a < n) else { return Vec::new() };
+        if !self.spot_sel.contains(&a) {
+            return vec![a];
+        }
+        let mut v: Vec<usize> = self.spot_sel.iter().copied().filter(|i| *i < n).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
     }
 
     pub fn active(&self) -> Option<PhotoId> {

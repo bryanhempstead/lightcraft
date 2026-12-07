@@ -56,6 +56,7 @@ pub mod sequences;
 pub mod shortcuts;
 pub mod shortcuts_page;
 pub mod softpaint;
+pub mod spots_ui;
 pub mod state;
 pub mod step_trace;
 pub mod suggest;
@@ -210,6 +211,8 @@ mod tests_slideshow;
 mod tests_spacing_export_page;
 #[cfg(test)]
 mod tests_spacing_galleries;
+#[cfg(test)]
+mod tests_spots_ui;
 #[cfg(test)]
 mod tests_suggest;
 #[cfg(test)]

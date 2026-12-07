@@ -84,7 +84,7 @@ pub fn auto_source(img: &Rgb32f, target: (f32, f32), r: f32) -> (f32, f32) {
 
 /// A source offset (normalized, as [`Spot::source_offset`]) for `spot` on `src` developed with
 /// `s`: the best match, or with `avoid` (the current offset) the best one at least a spot radius
-/// away from it ("refresh source"). `None` when no candidate fits in the image.
+/// away from it ("refresh source"). `None` when a refresh finds no other candidate; a first pick always answers.
 pub fn pick_source(
     src: &Rgb32f,
     info: &crate::SourceInfo,
@@ -106,7 +106,9 @@ pub fn pick_source(
         ((b.x - a.x) as f32, (b.y - a.y) as f32)
     });
     let far = |d: &(f32, f32)| avoid.is_none_or(|a| ((d.0 - a.0).powi(2) + (d.1 - a.1).powi(2)).sqrt() > r);
-    let d = ranked_sources(&img, (t.x as f32, t.y as f32), r).into_iter().find(far)?;
+    // a spot touching the photo's edge has no scored candidate; the render then uses `auto_source`'s default (a spot
+    // size and a half to the right), so say so here too: a heal / clone spot always has a source to show
+    let d = ranked_sources(&img, (t.x as f32, t.y as f32), r).into_iter().find(far).or_else(|| avoid.is_none().then_some((r * 2.5, 0.0)))?;
     let (n0, n1) = (to_norm.apply(t), to_norm.apply(Point::new(t.x + d.0 as f64, t.y + d.1 as f64)));
     Some(Point::new(n1.x - n0.x, n1.y - n0.y))
 }
@@ -545,5 +547,44 @@ mod tests {
         apply(&mut img, &[spot], &frame, frame.px_per_long(100));
         assert!(img.get(25, 50)[0] > 0.8);
         assert!(img.get(5, 50)[0] < 0.2);
+    }
+
+    /// `cargo test --release -p lightcraft-pipeline --lib spots_stage_timing -- --ignored --nocapture`: what one draft
+    /// of a spot drag costs in the spots stage (Bryan 2026-12-06: a drag must preview live, ≥ 15 fps).
+    #[test]
+    #[ignore]
+    fn spots_stage_timing() {
+        let (w, h) = (1920usize, 1280usize);
+        let base = Rgb32f::from_fn(w, h, |x, y| [0.2 + (x % 97) as f32 * 0.003, 0.3 + (y % 89) as f32 * 0.002, 0.25]);
+        let frame = Frame::new(w, h, &DevelopSettings::default(), true);
+        let spot = |x: f64, y: f64, mode: SpotMode| Spot {
+            mode,
+            points: vec![Point::new(x, y)],
+            size: 0.014,
+            feather: 50.0,
+            source_offset: (mode != SpotMode::Fill).then_some(Point::new(0.04, 0.0)),
+            ..Default::default()
+        };
+        let six: Vec<Spot> = (0..6).map(|i| spot(0.15 + 0.12 * i as f64, 0.4, [SpotMode::Heal, SpotMode::Clone, SpotMode::Remove][i % 3])).collect();
+        for (name, list) in [("1 heal", &six[..1]), ("6 mixed", &six[..])] {
+            let t0 = std::time::Instant::now();
+            let n = 10;
+            for _ in 0..n {
+                let mut img = base.clone();
+                apply(&mut img, list, &frame, frame.px_per_long(w));
+            }
+            eprintln!("{name}: clone + apply {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0 / n as f64);
+        }
+        let t0 = std::time::Instant::now();
+        for _ in 0..10 {
+            let _ = base.clone();
+        }
+        eprintln!("clone alone: {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0 / 10.0);
+        let mut fills = six.clone();
+        fills[3] = spot(0.5, 0.6, SpotMode::Fill);
+        let t0 = std::time::Instant::now();
+        let mut img = base.clone();
+        apply(&mut img, &fills[3..4], &frame, frame.px_per_long(w));
+        eprintln!("1 fill: {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
     }
 }
