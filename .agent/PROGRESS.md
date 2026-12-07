@@ -1,5 +1,14 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-07 13:30 — side session: camera folder through merge. tab + sync progress bar — LIVE (restarted, his "install it when they're done")
+- **merge. tab kept the camera folder** (b05996462): leaving merge. replayed library.source on the shoot root and dropped
+  album_part (camera folder picked under its shoot). merges::remember_back / go_back restore it. tests_tab_folder (3).
+- **Sync bar**: engine SyncJob (begin/step/finish; develop.sync unchanged for MCP/CLI); UI sync_run works ~24 ms of photos a
+  frame; top-bar strip "sync. N of M", sweep while aligning, red "sync. failed.". tests_sync_bar (3).
+- Backup at restart counted 14,005 photos (11:22 backup: 14,046) — not checked why (his deletes/merges?).
+- Open: denoise area (fit. = whole photo + pan, clr. colour-noise slider, edits shown on top of raw-denoised preview) is
+  with an engineer in a worktree, target/agent-denoise; not merged yet.
+
 ## 12-07 11:25 — side session: Back after sync + sync keys swapped + denoise model check — LIVE (restarted, his "install it when they're done")
 - **Back after a sync** (8c02782c7): develop.sync stores `Session::back_after_sync` = next shown photo after the reference;
   the next library.previous (←, mouse back) or top-bar back arrow lands there once; any pick/step drops it.
