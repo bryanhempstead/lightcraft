@@ -574,11 +574,16 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             pen.line(&[(7.0, 13.0), (13.0, 7.0)]);
         }
         Target => {
-            pen.circle(8.0, 10.0, 5.0);
-            pen.dot(8.0, 10.0, 1.3);
-            pen.line(&[(15.5, 3.5), (15.5, 16.5)]);
-            pen.line(&[(13.5, 5.5), (15.5, 3.5), (17.5, 5.5)]);
-            pen.line(&[(13.5, 14.5), (15.5, 16.5), (17.5, 14.5)]);
+            // a thin ring with a crosshair through it (ticks poke out of and into the ring) and up / down
+            // arrowheads beside it: drag vertically on the photo
+            let thin = Pen { p, r, s: Stroke::new((1.1 * k).max(1.0), color), k };
+            thin.circle(6.5, 10.0, 4.2);
+            for (a, b) in [((6.5, 3.0), (6.5, 6.5)), ((6.5, 13.5), (6.5, 17.0)), ((0.5, 10.0), (4.0, 10.0)), ((9.0, 10.0), (12.5, 10.0))] {
+                thin.line(&[a, b]);
+            }
+            thin.line(&[(17.5, 4.5), (17.5, 15.5)]);
+            thin.line(&[(15.5, 6.5), (17.5, 4.5), (19.5, 6.5)]);
+            thin.line(&[(15.5, 13.5), (17.5, 15.5), (19.5, 13.5)]);
         }
         Chat => {
             // rounded bubble with a tail at the lower left
