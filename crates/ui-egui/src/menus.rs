@@ -40,6 +40,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.leftPanel", "Left Panel", Some("Cmd+Shift+L"), "Window>Panels"),
     ("view.rightPanel", "Right Panel", Some("F8"), "Window>Panels"),
     ("view.topPanel", "Module Picker", Some("F5"), "Window>Panels"),
+    // with a slider picked (click its name) Tab / ⇧Tab / F18 step it down / up its panel's sliders (Settings ▸ shrt. rebinds them)
+    ("slider.next", "Next Slider", None, ""),
+    ("slider.prev", "Previous Slider", None, ""),
     ("view.sidePanels", "Side Panels", Some("Tab"), "Window>Panels"),
     ("view.allPanels", "All Panels", Some("Shift+Tab"), "Window>Panels"),
     ("view.toolbar", "Toolbar", Some("Cmd+Alt+Shift+T"), "View"),
@@ -724,6 +727,11 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         "view.toolbar" => {
             app.ui.toolbar = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.toolbar);
             Ok(json!({"show": app.ui.toolbar}))
+        }
+        "slider.next" | "slider.prev" => {
+            // the picked slider steps to the next / previous one of its panel (nothing picked: nothing to step)
+            app.slider_step = if id == "slider.next" { 1 } else { -1 };
+            Ok(json!({"step": app.slider_step}))
         }
         "view.sidePanels" => {
             // Tab: both side panels away, or back

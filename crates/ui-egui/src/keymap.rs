@@ -95,6 +95,8 @@ pub const SUPER_ACTIONS: &[(&str, &str, &str, &str)] = &[
     ("develop", "exposure -1/3", "develop.adjust", r#"{"control": "light.exposure", "delta": -0.33}"#),
     ("develop", "contrast +5", "develop.adjust", r#"{"control": "light.contrast", "delta": 5}"#),
     ("develop", "contrast -5", "develop.adjust", r#"{"control": "light.contrast", "delta": -5}"#),
+    ("develop", "next slider (a picked slider)", "slider.next", "{}"),
+    ("develop", "previous slider (a picked slider)", "slider.prev", "{}"),
     ("develop", "before / after", "view.beforeAfter", "{}"),
     ("develop", "undo", "edit.undo", "{}"),
     ("library", "pick", "photo.flag", r#"{"flag": "pick"}"#),
@@ -584,6 +586,9 @@ pub fn builtin() -> Vec<(String, String, Value, String)> {
     for (sc, id, params) in crate::shortcuts::ALIASES {
         v.push((canonical(sc), id.to_string(), serde_json::from_str(params).unwrap_or(json!({})), command_label(id)));
     }
+    for (keys, id, label) in SLIDER_KEYS {
+        v.push((canonical(keys), id.to_string(), json!({}), label.to_string()));
+    }
     for n in 0..=5u8 {
         v.push((n.to_string(), "photo.rate".into(), json!({"rating": n}), format!("rating {n}")));
         v.push((format!("Shift+{n}"), "photo.rate".into(), json!({"rating": n, "advance": true}), format!("rating {n} + next")));
@@ -592,6 +597,41 @@ pub fn builtin() -> Vec<(String, String, Value, String)> {
         v.push((n.to_string(), "photo.label".into(), json!({"label": l}), format!("label {l}")));
     }
     v
+}
+
+/// Step the picked slider to the next / previous one of its panel (the Develop panels' list), round the end.
+pub const SLIDER_NEXT: &str = "slider.next";
+pub const SLIDER_PREV: &str = "slider.prev";
+
+/// The keys that step a picked slider unless the user's keymap takes them: Tab down, ⇧Tab up, and F18 up
+/// (Bryan's Caps Lock is F18 through Karabiner: "tab down the list, caps lock up it", 2026-12-06).
+pub const SLIDER_KEYS: &[(&str, &str, &str)] = &[
+    ("Tab", SLIDER_NEXT, "next slider (a picked slider)"),
+    ("Shift+Tab", SLIDER_PREV, "previous slider (a picked slider)"),
+    ("F18", SLIDER_PREV, "previous slider (caps lock = F18)"),
+];
+
+/// The key combos that step a picked slider: the defaults in [`SLIDER_KEYS`] that no binding of the
+/// overlay took, plus every overlay key bound to `slider.next` / `slider.prev`.
+pub fn slider_nav(overlay: &[(Combo, Binding, Origin)]) -> (Vec<Combo>, Vec<Combo>) {
+    let (mut next, mut prev) = (Vec::new(), Vec::new());
+    let mut add = |command: &str, c: Combo| {
+        let list = if command == SLIDER_NEXT { &mut next } else { &mut prev };
+        if matches!(c.trigger, Trigger::Key(_)) && !list.contains(&c) {
+            list.push(c);
+        }
+    };
+    for (keys, command, _) in SLIDER_KEYS {
+        if let Some(c) = parse_combo(keys).filter(|c| lookup(overlay, c).is_none()) {
+            add(command, c);
+        }
+    }
+    for (c, b, _) in overlay {
+        if matches!(b.command.as_str(), SLIDER_NEXT | SLIDER_PREV) && lookup(overlay, c).flatten().is_some_and(|w| w.command == b.command) {
+            add(&b.command, *c);
+        }
+    }
+    (next, prev)
 }
 
 /// A command's label from the registries (the id when unknown).
@@ -647,7 +687,7 @@ fn group_of(command: &str) -> String {
     match command.split('.').next().unwrap_or("") {
         "view" | "panel" | "section" => "view",
         "photo" | "library" | "album" | "stack" | "keyword" | "label" => "library",
-        "develop" | "crop" | "tool" | "brush" | "preset" | "version" | "geometry" | "mask" | "spot" => "develop",
+        "develop" | "slider" | "crop" | "tool" | "brush" | "preset" | "version" | "geometry" | "mask" | "spot" => "develop",
         "keys" => "super keys",
         "edit" => "edit",
         "" => "unbound",
