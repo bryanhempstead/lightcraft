@@ -639,14 +639,13 @@ fn sync_last(app: &mut LightcraftApp) -> Result<Value, String> {
     let groups = crate::state::normalize_groups(&last.groups);
     // mask ids belong to the photo they were ticked on: another reference syncs all its masks
     let masks = last.masks.filter(|_| last.masks_photo == app.session.sync_source().map(|id| id.0));
-    let r = app.run(
-        "develop.sync",
-        json!({"groups": groups, "masks": masks, "matchExposure": last.match_exposure, "autoAlign": last.auto_align, "matchCameraColor": last.match_color}),
-    )?;
-    let n = r["changed"].as_u64().unwrap_or(0);
     let what = if app.ui.last_sync.is_some() { "last choices" } else { "defaults" };
-    app.toast_soon(format!("synced {n} photo{} · {what}.", if n == 1 { "" } else { "s" }), 4.0);
-    Ok(r)
+    // a few photos a frame with a bar in the top bar; the "synced N photos" toast comes when it lands
+    crate::sync_run::start(
+        app,
+        &json!({"groups": groups, "masks": masks, "matchExposure": last.match_exposure, "autoAlign": last.auto_align, "matchCameraColor": last.match_color}),
+        Some(what),
+    )
 }
 
 pub fn paste_meets_masks(app: &LightcraftApp, p: &Value) -> bool {
@@ -665,7 +664,7 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     // merges were of (not the merges. view)
     if matches!(id, "view.library" | "view.develop" | "view.map" | "view.galleries" | "view.export" | "view.slideshowEditor") {
         let was = std::mem::take(&mut app.merge_tab);
-        if was && app.session.source == lightcraft_engine::LibrarySource::Merges {
+        if was && app.session.source == lightcraft_engine::LibrarySource::Merges && !crate::merges::go_back(app) {
             use lightcraft_engine::merge_find::Scope;
             let back = match app.session.merges_scope.clone().unwrap_or_default() {
                 Scope::Folder { path, deep } => json!({"kind": "libraryFolder", "path": path, "subfolders": deep}),
@@ -1916,6 +1915,9 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         }
         // the merge. tab: every merges. group of the library, in the merges. view
         "view.merges" => {
+            if app.session.source != lightcraft_engine::LibrarySource::Merges {
+                crate::merges::remember_back(app);
+            }
             let scope = crate::merges::scope_of_source(app);
             enter_library(app, Some(ViewMode::PhotoGrid));
             app.merge_tab = true;

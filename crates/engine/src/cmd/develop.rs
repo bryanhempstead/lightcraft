@@ -82,6 +82,148 @@ fn level_angles(s: &mut Session, items: &[(PhotoId, DevelopSettings)]) -> Vec<Op
     out
 }
 
+/// Sync Settings as a job that can be run a few photos at a time (the app shows a done / total bar
+/// while it goes; `develop.sync` runs all of it at once). [`SyncJob::begin`] reads the reference,
+/// [`SyncJob::step`] works out the new settings of some more photos (matching exposure renders each
+/// one), [`SyncJob::finish`] levels the horizons, commits ONE undo step ("Sync Settings") and sets
+/// [`Session::back_after_sync`]. The reference photo is never touched.
+pub struct SyncJob {
+    reference: PhotoId,
+    /// The reference's settings as they were when the sync began.
+    base: std::sync::Arc<DevelopSettings>,
+    partial: Value,
+    /// The rendered brightness to match (matchExposure).
+    target: Option<f64>,
+    r_ev: Option<f64>,
+    r_slider: f64,
+    match_colour: bool,
+    scene: Option<bool>,
+    align: bool,
+    /// The photos still to work out, next one last.
+    pending: Vec<PhotoId>,
+    total: usize,
+    staged: Vec<(PhotoId, DevelopSettings)>,
+    matched: usize,
+    colour: Vec<Value>,
+}
+
+impl SyncJob {
+    /// Read `develop.sync`'s parameters and the reference photo.
+    pub fn begin(s: &mut Session, p: &Value) -> Result<SyncJob> {
+        let c = "develop.sync";
+        // the first photo picked (Bryan: "the first photo that I pick is the sync reference")
+        let id = s.sync_source().ok_or_else(|| bad(c, "no active photo"))?;
+        let groups = groups_param(s, p, c)?.unwrap_or_else(SettingsGroup::default_copy);
+        let masks = masks_param(p, c)?;
+        let (match_exp, align) = (bool_or(p, "matchExposure", false), bool_or(p, "autoAlign", false));
+        let match_colour = bool_or(p, "matchCameraColor", false);
+        let scene = p.get("scene").and_then(Value::as_bool);
+        let d = s.develop_of(id).unwrap_or_default();
+        let mut partial = lightcraft_develop::extract_groups(&d, &groups);
+        if let Some(m) = masks {
+            lightcraft_develop::retain_masks(&mut partial, &m);
+        }
+        let target = if match_exp { rendered_brightness(s, id, &d) } else { None };
+        let (r_ev, r_slider) = (gathered_ev(s, id), d.light.exposure);
+        let mut pending: Vec<PhotoId> = s.selection.ids.iter().copied().filter(|x| *x != id).collect();
+        let total = pending.len();
+        pending.reverse();
+        Ok(SyncJob {
+            reference: id,
+            base: d,
+            partial,
+            target,
+            r_ev,
+            r_slider,
+            match_colour,
+            scene,
+            align,
+            pending,
+            total,
+            staged: Vec::new(),
+            matched: 0,
+            colour: Vec::new(),
+        })
+    }
+
+    /// The photos the sync goes to.
+    pub fn total(&self) -> usize {
+        self.total
+    }
+
+    /// How many of them are worked out.
+    pub fn done(&self) -> usize {
+        self.total - self.pending.len()
+    }
+
+    /// Every photo is worked out: only [`SyncJob::finish`] is left.
+    pub fn staged(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// What `finish` still does with no photo count to show (levelling horizons reads every photo).
+    pub fn aligning(&self) -> bool {
+        self.align && self.staged()
+    }
+
+    /// Work out the settings of the next photos: at least one, at most `max`, and no more once `budget`
+    /// has gone by (checked after each photo). Returns how many it did.
+    pub fn step(&mut self, s: &mut Session, max: usize, budget: Option<std::time::Duration>) -> usize {
+        let t0 = std::time::Instant::now();
+        let mut n = 0;
+        while n < max
+            && let Some(x) = self.pending.pop()
+        {
+            n += 1;
+            if let Some(dd) = s.develop_of(x) {
+                let id = self.reference;
+                let mut nd = lightcraft_develop::apply_partial(&dd, &self.partial, 1.0);
+                if self.match_colour {
+                    self.colour.push(crate::camera_match::match_photo(s, id, &self.base, x, &mut nd, self.scene));
+                }
+                if let Some(t) = self.target {
+                    // start from the camera-settings difference, then match the rendered result
+                    if let (Some(r), Some(ev)) = (self.r_ev, gathered_ev(s, x)) {
+                        nd.light.exposure = (self.r_slider + r - ev).clamp(-5.0, 5.0);
+                    }
+                    self.matched += usize::from(match_brightness(s, x, &mut nd, t));
+                }
+                self.staged.push((x, nd));
+            }
+            if budget.is_some_and(|b| t0.elapsed() >= b) {
+                break;
+            }
+        }
+        n
+    }
+
+    /// Level the horizons (autoAlign), commit the one undo step and set where Back goes. Photos not
+    /// worked out yet are worked out first.
+    pub fn finish(mut self, s: &mut Session) -> Result<Value> {
+        while !self.staged() {
+            self.step(s, usize::MAX, None);
+        }
+        let id = self.reference;
+        let staged = std::mem::take(&mut self.staged);
+        let angles = if self.align { level_angles(s, &staged) } else { Vec::new() };
+        let (mut ops, mut aligned) = (Vec::new(), 0);
+        for (i, (x, mut nd)) in staged.into_iter().enumerate() {
+            if let Some(angle) = angles.get(i).copied().flatten() {
+                let (w, h) = crop_dims(s, x);
+                straighten(&mut nd, w, h, angle);
+                aligned += 1;
+            }
+            ops.extend(s.develop_op(x, nd, "Sync Settings"));
+        }
+        let n = ops.len();
+        s.commit("Sync Settings", Op::Batch { ops })?;
+        // Back then goes to the photo right after the reference (the grid's next shown photo)
+        let vis = s.visible_cloned();
+        s.back_after_sync = vis.iter().position(|x| *x == id).and_then(|i| vis.iter().skip(i + 1).find(|x| !s.step_skip.contains(*x)).copied());
+        Ok(json!({"changed": n, "matched": self.matched, "aligned": aligned, "colour": self.colour}))
+    }
+}
+
 /// How bright photo `id` comes out with settings `d`: the log-average linear luminance of a small
 /// render (the finished look, after tone curve and every other setting), or `None` if it can't render.
 pub(crate) fn rendered_brightness(s: &mut Session, id: PhotoId, d: &DevelopSettings) -> Option<f64> {
@@ -1298,54 +1440,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "{groups?: [settingsGroup] | subset? (as develop.copy; default: Lightroom's default subset), masks?: [mask id], matchExposure?: bool, autoAlign?: bool, matchCameraColor?: bool, scene?: bool} — copy the active photo's settings to all selected photos; matchCameraColor then matches each one's color to the active photo across cameras / lenses / phones (develop.matchCameraColor); matchExposure sets each one's Exposure so it renders as bright as the active photo (however far over / under it was shot); autoAlign levels each one's horizon → {changed, matched, aligned, color: [per photo]}",
             has_selection,
             |s, p| {
-                let c = "develop.sync";
-                // the first photo picked (Bryan: "the first photo that I pick is the sync reference")
-                let id = s.sync_source().ok_or_else(|| bad(c, "no active photo"))?;
-                let groups = groups_param(s, p, c)?.unwrap_or_else(SettingsGroup::default_copy);
-                let masks = masks_param(p, c)?;
-                let (match_exp, align) = (bool_or(p, "matchExposure", false), bool_or(p, "autoAlign", false));
-                let match_colour = bool_or(p, "matchCameraColor", false);
-                let scene = p.get("scene").and_then(Value::as_bool);
-                let d = s.develop_of(id).unwrap_or_default();
-                let mut partial = lightcraft_develop::extract_groups(&d, &groups);
-                if let Some(m) = masks {
-                    lightcraft_develop::retain_masks(&mut partial, &m);
+                // the whole job at once (MCP, CLI, scripts); the app runs the same job a few photos a frame
+                let mut job = SyncJob::begin(s, p)?;
+                while !job.staged() {
+                    job.step(s, usize::MAX, None);
                 }
-                let target = if match_exp { rendered_brightness(s, id, &d) } else { None };
-                let (r_ev, r_slider) = (gathered_ev(s, id), d.light.exposure);
-                let (mut ops, mut matched, mut aligned, mut colour) = (Vec::new(), 0, 0, Vec::new());
-                let mut staged: Vec<(PhotoId, DevelopSettings)> = Vec::new();
-                for x in s.selection.ids.clone().into_iter().filter(|x| *x != id) {
-                    let Some(dd) = s.develop_of(x) else { continue };
-                    let mut nd = lightcraft_develop::apply_partial(&dd, &partial, 1.0);
-                    if match_colour {
-                        colour.push(crate::camera_match::match_photo(s, id, &d, x, &mut nd, scene));
-                    }
-                    if let Some(t) = target {
-                        // start from the camera-settings difference, then match the rendered result
-                        if let (Some(r), Some(ev)) = (r_ev, gathered_ev(s, x)) {
-                            nd.light.exposure = (r_slider + r - ev).clamp(-5.0, 5.0);
-                        }
-                        matched += usize::from(match_brightness(s, x, &mut nd, t));
-                    }
-                    staged.push((x, nd));
-                }
-                let angles = if align { level_angles(s, &staged) } else { Vec::new() };
-                for (i, (x, mut nd)) in staged.into_iter().enumerate() {
-                    if let Some(angle) = angles.get(i).copied().flatten() {
-                        let (w, h) = crop_dims(s, x);
-                        straighten(&mut nd, w, h, angle);
-                        aligned += 1;
-                    }
-                    ops.extend(s.develop_op(x, nd, "Sync Settings"));
-                }
-                let n = ops.len();
-                s.commit("Sync Settings", Op::Batch { ops })?;
-                // Back then goes to the photo right after the reference (the grid's next shown photo)
-                let vis = s.visible_cloned();
-                s.back_after_sync =
-                    vis.iter().position(|x| *x == id).and_then(|i| vis.iter().skip(i + 1).find(|x| !s.step_skip.contains(*x)).copied());
-                Ok(json!({"changed": n, "matched": matched, "aligned": aligned, "colour": colour}))
+                job.finish(s)
             }
         ),
         cmd!(

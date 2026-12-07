@@ -88,6 +88,8 @@ fn sync_and_check(h: &mut Headless, a: u64, way: Way, what: &str) {
             h.step();
         }
     }
+    // (a big sync takes a few frames: its bar is in the top bar until it lands)
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "{what} / {way:?}: the sync never ended");
     h.step();
     let after = h.app.session.develop_of(pid(a)).unwrap();
     assert_eq!(*after, *before, "{what} / {way:?}: the reference photo was changed");
@@ -260,9 +262,11 @@ fn sync_last_choices_repeat_the_box_that_was_okd() {
     }
     assert_eq!(h.app.session.sync_source(), Some(pid(a)));
     let before = h.app.session.develop_of(pid(a)).unwrap();
+    // (matching exposure renders each photo: it goes on over a few frames, the bar in the top bar)
     let r = exec(&mut h, "develop.syncLast", json!({}));
-    assert_eq!(r["changed"], 2, "{r}");
-    assert!(r["matched"].as_u64().unwrap_or(0) >= 1, "Match exposure was part of the last box: {r}");
+    assert!(r["changed"] == 2 || r["total"] == 2, "{r}");
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "the sync never ended");
+    h.step();
     for x in [d, e] {
         assert_eq!(contrast(&h, pid(x)), 0.0, "{x}: Contrast was not ticked in the last box");
         assert_ne!(exposure(&h, pid(x)), 0.0, "{x}: Exposure was");

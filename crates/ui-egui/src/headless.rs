@@ -261,6 +261,8 @@ impl Headless {
             || self.app.scan.is_some()
             || self.app.import.is_some()
             || self.app.export.is_some()
+            // Sync Settings working through its photos
+            || self.app.sync_run.as_ref().is_some_and(|r| r.is_running())
             || !self.app.tasks.is_empty()
             || !self.app.synthetic.is_empty()
             || !self.events.is_empty()

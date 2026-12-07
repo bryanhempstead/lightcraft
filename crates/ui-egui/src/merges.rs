@@ -267,6 +267,45 @@ pub fn scope_of_source(app: &LightcraftApp) -> Scope {
     }
 }
 
+/// Note what the merge. tab is opened from, so leaving it goes back to exactly that: a shoot's camera
+/// folder picked in the sidebar (the scope is the whole shoot's merges, the view was one folder of it),
+/// or a folder with its own subfolders choice. Bryan, 2026-12-07: "anytime i go to any of the tabs keep
+/// it on the individual camera folder unless im on the main folder".
+pub fn remember_back(app: &mut LightcraftApp) {
+    use lightcraft_engine::LibrarySource as S;
+    use lightcraft_engine::album_parts::PartOf;
+    let s = &app.session;
+    let narrowed = |p: &lightcraft_engine::album_parts::AlbumPart| {
+        let key = if p.by == lightcraft_engine::album_parts::PartBy::Camera { "cameras" } else { "folders" };
+        (key, json!(p.keys))
+    };
+    app.merge_back = match (s.source, s.library_folder.as_deref()) {
+        (S::LibraryFolder, Some(path)) => {
+            let scope = scope_of_source(app);
+            let part = s.active_album_part().filter(|p| matches!(p.of, PartOf::Shoot { .. })).map(narrowed);
+            Some(match part {
+                Some((key, keys)) => (scope, "shoot.show", json!({"path": path, key: keys})),
+                None => (scope, "library.source", json!({"kind": "libraryFolder", "path": path, "subfolders": s.library_folder_subfolders})),
+            })
+        }
+        (S::Album(id), _) => s
+            .active_album_part()
+            .map(narrowed)
+            .map(|(key, keys)| (Scope::Album { id }, "library.source", json!({"kind": "album", "id": id.0, key: keys}))),
+        _ => None,
+    };
+}
+
+/// Leaving the merge. tab: back to what it was opened from (see [`remember_back`]) when that is still
+/// what the merges. view shows; `false` when there is nothing to go back to.
+pub fn go_back(app: &mut LightcraftApp) -> bool {
+    let Some((scope, cmd, params)) = app.merge_back.take() else { return false };
+    if app.session.merges_scope.clone().unwrap_or_default() != scope {
+        return false;
+    }
+    app.run(cmd, params).is_ok()
+}
+
 /// Show the merges. view of `scope` (`library.source {kind: merges, …}`).
 pub fn show_scope(app: &mut LightcraftApp, scope: &Scope) -> Result<Value, String> {
     let p = match scope {
@@ -286,6 +325,7 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     // the merge. tab follows the sidebar: a folder / collection picked there shows its merges
     if app.merge_tab && app.session.source != lightcraft_engine::LibrarySource::Merges {
+        remember_back(app);
         let scope = scope_of_source(app);
         if show_scope(app, &scope).is_err() {
             app.merge_tab = false;

@@ -1396,9 +1396,11 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
                 auto_align: *auto_align,
                 match_color: *match_color,
             });
-            app.run(
-                "develop.sync",
-                json!({"groups": groups, "masks": masks, "matchExposure": match_exposure, "autoAlign": auto_align, "matchCameraColor": match_color}),
+            // a few photos a frame, the bar in the top bar (the same job `develop.sync` runs at once)
+            crate::sync_run::start(
+                app,
+                &json!({"groups": groups, "masks": masks, "matchExposure": match_exposure, "autoAlign": auto_align, "matchCameraColor": match_color}),
+                None,
             )
         }
         Dialog::PasteSettings { groups, merge_masks } => {

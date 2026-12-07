@@ -98,6 +98,7 @@ pub mod xmp_queue;
 
 use std::sync::Arc;
 
+pub use cmd::develop::SyncJob;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use fonts::{CRAFT_FONTS, CraftFont};
 use lightcraft_catalog::{Catalog, Filter, Op, PhotoId, Sort};

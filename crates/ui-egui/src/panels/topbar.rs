@@ -373,6 +373,7 @@ fn progress_active(app: &LightcraftApp) -> bool {
         || app.import.as_ref().is_some_and(|t| !t.browse && !t.auto)
         || app.scan.is_some()
         || app.session.cull_job.is_some()
+        || app.sync_run.is_some()
         || app.session.vision.running(lightcraft_engine::vision::Kind::Faces)
 }
 
@@ -432,6 +433,11 @@ fn progress_strip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
         }
         return;
     }
+    // Sync Settings: done / total of its photos, a sweep while the total is not known, red when it failed
+    if let Some(look) = crate::sync_run::look(app) {
+        sync_bar(ui, r, &look);
+        return;
+    }
     let (label, frac) = if let Some(task) = app.import.as_ref().filter(|t| !t.browse && !t.auto) {
         (crate::i18n::tr_format!("Importing {} of {}", task.done, task.total), task.done as f32 / task.total.max(1) as f32)
     } else if let Some(task) = app.scan.as_ref() {
@@ -463,5 +469,40 @@ fn progress_strip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
     let filled = Rect::from_min_max(bar.min, pos2(bar.left() + bar.width() * frac.clamp(0.0, 1.0), bar.bottom()));
     ui.painter().rect_filled(filled, 3.0, t.text_label);
     ui.painter().text(pos2(bar.left() - 8.0, r.center().y), Align2::RIGHT_CENTER, label, t.font(11.5), t.text_label);
+    register(ui.ctx(), "progress:top", r);
+}
+
+/// The thin bar of a running sync, ending at `r.right()`: 4 px, rounded, a track of the ink at 12%, the accent
+/// fill by the real done / total (it glides to each new value), a short sweep along the track while the
+/// total is not known, red when it failed (the look of second-brain's `.vdl-bar`).
+fn sync_bar(ui: &mut egui::Ui, r: Rect, look: &crate::sync_run::Look) {
+    let t = Tokens::get(ui.ctx());
+    let bar = Rect::from_min_max(pos2(r.right() - 90.0, r.center().y - 2.0), pos2(r.right(), r.center().y + 2.0));
+    ui.painter().rect_filled(bar, 2.0, t.text.gamma_multiply(0.12));
+    let color = if look.failed { t.reject } else { t.accent };
+    let fill = match look.fraction {
+        Some(f) => {
+            let f = ui.ctx().animate_value_with_time(egui::Id::new("sync-bar-fill"), f.clamp(0.0, 1.0), 0.1);
+            Rect::from_min_max(bar.min, pos2(bar.left() + bar.width() * f, bar.bottom()))
+        }
+        None => {
+            // a quarter of the track sweeps to and fro
+            let time = ui.ctx().input(|i| i.time) as f32;
+            let w = bar.width() * 0.25;
+            let x = bar.left() + (bar.width() - w) * (0.5 - 0.5 * (time * 3.0).cos());
+            ui.ctx().request_repaint();
+            Rect::from_min_max(pos2(x, bar.top()), pos2(x + w, bar.bottom()))
+        }
+    };
+    ui.painter().rect_filled(fill, 2.0, color);
+    ui.painter().text(
+        pos2(bar.left() - 8.0, r.center().y),
+        Align2::RIGHT_CENTER,
+        &look.label,
+        t.font(11.5),
+        if look.failed { t.reject } else { t.text_label },
+    );
+    register(ui.ctx(), "progress:syncBar", bar);
+    register(ui.ctx(), "progress:syncFill", fill);
     register(ui.ctx(), "progress:top", r);
 }

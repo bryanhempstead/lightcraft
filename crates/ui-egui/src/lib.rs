@@ -53,6 +53,7 @@ pub mod remerge;
 pub mod render;
 pub mod sb_pipeline;
 pub mod sequences;
+pub mod sync_run;
 pub mod shortcuts;
 pub mod shortcuts_page;
 pub mod softpaint;
@@ -218,9 +219,13 @@ mod tests_suggest;
 #[cfg(test)]
 mod tests_suggest_shoot;
 #[cfg(test)]
+mod tests_sync_bar;
+#[cfg(test)]
 mod tests_sync_source;
 #[cfg(test)]
 mod tests_switch_library;
+#[cfg(test)]
+mod tests_tab_folder;
 #[cfg(test)]
 mod tests_targeted_drag;
 #[cfg(test)]
@@ -435,6 +440,15 @@ pub struct LightcraftApp {
     pub dust_delay: f64,
     /// The merge. tab is open: the sidebar's folder / collection picks show their merges.
     pub merge_tab: bool,
+    /// Sync Settings running a few photos a frame, its bar in the top bar ([`sync_run`]).
+    pub sync_run: Option<sync_run::SyncRun>,
+    /// Photos a frame a sync works out; 0: as many as fit in a frame's time (tests set a number to look at the bar).
+    pub sync_per_frame: usize,
+    /// Tests hold a sync where it is to look at its bar.
+    pub sync_pause: bool,
+    /// What the merge. tab came from, to go back to exactly it (a camera folder picked under its shoot, a
+    /// folder's own subfolders choice): its merges. scope, the command and its params ([`merges::remember_back`]).
+    pub merge_back: Option<(lightcraft_engine::merge_find::Scope, &'static str, Value)>,
     /// The window surface's colour space, when the app can set it ([`display_p3::WindowSpace`]).
     pub window_space: Option<Box<dyn display_p3::WindowSpace>>,
     /// Scroll offsets (points) of the photo grid (vertical) and the filmstrip (horizontal) as
@@ -618,6 +632,10 @@ impl LightcraftApp {
             dust_watch: None,
             dust_delay: 1.0,
             merge_tab: false,
+            sync_run: None,
+            sync_per_frame: 0,
+            sync_pause: false,
+            merge_back: None,
             window_space: None,
             grid_scroll: None,
             film_scroll: None,
@@ -1276,6 +1294,7 @@ impl LightcraftApp {
         merge::poll(self, ctx);
         self.trace.mark("merge.poll");
         merges::tick(self, ctx);
+        sync_run::tick(self, ctx);
         self.trace.mark("merges.tick");
         sequences::tick(self, ctx);
         pano_hint::tick(self, ctx);
