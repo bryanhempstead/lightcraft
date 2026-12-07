@@ -20,7 +20,11 @@
 //! - **Moments**: each body's photos are cut into *runs* (a gap in its own shooting, or the picture changing).
 //!   Runs are joined, in time order, into the moment whose picture they look like and whose end is within 45 s of
 //!   their start; runs without a look (no CLIP vector, no cached tile) join another body's only when they overlap in
-//!   time (`visual: false` when no frame has a look). Moments are ordered by their first photo's corrected time; the
+//!   time (`visual: false` when no frame has a look). A last pass lumps a scene shot in bursts: neighbouring moments
+//!   (nothing else of the same bodies between them, a gap of at most 3 min) join when they look alike, and a lone
+//!   frame within 90 s joins a neighbour that is nearly alike; with CLIP, two moments of one label join within 2 min.
+//!   Never past 20 min in all, and never across a look change or an interleaved other subject of the same body.
+//!   Moments are ordered by their first photo's corrected time; the
 //!   photos inside by corrected time. Photos without a capture time belong to no moment.
 //! - **Label guess**: with the search model installed a moment is named by the closest of a short list
 //!   of wedding scenes (`rings`, `kiss`, `toast` …), else `moment N`.
@@ -102,6 +106,16 @@ pub const LINK_SIM: f32 = 0.62;
 /// The same two limits for the cheap look signatures ([`crate::look::similarity`]).
 pub const SPLIT_LOOK: f32 = 0.50;
 pub const LINK_LOOK: f32 = 0.62;
+/// The final pass joins moments whose looks match up to this many seconds apart …
+const JOIN_GAP: i64 = 180;
+/// … a single frame that looks nearly as close within this many …
+const SINGLE_GAP: i64 = 90;
+/// … by this much under the link limit; moments of the same CLIP label within this many seconds join too …
+const SINGLE_MARGIN: f32 = 0.05;
+const LABEL_GAP: i64 = 120;
+/// … none longer than this (seconds), looking back over at most this many moments.
+const MAX_JOIN_SPAN: i64 = 20 * 60;
+const JOIN_SCAN: usize = 12;
 /// Photos the moments of one call cover at most.
 const MAX_PHOTOS: usize = 200_000;
 /// Smallest CLIP image–text cosine that names a moment.
@@ -728,14 +742,135 @@ fn moments_of(shots: &[Shot<'_>], ncams: usize, at: &[i64]) -> Vec<Vec<usize>> {
             }
         }
     }
-    let mut moments: Vec<Vec<usize>> =
-        groups.iter().map(|g| g.runs.iter().filter_map(|&r| runs.get(r)).flat_map(|r| r.members.iter().copied()).collect()).collect();
+    let lumps: Vec<Lump> = groups
+        .iter()
+        .filter_map(|g| {
+            let members: Vec<usize> = g.runs.iter().filter_map(|&r| runs.get(r)).flat_map(|r| r.members.iter().copied()).collect();
+            let start = members.iter().map(|&i| time(i)).min()?;
+            let end = members.iter().map(|&i| time(i)).max()?;
+            Some(Lump { start, end, members, cen: g.cen.clone(), cams: g.cams.clone() })
+        })
+        .collect();
+    let mut moments: Vec<Vec<usize>> = join_pass(lumps).into_iter().map(|l| l.members).collect();
     for m in &mut moments {
         m.sort_by_key(|&i| (time(i), id(i)));
     }
     moments.retain(|m| !m.is_empty());
     moments.sort_by_key(|m| m.first().map(|&i| (time(i), id(i))));
     moments
+}
+
+/// A moment while the final pass lumps neighbours together.
+struct Lump {
+    start: i64,
+    end: i64,
+    members: Vec<usize>,
+    cen: Option<(Vec<f32>, usize)>,
+    cams: Vec<usize>,
+}
+
+/// The final pass (Bryan, 2026-12-07: "lump scenes together"). The first pass only joins runs that touch (45 s); a scene
+/// shot in bursts a minute or two apart is still one scene. In time order, a moment joins an earlier one when their mean
+/// looks are alike (at or above the link limit) and no more than [`JOIN_GAP`] seconds lie between them, or when one of
+/// them is a single frame within [`SINGLE_GAP`] seconds that looks nearly as close ([`SINGLE_MARGIN`] under the limit).
+/// Never when another moment of one of their bodies sits between them (a body's own sequence of ring shots,
+/// getting-ready shots, ring shots stays three; moments of *other* bodies in between don't matter), and never past
+/// [`MAX_JOIN_SPAN`].
+fn join_pass(mut lumps: Vec<Lump>) -> Vec<Lump> {
+    lumps.sort_by_key(|l| (l.start, l.end));
+    let mut out: Vec<Lump> = Vec::new();
+    for g in lumps {
+        let mut best: Option<(f32, usize)> = None;
+        let n = out.len();
+        for j in (n.saturating_sub(JOIN_SCAN)..n).rev() {
+            let Some(p) = out.get(j) else { continue };
+            let gap = (g.start - p.end).max(0);
+            if gap > JOIN_GAP || g.end.max(p.end) - p.start.min(g.start) > MAX_JOIN_SPAN {
+                continue;
+            }
+            let (Some((a, _)), Some((b, _))) = (&p.cen, &g.cen) else { continue };
+            if a.len() != b.len() {
+                continue;
+            }
+            let s = sim(a, b);
+            let link = limits(b).1;
+            let single = p.members.len() == 1 || g.members.len() == 1;
+            if !(s >= link || (single && gap <= SINGLE_GAP && s >= link - SINGLE_MARGIN)) {
+                continue;
+            }
+            // another moment of either's bodies in between: the body's own sequence
+            if out.iter().skip(j + 1).any(|h| h.cams.iter().any(|c| p.cams.contains(c) || g.cams.contains(c))) {
+                continue;
+            }
+            if best.is_none_or(|(bs, _)| s > bs) {
+                best = Some((s, j));
+            }
+        }
+        match best.and_then(|(_, j)| out.get_mut(j)) {
+            Some(p) => {
+                p.end = p.end.max(g.end);
+                p.start = p.start.min(g.start);
+                for c in g.cams {
+                    if !p.cams.contains(&c) {
+                        p.cams.push(c);
+                    }
+                }
+                p.cen = match (p.cen.take(), g.cen) {
+                    (Some((a, n)), Some((b, m))) if a.len() == b.len() => {
+                        let mix: Vec<f32> = a.iter().zip(&b).map(|(x, y)| (x * n as f32 + y * m as f32) / (n + m).max(1) as f32).collect();
+                        Some((if mix.len() == crate::look::LOOK_DIM { mix } else { unit(mix) }, n + m))
+                    }
+                    (a, _) => a,
+                };
+                p.members.extend(g.members);
+            }
+            None => out.push(g),
+        }
+    }
+    out
+}
+
+/// Moments with the same label (`ceremony`, `getting ready`…) at most [`LABEL_GAP`] seconds apart are one scene, unless a
+/// moment of one of their bodies sits between them or the scene would pass [`MAX_JOIN_SPAN`]. `corrected`: each photo's time.
+pub fn merge_labelled(moments: &mut Vec<Moment>, corrected: &HashMap<PhotoId, i64>) {
+    let mut out: Vec<Moment> = Vec::new();
+    for m in std::mem::take(moments) {
+        let n = out.len();
+        let mut found: Option<usize> = None;
+        if !m.label.is_empty() {
+            for j in (n.saturating_sub(JOIN_SCAN)..n).rev() {
+                let Some(p) = out.get(j) else { continue };
+                let bodies = |x: &Moment| x.cams.iter().map(|c| c.0).collect::<Vec<usize>>();
+                let (pc, mc) = (bodies(p), bodies(&m));
+                if p.label == m.label
+                    && (m.start - p.end).max(0) <= LABEL_GAP
+                    && m.end.max(p.end) - p.start.min(m.start) <= MAX_JOIN_SPAN
+                    && !out.iter().skip(j + 1).any(|h| h.cams.iter().any(|c| pc.contains(&c.0) || mc.contains(&c.0)))
+                {
+                    found = Some(j);
+                    break;
+                }
+            }
+        }
+        match found.and_then(|j| out.get_mut(j)) {
+            Some(p) => {
+                p.start = p.start.min(m.start);
+                p.end = p.end.max(m.end);
+                for (c, k) in m.cams {
+                    match p.cams.iter_mut().find(|x| x.0 == c) {
+                        Some(x) => x.1 += k,
+                        None => p.cams.push((c, k)),
+                    }
+                }
+                p.cams.sort_unstable();
+                p.ids.extend(m.ids);
+                p.ids.sort_by_key(|id| (corrected.get(id).copied().unwrap_or(0), *id));
+            }
+            None => out.push(m),
+        }
+    }
+    out.sort_by_key(|m| (m.start, m.ids.first().copied()));
+    *moments = out;
 }
 
 /// The closest of `vocab` to `cen` (unit vectors) when it is close enough to say.
@@ -1201,13 +1336,15 @@ impl Session {
                 }
             })
             .collect();
+        let corrected: HashMap<PhotoId, i64> = shots.iter().zip(&found.corrected).map(|(s, t)| (s.id, *t)).collect();
+        // moments the picture matcher kept apart that are named alike and close in time are one scene
+        merge_labelled(&mut moments, &corrected);
         let mut of = HashMap::new();
         for (n, m) in moments.iter().enumerate() {
             for id in &m.ids {
                 of.insert(*id, n);
             }
         }
-        let corrected = shots.iter().zip(&found.corrected).map(|(s, t)| (s.id, *t)).collect();
         let set = Arc::new(MomentSet { moments, cameras, untimed, visual: found.visual, of, corrected });
         self.moments.cache = Some((sig, set.clone()));
         set

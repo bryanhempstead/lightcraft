@@ -31,8 +31,13 @@ that was happening, from every camera, together and in time order.
    picture changing: unlike both the last four frames and the last one). Runs join, in time order, the moment whose
    mean look they match and that ended less than 45 s before they start (so a body's wide shot and detail of one
    subject stay together, and a moment can't drift one run at a time); runs of two bodies with no look to compare
-   join only when they overlap within 5 s (`time only.`). Moments are ordered by their first photo's corrected time.
-   Photos without a capture time are in no moment.
+   join only when they overlap within 5 s (`time only.`). A last pass lumps a scene shot in bursts: neighbouring
+   moments join when they look alike (mean look at or above the link limit) and are at most 3 min apart, with no moment
+   of the same bodies between them (a moment of another body in between is fine); a single frame within 90 s joins a
+   neighbour that is nearly alike (link limit minus 0.05); with CLIP, two moments with the same label join when at most
+   2 min apart. A lump never grows past 20 min and never crosses a look change, so interleaved subjects (rings,
+   getting ready, rings) stay apart. Moments are ordered by their first photo's corrected time. Photos without a
+   capture time are in no moment.
 4. **Labels.** With the search model installed a moment is named by the closest of a list of wedding scenes
    (`getting ready`, `rings`, `first look`, `ceremony`, `kiss`, `portraits`, `toast`, `first dance`…), else `moment N`.
 

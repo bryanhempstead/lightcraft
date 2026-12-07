@@ -378,11 +378,10 @@ fn interleaved_subjects_without_clip_split_by_look_and_join_across_bodies_only_w
         (m.len(), cams)
     };
     let kinds: Vec<(usize, Vec<usize>)> = c.moments.iter().map(kind).collect();
-    // getting ready (main only), the rings (second shooter, 8 frames — and the main camera's 5 more than a minute later,
-    // beyond the 45 s link), the walkway from both
+    // getting ready (main only); the rings (the second shooter's 8 frames and, 69 s later, the main camera's 5: one
+    // scene, though not one run); the walkway from both
     assert!(kinds.contains(&(8, vec![0])), "getting ready stays alone: {kinds:?}");
-    assert!(kinds.contains(&(8, vec![1])), "the rings stay alone: {kinds:?}");
-    assert!(kinds.contains(&(5, vec![0])), "the later rings are their own moment: {kinds:?}");
+    assert!(kinds.contains(&(13, vec![0, 1])), "the rings from both cameras are one scene: {kinds:?}");
     assert!(kinds.contains(&(12, vec![0, 1])), "the walkway joins across bodies: {kinds:?}");
     assert!(c.moments.iter().all(|m| {
         let w: Vec<i64> = m.iter().map(|&i| c.corrected[i]).collect();
@@ -393,6 +392,93 @@ fn interleaved_subjects_without_clip_split_by_look_and_join_across_bodies_only_w
         let first = v[m[0]].emb.expect("a look");
         assert!(m.iter().all(|&i| similarity(first, v[i].emb.expect("a look")) > 0.6), "a moment mixes scenes: {kinds:?}");
     }
+}
+
+// ---------------------------------------------------------------- scenes lumped together
+
+/// A body's frames of one scene as `(time, look)`.
+fn frames(rng: &mut Rng, at: i64, n: i64, step: i64, scene: fn(&mut Rng) -> Vec<f32>) -> Vec<(i64, Vec<f32>)> {
+    (0..n).map(|i| (at + i * step, scene(rng))).collect()
+}
+
+fn lumped(cams: &[&[(i64, Vec<f32>)]]) -> Vec<(usize, Vec<usize>)> {
+    let mut v: Vec<Shot<'_>> = Vec::new();
+    let mut id = 0u64;
+    for (cam, list) in cams.iter().enumerate() {
+        for (t, e) in *list {
+            id += 1;
+            v.push(Shot { id: PhotoId(id), t: *t, cam, emb: Some(e.as_slice()) });
+        }
+    }
+    let c = cluster_with(&v, cams.len(), &[None, Some(0)], &[]);
+    c.moments
+        .iter()
+        .map(|m| {
+            let mut b: Vec<usize> = m.iter().map(|&i| v[i].cam).collect();
+            b.sort_unstable();
+            b.dedup();
+            (m.len(), b)
+        })
+        .collect()
+}
+
+#[test]
+fn a_scene_shot_in_bursts_a_minute_or_two_apart_is_one_moment() {
+    let mut rng = Rng(14);
+    // the walkway: 6 frames, 75 s later 2 more, 100 s later 1 single frame (one body); the bride at the window 4 minutes after
+    let mut a = frames(&mut rng, BASE, 6, 8, walkway);
+    a.extend(frames(&mut rng, BASE + 48 + 75, 2, 5, walkway));
+    a.extend(frames(&mut rng, BASE + 130 + 100, 1, 1, walkway));
+    a.extend(frames(&mut rng, BASE + 700, 4, 6, getting_ready));
+    assert_eq!(lumped(&[&a]), vec![(9, vec![0]), (4, vec![0])]);
+}
+
+#[test]
+fn lumping_never_crosses_a_look_change_a_bodys_own_sequence_or_a_big_gap() {
+    let mut rng = Rng(15);
+    // one body: rings, getting ready, rings again 90 s later: the getting-ready moment between them keeps all three apart
+    let mut a = frames(&mut rng, BASE, 5, 6, rings);
+    a.extend(frames(&mut rng, BASE + 60, 5, 6, getting_ready));
+    a.extend(frames(&mut rng, BASE + 150, 5, 6, rings));
+    assert_eq!(lumped(&[&a]), vec![(5, vec![0]), (5, vec![0]), (5, vec![0])]);
+    // the same scene more than three minutes apart stays two
+    let mut b = frames(&mut rng, BASE, 5, 6, walkway);
+    b.extend(frames(&mut rng, BASE + 24 + 240, 5, 6, walkway));
+    assert_eq!(lumped(&[&b]), vec![(5, vec![0]), (5, vec![0])]);
+    // another body's moment between two of the first's does not stop them joining; the other body's own scene stays alone
+    let mut c1 = frames(&mut rng, BASE, 5, 6, walkway);
+    c1.extend(frames(&mut rng, BASE + 24 + 100, 4, 6, walkway));
+    let c2 = frames(&mut rng, BASE + 60, 4, 6, getting_ready);
+    assert_eq!(lumped(&[&c1, &c2]), vec![(9, vec![0]), (4, vec![1])]);
+}
+
+#[test]
+fn moments_with_the_same_label_close_in_time_are_one_scene() {
+    use crate::moments::{Moment, merge_labelled};
+    let mk = |first: u64, start: i64, end: i64, cam: usize, label: &str| Moment {
+        key: format!("m{first}"),
+        start,
+        end,
+        ids: vec![PhotoId(first), PhotoId(first + 1)],
+        cams: vec![(cam, 2)],
+        label: label.into(),
+    };
+    let corrected: std::collections::HashMap<PhotoId, i64> =
+        [(1, 0), (2, 10), (3, 100), (4, 110), (5, 130), (6, 140), (7, 600), (8, 610)].into_iter().map(|(i, t)| (PhotoId(i), t)).collect();
+    // rings 0-10, rings 100-110 (90 s later, same body): one; a toast other body 130-140; rings again 600 (too far); unnamed ones never join
+    let mut m = vec![mk(1, 0, 10, 0, "rings"), mk(3, 100, 110, 0, "rings"), mk(5, 130, 140, 1, "toast"), mk(7, 600, 610, 0, "rings")];
+    merge_labelled(&mut m, &corrected);
+    assert_eq!(m.len(), 3);
+    assert_eq!((m[0].ids.len(), m[0].start, m[0].end, m[0].label.as_str()), (4, 0, 110, "rings"));
+    assert!(m[0].ids.windows(2).all(|w| corrected[&w[0]] <= corrected[&w[1]]));
+    assert_eq!(m[0].cams, vec![(0, 4)]);
+    let mut un = vec![mk(1, 0, 10, 0, ""), mk(3, 20, 30, 0, "")];
+    merge_labelled(&mut un, &corrected);
+    assert_eq!(un.len(), 2);
+    // a moment of the same body between two with one label keeps them apart
+    let mut sep = vec![mk(1, 0, 10, 0, "rings"), mk(5, 20, 30, 0, "toast"), mk(3, 60, 70, 0, "rings")];
+    merge_labelled(&mut sep, &corrected);
+    assert_eq!(sep.len(), 3);
 }
 
 // ---------------------------------------------------------------- the session: the grid's order and the export
