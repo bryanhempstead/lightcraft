@@ -415,3 +415,72 @@ fn tab_without_a_picked_slider_still_hides_the_panels() {
     key(&mut h, "Tab", false);
     assert!(!h.app.ui.right_panel);
 }
+
+// ------------------------------------------------------- F18 (Caps Lock) steps back up
+
+fn slider_user_keys(h: &mut Headless, bindings: Vec<crate::keymap::Binding>) {
+    let mut f = h.app.keymap.file.clone();
+    f.bindings = bindings;
+    h.app.keymap.set(f).expect("keymap set");
+    settle(h);
+}
+
+#[test]
+fn f18_steps_up_the_sliders_where_tab_steps_down() {
+    let mut h = demo();
+    shown(&mut h, "light.exposure", "light.exposure");
+    key(&mut h, "Tab", false);
+    key(&mut h, "Tab", false);
+    assert_eq!(picked(&h).as_deref(), Some("light.highlights"));
+    // Caps Lock arrives as F18 (Karabiner): up, the opposite of Tab
+    key(&mut h, "F18", false);
+    assert_eq!(picked(&h).as_deref(), Some("light.contrast"));
+    key(&mut h, "F18", false);
+    assert_eq!(picked(&h).as_deref(), Some("light.exposure"));
+    // round the start of the panel, like Shift-Tab
+    let all = basic_sliders(&h);
+    let (first, last) = (all[0].clone(), all[all.len() - 1].clone());
+    shown(&mut h, &first.replace("Rel", ""), &first);
+    key(&mut h, "F18", false);
+    assert_eq!(picked(&h), Some(last), "F18 from the first slider of Basic wraps to its last");
+    assert!(h.app.ui.right_panel && h.app.ui.left_panel, "F18 never hides the panels");
+}
+
+#[test]
+fn f18_with_no_slider_picked_does_nothing() {
+    let mut h = demo();
+    run(&mut h, "view.develop", json!({}));
+    settle(&mut h);
+    assert!(picked(&h).is_none());
+    key(&mut h, "F18", false);
+    assert!(picked(&h).is_none());
+    assert!(h.app.ui.left_panel && h.app.ui.right_panel);
+}
+
+#[test]
+fn slider_stepping_keys_can_be_rebound_in_the_keymap() {
+    use crate::keymap::Binding;
+    let mut h = demo();
+    // the defaults are on the shrt. page as ordinary rows
+    let rows = crate::keymap::rows(&h.app.keymap.file);
+    assert!(rows.iter().any(|r| r.keys == "F18" && r.command == "slider.prev"));
+    assert!(rows.iter().any(|r| r.keys == "Tab" && r.command == "slider.next"));
+    // F18 off, F19 up instead
+    slider_user_keys(&mut h, vec![Binding::new("F18", "", json!(null), ""), Binding::new("F19", "slider.prev", json!({}), "")]);
+    shown(&mut h, "light.exposure", "light.exposure");
+    key(&mut h, "Tab", false);
+    assert_eq!(picked(&h).as_deref(), Some("light.contrast"));
+    key(&mut h, "F18", false);
+    assert_eq!(picked(&h).as_deref(), Some("light.contrast"), "F18 is switched off");
+    key(&mut h, "F19", false);
+    assert_eq!(picked(&h).as_deref(), Some("light.exposure"), "F19 steps up");
+    // a key of the user's own steps down
+    slider_user_keys(&mut h, vec![Binding::new("F20", "slider.next", json!({}), "")]);
+    key(&mut h, "F20", false);
+    assert_eq!(picked(&h).as_deref(), Some("light.contrast"));
+    // the commands step too (the control channel, a MIDI button)
+    let r = run(&mut h, "slider.prev", json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    settle(&mut h);
+    assert_eq!(picked(&h).as_deref(), Some("light.exposure"));
+}

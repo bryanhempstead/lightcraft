@@ -455,6 +455,9 @@ Built-in keys whose command is in no menu, by area.
 | `⌘⌥⇧L` | Targeted Adjustment Tool | `tool.targetedAdjustment {"target":"luminance"}` |
 | `⌘⌥⇧S` | Targeted Adjustment Tool | `tool.targetedAdjustment {"target":"saturation"}` |
 | `Enter` | Done | `tool.done` |
+| `F18` | previous slider (caps lock = F18) | `slider.prev` |
+| `⇧Tab` | previous slider (a picked slider) | `slider.prev` |
+| `Tab` | next slider (a picked slider) | `slider.next` |
 | `X` | Rotate Crop Aspect | `crop.rotateAspect` |
 
 ### library

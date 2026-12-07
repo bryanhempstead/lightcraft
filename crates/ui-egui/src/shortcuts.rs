@@ -234,6 +234,9 @@ fn tap_or_hold_h(app: &mut LightcraftApp, ctx: &egui::Context) {
 
 pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     crate::widgets::take_wheel_for_picked_slider(ctx);
+    // the keys that step a picked slider (Tab / ⇧Tab / F18 unless rebound) and a pending slider.next / slider.prev
+    let (next, prev) = crate::keymap::slider_nav(app.keymap.overlay());
+    crate::widgets::set_slider_nav(ctx, &next, &prev, std::mem::take(&mut app.slider_step));
     // Tab hides the panels (Classic) rather than walking the keyboard focus through buttons: a
     // focus egui gave a widget that isn't a text field is let go, so the keys keep working
     if let Some(f) = ctx.memory(|m| m.focused())
@@ -269,8 +272,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
                 && !i.modifiers.alt
                 && [Key::ArrowUp, Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight].iter().any(|k| i.key_pressed(*k))
         });
-        // Tab steps to the next slider (the slider reads it), not to hiding the panels
-        let tab = ctx.input(|i| !i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::Tab));
+        // Tab / F18 step to the next / previous slider (the slider reads them), not to hiding the panels
+        let tab = ctx.input(|i| next.iter().chain(prev.iter()).any(|c| combo_pressed(i, c)));
         if arrows || tab {
             return;
         }

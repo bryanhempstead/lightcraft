@@ -1876,3 +1876,36 @@ fn dial_lines_between_two_frames_are_each_applied_and_drawn_once() {
     assert!((exposure(&h) - e0 - 0.6).abs() < 1e-6, "12 detents of 0.05: {}", exposure(&h));
     assert_eq!(h.app.renderer.main_requests - main_requests, 1, "one loupe render for the 12 lines");
 }
+
+#[test]
+fn shortcuts_page_lists_the_slider_stepping_keys_with_caps_lock() {
+    let png = |img: &lightcraft_raster::Rgba8| {
+        lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(img), &lightcraft_codecs::EncodeMeta::default()).unwrap_or_default()
+    };
+    let services = Services { png: Some(Box::new(png)), write: Some(Box::new(lightcraft_engine::export::write_file)), ..Default::default() };
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), [1400.0, 900.0], 1.0);
+    exec(&mut h, "app.settings", json!({"tab": "shortcuts"}));
+    h.view.ctx.data_mut(|d| d.insert_temp(egui::Id::new("keysSearch"), "slider".to_string()));
+    h.snapshot(T);
+    h.snapshot(T);
+    let rows = crate::keymap::rows(&h.app.keymap.file);
+    let f18 = rows.iter().find(|r| r.keys == "F18").expect("F18 row");
+    assert_eq!(f18.command, "slider.prev");
+    assert!(f18.label.contains("caps lock"), "{}", f18.label);
+    assert_eq!(crate::keymap::display("F18"), "F18");
+    // F18 can be recorded on the page (Caps Lock sends it)
+    exec(&mut h, "keys.record", json!({"command": "slider.prev", "params": {}, "label": "previous slider"}));
+    key(&mut h, "F17", json!({}));
+    assert!(h.app.keymap.file.bindings.iter().any(|b| b.keys == "F17" && b.command == "slider.prev"));
+    exec(&mut h, "keys.record", json!({"command": "slider.prev", "params": {}, "label": "previous slider"}));
+    key(&mut h, "F18", json!({}));
+    assert!(h.app.keymap.file.bindings.iter().any(|b| b.keys == "F18" && b.command == "slider.prev"));
+    if let Some(dir) = std::env::var_os("LIGHTCRAFT_TEST_SHOTS") {
+        for _ in 0..3 {
+            h.step();
+        }
+        let path = std::path::Path::new(&dir).join("slider-keys.png");
+        let r = h.request("ui.screenshot", json!({"path": path.to_string_lossy(), "headless": true}), T);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+}

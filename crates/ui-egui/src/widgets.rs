@@ -366,6 +366,39 @@ pub fn take_wheel_for_picked_slider(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new(PICKED_WHEEL), taken));
 }
 
+/// Memory: the keys that step the picked slider `(next, prev)` and a pending command step.
+const SLIDER_NAV: &str = "slider-nav";
+
+/// The keymap's slider-stepping keys for this frame, and a step the `slider.next` / `slider.prev`
+/// commands asked for (+1 / -1 / 0).
+pub fn set_slider_nav(ctx: &egui::Context, next: &[crate::keymap::Combo], prev: &[crate::keymap::Combo], step: i32) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(SLIDER_NAV), (next.to_vec(), prev.to_vec(), step)));
+}
+
+/// `(back, forward)`: a stepping key was pressed (consumed) or a command asked, for the picked slider.
+fn slider_step_keys(ui: &egui::Ui) -> (bool, bool) {
+    use crate::keymap::Trigger;
+    let (next, prev, step) = ui
+        .ctx()
+        .data_mut(|d| d.remove_temp::<(Vec<crate::keymap::Combo>, Vec<crate::keymap::Combo>, i32)>(egui::Id::new(SLIDER_NAV)))
+        .unwrap_or_else(|| (vec![], vec![], 0));
+    // this frame's keys stay for the next slider drawn: put them back
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(SLIDER_NAV), (next.clone(), prev.clone(), 0)));
+    ui.input_mut(|i| {
+        let mut take = |list: &[crate::keymap::Combo]| {
+            let mut hit = false;
+            for c in list {
+                if let Trigger::Key(k) = c.trigger {
+                    hit |= i.consume_key(c.modifiers(), k);
+                }
+            }
+            hit
+        };
+        let back = take(&prev) || step < 0;
+        (back, !back && (take(&next) || step > 0))
+    })
+}
+
 /// Let go of the picked slider (Esc, a click elsewhere).
 pub fn unpick_slider(ctx: &egui::Context) {
     ctx.data_mut(|m| m.remove::<(String, u64)>(egui::Id::new(PICKED)));
@@ -571,10 +604,8 @@ pub fn slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label_
             });
             // Tab / Shift-Tab: down / up the sliders of this panel, round the end (Bryan, 2026-11-24)
             // (Shift-Tab first: a plain Tab pattern would also take it)
-            let (back, tab) = ui.input_mut(|i| {
-                let back = i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab);
-                (back, !back && i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
-            });
+            // Tab down, Shift-Tab and F18 (Caps Lock through Karabiner) up; the keys are the keymap's (`slider_nav`)
+            let (back, tab) = slider_step_keys(ui);
             if tab || back {
                 let panel = crate::device_cmds::panel_of_slider(spec.id);
                 let same: Vec<&String> = order.iter().filter(|o| crate::device_cmds::panel_of_slider(o) == panel).collect();
