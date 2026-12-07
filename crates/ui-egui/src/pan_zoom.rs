@@ -6,8 +6,8 @@
 
 use egui::{CursorIcon, Rect, Sense, Vec2, pos2, vec2};
 
-/// Largest zoom, relative to the whole picture fitting the pane.
-pub const MAX_ZOOM: f32 = 16.0;
+/// Largest zoom, relative to the whole picture fitting the pane (a 50 MP photo in a 360 pt pane is at 200% near 40).
+pub const MAX_ZOOM: f32 = 80.0;
 
 /// How a preview is framed in its pane: `zoom` relative to the whole picture fitting (1 = fit),
 /// `center` the picture point (0..1 each way) at the pane's centre.
@@ -141,6 +141,24 @@ pub fn paint(ui: &egui::Ui, pane: Rect, tex: egui::TextureId, size: [usize; 2], 
     ui.painter_at(pane).image(tex, r, uv, egui::Color32::WHITE);
 }
 
+/// Draw `tex`, which shows only the part `part` (`[x0, y0, x1, y1]`, 0..1 of a picture of `size` pixels), in `pane`
+/// framed by `view` (of the whole picture), clipped to the pane.
+pub fn paint_part(ui: &egui::Ui, pane: Rect, tex: egui::TextureId, size: [usize; 2], part: [f64; 4], view: &PanZoom) {
+    let whole = view.clamped(pane, size).image_rect(pane, size);
+    let at = |u: f64, v: f64| pos2(whole.left() + u as f32 * whole.width(), whole.top() + v as f32 * whole.height());
+    let r = Rect::from_min_max(at(part[0], part[1]), at(part[2], part[3]));
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    ui.painter_at(pane).image(tex, r, uv, egui::Color32::WHITE);
+}
+
+/// The part of a picture of `size` pixels that `pane` shows when framed by `view`: `[x0, y0, x1, y1]`, 0..1.
+pub fn visible_part(pane: Rect, size: [usize; 2], view: &PanZoom) -> [f64; 4] {
+    let r = view.clamped(pane, size).image_rect(pane, size);
+    let u = |x: f32| (f64::from((x - r.left()) / r.width().max(1e-3))).clamp(0.0, 1.0);
+    let v = |y: f32| (f64::from((y - r.top()) / r.height().max(1e-3))).clamp(0.0, 1.0);
+    [u(pane.left()), v(pane.top()), u(pane.right()), v(pane.bottom())]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +191,22 @@ mod tests {
         assert_eq!(v.zoom_at(pane(), size, at, 0.01).zoom, 1.0);
         assert_eq!(v.zoom_at(pane(), size, at, 1000.0).zoom, MAX_ZOOM);
         assert_eq!(PanZoom { zoom: f32::NAN, center: vec2(f32::INFINITY, 0.5) }.clamped(pane(), size), PanZoom::default());
+    }
+
+    #[test]
+    fn the_visible_part_follows_zoom_and_pan() {
+        let size = [400, 200];
+        // fit: all of it
+        assert_eq!(visible_part(pane(), size, &PanZoom::default()), [0.0, 0.0, 1.0, 1.0]);
+        // 2x about the middle: the 400 x 200 picture fits the 200 pt pane by width, so at 2x its height fills the
+        // pane: the middle half of the width, all of the height
+        let z = PanZoom { zoom: 2.0, center: vec2(0.5, 0.5) };
+        let p = visible_part(pane(), size, &z);
+        assert!((p[0] - 0.25).abs() < 1e-4 && (p[2] - 0.75).abs() < 1e-4 && p[1] == 0.0 && p[3] == 1.0, "{p:?}");
+        // dragged right to the picture's left edge
+        let left = z.panned(pane(), size, vec2(1000.0, 0.0));
+        let p = visible_part(pane(), size, &left);
+        assert!(p[0].abs() < 1e-4 && (p[2] - 0.5).abs() < 1e-4, "{p:?}");
     }
 
     #[test]

@@ -102,6 +102,8 @@ mod tests_curve;
 #[cfg(test)]
 mod tests_device_cmds;
 #[cfg(test)]
+mod tests_enhance_region;
+#[cfg(test)]
 mod tests_enhance_view;
 #[cfg(test)]
 mod tests_esc_tools;

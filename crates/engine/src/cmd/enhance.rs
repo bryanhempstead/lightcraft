@@ -40,6 +40,7 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if let Some((before, after)) = &out.preview {
         info["previewSize"] = json!([after.width, after.height]);
+        info["previewRect"] = json!(out.preview_rect);
         for (key, img) in [("beforePath", before), ("afterPath", after)] {
             if let Some(path) = str_param(p, key) {
                 let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(img), &lightcraft_codecs::EncodeMeta::default())
@@ -238,7 +239,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Enhance",
             [],
             None,
-            "{ids?, denoise: 0..100 (or true = 50), rawDetails=false, superResolution=false, inPlace=false, stack=true} — Lightroom's Photo ▸ Enhance: AI Denoise (RawNIND when downloaded, else the built-in denoiser), Raw Details (RCD demosaic), Super Resolution (2×; needs its model). Writes `<name>-Enhanced-NR.dng` (‑RD, ‑SR, ‑NR‑SR) next to each raw, imported with its settings and stacked on top; inPlace keeps the result in the Enhance cache and sets the photo's `enhance` settings instead → {photos: [{id, newId?, path?, seconds, denoiser}]}",
+            "{ids?, denoise: 0..100 (or true = 50), colorNoise: 0..100 (colour noise removed from the raw data on its own, independent of denoise), rawDetails=false, superResolution=false, inPlace=false, stack=true} — Lightroom's Photo ▸ Enhance: AI Denoise (RawNIND when downloaded, else the built-in denoiser), Raw Details (RCD demosaic), Super Resolution (2×; needs its model). Writes `<name>-Enhanced-NR.dng` (‑RD, ‑SR, ‑NR‑SR) next to each raw, imported with its settings and stacked on top; inPlace keeps the result in the Enhance cache and sets the photo's `enhance` settings instead → {photos: [{id, newId?, path?, seconds, denoiser}]}",
             can_enhance,
             |s, p| {
                 let opts = crate::enhance::parse_options("photo.enhance", p)?;
@@ -251,7 +252,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Enhance Preview",
             [],
             None,
-            "{id?, denoise, rawDetails, superResolution, rect=[x0, y0, x1, y1] (normalised, the unrotated photo; default the middle fifth), side=512, beforePath?, afterPath?} — that part of the photo before and after Enhance, rendered with its settings (PNG files) → {previewSize, seconds}",
+            "{id?, denoise, colorNoise, rawDetails, superResolution, rect=[x0, y0, x1, y1] (normalised, the photo as shown; default the middle fifth; [0, 0, 1, 1] is the whole photo), side=512, beforePath?, afterPath?} — that part of the photo before and after Enhance: denoise and colour noise act on the original raw data only, the photo's settings (grain, tone, looks) are applied on top of both → {previewSize, previewRect (the part really shown), seconds}",
             can_enhance,
             preview
         ),

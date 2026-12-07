@@ -1,7 +1,11 @@
 # Enhance, Lens Blur and depth
 
 Photo ▸ **Enhance…** (⌃⌥I) works like Lightroom Classic's Enhance: pick **Denoise** (with an Amount), **Raw
-Details** and/or **Super Resolution**, look at the before / after preview of the middle of the photo at 1:1, and
+Details** and/or **Super Resolution**, and **clr.** (colour noise removed from the raw data on its own, whatever
+Denoise does). The before / after panes show the **whole photo** (**fit.**) and pan / zoom over all of it (drag,
+scroll or pinch, **100.** / **200.**); the part in view is rendered in the background once the view has rested, and
+the whole photo is kept under it. Denoise and colour noise always work on the **original raw data**; the photo's
+edits (grain, tone, looks) are applied on top of both panes, so a grain you added is never taken for noise. Then
 choose where the result goes:
 
 - **new.dng.** (Lightroom Classic's way): `<name>-Enhanced-NR.dng` (`-RD`, `-SR`, `-NR-SR`) is written next to the
@@ -14,7 +18,9 @@ choose where the result goes:
   `enhance.status` reports it).
 
 Everything is a command, so the CLI, MCP and the control channel do the same: `photo.enhance {denoise: 60,
-rawDetails, superResolution, inPlace, stack}`, `enhance.preview {…, beforePath, afterPath}`, `enhance.status`,
+colorNoise, rawDetails, superResolution, inPlace, stack}`, `enhance.preview {…, rect, beforePath, afterPath}`
+(`rect` = any part of the photo as shown, `[0, 0, 1, 1]` all of it; `previewRect` says which part it really is),
+`enhance.view {zoom, center}` (frame the dialog's panes), `enhance.status`,
 `enhance.remove`.
 
 ## What runs
@@ -22,6 +28,7 @@ rawDetails, superResolution, inPlace, stack}`, `enhance.preview {…, beforePath
 | Step | How | Model (downloaded on request, never bundled) |
 |---|---|---|
 | Denoise | On the raw Bayer mosaic, denoising and demosaicing at once, tile by tile (`crates/denoise-core`, from storytold/lightcraft) | RawNIND UtNet2 as published by darktable-ai (GPL-3.0, 58 MB), run on candle (Metal on macOS). Without it, the built-in block-matching denoiser (BM3D-style, no download) |
+| Colour noise | Develop's chroma-only colour noise filter (LC-CNR, `crates/pipeline/src/local.rs`) on the demosaiced raw (white-balanced for the filter), at the **clr.** value, after Denoise and before Super Resolution; in place it takes over the photo's Colour noise reduction like Denoise takes over its luminance one | none |
 | Raw Details | RCD demosaic (Luis Sanz Rodríguez, ported from RawTherapee, GPL-3.0+: `crates/rcd`) | none |
 | Super Resolution | Real-ESRGAN general x4v3 (SRVGGNetCompact) on the demosaiced picture, ×4 averaged down to 2× width and height (the average folded into the last layer; `RealESRGAN_x2plus`, an RRDBNet, also loads) | Real-ESRGAN general x4v3 (BSD-3-Clause, 4.9 MB) |
 | Depth | Depth Anything V2 Small on the photo as developed (uncropped, no masks), kept with the photo's settings | Depth Anything V2 Small (Apache-2.0, 99 MB) |

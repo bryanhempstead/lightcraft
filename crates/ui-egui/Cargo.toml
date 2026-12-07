@@ -29,8 +29,15 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
 
+[features]
+# Photo ▸ Enhance with its models (Denoise, colour noise, Super Resolution; candle): what `apps/lightcraft` builds. The
+# Enhance dialog's tests need it to run real previews.
+enhance = ["lightcraft-engine/enhance"]
+
 [dev-dependencies]
 lightcraft-vision = { workspace = true }
+# a raw file to enhance, written by the tests
+lightcraft-raw = { workspace = true }
 png = { workspace = true }
 
 [build-dependencies]
