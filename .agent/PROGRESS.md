@@ -1,5 +1,13 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-07 17:13 — side session: moments fixed on his real wedding + AI search installed — LIVE (restarted, his "install it when they're done")
+- **AI search model installed** (CLIP ViT-B/32 LAION-2B, 607 MB, Models/Vision/search) via vision.model.download in the app;
+  search.index scope=all ran: indexed ≈ 11k, 102 failed (likely offline drives).
+- **Moments** (86a66c067, 2b3b3bf2d): no invented offsets (old code: GR III −1 h 55 m etc. from burst coincidences), one Leica
+  body (serial fill), look grouping (CLIP or tile signature look.rs), join pass; tiles show corrected time. Real wedding copy:
+  170 moments (CLIP), walkway one moment of 17, rings vs getting ready separate. Dev tool: crates/engine/examples/moments_dump.rs.
+- Open: merge page using CLIP "if better" — engineer in worktree, not merged; report its verdict to Bryan before turning it on.
+
 ## 12-07 15:41 — side session: folder done., moments, 12/24 hr clock — LIVE (restarted, his "install it when they're done")
 - **Library is now catalog v15** (folder done.); catalog.snap.v14.bak kept; only the version byte changed. target/release/
   lightcraft-cli rebuilt at the same time (Second Brain's lcCliBin) — an older CLI refuses this library now.
