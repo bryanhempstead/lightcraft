@@ -872,6 +872,7 @@ pub(crate) fn settings(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State
     }
     let example = example_name(app, s.opts);
     section(ui, "naming", "File Naming", &example, true, |ui| naming(app, ui, s, &example));
+    section(ui, "moments", "Moments", &moments_summary(s.opts), s.opts.moments.on(), |ui| moments(ui, s.opts));
     section(ui, "video", "Video", &video_summary(s.opts, videos), videos > 0, |ui| video(ui, s.opts, videos));
     let mut fs = file_settings_summary(s.opts);
     if let Some(b) = estimate(app, ui.ctx(), s).and_then(|p| p.estimated_bytes) {
@@ -983,6 +984,42 @@ pub fn package_summary(o: &ExportOptions) -> String {
 fn new_package(app: &LightcraftApp, o: &ExportOptions) -> lightcraft_engine::export_package::PackageOptions {
     let name = album_name(app).or_else(|| Some(o.custom_text.trim().to_string()).filter(|n| !n.is_empty())).unwrap_or_else(|| "Export".into());
     lightcraft_engine::export_package::PackageOptions { name, ..Default::default() }
+}
+
+pub fn moments_summary(o: &ExportOptions) -> String {
+    use lightcraft_engine::export::MomentFolders as M;
+    if !o.moments.on() {
+        return "Off".into();
+    }
+    match o.moments.folders {
+        M::None => "in moment order".into(),
+        M::Only => "a folder per moment".into(),
+        M::Also => "in moment order + a folder per moment".into(),
+    }
+}
+
+/// Moments (Bryan, 2026-12-07): the second shooter's photos and yours, numbered in the order things happened, with
+/// capture times moved to match (the camera's own time goes to DateTimeDigitized), and optionally a folder per moment.
+pub(crate) fn moments(ui: &mut egui::Ui, o: &mut ExportOptions) {
+    use lightcraft_engine::export::MomentFolders as M;
+    let t = Tokens::get(ui.ctx());
+    ui.spacing_mut().item_spacing.y = 12.0;
+    row(ui, "", |ui| {
+        check(ui, "exportMoments", &mut o.moments.order, "order by moments.");
+        ui.label(egui::RichText::new(crate::i18n::tr("001, 002 … in the order things happened, times moved to match")).color(t.text_dim));
+    });
+    row(ui, "Folders:", |ui| {
+        for (i, (v, label)) in [(M::None, "one.folder."), (M::Only, "per.moment."), (M::Also, "both.")].into_iter().enumerate() {
+            if crate::widgets::text_button(ui, &format!("exportMomentFolders-{i}"), label, o.moments.folders == v).clicked() {
+                o.moments.folders = v;
+            }
+        }
+    });
+    if o.moments.on() && !o.metadata.is_full() {
+        row(ui, "", |ui| {
+            ui.label(egui::RichText::new(crate::i18n::tr("turn metadata on (all) to carry the moved capture times")).color(t.text_dim));
+        });
+    }
 }
 
 /// Album Package: one export that writes `<folder>/<name>/jpg`, `raw` and `catalog`, and sends

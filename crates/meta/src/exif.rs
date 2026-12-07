@@ -380,6 +380,7 @@ pub fn exif_ifds(meta: &Metadata, color_space: Option<u16>) -> (lightcraft_tiff:
     let r = |v: Option<f64>| v.filter(|v| v.is_finite() && *v > 0.0).map(|v| Value::Rational(vec![rational(v)]));
     for (tag, v) in [
         (t::DATE_TIME_ORIGINAL, meta.capture_time.map(|d| Value::Ascii(d.to_exif()))),
+        (t::DATE_TIME_DIGITIZED, meta.date_digitized.map(|d| Value::Ascii(d.to_exif()))),
         (t::EXPOSURE_TIME, r(meta.exposure_time)),
         (t::F_NUMBER, r(meta.f_number)),
         (t::FOCAL_LENGTH, r(meta.focal_length)),

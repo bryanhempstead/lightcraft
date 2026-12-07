@@ -35,6 +35,7 @@ mod slideshow;
 pub(crate) use masks::spot_source;
 mod merge;
 pub mod metadata;
+pub mod moments;
 pub mod missing;
 pub mod naming;
 mod organize;
@@ -176,6 +177,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(lightroom::specs());
         v.extend(shoot::specs());
         v.extend(shoots::specs());
+        v.extend(moments::specs());
         v.extend(backup::specs());
         v.extend(delete::specs());
         v.extend(naming::specs());

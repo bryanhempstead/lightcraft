@@ -37,6 +37,8 @@ pub mod links;
 pub mod lr_migrate;
 pub mod lr_sync;
 pub mod menubar;
+pub mod clock;
+pub mod moments_ui;
 pub mod menus;
 pub mod merge;
 pub mod merge_page;
@@ -161,6 +163,8 @@ mod tests_merge_page;
 mod tests_merges;
 #[cfg(test)]
 mod tests_metadata_views;
+#[cfg(test)]
+mod tests_moments;
 #[cfg(test)]
 mod tests_missing_badge;
 #[cfg(test)]

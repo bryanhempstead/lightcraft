@@ -225,6 +225,8 @@ struct PrefsFile {
     folder_parents: Vec<String>,
     /// Library ▸ Shoots: pins, removed shoots, own names, sort.
     shoots: crate::cmd::shoots::ShootPrefs,
+    /// `moments.`: the grid toggle and the clock offsets set by hand.
+    moments: crate::moments::Prefs,
     /// Catalog backups: schedule, folder, how many to keep, last one.
     backup: crate::backup::BackupPrefs,
     /// File-name templates and the Import # / Image # counters.
@@ -434,6 +436,8 @@ impl Session {
         self.empty_folders = prefs.empty_folders;
         self.folder_parents = prefs.folder_parents;
         self.shoot_prefs = prefs.shoots;
+        self.moments.prefs = prefs.moments;
+        self.moments.rev += 1;
         self.backup = prefs.backup;
         self.naming_templates = prefs.naming_templates;
         self.naming_counters = prefs.naming_counters;
@@ -727,6 +731,7 @@ impl Session {
             empty_folders: self.empty_folders.clone(),
             folder_parents: self.folder_parents.clone(),
             shoots: self.shoot_prefs.clone(),
+            moments: self.moments.prefs.clone(),
             backup: self.backup.clone(),
             naming_templates: self.naming_templates.clone(),
             naming_counters: self.naming_counters,

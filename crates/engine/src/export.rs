@@ -782,6 +782,57 @@ impl MetadataPolicy {
     }
 }
 
+/// Whether an export also writes a folder per moment ([`MomentsExport`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MomentFolders {
+    /// Everything in the one folder.
+    #[default]
+    None,
+    /// A folder per moment, nothing in the main folder.
+    Only,
+    /// The main folder with everything in it, and a copy of each photo in its moment's folder.
+    Also,
+}
+
+/// `moments.` (Bryan, 2026-12-07): export in moment order ([`crate::moments`]): the files are numbered in moment
+/// order (`{seq}` is put in front of a name that has none), each file's capture time is moved so that a time sort
+/// shows the same order (its own time goes to `DateTimeDigitized`), and the moments may get folders of their own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MomentsExport {
+    /// Order, number and re-time the files by moment.
+    pub order: bool,
+    pub folders: MomentFolders,
+}
+
+impl MomentsExport {
+    /// Moment order applies (a folder per moment needs it).
+    pub fn on(&self) -> bool {
+        self.order || self.folders != MomentFolders::None
+    }
+
+    fn is_off(&self) -> bool {
+        !self.on()
+    }
+
+    /// `v` as written in a request: `{order?: bool, folders?: none|only|also}`.
+    pub fn validate(cmd: &str, v: &serde_json::Value) -> crate::Result<()> {
+        let bad = |m: String| crate::cmd::bad(cmd, m);
+        let Some(o) = v.as_object() else { return Err(bad("`moments` must be an object {order?, folders?: none|only|also}".into())) };
+        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "order" | "folders")) {
+            return Err(bad(unknown_key("moments key", k, &["order", "folders"])));
+        }
+        if o.get("order").is_some_and(|x| !x.is_boolean()) {
+            return Err(bad("`moments.order` must be true or false".into()));
+        }
+        if o.get("folders").is_some_and(|x| !matches!(x.as_str(), Some("none" | "only" | "also"))) {
+            return Err(bad("`moments.folders` must be none, only or also".into()));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ExportOptions {
@@ -882,6 +933,9 @@ pub struct ExportOptions {
     /// ticked ones to Second Brain galleries ([`crate::export_package`]). `None` = a plain export.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub package: Option<crate::export_package::PackageOptions>,
+    /// Export in moment order: numbered, re-timed and optionally in a folder per moment.
+    #[serde(skip_serializing_if = "MomentsExport::is_off")]
+    pub moments: MomentsExport,
 }
 
 /// Transfer curve of an HDR AVIF / PNG / JPEG XL export (`hdrTransfer`): PQ (absolute, SDR white
@@ -1187,6 +1241,7 @@ impl Default for ExportOptions {
             hdr_compat: true,
             video: crate::video::VideoExport::default(),
             package: None,
+            moments: MomentsExport::default(),
         }
     }
 }
@@ -1246,6 +1301,7 @@ pub const OPTION_PARAMS: &[&str] = &[
     "hdrCompat",
     "video",
     "package",
+    "moments",
 ];
 
 /// Lightroom's Simple Copyright Watermark: each photo's Copyright field as a text watermark (none
@@ -1374,6 +1430,7 @@ impl ExportOptions {
                     int(k, v, 0, 999_999)?;
                 }
                 "package" => crate::export_package::PackageOptions::validate(cmd, v)?,
+                "moments" => MomentsExport::validate(cmd, v)?,
                 "extraKeywords" => {
                     if !v.as_array().is_some_and(|a| a.len() <= MAX_EXTRA_KEYWORDS && a.iter().all(Value::is_string)) {
                         return Err(bad(format!("`{k}` must be an array of at most {MAX_EXTRA_KEYWORDS} keywords (strings)")));
@@ -1604,6 +1661,7 @@ impl ExportOptions {
             hdr_compat: p.get("hdrCompat").and_then(Value::as_bool).unwrap_or(d.hdr_compat),
             video: p.get("video").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or(d.video),
             package: p.get("package").and_then(crate::export_package::PackageOptions::from_value),
+            moments: p.get("moments").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or(d.moments),
         }
     }
 
@@ -2559,12 +2617,20 @@ pub struct PreparedExport {
     pub conflict: Option<Conflict>,
     /// An Original export's XMP sidecar is left out (the album package's `raw/`).
     no_sidecars: bool,
+    /// `moments`: the folder of this photo's moment (`03-rings-1402`).
+    moment_dir: Option<String>,
     work: Work,
     /// The library's originals, which [`run_batch`] never writes over (shared by a batch).
     guard: std::sync::Arc<crate::originals::OriginalGuard>,
 }
 
 impl PreparedExport {
+    /// The folder this photo's main file goes in: the batch's, its moment's inside it with a folder per moment only.
+    fn main_dir(&self, o: &ExportOptions, to: &Destination) -> String {
+        let moment = if o.moments.folders == MomentFolders::Only { self.moment_dir.as_deref() } else { None };
+        target_dir(self.source_dir.as_deref(), o, to, moment)
+    }
+
     /// The file names this export writes besides its main file's (the XMP sidecar of an
     /// `Original` export), as extensions.
     fn sidecar_exts(&self) -> &'static [&'static str] {
@@ -2577,14 +2643,18 @@ impl PreparedExport {
 
 /// The folder photo `item` is written to: the batch's (with the subfolder), or with Export To ▸
 /// Same folder as original photo the original's.
-fn target_dir(item_source: Option<&str>, o: &ExportOptions, to: &Destination) -> String {
+fn target_dir(item_source: Option<&str>, o: &ExportOptions, to: &Destination, moment: Option<&str>) -> String {
     let join = |a: &str, b: &str| if a.is_empty() { b.to_string() } else { format!("{}/{b}", a.trim_end_matches('/')) };
     let base = match item_source.filter(|_| o.export_to == ExportTo::SameFolder) {
         Some(src) => src.to_string(),
         None => to.dir.clone(),
     };
     let sub = clean_subfolder(&o.subfolder);
-    if sub.is_empty() { base } else { join(&base, &sub) }
+    let dir = if sub.is_empty() { base } else { join(&base, &sub) };
+    match moment.map(clean_subfolder).filter(|m| !m.is_empty()) {
+        Some(m) => join(&dir, &m),
+        None => dir,
+    }
 }
 
 /// A subfolder name that stays inside the export folder: `\`, `:` and NUL become `_` (as in file
@@ -2615,7 +2685,7 @@ pub fn existing_targets(
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for item in items {
-        let dir = target_dir(item.source_dir.as_deref(), o, to);
+        let dir = item.main_dir(o, to);
         let path = if dir.is_empty() { item.file_name.clone() } else { format!("{}/{}", dir.trim_end_matches('/'), item.file_name) };
         let group: Vec<String> = std::iter::once(path.clone()).chain(item.sidecar_exts().iter().map(|x| sidecar_path(&path, x))).collect();
         if group.iter().any(|p| seen.contains(p) || exists(p)) {
@@ -2677,14 +2747,28 @@ pub fn prepare_export(
     seq: usize,
 ) -> Result<PreparedExport, String> {
     let guard = std::sync::Arc::new(session.original_guard());
-    prepare_guarded(session, id, o, seq, 0, guard)
+    prepare_guarded(session, id, o, seq, 0, guard, None)
 }
 
 /// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1).
 pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::PhotoId], o: &ExportOptions) -> Result<Vec<PreparedExport>, String> {
     let guard = std::sync::Arc::new(session.original_guard());
     let ids = batch_ids(session, ids, o);
-    ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, ids.len(), guard.clone())).collect()
+    let (ids, plan) = moment_plan(session, ids, o);
+    ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, ids.len(), guard.clone(), plan.slots.get(id))).collect()
+}
+
+/// `moments`: the batch in moment order with each photo's place in it (`ids` as they are, with none, when it is off).
+fn moment_plan(
+    session: &mut crate::Session,
+    ids: Vec<lightcraft_catalog::PhotoId>,
+    o: &ExportOptions,
+) -> (Vec<lightcraft_catalog::PhotoId>, crate::moments::ExportPlan) {
+    if !o.moments.on() {
+        return (ids, Default::default());
+    }
+    let plan = session.moment_export_plan(&ids);
+    (plan.order.clone(), plan)
 }
 
 /// The photos of a batch: `ids` less the videos when Include Video Files is off (Lightroom's
@@ -2704,13 +2788,14 @@ pub fn prepare_each(
 ) -> Vec<Result<PreparedExport, serde_json::Value>> {
     let guard = std::sync::Arc::new(session.original_guard());
     let ids = batch_ids(session, ids, o);
+    let (ids, plan) = moment_plan(session, ids, o);
     let total = ids.len();
     ids.iter()
         .enumerate()
         .map(|(i, id)| {
             let file = session.catalog.photo(*id).map(|p| p.file_name.clone());
             let r = match file {
-                Some(_) => prepare_guarded(session, *id, o, i + 1, total, guard.clone()),
+                Some(_) => prepare_guarded(session, *id, o, i + 1, total, guard.clone(), plan.slots.get(id)),
                 None => Err(format!("no photo with id {} in the library", id.0)),
             };
             r.map_err(|error| serde_json::json!({"photo": id.0, "file": file.unwrap_or_else(|| format!("#{}", id.0)), "error": error}))
@@ -2725,8 +2810,19 @@ fn prepare_guarded(
     seq: usize,
     total: usize,
     guard: std::sync::Arc<crate::originals::OriginalGuard>,
+    slot: Option<&crate::moments::ExportSlot>,
 ) -> Result<PreparedExport, String> {
     let p = session.catalog.photo(id).ok_or("no such photo")?;
+    // moments: numbered in moment order, so the name carries its number (a name with `{seq}` keeps its own)
+    let numbered;
+    let o = if slot.is_some() && !o.naming.contains("{seq") {
+        let base = if o.naming.trim().is_empty() { "{name}" } else { o.naming.as_str() };
+        numbered = ExportOptions { naming: format!("{{seq}}-{base}"), ..o.clone() };
+        &numbered
+    } else {
+        o
+    };
+    let moment_dir = slot.filter(|_| o.moments.folders != MomentFolders::None).map(|s| s.folder.clone());
     let file_name = o.file_name_in(p, seq, total);
     // HDR output only for photos edited in HDR; the rest of the batch exports as usual
     let sdr_opts;
@@ -2759,10 +2855,17 @@ fn prepare_guarded(
             }
         };
         let work = Work::Video(Box::new(VideoWork { path: path.clone(), range, opts: o.video, develop: p.develop.clone() }));
-        return Ok(PreparedExport { photo: id, file_name, work, guard, source_dir, conflict: None, no_sidecars: false });
+        return Ok(PreparedExport { photo: id, file_name, work, guard, source_dir, conflict: None, no_sidecars: false, moment_dir });
     } else if o.format.is_rendered() {
         let (w, h) = output_size(p, o);
-        let meta = export_metadata_with(Some(&session.catalog), p, o);
+        let mut meta = export_metadata_with(Some(&session.catalog), p, o);
+        if let (Some(m), Some(slot)) = (meta.as_mut(), slot)
+            && let (Some(_), Some(shifted)) = (m.capture_time, slot.shifted.as_deref().and_then(DateTime::parse_iso))
+        {
+            // a time sort shows moment order; the camera's own time stays in DateTimeDigitized
+            m.date_digitized = m.capture_time;
+            m.capture_time = Some(shifted);
+        }
         let mut opts = o.clone();
         // a text watermark is a text template (E10): its tokens are this photo's ({title},
         // {date:%Y}, {creator}, {seq} …, the file-name tokens)
@@ -2816,7 +2919,7 @@ fn prepare_guarded(
             size: (p.width as usize, p.height as usize),
         }
     };
-    Ok(PreparedExport { photo: id, file_name, work, guard, source_dir, conflict: None, no_sidecars: false })
+    Ok(PreparedExport { photo: id, file_name, work, guard, source_dir, conflict: None, no_sidecars: false, moment_dir })
 }
 
 impl PreparedExport {
@@ -3268,7 +3371,8 @@ pub fn run_batch(
         }
         let (photo, name, guard) = (item.photo, item.file_name.clone(), item.guard.clone());
         // the batch's folder, or (Same folder as original) this photo's own; + the subfolder
-        let dir = target_dir(item.source_dir.as_deref(), o, to);
+        let dir = item.main_dir(o, to);
+        let moment_copy = (o.moments.folders == MomentFolders::Also).then(|| item.moment_dir.clone()).flatten();
         // an answer to Ask what to do for this photo, else the batch's policy (Ask unanswered:
         // a new name, as nobody was there to ask)
         let conflict = match item.conflict.unwrap_or(o.conflict) {
@@ -3326,13 +3430,47 @@ pub fn run_batch(
                 write(sc, bytes)?;
                 sidecars.push(sc.clone());
             }
-            Ok((path, files, sidecars))
+            // moments, folder per moment as well as the main folder: the same file again in its moment's folder
+            let mut copies = Vec::new();
+            if let Some(m) = &moment_copy {
+                let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| e.file_name.clone());
+                let mdir = join(&dir, &clean_subfolder(m));
+                let (stem, ext) = name.rsplit_once('.').map_or((name.as_str(), None), |(a, b)| (a, Some(b)));
+                let mut target = join(&mdir, &name);
+                let busy = |p: &str| group(p).iter().any(|x| taken.contains(x) || exists(x));
+                if busy(&target) {
+                    match conflict {
+                        Conflict::Overwrite => {}
+                        Conflict::Skip => target.clear(),
+                        Conflict::Unique | Conflict::Ask => {
+                            let at = |n: usize| join(&mdir, &ext.map_or(format!("{stem}-{n}"), |x| format!("{stem}-{n}.{x}")));
+                            target = (2..1_000_000).map(at).find(|p| !busy(p)).unwrap_or_default();
+                        }
+                    }
+                }
+                if !target.is_empty() {
+                    let all = group(&target);
+                    for f in &all {
+                        guard.check(std::path::Path::new(f))?;
+                    }
+                    write(&target, &e.bytes)?;
+                    for ((_, bytes), sc) in e.sidecars.iter().zip(all.iter().skip(1)) {
+                        write(sc, bytes)?;
+                    }
+                    copies.extend(all);
+                }
+            }
+            Ok((path, files, sidecars, copies))
         });
         match written {
-            Ok((path, files, sidecars)) => {
+            Ok((path, files, sidecars, copies)) => {
                 taken.extend(files);
+                taken.extend(copies.iter().cloned());
                 let mut entry =
                     json!({"photo": photo.0, "path": path, "width": e.width, "height": e.height, "bytes": e.bytes.len(), "sidecars": sidecars});
+                if let Some(first) = copies.first() {
+                    entry["momentCopy"] = json!(first);
+                }
                 if !notices.is_empty() {
                     entry["notices"] = json!(notices);
                 }

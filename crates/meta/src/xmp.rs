@@ -616,6 +616,7 @@ pub fn write_xmp_lc_crs(meta: &Metadata, lc: &[(&str, &str)], crs: &[(&str, Stri
     push("xmp:Label", meta.label.clone());
     push("exif:DateTimeOriginal", meta.capture_time.map(|d| d.to_iso()));
     push("photoshop:DateCreated", meta.capture_time.map(|d| d.to_iso()));
+    push("exif:DateTimeDigitized", meta.date_digitized.map(|d| d.to_iso()));
     push("exif:ExposureTime", meta.exposure_time.map(frac));
     push("exif:FNumber", meta.f_number.map(frac));
     push("exif:FocalLength", meta.focal_length.map(frac));
@@ -797,6 +798,7 @@ mod tests {
             lens_serial_number: Some("LS".into()),
             lens_spec: Some([24.0, 70.0, 2.8, 2.8]),
             capture_time: DateTime::parse_iso("2022-05-06T07:08:09.123-04:00"),
+            date_digitized: None,
             exposure_time: Some(1.0 / 125.0),
             f_number: Some(5.6),
             iso: Some(800),
