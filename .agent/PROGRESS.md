@@ -1,5 +1,14 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-07 07:00 — main session: Remove/spots like Lightroom + faster spot drags — LIVE (restarted, his "install it when they're done")
+- **Spots** (718cc373f): spots always drawn (pins. always.), picked/hovered/quiet looks, ⌘/⇧-click multi-pick, drag moves every
+  picked spot (spot.move), spots. list in the Remove panel with all./none. and layering (spot.reorder), held H hides, ⌘A picks all,
+  hover previews. docs/remove.md + parity rows.
+- **Fast drafts** (e97ab08e2): pre-spots image cached for drafts (CPU+GPU); one whole-photo measurement shared by drafts, so first
+  Highlights/Shadows/Dehaze move no longer stalls. Spot drag draft ~40 ms (target 25: GPU colour NR ~28 ms/draft is what's left).
+- Open: Monogram contrast lag NOT reproduced (scratch watch.py ready; needs him to move the dial while it records). Model download
+  cause still unknown (needs his ⚠ report).
+
 ## 12-06 21:00 — main session: 7 fixes from Bryan's evening list — LIVE (restarted, his "install it when they're done")
 - **HSL** (87d628007): switching hue./sat./lum. with the targeted tool armed left it on `tat:hue` (drag kept moving Hue while Sat
   showed) — tool now follows the tab (`follow_tab_tool`). Lightroom-like band colours, 4 px gradient tracks, round clr. chips with a
