@@ -72,7 +72,12 @@ struct RowExtra {
     reserve: f32,
     /// A solid band behind the whole row: the shoot's color label (color.).
     fill: Option<egui::Color32>,
+    /// Marked done (`folder.markDone`): a full-strength accent `done.` chip before the count.
+    done: bool,
 }
+
+/// The `done.` chip's size: a check and the word, 16 px tall like the other row badges.
+const DONE_H: f32 = 16.0;
 
 #[allow(clippy::too_many_arguments)]
 fn row_ex(
@@ -155,7 +160,22 @@ fn row_ex(
     // the disk dot sits 8 px before the count, the name ends 8 px before the dot
     const DOT_R: f32 = 3.5;
     let dot_center = pos2(count_left - 8.0 - DOT_R, r.center().y);
-    let name_end = if extra.dot.is_some() { dot_center.x - DOT_R - 8.0 } else { count_left - 8.0 };
+    let before_count = if extra.dot.is_some() { dot_center.x - DOT_R - 8.0 } else { count_left - 8.0 };
+    // done.: the chip sits 8 px before the dot / count (which keep their place, so counts line up
+    // from row to row), the name ends 8 px before the chip; full strength whatever the row's state
+    let done_galley = extra.done.then(|| ui.painter().layout_no_wrap("done.".to_string(), t.font(11.5), crate::theme::text_on(t.accent)));
+    let done_w = done_galley.as_ref().map_or(0.0, |g| 6.0 + 9.0 + 4.0 + g.size().x + 6.0);
+    let name_end = if done_galley.is_some() { before_count - done_w - 8.0 } else { before_count };
+    if let Some(g) = done_galley {
+        let chip = Rect::from_min_max(pos2(before_count - done_w, r.center().y - DONE_H / 2.0), pos2(before_count, r.center().y + DONE_H / 2.0));
+        let ink = crate::theme::text_on(t.accent);
+        ui.painter().rect_filled(chip, DONE_H / 2.0, t.accent);
+        let c = pos2(chip.left() + 6.0 + 4.5, chip.center().y);
+        let pts = vec![c + vec2(-3.5, 0.5), c + vec2(-1.0, 3.0), c + vec2(3.5, -2.5)];
+        ui.painter().add(egui::Shape::line(pts, egui::Stroke::new(1.6, ink)));
+        ui.painter().galley(pos2(chip.left() + 6.0 + 9.0 + 4.0, chip.center().y - g.size().y / 2.0), g, ink);
+        register(ui.ctx(), format!("done:{id}"), chip);
+    }
     if let Some(c) = extra.dot {
         let c = if extra.dim { c.gamma_multiply(0.45) } else { c };
         ui.painter().circle_filled(dot_center, DOT_R, c);
@@ -172,6 +192,9 @@ fn row_ex(
     // a row asks for room for its name up to a share of a panel, so one very long name does not
     // make everything scroll: depth does that
     let mut needed = 42.0 + indent + full_w.min(MAX_NAME_NEED) + 18.0 + extra.reserve + if extra.dot.is_some() { 15.0 } else { 0.0 };
+    if done_w > 0.0 {
+        needed += done_w + 8.0;
+    }
     if let Some(galley) = count_galley {
         let rect = Rect::from_min_size(pos2(edge - 18.0 - galley.size().x, r.center().y - galley.size().y / 2.0), galley.size());
         needed += rect.width() + 16.0;
@@ -988,7 +1011,10 @@ fn part_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: Owner, indent: f
         let font = Tokens::get(ui.ctx()).font(13.5);
         let fits = ui.painter().layout_no_wrap(r.label.clone(), font, egui::Color32::WHITE).size().x <= room;
         let label = if fits { &r.label } else { &r.name };
-        let resp = row_named(app, ui, &id, icon, label, Some(&r.label), Some(r.count), sel, indent);
+        // a folder row (not a camera row) can be marked done: its key is the folder's path
+        let done = by == PartBy::Folder && marked_done(app, &r.key);
+        let extra = RowExtra { done, ..Default::default() };
+        let resp = row_ex(app, ui, &id, icon, label, Some(&r.label), Some(r.count), sel, indent, &extra);
         if let Some(a) = owner.album() {
             drop_target(app, ui, &resp, a);
         }
@@ -1015,6 +1041,12 @@ fn part_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: Owner, indent: f
             if ui.button(crate::i18n::tr_format!("Show All of “{}”", owner.name())).clicked() {
                 show_parts(app, ui.ctx(), &of, by, &[]);
                 ui.close();
+            }
+            if by == PartBy::Folder && !r.key.is_empty() {
+                // the picked rows when this one is among them (⌘/⇧-click picks), else just this one
+                let folders: Vec<String> = if sel { picked.iter().filter(|k| !k.is_empty()).cloned().collect() } else { vec![r.key.clone()] };
+                ui.separator();
+                done_menu(app, ui, &folders);
             }
         });
     }
@@ -1884,6 +1916,47 @@ fn menu_item(ui: &mut egui::Ui, id: &str, label: &str, tip: &str) -> egui::Respo
     resp
 }
 
+/// Whether the folder at `path` is marked done (`folder.markDone`).
+fn marked_done(app: &LightcraftApp, path: &str) -> bool {
+    app.session.catalog.folder_record(path).is_some_and(|r| r.done)
+}
+
+/// Whether a Folders row shows the done. chip: its folder is marked, or it has folders inside
+/// (the chain a row is, see [`chain`]) and every one of them shows it (a shoot's days all done →
+/// the shoot is). Stops at the first folder that is not, so a row costs a lookup or two.
+fn tree_done(app: &LightcraftApp, n: &FolderNode, depth: usize) -> bool {
+    if n.volume {
+        return false;
+    }
+    if marked_done(app, &n.path) {
+        return true;
+    }
+    let (_, last) = chain(n);
+    depth < lightcraft_catalog::folders::MAX_DEPTH && !last.children.is_empty() && last.children.iter().all(|c| tree_done(app, c, depth + 1))
+}
+
+/// `mark done.` / `not done.` in a folder's context menu: toggles `folders` (the picked rows
+/// when the clicked one is among them) with one `folder.markDone`. Several folders: all are
+/// marked, unless every one already is.
+fn done_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, folders: &[String]) {
+    if folders.is_empty() {
+        return;
+    }
+    let all_done = folders.iter().all(|f| marked_done(app, f));
+    let (label, tip) = if all_done {
+        ("not done.", "Take the done. mark off")
+    } else {
+        ("mark done.", "Mark as done: a done. chip shows on the row, so you can see at a glance which folders are finished")
+    };
+    if menu_item(ui, "markDone", label, tip).clicked() {
+        let params = json!({"paths": folders, "done": !all_done});
+        if let Err(e) = app.run("folder.markDone", params) {
+            app.toast(ui.ctx(), e);
+        }
+        ui.close();
+    }
+}
+
 /// Import from here: the Import window, reading `path`, adding in place (Add) by default.
 fn import_from(app: &mut LightcraftApp, ctx: &egui::Context, path: &str) {
     if let Err(e) = app.run("file.addPhotos", json!({"source": path, "mode": "add"})) {
@@ -1980,7 +2053,15 @@ fn shoots_section(app: &mut LightcraftApp, ui: &mut egui::Ui, viewport: Rect) {
         let count = open_counts.as_ref().map_or(s.count, |c| c.open_folder(&s.path, s.deep));
         // the dot stays the disk's; the shoot's color. label is a band behind the whole row
         let fill = app.session.catalog.folder_record(&s.path).and_then(|f| f.label).map(crate::theme::label_color);
-        let extra = RowExtra { dim: gone, badge: None, dot: Some(disk_color(&tree, &s.disk)), accent: r.pinned, reserve: 0.0, fill };
+        let extra = RowExtra {
+            dim: gone,
+            badge: None,
+            dot: Some(disk_color(&tree, &s.disk)),
+            accent: r.pinned,
+            reserve: 0.0,
+            fill,
+            done: marked_done(app, &s.path),
+        };
         let resp = row_ex(app, ui, &format!("shoot:{}", s.path), Icon::GridPhoto, &s.name, Some(&s.name), Some(count), sel, 0.0, &extra);
         let disk = disk_label(ui, &s.disk, &s.disk_name);
         let mut tip = format!("{}\n{disk} · {} photo{}", s.name, s.count, if s.count == 1 { "" } else { "s" });
@@ -2060,6 +2141,7 @@ fn shoot_menu(app: &mut LightcraftApp, resp: &egui::Response, r: &lightcraft_eng
             ui.close();
         }
         ui.separator();
+        done_menu(app, ui, &[path.to_string()]);
         if menu_item(ui, "rename", "rename.", "The name shoots. shows; the folder on disk keeps its name").clicked() {
             app.ui.dialog = Some(crate::state::Dialog::TextPrompt {
                 title: format!("Rename “{}”", s.name),
@@ -2241,7 +2323,7 @@ fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, tree: &[FolderNode], 
             (
                 Icon::Disk,
                 name,
-                RowExtra { dim: gone, badge, dot: Some(disk_color(tree, &n.path)), accent: false, reserve: 0.0, fill: None },
+                RowExtra { dim: gone, badge, dot: Some(disk_color(tree, &n.path)), accent: false, reserve: 0.0, fill: None, done: false },
                 Some(n.count),
             )
         } else {
@@ -2264,7 +2346,7 @@ fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, tree: &[FolderNode], 
             } else {
                 photos
             };
-            (Icon::Folder, label, RowExtra { dim: gone, dot, ..Default::default() }, Some(count))
+            (Icon::Folder, label, RowExtra { dim: gone, dot, done: tree_done(app, n, 0), ..Default::default() }, Some(count))
         };
         let children = &last.children;
         let resp = row_ex(app, ui, &format!("libfolder:{}", n.path), icon, &name, Some(&name), count, sel, indent, &extra);
@@ -2489,6 +2571,7 @@ fn folder_menu_for_library(app: &mut LightcraftApp, resp: &egui::Response, n: &F
             app.session.catalog.folder_record(path).cloned().unwrap_or_default().label,
             app.session.catalog.folder_record(path).is_some_and(|r| r.favorite),
         );
+        done_menu(app, ui, &[path.to_string()]);
         ui.separator();
         if ui.button(crate::i18n::tr("Synchronize Folder…")).clicked() {
             synchronize(app, ui.ctx(), path, None);

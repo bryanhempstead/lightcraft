@@ -265,6 +265,54 @@ fn set_folder_mark(
     Ok(json!({"path": folder, "label": r.label, "favorite": r.favorite}))
 }
 
+/// Folder ▸ mark done. / not done.: the folders of `path` (one) or `paths` (several, as when
+/// several rows are picked) get the `done` mark in their folder records. `done` omitted toggles:
+/// every folder already done → all are unmarked, else all are marked. One undo step for the lot
+/// (a folder that can't be marked, e.g. a relative path, fails the whole call and changes nothing).
+fn mark_done(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "folder.markDone";
+    let mut folders: Vec<String> = Vec::new();
+    match p.get("paths") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(a)) => {
+            for v in a {
+                let f = v.as_str().map(|v| v.trim_end_matches(['/', '\\'])).filter(|v| !v.trim().is_empty());
+                folders.push(f.ok_or_else(|| bad(C, "`paths` is a list of folders"))?.to_string());
+            }
+        }
+        Some(_) => return Err(bad(C, "`paths` is a list of folders")),
+    }
+    if p.get("path").is_some_and(|v| !v.is_null()) {
+        folders.push(folder_param(C, p, "path")?.to_string());
+    }
+    if folders.is_empty() {
+        return Err(bad(C, "missing `path` (a folder) or `paths` (several)"));
+    }
+    // one entry per folder, however spelled
+    let mut seen = HashSet::new();
+    folders.retain(|f| seen.insert(lightcraft_catalog::query::folder_key(f)));
+    let is_done = |s: &Session, f: &str| s.catalog.folder_record(f).is_some_and(|r| r.done);
+    let on = match p.get("done") {
+        None | Some(Value::Null) => !folders.iter().all(|f| is_done(s, f)),
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(C, "`done` is true or false")),
+    };
+    let mut ops = Vec::new();
+    for f in &folders {
+        let mut r = s.catalog.folder_record(f).cloned().unwrap_or_default();
+        if r.done == on {
+            continue;
+        }
+        r.done = on;
+        ops.push(Op::SetFolderRecord { folder: f.clone(), record: Some(r) });
+    }
+    if !ops.is_empty() {
+        let label = if on { "Mark Folder Done" } else { "Mark Folder Not Done" };
+        s.commit(label, Op::Batch { ops }).map_err(|e| bad(C, e.to_string()))?;
+    }
+    Ok(json!({"paths": folders, "done": on}))
+}
+
 /// Collection ▸ Label / Favourite (L24).
 fn set_album_mark(
     s: &mut Session,
@@ -315,6 +363,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     Ok(())
                 })
             }
+        ),
+        cmd!(
+            "folder.markDone",
+            "Mark Folder Done",
+            [],
+            None,
+            "{path | paths: [..], done?: bool (default: toggle — all done → unmark, else mark)} — mark folders done (a done. chip on their rows in Folders and shoots.); kept in the library, one undo step → {paths, done}",
+            always,
+            mark_done
         ),
         cmd!("album.label", "Collection Label", [], None, "{id, label: red|yellow|green|blue|purple|null}", always, |s, p| {
             let l = label_param(s, "album.label", p)?;

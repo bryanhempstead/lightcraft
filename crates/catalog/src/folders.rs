@@ -34,7 +34,8 @@ use crate::query::{folder_key, folder_within, split_path};
 use crate::{Catalog, ColorLabel, Op, Source};
 
 /// What the library keeps about one of its folders beyond the photos in it (L24, after upstream's
-/// folder records): a colour label and whether it is a favourite. A record with nothing in it is
+/// folder records): a colour label, whether it is a favourite, and whether it is marked done
+/// (`folder.markDone`; format 15). A record with nothing in it is
 /// not kept. Stored under the folder's [`folder_key`]; it follows the folder when LightCraft
 /// renames or moves it ([`Catalog::folder_records_follow_ops`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,12 +44,15 @@ pub struct FolderRecord {
     pub label: Option<ColorLabel>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub favorite: bool,
+    /// Marked done by hand (right-click ▸ mark done.): the folder row shows a done. chip.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub done: bool,
 }
 
 impl FolderRecord {
     /// Whether the record says nothing (and so is not kept).
     pub fn is_empty(&self) -> bool {
-        self.label.is_none() && !self.favorite
+        self.label.is_none() && !self.favorite && !self.done
     }
 }
 

@@ -554,3 +554,82 @@ fn folder_and_collection_labels_and_favourites() {
     s.execute("folder.label", &json!({"path": trip, "label": null})).unwrap();
     assert!(s.catalog.folder_record(&trip).is_none());
 }
+
+/// folder.markDone: a done mark on one folder or several, toggled by default, one undo step for
+/// the lot, kept in the folder's record (so it follows a rename and an empty record isn't kept),
+/// and the whole call refused when one folder can't be marked.
+#[test]
+fn folders_are_marked_done_and_not_done() {
+    let dir = Scratch::new("done");
+    let (trip, day1, day2) = (dir.path("trip"), dir.path("trip/day1"), dir.path("trip/day2"));
+    std::fs::create_dir_all(&day1).unwrap();
+    std::fs::create_dir_all(&day2).unwrap();
+    let mut s = Session::new();
+    for f in [&day1, &day2] {
+        add(&mut s, &format!("{f}/a.jpg"));
+    }
+    let done = |s: &Session, p: &str| s.catalog.folder_record(p).is_some_and(|r| r.done);
+    // one folder: marked, then (no `done`) toggled off
+    let r = s.execute("folder.markDone", &json!({"path": day1})).unwrap();
+    assert_eq!(r["done"], true);
+    assert!(done(&s, &day1) && !done(&s, &day2));
+    s.execute("folder.markDone", &json!({"path": day1})).unwrap();
+    assert!(!done(&s, &day1));
+    assert!(s.catalog.folder_record(&day1).is_none(), "an empty record isn't kept");
+    // several at once: marked together, one undo takes both back
+    let r = s.execute("folder.markDone", &json!({"paths": [day1, format!("{day2}/")], "done": true})).unwrap();
+    assert_eq!(r["paths"].as_array().unwrap().len(), 2);
+    assert!(done(&s, &day1) && done(&s, &day2), "a trailing slash is the same folder");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!done(&s, &day1) && !done(&s, &day2), "one undo step for the lot");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(done(&s, &day1) && done(&s, &day2));
+    // toggling with one already done: the other gets marked, not both flipped
+    s.execute("folder.markDone", &json!({"path": day1, "done": false})).unwrap();
+    s.execute("folder.markDone", &json!({"paths": [day1, day2]})).unwrap();
+    assert!(done(&s, &day1) && done(&s, &day2));
+    s.execute("folder.markDone", &json!({"paths": [day1, day2]})).unwrap();
+    assert!(!done(&s, &day1) && !done(&s, &day2), "all done → all unmarked");
+    // it keeps a label beside it, and goes with the folder when it is renamed
+    s.execute("folder.label", &json!({"path": day1, "label": "red"})).unwrap();
+    s.execute("folder.markDone", &json!({"path": day1, "done": true})).unwrap();
+    s.execute("folder.markDone", &json!({"path": day1, "done": false})).unwrap();
+    assert!(s.catalog.folder_record(&day1).is_some_and(|r| r.label.is_some() && !r.done));
+    s.execute("folder.markDone", &json!({"path": trip, "done": true})).unwrap();
+    s.execute("folder.rename", &json!({"path": trip, "name": "holiday"})).unwrap();
+    assert!(done(&s, &dir.path("holiday")), "the mark follows the renamed folder");
+    // bad calls change nothing
+    let before = s.catalog.folder_records().count();
+    for bad in
+        [json!({}), json!({"path": ""}), json!({"paths": "x"}), json!({"paths": [1]}), json!({"path": dir.path("holiday/day1"), "done": "yes"})]
+    {
+        assert!(s.execute("folder.markDone", &bad).is_err(), "{bad}");
+    }
+    assert!(s.execute("folder.markDone", &json!({"paths": [dir.path("holiday/day2"), "not/absolute"], "done": true})).is_err());
+    assert!(!done(&s, &dir.path("holiday/day2")), "one bad folder: none marked");
+    assert_eq!(s.catalog.folder_records().count(), before);
+}
+
+/// A done mark is kept with the library: closed and opened again, the folder is still done.
+#[test]
+fn a_done_mark_survives_a_restart() {
+    let dir = Scratch::new("done-restart");
+    let (lib, folder) = (dir.0.join("lib"), dir.path("shoot/day1"));
+    std::fs::create_dir_all(&folder).unwrap();
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        add(&mut s, &format!("{folder}/a.jpg"));
+        s.execute("folder.markDone", &json!({"path": folder})).unwrap();
+        s.persist().unwrap();
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.catalog.folder_record(&folder).is_some_and(|r| r.done), "done after reopening the library");
+    s.execute("folder.markDone", &json!({"path": folder})).unwrap();
+    s.persist().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.catalog.folder_record(&folder).is_none(), "not done stays not done");
+}
