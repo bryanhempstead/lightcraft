@@ -1,5 +1,15 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-07 15:41 — side session: folder done., moments, 12/24 hr clock — LIVE (restarted, his "install it when they're done")
+- **Library is now catalog v15** (folder done.); catalog.snap.v14.bak kept; only the version byte changed. target/release/
+  lightcraft-cli rebuilt at the same time (Second Brain's lcCliBin) — an older CLI refuses this library now.
+- **Moments** (4c1ca958b): moments. box in the grid header, clocks. bar, export "order by moments." (001- numbering + capture
+  time moved, camera time in DateTimeDigitized) + one.folder./per.moment./both. Untried on real CLIP vectors (SPLIT_SIM 0.72,
+  LINK_SIM 0.80, 20 scene labels) — needs a real wedding check; without the search model it's "time only." + "moment N".
+- **Clock** (1688f3740): Settings ▸ General clock: 12 hr. (default) / 24 hr.; every time-of-day display follows it
+  (crate::clock, catalog dates::display_time_h). Stored data/EXIF/file names unchanged.
+- Folder done. (795520956): right-click mark done. / not done.; chip; parent derived.
+
 ## 12-07 15:10 — side session: match exposure, denoise box, Quick Look — LIVE (restarted); folder done. merged, not yet live
 - **Match exposure** (2a67a06c5): same camera+lens+settings = reference slider exactly (new exposure_match module, exact
   stops, Leica no-aperture handled, median of unclipped pixels, render correction capped ±0.33 EV only for other cameras);
