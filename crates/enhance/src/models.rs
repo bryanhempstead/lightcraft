@@ -216,6 +216,59 @@ pub fn installed(root: &Path, id: ModelId) -> Option<PathBuf> {
     (p.is_file() && info(id).parts.iter().all(|part| d.join(part.file).is_file())).then_some(p)
 }
 
+/// What is on disk of `id` under `root`: bytes of its pinned files that are already complete or partly downloaded
+/// (`.part`), of the `total` to download, and what is wrong while it is not installed (a file missing, or one of
+/// another size than pinned, as a cut-off copy). A complete file counts in full, so a download resumes what is there.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct State {
+    pub have: u64,
+    pub total: u64,
+    pub problems: Vec<String>,
+}
+
+/// The [`State`] of `id` (cheap: file sizes only, no hashing; `lightcraft-fetch` hashes when it downloads).
+pub fn state(root: &Path, id: ModelId) -> State {
+    let m = info(id);
+    let d = dir(root, id);
+    let len = |p: &Path| std::fs::metadata(p).ok().filter(std::fs::Metadata::is_file).map(|x| x.len());
+    let mb = |n: u64| format!("{:.0} MB", n as f64 / 1e6);
+    let mut st = State { total: m.bytes(), ..State::default() };
+    // an archive model keeps only its extracted weights: nothing else is checked once they are there
+    let installed = installed(root, id).is_some();
+    let files = m.parts.iter().map(|p| (p.file, p.size)).chain([(m.file, m.size)]);
+    for (file, size) in files {
+        let path = d.join(file);
+        let partial = len(&d.join(format!("{file}.part"))).map(|n| n.min(size));
+        match len(&path) {
+            Some(n) if n == size => st.have = st.have.saturating_add(size),
+            Some(_) if installed && m.entry.is_some() => st.have = st.have.saturating_add(size),
+            Some(n) => {
+                st.have = st.have.saturating_add(partial.unwrap_or(0));
+                st.problems.push(format!("{file} is {} where {} is expected", mb(n), mb(size)));
+            }
+            None if installed && m.entry.is_some() => st.have = st.have.saturating_add(size),
+            None => {
+                let p = partial.unwrap_or(0);
+                st.have = st.have.saturating_add(p);
+                st.problems.push(if p > 0 { format!("{file} is half downloaded ({} of {})", mb(p), mb(size)) } else { format!("{file} is missing") });
+            }
+        }
+    }
+    if installed {
+        st.problems.clear();
+    }
+    st
+}
+
+/// Why `id` is not usable, in a sentence, or `None` when it is installed.
+pub fn problem(root: &Path, id: ModelId) -> Option<String> {
+    if installed(root, id).is_some() {
+        return None;
+    }
+    let st = state(root, id);
+    Some(if st.problems.is_empty() { format!("{} is not complete in {}", info(id).weights, dir(root, id).display()) } else { st.problems.join("; ") })
+}
+
 /// What to tell the user when `id` is missing.
 pub fn missing_message(root: &Path, id: ModelId) -> String {
     let m = info(id);
@@ -229,6 +282,10 @@ pub fn missing_message(root: &Path, id: ModelId) -> String {
         dir(root, id).display()
     )
 }
+
+/// Tries per file (each resumes where the last stopped): a 1.7 GB file over a slow link is cut off now and then.
+#[cfg(all(feature = "models", not(target_arch = "wasm32")))]
+const ATTEMPTS: u32 = 10;
 
 #[cfg(all(feature = "models", not(target_arch = "wasm32")))]
 /// Download `id` into `root` (blocking; run on a background thread), then extract the archive entry.
@@ -249,7 +306,8 @@ pub fn download(
             let q = lightcraft_fetch::Progress { file: p.file.clone(), done: before.saturating_add(p.done), total, mirror: p.mirror.clone() };
             progress(&q);
         };
-        lightcraft_fetch::download_url(&spec, url, &d, &lightcraft_fetch::Options::default(), cancel, &mut each).map_err(|e| e.to_string())?;
+        lightcraft_fetch::download_url(&spec, url, &d, &lightcraft_fetch::Options { attempts: ATTEMPTS, ..Default::default() }, cancel, &mut each)
+            .map_err(|e| e.to_string())?;
         before = before.saturating_add(size);
     }
     let weights = d.join(m.weights);
@@ -284,5 +342,41 @@ mod tests {
         let root = std::env::temp_dir().join(format!("lc-enhance-models-{}", std::process::id()));
         assert!(installed(&root, ModelId::Depth).is_none());
         assert!(missing_message(&root, ModelId::Depth).contains("enhance.model.download"));
+    }
+
+    fn write(path: &Path, bytes: u64) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let f = std::fs::File::create(path).unwrap();
+        f.set_len(bytes).unwrap();
+    }
+
+    #[test]
+    fn state_says_what_is_there_and_what_is_wrong() {
+        let root = std::env::temp_dir().join(format!("lc-enhance-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let m = info(ModelId::GenFill);
+        let d = dir(&root, ModelId::GenFill);
+        // nothing there
+        let st = state(&root, ModelId::GenFill);
+        assert_eq!((st.have, st.total, st.problems.len()), (0, m.bytes(), 3));
+        assert!(problem(&root, ModelId::GenFill).unwrap().contains("unet.safetensors is missing"));
+        // a finished vae, a cut-off text encoder copy, the main file half downloaded
+        write(&d.join("vae.safetensors"), m.parts[0].size);
+        write(&d.join("text_encoder.safetensors"), 1_000_000);
+        write(&d.join("unet.safetensors.part"), 500_000_000);
+        let st = state(&root, ModelId::GenFill);
+        assert_eq!(st.have, m.parts[0].size + 500_000_000);
+        let why = problem(&root, ModelId::GenFill).unwrap();
+        assert!(why.contains("text_encoder.safetensors is 1 MB where 246 MB is expected"), "{why}");
+        assert!(why.contains("unet.safetensors is half downloaded (500 MB of 1719 MB)"), "{why}");
+        assert!(!why.contains("vae"), "{why}");
+        // all three in place: installed, nothing wrong, everything counted
+        write(&d.join("text_encoder.safetensors"), m.parts[1].size);
+        write(&d.join("unet.safetensors"), m.size);
+        assert!(installed(&root, ModelId::GenFill).is_some());
+        assert_eq!(problem(&root, ModelId::GenFill), None);
+        let st = state(&root, ModelId::GenFill);
+        assert_eq!((st.have, st.problems.len()), (m.bytes(), 0));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

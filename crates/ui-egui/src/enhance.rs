@@ -348,15 +348,25 @@ pub(crate) fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, key: &str, m
         return;
     }
     let dl = &m["download"];
+    // what the last try said (a failed or unusable download is shown, never quietly reset), and what is on disk already
+    let failed = dl["error"].as_str().filter(|_| dl["running"] != true).map(str::to_string);
+    let (mb, have_mb) = (m["bytes"].as_f64().unwrap_or(0.0) / 1e6, m["have"].as_f64().unwrap_or(0.0) / 1e6);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
-        let mb = m["bytes"].as_f64().unwrap_or(0.0) / 1e6;
         if dl["running"] == true {
             let pct = dl["done"].as_f64().unwrap_or(0.0) / dl["total"].as_f64().unwrap_or(1.0).max(1.0) * 100.0;
             ui.label(egui::RichText::new(format!("Downloading {:.0}%", pct)).color(t.text_dim).size(12.0));
             ctx_repaint(ui);
         } else {
-            let r = crate::widgets::text_button(ui, &format!("enhanceDownload-{key}"), "download.", false).on_hover_text(format!(
+            // retry. after a failure, resume. when part of it is there, else download.
+            let label = if failed.is_some() {
+                "retry."
+            } else if have_mb > 0.5 {
+                "resume."
+            } else {
+                "download."
+            };
+            let r = crate::widgets::text_button(ui, &format!("enhanceDownload-{key}"), label, false).on_hover_text(format!(
                 "{} — {:.0} MB, {} (not LightCraft's licence; {})",
                 m["name"].as_str().unwrap_or(key),
                 mb,
@@ -369,12 +379,14 @@ pub(crate) fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, key: &str, m
                     app.toast(ui.ctx(), e);
                 }
             }
-            ui.label(egui::RichText::new(format!("{:.0} MB · {}", mb, m["licence"].as_str().unwrap_or(""))).color(t.text_dim).size(12.0));
-        }
-        if let Some(e) = dl["error"].as_str() {
-            ui.label(egui::RichText::new(e).color(t.text_dim).size(11.0));
+            let size = if have_mb > 0.5 { format!("{have_mb:.0} of {mb:.0} MB") } else { format!("{mb:.0} MB") };
+            ui.label(egui::RichText::new(format!("{size} · {}", m["licence"].as_str().unwrap_or(""))).color(t.text_dim).size(12.0));
         }
     });
+    if let Some(e) = failed {
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(format!("⚠ {e}")).color(t.caution).size(12.0));
+    }
 }
 
 fn ctx_repaint(ui: &egui::Ui) {

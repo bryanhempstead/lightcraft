@@ -745,9 +745,12 @@ impl Enhancer {
                     let _ = i;
                     Value::Null
                 };
+                // what is on disk already (a download resumes it) and what is wrong with it while it isn't installed
+                let st = lightcraft_enhance::models::state(&self.models_root, m.id);
                 json!({
                     "model": m.key, "name": m.name, "licence": m.licence, "licenceUrl": m.licence_url, "source": m.source,
                     "bytes": m.bytes(), "installed": installed, "download": dl,
+                    "have": st.have, "problems": st.problems,
                     "folder": lightcraft_enhance::models::dir(&self.models_root, m.id).to_string_lossy(),
                 })
             })
@@ -813,7 +816,8 @@ mod download {
 
     impl Shared {
         pub fn status(&self) -> Value {
-            let error = self.error.try_lock().ok().and_then(|e| e.clone());
+            // (held for an instant only: a busy lock must not read as "no error")
+            let error = self.error.lock().unwrap_or_else(PoisonError::into_inner).clone();
             json!({
                 "running": self.running.load(Ordering::SeqCst), "finished": self.finished.load(Ordering::SeqCst),
                 "done": self.done.load(Ordering::SeqCst), "total": self.total.load(Ordering::SeqCst), "error": error,
@@ -836,13 +840,33 @@ mod download {
     }
 
     pub fn start(s: Arc<Shared>, root: PathBuf, id: lightcraft_enhance::models::ModelId) -> Result<bool, String> {
+        let total = lightcraft_enhance::models::info(id).bytes();
+        let key = lightcraft_enhance::models::info(id).key;
+        let at = root.clone();
+        spawn(
+            s,
+            total,
+            move |cancel, on| lightcraft_enhance::models::download(&root, id, cancel, on),
+            // a download that ends well but leaves the model unusable says why, never a quiet reset to `download.`
+            move || lightcraft_enhance::models::problem(&at, id).map(|why| format!("the {key} download ended, but {why}")),
+        )
+    }
+
+    /// Run `fetch` on a background thread (progress and the outcome in `s`). When it succeeds, `check` must find nothing
+    /// wrong (`Some(why)` is the failure shown), so every end that leaves the model unusable carries a reason.
+    pub fn spawn(
+        s: Arc<Shared>,
+        total: u64,
+        fetch: impl FnOnce(&AtomicBool, &mut dyn FnMut(&lightcraft_enhance::fetch::Progress)) -> Result<PathBuf, String> + Send + 'static,
+        check: impl FnOnce() -> Option<String> + Send + 'static,
+    ) -> Result<bool, String> {
         if s.running.swap(true, Ordering::SeqCst) {
             return Ok(false);
         }
         s.cancel.store(false, Ordering::SeqCst);
         s.finished.store(false, Ordering::SeqCst);
         s.done.store(0, Ordering::SeqCst);
-        s.total.store(lightcraft_enhance::models::info(id).bytes(), Ordering::SeqCst);
+        s.total.store(total, Ordering::SeqCst);
         *s.error.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let guard = Running(s.clone());
         std::thread::Builder::new()
@@ -853,23 +877,106 @@ mod download {
                     s.done.store(p.done, Ordering::SeqCst);
                     s.total.store(p.total, Ordering::SeqCst);
                 };
-                let r =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lightcraft_enhance::models::download(&root, id, &s.cancel, &mut on)));
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetch(&s.cancel, &mut on)));
                 let error = match r {
-                    Ok(Ok(_)) => {
-                        s.finished.store(true, Ordering::SeqCst);
-                        None
-                    }
+                    Ok(Ok(_)) => check(),
                     Ok(Err(e)) => Some(e),
                     Err(_) => Some("the download failed unexpectedly".into()),
                 };
-                if let Some(e) = &error {
-                    log::warn!("enhance model download: {e}");
+                match &error {
+                    Some(e) => log::warn!("enhance model download: {e}"),
+                    None => s.finished.store(true, Ordering::SeqCst),
                 }
                 *s.error.lock().unwrap_or_else(PoisonError::into_inner) = error;
                 drop(guard);
             })
             .map(|_| true)
             .map_err(|e| format!("could not start the download: {e}"))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Wait for the download thread to end (a few seconds at most).
+        fn finish(s: &Shared) -> Value {
+            for _ in 0..500 {
+                if !s.running.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            s.status()
+        }
+
+        #[test]
+        fn a_failed_download_shows_why() {
+            let s = Arc::new(Shared::default());
+            let ok = spawn(s.clone(), 100, |_, _| Err("could not download vae.safetensors: not found (HTTP 404)".into()), || None).unwrap();
+            assert!(ok);
+            let st = finish(&s);
+            assert_eq!(st["running"], false);
+            assert_eq!(st["finished"], false);
+            assert!(st["error"].as_str().unwrap().contains("HTTP 404"), "{st}");
+        }
+
+        #[test]
+        fn a_panicking_download_shows_a_reason_too() {
+            let s = Arc::new(Shared::default());
+            spawn(s.clone(), 100, |_, _| -> Result<PathBuf, String> { panic!("boom") }, || None).unwrap();
+            let st = finish(&s);
+            assert_eq!((st["finished"].as_bool(), st["error"].as_str()), (Some(false), Some("the download failed unexpectedly")));
+        }
+
+        #[test]
+        fn a_download_that_ends_but_leaves_the_model_unusable_says_so() {
+            // before: `finished` with no error, and the row went back to `download.` with nothing said
+            let s = Arc::new(Shared::default());
+            spawn(
+                s.clone(),
+                100,
+                |_, on| {
+                    on(&lightcraft_enhance::fetch::Progress { file: "unet.safetensors".into(), done: 100, total: 100, mirror: String::new() });
+                    Ok(PathBuf::from("unet.safetensors"))
+                },
+                || Some("the gen-fill download ended, but unet.safetensors is missing".into()),
+            )
+            .unwrap();
+            let st = finish(&s);
+            assert_eq!(st["finished"], false, "{st}");
+            assert!(st["error"].as_str().unwrap().contains("unet.safetensors is missing"), "{st}");
+            assert_eq!(st["done"], 100);
+        }
+
+        #[test]
+        fn a_good_download_is_finished_without_error_and_a_new_one_clears_the_old_error() {
+            let s = Arc::new(Shared::default());
+            spawn(s.clone(), 100, |_, _| Err("old failure".into()), || None).unwrap();
+            assert!(finish(&s)["error"].is_string());
+            spawn(s.clone(), 100, |_, _| Ok(PathBuf::from("x")), || None).unwrap();
+            let st = finish(&s);
+            assert_eq!((st["finished"].as_bool(), st["error"].is_null()), (Some(true), true), "{st}");
+        }
+
+        #[test]
+        fn a_second_start_while_running_changes_nothing() {
+            let s = Arc::new(Shared::default());
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            assert!(
+                spawn(
+                    s.clone(),
+                    1,
+                    move |_, _| {
+                        let _ = rx.recv();
+                        Ok(PathBuf::new())
+                    },
+                    || None
+                )
+                .unwrap()
+            );
+            assert!(!spawn(s.clone(), 1, |_, _| Err("never".into()), || None).unwrap());
+            drop(tx);
+            assert_eq!(finish(&s)["finished"], true);
+        }
     }
 }
