@@ -862,7 +862,7 @@ impl Renderer {
             return;
         }
         self.prefetched.insert(slot, job.key);
-        let job = job.with_stages(self.stages.entry(view).or_default().clone());
+        let job = job.with_stages(self.stages.entry(view).or_default().clone()).tone_primed();
         let key = job.key;
         self.pool.submit(
             slot,

@@ -930,6 +930,31 @@ impl RenderJob {
         self
     }
 
+    /// The job as a view's warm-up renders it: the same picture with Highlights and Shadows nudged off zero, so the
+    /// stage cache ends up holding what the first Highlights / Shadows draft of a turn reads (the whole photo's
+    /// statistics, the scene map, the base plane) and that draft does not measure the photo (0.4–0.8 s on a loupe-size
+    /// photo). Only the stages are kept; the picture is never shown ([`lightcraft_pipeline::StageCache`] keys leave the
+    /// per-pixel sliders out).
+    pub fn tone_primed(mut self) -> Self {
+        let l = &self.settings.light;
+        if l.highlights != 0.0 && l.shadows != 0.0 && self.settings.effects.clarity != 0.0 {
+            return self;
+        }
+        let mut s = (*self.settings).clone();
+        if s.light.highlights == 0.0 {
+            s.light.highlights = 1.0;
+        }
+        if s.light.shadows == 0.0 {
+            s.light.shadows = 1.0;
+        }
+        // (Clarity's measured tables are made on first use: not by the first Clarity draft)
+        if s.effects.clarity == 0.0 {
+            s.effects.clarity = 1.0;
+        }
+        self.settings = Arc::new(s);
+        self
+    }
+
     /// Reuse `stages` across this view's renders.
     pub fn with_stages(mut self, stages: Arc<StageCache>) -> Self {
         self.stages = Some(stages);
