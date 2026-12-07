@@ -3,22 +3,25 @@
 //! something else, ring shot, two of something else, ring shot. A *moment* is the photos of one
 //! thing that was happening, from every camera, together and in time order.
 //!
-//! - **Clock offsets** (`cameras`): a camera body's clock is rarely right. Per camera body (model +
-//!   serial, from the catalog; no file is read) and per shoot day, the offset to the day's main
-//!   camera (the body with the most photos) is found by matching what both bodies shot: the
-//!   shot-time pairs of the two bodies are binned by their difference (a burst the second shooter
-//!   fired at what the main camera fired at shows as a peak over the background), the strongest
-//!   peaks are refined to the second by correlating the shot density, and — when the AI search index
-//!   has the photos' CLIP embeddings — the candidate whose near-simultaneous frames look most alike
-//!   wins. `moments.setOffset` pins an offset by hand (the grid's − / + nudge); a pin is kept in
-//!   the library's `prefs.json` and replaces the estimate. The catalog's capture times are never
-//!   changed (that is `photo.setCaptureTime`).
-//! - **Moments**: each body's photos are cut into *runs* (a gap in its own shooting, or — with
-//!   embeddings — the picture changing). Runs of different bodies are one moment when they overlap in
-//!   corrected time *and* look alike; with no embeddings (the AI search index isn't built) a time
-//!   overlap alone joins them (`visual: false`). Runs of one body join across a short gap when they
-//!   look alike. Moments are ordered by their first photo's corrected time; the photos inside by
-//!   corrected time. Photos without a capture time belong to no moment.
+//! - **Clock offsets** (`cameras`): the default is **0** — a body's clock is taken as right. Per camera body (its
+//!   model and serial, from the catalog; no file is read) and per shoot day, an offset to the day's main camera (the
+//!   body with the most photos) is claimed only on strong, consistent evidence: candidate lags come from the shot-time
+//!   pairs of the two bodies binned by their difference (searched ±15 min; up to ±12 h only on overwhelming
+//!   evidence), each refined to the second, and a candidate is accepted only when *several distinct bursts* of the
+//!   body (a gap of a minute ends one) line up with what the main camera shot at that same lag, clearly more than at
+//!   lag 0 and than at other lags, with no better lag in its neighbourhood. Two bodies that both shoot all day
+//!   leave no such lag, so they stay at 0 (shown as "not sure"). A body whose photos were time-synced in the catalog
+//!   (`Photo.captured_original` / `photo.syncTime`) is never moved. `moments.setOffset` pins an offset by hand (the
+//!   grid's − / + nudge); a pin is kept in the library's `prefs.json` and replaces the estimate. The catalog's
+//!   capture times are never changed (that is `photo.setCaptureTime`).
+//! - **Look** (what a frame shows): the AI search index's CLIP embedding when the photo has one, else a cheap
+//!   signature of its cached grid tile or embedded preview ([`crate::look`]: colours, light and edge energy, read off
+//!   the UI thread). A frame with neither has no look.
+//! - **Moments**: each body's photos are cut into *runs* (a gap in its own shooting, or the picture changing).
+//!   Runs are joined, in time order, into the moment whose picture they look like and whose end is within 45 s of
+//!   their start; runs without a look (no CLIP vector, no cached tile) join another body's only when they overlap in
+//!   time (`visual: false` when no frame has a look). Moments are ordered by their first photo's corrected time; the
+//!   photos inside by corrected time. Photos without a capture time belong to no moment.
 //! - **Label guess**: with the search model installed a moment is named by the closest of a short list
 //!   of wedding scenes (`rings`, `kiss`, `toast` …), else `moment N`.
 //! - **The library** (`view.moments`): the grid keeps time order but each moment sits together under
@@ -50,8 +53,28 @@ const MAX_LAG: i64 = 12 * 3600;
 const BIN: i64 = 4;
 /// A body needs this many photos in a day to get an offset estimate.
 const MIN_SHOTS: usize = 6;
-/// The shot-pair peak must stand this many deviations over its background to count.
+/// The shot-pair peak must stand this many deviations over its background to be a candidate…
 const MIN_Z: f64 = 5.0;
+/// … and a candidate lag is searched this far (seconds) by default; further only on overwhelming evidence.
+const NEAR_LAG: i64 = 15 * 60;
+/// A pause this long (seconds) in one body's shooting ends a burst (an event the evidence is counted in).
+const BURST_GAP: i64 = 60;
+/// A body needs this many bursts, and a lag this many of them lined up, to claim an offset …
+const MIN_BURSTS: usize = 5;
+/// … at least this share of the body's bursts near, this share far (> [`NEAR_LAG`]) …
+const NEAR_SHARE: f64 = 0.3;
+const FAR_SHARE: f64 = 0.5;
+/// … beating what lag 0 lines up by this many bursts plus a tenth of them …
+const MIN_GAIN: f64 = 4.0;
+/// … standing this many deviations (near, far) over how many bursts line up at other lags …
+const MIN_SIGMA: f64 = 6.0;
+const FAR_SIGMA: f64 = 8.0;
+/// … and being at least this share of the best lag in its neighbourhood.
+const TOP_SHARE: f64 = 0.8;
+/// Offsets this small (seconds) are not held to beat lag 0 by whole bursts: a burst lasts longer than that.
+const TINY: i64 = 20;
+/// An estimate of 0 (seconds, to within this) is no offset: clocks that agree to the second need no correction.
+const SNAP: i64 = 1;
 /// Most shot pairs looked at for one body pair (more are thinned by a stride).
 const MAX_PAIRS: usize = 30_000_000;
 /// Half width of the density kernel of the fine search (seconds).
@@ -65,15 +88,20 @@ const SIMUL: i64 = 6;
 
 /// Two shots of one body this far apart (seconds, at least) are never one run: adapted to the body's own pace.
 const RUN_GAP_MIN: i64 = 30;
-const RUN_GAP_MAX: i64 = 150;
+const RUN_GAP_MAX: i64 = 90;
 /// Runs this close (seconds) in time may join.
 const LINK_GAP: i64 = 45;
 /// Without embeddings, runs of two bodies join when they overlap within this many seconds.
 const OVERLAP_TOL: i64 = 5;
-/// CLIP image–image cosine: below it the next frame is another picture (new run)…
-pub const SPLIT_SIM: f32 = 0.72;
+/// CLIP image–image cosine, measured on a real wedding (ViT-B/32 LAION-2B): frames of one body within 20 s have a
+/// median of 0.81 (a quarter under 0.69, a tenth under 0.59), pairs half an hour apart a median of 0.48 (nine in ten
+/// under 0.64). Below this the next frame is another picture (new run)…
+pub const SPLIT_SIM: f32 = 0.52;
 /// … and at or above it two runs are the same thing.
-pub const LINK_SIM: f32 = 0.80;
+pub const LINK_SIM: f32 = 0.62;
+/// The same two limits for the cheap look signatures ([`crate::look::similarity`]).
+pub const SPLIT_LOOK: f32 = 0.50;
+pub const LINK_LOOK: f32 = 0.62;
 /// Photos the moments of one call cover at most.
 const MAX_PHOTOS: usize = 200_000;
 /// Smallest CLIP image–text cosine that names a moment.
@@ -101,6 +129,59 @@ pub struct State {
     pub last: Option<Arc<MomentSet>>,
     cache: Option<(u64, Arc<MomentSet>)>,
     vocab: Option<Option<Arc<Vec<(String, Vec<f32>)>>>>,
+    /// Cheap look signatures of the photos the search index has no embedding for.
+    pub looks: Arc<Looks>,
+}
+
+/// The look signatures ([`crate::look`]) read so far, by photo (with the content key they were read for).
+#[derive(Default)]
+pub struct Looks {
+    map: std::sync::Mutex<HashMap<PhotoId, (String, Option<Arc<Vec<f32>>>)>>,
+    running: std::sync::atomic::AtomicBool,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl Looks {
+    /// Changes whenever signatures were added (the list is keyed on it).
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `Some(None)`: tried and unreadable (not tried again for this content).
+    fn get(&self, id: PhotoId, key: &str) -> Option<Option<Arc<Vec<f32>>>> {
+        let m = self.map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        m.get(&id).filter(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    fn put(&self, id: PhotoId, key: String, v: Option<Vec<f32>>) {
+        self.map.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id, (key, v.map(Arc::new)));
+    }
+
+    fn bump(&self) {
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// One photo whose look is still to be read: its cached grid tile, else its embedded preview.
+struct LookJob {
+    id: PhotoId,
+    key: String,
+    tile: Option<String>,
+    pixels: Option<crate::vision::PixelSource>,
+}
+
+impl LookJob {
+    fn run(&self) -> Option<Vec<f32>> {
+        if let Some(tile) = &self.tile
+            && let Ok(bytes) = std::fs::read(tile)
+            && let Some(v) = crate::look::from_jpeg(&bytes)
+        {
+            return Some(v);
+        }
+        let img = self.pixels.as_ref()?.load(96).ok()?;
+        let v = crate::look::from_rgb8(img.width, img.height, &img.data);
+        (!v.is_empty()).then_some(v)
+    }
 }
 
 // ---------------------------------------------------------------- the pure core
@@ -128,6 +209,17 @@ pub struct DayOffset {
     /// How far the peak stands over the background (deviations).
     pub z: f64,
     pub shots: usize,
+    /// The body's bursts that line up with the main camera at this offset, of its `bursts` in the day (the evidence).
+    pub matched: usize,
+    pub bursts: usize,
+    /// The body's times were synced in the catalog: never moved.
+    pub synced: bool,
+}
+
+impl DayOffset {
+    fn none(shots: usize) -> Self {
+        DayOffset { seconds: 0, found: false, pinned: false, z: 0.0, shots, matched: 0, bursts: 0, synced: false }
+    }
 }
 
 /// The result of [`cluster`].
@@ -162,6 +254,17 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() { 0.0 } else { a.iter().zip(b).map(|(x, y)| x * y).sum() }
 }
 
+/// How alike two looks are: the cosine of two CLIP vectors, [`crate::look::similarity`] of two cheap signatures
+/// (0 for two of different kinds).
+fn sim(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() == crate::look::LOOK_DIM && b.len() == crate::look::LOOK_DIM { crate::look::similarity(a, b) } else { dot(a, b) }
+}
+
+/// The (split, link) similarity limits of the kind of look `v` is.
+fn limits(v: &[f32]) -> (f32, f32) {
+    if v.len() == crate::look::LOOK_DIM { (SPLIT_LOOK, LINK_LOOK) } else { (SPLIT_SIM, LINK_SIM) }
+}
+
 /// `v` scaled to unit length (the zero vector stays).
 fn unit(mut v: Vec<f32>) -> Vec<f32> {
     let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -184,23 +287,31 @@ fn centroid<'a>(embs: impl Iterator<Item = &'a [f32]>) -> Option<Vec<f32>> {
         sum.iter_mut().zip(e).for_each(|(s, x)| *s += x);
         n += 1;
     }
-    (n > 0).then(|| unit(sum))
+    if n == 0 {
+        None
+    } else if sum.len() == crate::look::LOOK_DIM {
+        // cheap signatures average; CLIP vectors are directions
+        sum.iter_mut().for_each(|x| *x /= n as f32);
+        Some(sum)
+    } else {
+        Some(unit(sum))
+    }
 }
 
-/// Candidate offsets (seconds `a`'s clock is ahead of `b`'s) and how far each peak stands over its background,
-/// strongest first. Both sorted ascending.
-fn coarse(a: &[i64], b: &[i64]) -> Vec<(i64, f64)> {
+/// Candidate offsets (seconds `a`'s clock is ahead of `b`'s, within ±`reach`) and how far each peak stands over its
+/// background, strongest first. Both sorted ascending.
+fn coarse(a: &[i64], b: &[i64], reach: i64) -> Vec<(i64, f64)> {
     let pairs = a.len().saturating_mul(b.len());
     let stride = if pairs > MAX_PAIRS { ((pairs as f64 / MAX_PAIRS as f64).sqrt().ceil() as usize).max(1) } else { 1 };
-    let nb = (2 * MAX_LAG / BIN + 1) as usize;
+    let nb = (2 * reach / BIN + 1) as usize;
     let mut h = vec![0f64; nb];
     for &ta in a.iter().step_by(stride) {
-        let lo = b.partition_point(|&x| x < ta - MAX_LAG);
+        let lo = b.partition_point(|&x| x < ta - reach);
         for &tb in b.iter().skip(lo).step_by(stride) {
-            if tb > ta + MAX_LAG {
+            if tb > ta + reach {
                 break;
             }
-            let k = ((ta - tb + MAX_LAG) / BIN) as usize;
+            let k = ((ta - tb + reach) / BIN) as usize;
             if let Some(c) = h.get_mut(k) {
                 *c += 1.0;
             }
@@ -241,7 +352,7 @@ fn coarse(a: &[i64], b: &[i64]) -> Vec<(i64, f64)> {
             peaks.push((k, z.get(k).copied().unwrap_or(0.0)));
         }
     }
-    peaks.into_iter().map(|(k, zv)| (k as i64 * BIN - MAX_LAG + BIN / 2, zv)).collect()
+    peaks.into_iter().map(|(k, zv)| (k as i64 * BIN - reach + BIN / 2, zv)).collect()
 }
 
 /// `c0` refined to the second: the shift (within [`FINE_REACH`]) at which `a`'s shot times best fall on `b`'s
@@ -282,31 +393,159 @@ fn look_alike(a: &[(i64, Option<&[f32]>)], b: &[(i64, Option<&[f32]>)], o: i64) 
         let Some(ea) = ea else { continue };
         n += 1;
         let lo = b.partition_point(|(x, _)| *x < t - o - SIMUL);
-        let best = b.iter().skip(lo).take_while(|(x, _)| *x <= t - o + SIMUL).filter_map(|(_, e)| e.map(|e| dot(ea, e))).fold(0.0f32, f32::max);
+        let best = b.iter().skip(lo).take_while(|(x, _)| *x <= t - o + SIMUL).filter_map(|(_, e)| e.map(|e| sim(ea, e))).fold(0.0f32, f32::max);
         total += best;
     }
     if n == 0 { 0.0 } else { total / n as f32 }
 }
 
-/// The offset of body `a` against body `b` (both `(time, embedding)` ascending): `None` when nothing stands out.
-fn estimate(a: &[(i64, Option<&[f32]>)], b: &[(i64, Option<&[f32]>)]) -> Option<(i64, f64)> {
-    let (ta, tb): (Vec<i64>, Vec<i64>) = (a.iter().map(|s| s.0).collect(), b.iter().map(|s| s.0).collect());
-    let peaks = coarse(&ta, &tb);
-    let visual = a.iter().any(|s| s.1.is_some()) && b.iter().any(|s| s.1.is_some());
-    let mut best: Option<(f64, i64, f64)> = None;
-    for (c0, z) in peaks.into_iter().filter(|(_, z)| *z >= MIN_Z) {
-        let o = fine(&ta, &tb, c0);
-        // what the look of the frames adds: a coincidence of times that looks nothing alike counts for less
-        let rank = if visual { z * (0.5 + f64::from(look_alike(a, b, o))) } else { z };
-        if best.is_none_or(|(r, _, _)| rank > r) {
-            best = Some((rank, o, z));
+/// A body's shot times (ascending) cut into bursts: a pause of [`BURST_GAP`] seconds ends one.
+fn bursts_of(t: &[i64]) -> Vec<&[i64]> {
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    for i in 1..=t.len() {
+        let end = i == t.len() || t.get(i).zip(t.get(i - 1)).is_some_and(|(a, b)| a - b > BURST_GAP);
+        if end {
+            if let Some(b) = t.get(from..i) {
+                out.push(b);
+            }
+            from = i;
         }
     }
-    best.map(|(_, o, z)| (o, z))
+    out
+}
+
+/// For every lag in `-MAX_LAG..=MAX_LAG` (index `lag + MAX_LAG`): how many of `bursts` line up with `b` once `lag` is
+/// taken off. A burst counts by the share of its shots that have one of `b`'s within [`SIMUL`] seconds (so a burst
+/// shot at the same moment counts 1, a burst that only brushes it a fraction, and one long burst is one event).
+fn match_curve(bursts: &[&[i64]], b: &[i64]) -> Vec<f64> {
+    let n = (2 * MAX_LAG + 1) as usize;
+    let mut diff = vec![0f64; n + 1];
+    let total: usize = bursts.iter().map(|x| x.len()).sum();
+    let pairs = total.saturating_mul(b.len());
+    let stride = if pairs > MAX_PAIRS { pairs.div_ceil(MAX_PAIRS) } else { 1 };
+    let mut add = |lo: i64, hi: i64, w: f64| {
+        let (lo, hi) = (lo.max(-MAX_LAG), hi.min(MAX_LAG));
+        if lo <= hi {
+            if let Some(d) = diff.get_mut((lo + MAX_LAG) as usize) {
+                *d += w;
+            }
+            if let Some(d) = diff.get_mut((hi + MAX_LAG + 1) as usize) {
+                *d -= w;
+            }
+        }
+    };
+    for burst in bursts {
+        let w = 1.0 / burst.len().max(1) as f64;
+        for &t in *burst {
+            let lo = b.partition_point(|&x| x < t - MAX_LAG - SIMUL);
+            // the lags at which some shot of `b` is within SIMUL of this one: its intervals, merged (they come latest first)
+            let mut cur: Option<(i64, i64)> = None;
+            for &x in b.iter().skip(lo).step_by(stride) {
+                if x > t + MAX_LAG + SIMUL {
+                    break;
+                }
+                let (il, ih) = (t - x - SIMUL, t - x + SIMUL);
+                cur = match cur {
+                    Some((cl, ch)) if ih + 1 >= cl => Some((il.min(cl), ch)),
+                    Some((cl, ch)) => {
+                        add(cl, ch, w);
+                        Some((il, ih))
+                    }
+                    None => Some((il, ih)),
+                };
+            }
+            if let Some((cl, ch)) = cur {
+                add(cl, ch, w);
+            }
+        }
+    }
+    let mut run = 0f64;
+    diff.iter()
+        .take(n)
+        .map(|d| {
+            run += d;
+            run.max(0.0)
+        })
+        .collect()
+}
+
+/// What [`estimate`] found.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Estimate {
+    offset: i64,
+    z: f64,
+    matched: usize,
+    bursts: usize,
+}
+
+/// The offset of body `a` against body `b` (both `(time, embedding)` ascending), `None` when the evidence isn't
+/// strong (or there are too few events to say anything): the clocks are then taken as equal.
+fn estimate(a: &[(i64, Option<&[f32]>)], b: &[(i64, Option<&[f32]>)]) -> Option<Estimate> {
+    let (ta, tb): (Vec<i64>, Vec<i64>) = (a.iter().map(|s| s.0).collect(), b.iter().map(|s| s.0).collect());
+    let bursts = bursts_of(&ta);
+    let nb = bursts.len();
+    if nb < MIN_BURSTS {
+        return None;
+    }
+    let curve = match_curve(&bursts, &tb);
+    let at = |lag: i64, r: i64| -> f64 {
+        let (lo, hi) = ((lag - r + MAX_LAG).clamp(0, 2 * MAX_LAG) as usize, (lag + r + MAX_LAG).clamp(0, 2 * MAX_LAG) as usize);
+        curve.get(lo..=hi).map_or(0.0, |w| w.iter().copied().fold(0.0, f64::max))
+    };
+    let len = curve.len().max(1) as f64;
+    let mean = curve.iter().sum::<f64>() / len;
+    let sd = (curve.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / len).sqrt().max(1e-9);
+    // what "no correction" already lines up
+    let m0 = at(0, SIMUL / 2);
+    let visual = a.iter().any(|s| s.1.is_some()) && b.iter().any(|s| s.1.is_some());
+    let mut cands: Vec<(i64, f64)> = Vec::new();
+    for (reach, peaks) in [(NEAR_LAG, coarse(&ta, &tb, NEAR_LAG)), (MAX_LAG, coarse(&ta, &tb, MAX_LAG))] {
+        for (c0, z) in peaks.into_iter().filter(|(_, z)| *z >= MIN_Z) {
+            let o = fine(&ta, &tb, c0);
+            if o.abs() <= reach && !cands.iter().any(|(p, _)| (p - o).abs() <= SIMUL) {
+                cands.push((o, z));
+            }
+        }
+    }
+    let mut best: Option<(f64, Estimate)> = None;
+    for (o, z) in cands {
+        if o.abs() < SNAP {
+            continue;
+        }
+        let m = at(o, SIMUL / 2);
+        let near = o.abs() <= NEAR_LAG;
+        // the best lag around it: a peak of the shot pairs that isn't the top of what the bursts line up on is a coincidence
+        let around = if near { at(0, NEAR_LAG) } else { curve.iter().copied().fold(0.0, f64::max) };
+        let share = if near { NEAR_SHARE } else { FAR_SHARE };
+        let sigma = (m - mean) / sd;
+        let strong = nb >= MIN_BURSTS
+            && m >= MIN_BURSTS as f64
+            && m >= share * nb as f64
+            // (a few seconds off the lag 0 can't be told from it by bursts: the shot pairs and the other limits decide)
+            && (o.abs() <= TINY || m - m0 >= MIN_GAIN + 0.1 * nb as f64)
+            && sigma >= if near { MIN_SIGMA } else { FAR_SIGMA }
+            && m >= TOP_SHARE * around
+            && (near || (m >= 2.0 * MIN_BURSTS as f64 && z >= 2.0 * MIN_Z));
+        if !strong {
+            continue;
+        }
+        // what the look of the frames adds: a coincidence of times that looks nothing alike counts for less
+        let rank = if visual { z * (0.5 + f64::from(look_alike(a, b, o))) } else { z };
+        if best.is_none_or(|(r, _)| rank > r) {
+            best = Some((rank, Estimate { offset: o, z, matched: m.round() as usize, bursts: nb }));
+        }
+    }
+    best.map(|(_, e)| e)
 }
 
 /// Offsets, runs and moments of `shots`. `pins[cam]`: an offset set by hand. Deterministic.
 pub fn cluster(shots: &[Shot<'_>], ncams: usize, pins: &[Option<i64>]) -> Clusters {
+    cluster_with(shots, ncams, pins, &[])
+}
+
+/// [`cluster`] where `synced[cam]` says the body's capture times were synced in the catalog (it is never moved).
+pub fn cluster_with(shots: &[Shot<'_>], ncams: usize, pins: &[Option<i64>], synced: &[bool]) -> Clusters {
     let mut out = Clusters { corrected: shots.iter().map(|s| s.t).collect(), ..Default::default() };
     if shots.is_empty() {
         return out;
@@ -351,13 +590,17 @@ pub fn cluster(shots: &[Shot<'_>], ncams: usize, pins: &[Option<i64>]) -> Cluste
                 continue;
             }
             let pin = pins.get(c).copied().flatten();
+            let is_synced = synced.get(c).copied().unwrap_or(false);
+            let base = DayOffset { synced: is_synced, ..DayOffset::none(v.len()) };
             let off = match pin {
-                Some(p) => DayOffset { seconds: p, found: false, pinned: true, z: 0.0, shots: v.len() },
+                Some(p) => DayOffset { seconds: p, pinned: true, ..base },
+                // time-synced in the catalog: its clock is right, whatever the shooting looks like
+                None if is_synced => base,
                 None if v.len() >= MIN_SHOTS && main_stream.len() >= MIN_SHOTS => match estimate(&stream(c), &main_stream) {
-                    Some((o, z)) => DayOffset { seconds: o, found: true, pinned: false, z, shots: v.len() },
-                    None => DayOffset { seconds: 0, found: false, pinned: false, z: 0.0, shots: v.len() },
+                    Some(e) => DayOffset { seconds: e.offset, found: true, z: e.z, matched: e.matched, bursts: e.bursts, ..base },
+                    None => base,
                 },
-                None => DayOffset { seconds: 0, found: false, pinned: false, z: 0.0, shots: v.len() },
+                None => base,
             };
             if let Some(slot) = offsets.get_mut(c) {
                 *slot = Some(off);
@@ -387,18 +630,14 @@ struct Run {
     cen: Option<Vec<f32>>,
 }
 
-fn find(parent: &mut [usize], mut x: usize) -> usize {
-    while let Some(&p) = parent.get(x) {
-        if p == x {
-            break;
-        }
-        let gp = parent.get(p).copied().unwrap_or(p);
-        if let Some(slot) = parent.get_mut(x) {
-            *slot = gp;
-        }
-        x = gp;
-    }
-    x
+/// What a moment is made of so far.
+struct Group {
+    end: i64,
+    /// The runs in it, in the order they joined.
+    runs: Vec<usize>,
+    /// Mean look of its frames, with how many frames went into it.
+    cen: Option<(Vec<f32>, usize)>,
+    cams: Vec<usize>,
 }
 
 fn moments_of(shots: &[Shot<'_>], ncams: usize, at: &[i64]) -> Vec<Vec<usize>> {
@@ -421,11 +660,13 @@ fn moments_of(shots: &[Shot<'_>], ncams: usize, at: &[i64]) -> Vec<Vec<usize>> {
             let split = match cur.last() {
                 None => false,
                 Some(&p) if time(i) - time(p) > run_gap => true,
-                Some(_) => {
-                    // the picture changed: unlike the last few frames
+                Some(&p) => {
+                    // the picture changed: unlike the last few frames *and* unlike the last one (a wide shot after a detail
+                    // is the same subject; the next frame of something else is not)
                     let recent = centroid(cur.iter().rev().take(4).filter_map(|&j| shots.get(j).and_then(|s| s.emb)));
-                    match (recent, shots.get(i).and_then(|s| s.emb)) {
-                        (Some(r), Some(e)) => dot(&r, e) < SPLIT_SIM,
+                    let last = shots.get(p).and_then(|s| s.emb);
+                    match (recent, last, shots.get(i).and_then(|s| s.emb)) {
+                        (Some(r), Some(l), Some(e)) if r.len() == e.len() && l.len() == e.len() => sim(&r, e).max(sim(l, e)) < limits(e).0,
                         _ => false,
                     }
                 }
@@ -438,48 +679,63 @@ fn moments_of(shots: &[Shot<'_>], ncams: usize, at: &[i64]) -> Vec<Vec<usize>> {
         flush(&mut cur, &mut runs);
     }
     runs.sort_by_key(|r| (r.start, r.end, r.cam));
-    let mut parent: Vec<usize> = (0..runs.len()).collect();
+    // runs join, in time order, the moment they look like (the run is compared with the moment's mean look, so a
+    // moment can't drift from one picture to another one run at a time)
+    let mut groups: Vec<Group> = Vec::new();
     let mut active: Vec<usize> = Vec::new();
-    for j in 0..runs.len() {
-        let Some(rj) = runs.get(j) else { continue };
-        active.retain(|&i| runs.get(i).is_some_and(|ri| ri.end + LINK_GAP >= rj.start));
-        for &i in &active {
-            let Some(ri) = runs.get(i) else { continue };
-            let gap = (rj.start - ri.end).max(0);
-            let alike = match (&ri.cen, &rj.cen) {
-                (Some(a), Some(b)) => gap <= LINK_GAP && dot(a, b) >= LINK_SIM,
-                // no pictures to compare: bodies that shot at the same time
-                _ => !visual_pair(ri, rj) && ri.cam != rj.cam && gap <= OVERLAP_TOL,
-            };
-            if alike {
-                let (a, b) = (find(&mut parent, i), find(&mut parent, j));
-                if a != b
-                    && let Some(slot) = parent.get_mut(a.max(b))
-                {
-                    *slot = a.min(b);
+    for (j, rj) in runs.iter().enumerate() {
+        active.retain(|&g| groups.get(g).is_some_and(|g| g.end + LINK_GAP >= rj.start));
+        let mut best: Option<(f32, usize)> = None;
+        for &g in &active {
+            let Some(gr) = groups.get(g) else { continue };
+            let gap = (rj.start - gr.end).max(0);
+            let score = match (&gr.cen, &rj.cen) {
+                (Some((a, _)), Some(b)) if a.len() == b.len() => {
+                    let s = sim(a, b);
+                    (gap <= LINK_GAP && s >= limits(b).1).then_some(s)
                 }
+                // no pictures to compare: bodies that shot at the same time
+                _ => (gap <= OVERLAP_TOL && gr.cams.iter().any(|&c| c != rj.cam)).then_some(0.0),
+            };
+            if let Some(s) = score
+                && best.is_none_or(|(b, _)| s > b)
+            {
+                best = Some((s, g));
             }
         }
-        active.push(j);
-    }
-    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for i in 0..runs.len() {
-        let root = find(&mut parent, i);
-        if let Some(r) = runs.get(i) {
-            groups.entry(root).or_default().extend(r.members.iter().copied());
+        match best {
+            Some((_, g)) => {
+                if let Some(gr) = groups.get_mut(g) {
+                    gr.end = gr.end.max(rj.end);
+                    gr.runs.push(j);
+                    if !gr.cams.contains(&rj.cam) {
+                        gr.cams.push(rj.cam);
+                    }
+                    gr.cen = match (gr.cen.take(), &rj.cen) {
+                        (Some((a, n)), Some(b)) if a.len() == b.len() => {
+                            let m = rj.members.len().max(1);
+                            let mix: Vec<f32> = a.iter().zip(b).map(|(x, y)| (x * n as f32 + y * m as f32) / (n + m) as f32).collect();
+                            Some((if mix.len() == crate::look::LOOK_DIM { mix } else { unit(mix) }, n + m))
+                        }
+                        (None, Some(b)) => Some((b.clone(), rj.members.len().max(1))),
+                        (a, _) => a,
+                    };
+                }
+            }
+            None => {
+                active.push(groups.len());
+                groups.push(Group { end: rj.end, runs: vec![j], cen: rj.cen.clone().map(|c| (c, rj.members.len().max(1))), cams: vec![rj.cam] });
+            }
         }
     }
-    let mut moments: Vec<Vec<usize>> = groups.into_values().collect();
+    let mut moments: Vec<Vec<usize>> =
+        groups.iter().map(|g| g.runs.iter().filter_map(|&r| runs.get(r)).flat_map(|r| r.members.iter().copied()).collect()).collect();
     for m in &mut moments {
         m.sort_by_key(|&i| (time(i), id(i)));
     }
+    moments.retain(|m| !m.is_empty());
     moments.sort_by_key(|m| m.first().map(|&i| (time(i), id(i))));
     moments
-}
-
-/// Both runs have a picture to compare (then the pictures decide, not the clock alone).
-fn visual_pair(a: &Run, b: &Run) -> bool {
-    a.cen.is_some() && b.cen.is_some()
 }
 
 /// The closest of `vocab` to `cen` (unit vectors) when it is close enough to say.
@@ -490,25 +746,31 @@ pub fn guess_label(cen: &[f32], vocab: &[(String, Vec<f32>)]) -> Option<String> 
 
 /// The scenes a moment may be named after: `(short name, what CLIP is asked)`.
 pub const SCENES: &[(&str, &str)] = &[
-    ("rings", "a photo of a couple exchanging wedding rings"),
-    ("kiss", "a photo of a wedding first kiss"),
-    ("vows", "a photo of a couple saying their vows"),
+    ("getting ready", "a photo of a bride getting ready, hair and makeup with her bridesmaids"),
+    ("groom prep", "a photo of a groom and groomsmen getting ready in suits"),
+    ("dress", "a photo of a wedding dress hanging up"),
+    ("details", "a close-up photo of wedding details: shoes, invitations, perfume, flowers"),
+    ("rings", "a close-up photo of wedding rings"),
+    ("first look", "a photo of a groom seeing his bride for the first time"),
+    ("portraits", "a posed portrait of a bride and groom outdoors"),
+    ("bridal party", "a posed group photo of a bridal party and groomsmen"),
+    ("family", "a posed family portrait at a wedding"),
+    ("guests", "a photo of wedding guests seated waiting for the ceremony"),
     ("aisle", "a photo of a bride walking down the aisle"),
-    ("ceremony", "a photo of a wedding ceremony"),
-    ("dance", "a photo of a wedding first dance"),
-    ("cake", "a photo of a couple cutting the wedding cake"),
+    ("ceremony", "a photo of a wedding ceremony at the altar"),
+    ("vows", "a photo of a couple saying their vows"),
+    ("kiss", "a photo of a wedding first kiss"),
+    ("recessional", "a photo of newlyweds walking back up the aisle as guests cheer"),
+    ("cocktail hour", "a photo of guests mingling with drinks at a cocktail hour"),
+    ("decor", "a photo of wedding reception decorations and table settings"),
+    ("dinner", "a photo of guests eating dinner at a reception"),
+    ("entrance", "a photo of newlyweds entering a wedding reception"),
     ("toast", "a photo of people giving a toast and raising glasses"),
     ("speech", "a photo of a person giving a speech with a microphone"),
+    ("first dance", "a photo of a couple's first dance"),
+    ("cake", "a photo of a couple cutting the wedding cake"),
+    ("dance floor", "a photo of guests dancing at a wedding party"),
     ("bouquet", "a photo of a bouquet toss"),
-    ("group", "a posed group photo of wedding guests"),
-    ("family", "a posed family portrait at a wedding"),
-    ("bride", "a portrait of a bride in a wedding dress"),
-    ("groom", "a portrait of a groom in a suit"),
-    ("prep", "a photo of a bride getting ready, hair and makeup"),
-    ("details", "a close-up photo of wedding details, rings, shoes, invitations"),
-    ("decor", "a photo of wedding decorations and table settings"),
-    ("dinner", "a photo of guests eating dinner at a reception"),
-    ("party", "a photo of guests dancing at a wedding party"),
     ("exit", "a photo of a couple leaving a wedding with sparklers"),
 ];
 
@@ -531,6 +793,11 @@ pub struct Camera {
     /// The main camera of the biggest day (its offset is 0 by definition).
     pub main: bool,
     pub confidence: f64,
+    /// The body's capture times were synced in the catalog (`photo.syncTime`): its offset stays 0.
+    pub synced: bool,
+    /// The evidence of an estimated offset: bursts of this body lined up with the main camera, of its bursts in the day.
+    pub matched: usize,
+    pub bursts: usize,
 }
 
 /// One moment.
@@ -689,6 +956,94 @@ impl Session {
             )
     }
 
+    /// What each of `ids` looks like, by position: its CLIP embedding when the search index has one, else the cheap
+    /// signature of its tile or preview if that has been read (the missing ones are read in the background).
+    pub fn moment_vectors(&mut self, ids: &[PhotoId]) -> Vec<Option<Vec<f32>>> {
+        let mut embs = self.moment_embeddings(ids);
+        let lacking: Vec<PhotoId> = ids.iter().zip(&embs).filter(|(_, e)| e.is_none()).map(|(i, _)| *i).collect();
+        if !lacking.is_empty() {
+            self.moment_looks_start(&lacking);
+            for (id, e) in ids.iter().zip(embs.iter_mut()) {
+                if e.is_none()
+                    && let Some(p) = self.catalog.photo(*id)
+                    && let Some(Some(v)) = self.moments.looks.get(*id, &crate::media::content_key(p))
+                {
+                    *e = Some(v.as_ref().clone());
+                }
+            }
+        }
+        embs
+    }
+
+    /// The photos of `ids` the search index has no embedding for and whose look is still to be read, as jobs (a photo
+    /// with neither a cached grid tile nor an embedded preview to read has none).
+    fn look_jobs(&mut self, ids: &[PhotoId]) -> Vec<LookJob> {
+        let mut jobs = Vec::new();
+        for id in ids {
+            let Some(p) = self.catalog.photo(*id) else { continue };
+            let key = crate::media::content_key(p);
+            if self.moments.looks.get(*id, &key).is_some() {
+                continue;
+            }
+            let tile = self.grid_tile_path(*id);
+            let pixels = self.pixel_source(*id, 96).filter(|px| px.embedded.is_some() || px.file.is_some());
+            if tile.is_some() || pixels.is_some() {
+                jobs.push(LookJob { id: *id, key, tile, pixels });
+            }
+        }
+        jobs
+    }
+
+    /// Read the look of every photo of `ids` that has none yet, now (the commands wait for it; the grid starts
+    /// [`Session::moment_looks_start`] instead).
+    pub fn moment_looks_wait(&mut self, ids: &[PhotoId]) {
+        use rayon::prelude::*;
+        let embs = self.moment_embeddings(ids);
+        let lacking: Vec<PhotoId> = ids.iter().zip(&embs).filter(|(_, e)| e.is_none()).map(|(i, _)| *i).collect();
+        let jobs = self.look_jobs(&lacking);
+        if jobs.is_empty() {
+            return;
+        }
+        let done: Vec<(PhotoId, String, Option<Vec<f32>>)> = jobs.par_iter().map(|j| (j.id, j.key.clone(), j.run())).collect();
+        for (id, key, v) in done {
+            self.moments.looks.put(id, key, v);
+        }
+        self.moments.looks.bump();
+    }
+
+    /// Read the looks `ids` lack on a background thread (one at a time); the generation changes as they come in.
+    pub fn moment_looks_start(&mut self, ids: &[PhotoId]) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::sync::atomic::Ordering;
+            if self.moments.looks.running.load(Ordering::Relaxed) {
+                return;
+            }
+            let jobs = self.look_jobs(ids);
+            if jobs.is_empty() {
+                return;
+            }
+            let looks = self.moments.looks.clone();
+            looks.running.store(true, Ordering::Relaxed);
+            let l2 = looks.clone();
+            let spawned = std::thread::Builder::new().name("moment-looks".into()).spawn(move || {
+                for (n, job) in jobs.iter().enumerate() {
+                    l2.put(job.id, job.key.clone(), job.run());
+                    if n % 200 == 199 {
+                        l2.bump();
+                    }
+                }
+                l2.bump();
+                l2.running.store(false, Ordering::Relaxed);
+            });
+            if spawned.is_err() {
+                looks.running.store(false, Ordering::Relaxed);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = ids;
+    }
+
     fn moment_vocab(&mut self) -> Option<Arc<Vec<(String, Vec<f32>)>>> {
         if let Some(v) = &self.moments.vocab {
             return v.clone();
@@ -741,25 +1096,49 @@ impl Session {
         let mut cams: Vec<(String, String, usize)> = Vec::new();
         let mut timed: Vec<(PhotoId, i64, usize)> = Vec::new();
         let mut untimed: Vec<PhotoId> = Vec::new();
+        // a model with one serial among its photos: the photos that don't record it are that body (old imports)
+        let mut serials: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
+        for id in ids {
+            if let Some(p) = self.catalog.photo(*id)
+                && !p.meta.serial.trim().is_empty()
+            {
+                serials.entry(p.meta.camera.trim().to_lowercase()).or_default().insert(p.meta.serial.trim().to_string());
+            }
+        }
+        let mut changed: Vec<usize> = Vec::new();
         for id in ids {
             let Some(p) = self.catalog.photo(*id) else { continue };
             let Some(t) = p.captured.as_deref().and_then(iso_seconds) else {
                 untimed.push(*id);
                 continue;
             };
-            let key = camera_key(&p.meta);
+            let model = p.meta.camera.trim().to_lowercase();
+            let key = match serials.get(&model) {
+                Some(one) if one.len() == 1 && p.meta.serial.trim().is_empty() => {
+                    one.iter().next().map_or_else(|| camera_key(&p.meta), |s| format!("{model}#{s}"))
+                }
+                _ => camera_key(&p.meta),
+            };
             let c = *cam_index.entry(key.clone()).or_insert_with(|| {
                 cams.push((key.clone(), p.meta.camera.trim().to_string(), 0));
+                changed.push(0);
                 cams.len() - 1
             });
             if let Some(slot) = cams.get_mut(c) {
                 slot.2 += 1;
             }
+            // synced in the catalog (photo.syncTime / photo.setCaptureTime keep the camera's own time)
+            if (p.captured_changed || p.captured_original.is_some())
+                && let Some(n) = changed.get_mut(c)
+            {
+                *n += 1;
+            }
             timed.push((*id, t, c));
         }
+        let synced: Vec<bool> = cams.iter().zip(&changed).map(|((_, _, n), c)| *c > 0 && *c * 2 >= *n).collect();
         let pins: Vec<Option<i64>> = cams.iter().map(|(k, _, _)| self.moments.prefs.offsets.get(k).copied()).collect();
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (timed.len(), untimed.len(), self.vision.generation, &pins).hash(&mut h);
+        (timed.len(), untimed.len(), self.vision.generation, self.moments.looks.generation(), &pins, &synced).hash(&mut h);
         for (id, t, c) in &timed {
             (id.0, t, c).hash(&mut h);
         }
@@ -771,11 +1150,12 @@ impl Session {
             return set.clone();
         }
         let timed_ids: Vec<PhotoId> = timed.iter().map(|t| t.0).collect();
-        let embs = self.moment_embeddings(&timed_ids);
+        let embs = self.moment_vectors(&timed_ids);
         let shots: Vec<Shot<'_>> = timed.iter().zip(&embs).map(|((id, t, c), e)| Shot { id: *id, t: *t, cam: *c, emb: e.as_deref() }).collect();
-        let found = cluster(&shots, cams.len(), &pins);
+        let found = cluster_with(&shots, cams.len(), &pins, &synced);
         // labels: only with pictures and the search model
-        let vocab = if found.visual { self.moment_vocab() } else { None };
+        let clip = shots.iter().any(|s| s.emb.is_some_and(|e| e.len() != crate::look::LOOK_DIM));
+        let vocab = if clip { self.moment_vocab() } else { None };
         let mut moments = Vec::new();
         for m in &found.moments {
             let (Some(&f), Some(&l)) = (m.first(), m.last()) else { continue };
@@ -815,6 +1195,9 @@ impl Session {
                     found: off.is_some_and(|o| o.found),
                     main: day.is_some_and(|d| d.main == c),
                     confidence: off.map_or(0.0, |o| o.z),
+                    synced: synced.get(c).copied().unwrap_or(false),
+                    matched: off.map_or(0, |o| o.matched),
+                    bursts: off.map_or(0, |o| o.bursts),
                 }
             })
             .collect();

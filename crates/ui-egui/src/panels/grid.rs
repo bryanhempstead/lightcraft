@@ -663,7 +663,11 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &spoken));
     if app.ui.settings.grid_tooltips && resp.hovered() {
         // Grid View Options ▸ Show Image Info Tooltips: name, size, capture date, exposure
-        resp.clone().on_hover_text(cell_tooltip(&photo, app.ui.settings.clock_24h));
+        let mut tip = cell_tooltip(&photo, app.ui.settings.clock_24h);
+        if let Some(t) = crate::moments_ui::tile_time(app, id) {
+            tip.push_str(&format!("\nmoments clock: {t}"));
+        }
+        resp.clone().on_hover_text(tip);
     }
     let active = state == lightcraft_engine::SelectionState::Active;
     let p = ui.painter();
@@ -738,11 +742,13 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
                 .collect();
                 if parts.is_empty() { "—".to_string() } else { parts.join(" · ") }
             }
-            "date" => photo
-                .captured
-                .as_deref()
-                .map(|c| lightcraft_catalog::dates::display_time_h(c, app.ui.settings.clock_24h))
-                .unwrap_or_else(|| crate::i18n::tr("No date").into()),
+            "date" => crate::moments_ui::tile_time(app, id).unwrap_or_else(|| {
+                photo
+                    .captured
+                    .as_deref()
+                    .map(|c| lightcraft_catalog::dates::display_time_h(c, app.ui.settings.clock_24h))
+                    .unwrap_or_else(|| crate::i18n::tr("No date").into())
+            }),
             _ => photo.file_name.rsplit_once('.').map(|(n, _)| n.to_string()).unwrap_or(photo.file_name.clone()),
         };
         let name = if app.ui.settings.grid_index { format!("{}  {name}", index + 1) } else { name };
@@ -755,7 +761,9 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
     }
     if square && app.ui.settings.grid_expanded {
         // second header line: dimensions and capture date
-        let date = photo.captured.as_deref().map(|c| lightcraft_catalog::dates::display_time_h(c, app.ui.settings.clock_24h)).unwrap_or_default();
+        let date = crate::moments_ui::tile_time(app, id)
+            .or_else(|| photo.captured.as_deref().map(|c| lightcraft_catalog::dates::display_time_h(c, app.ui.settings.clock_24h)))
+            .unwrap_or_default();
         let line =
             if date.is_empty() { format!("{} × {}", photo.width, photo.height) } else { format!("{} × {}  ·  {date}", photo.width, photo.height) };
         let g = p.layout_no_wrap(line, t.font(9.5), Color32::PLACEHOLDER);

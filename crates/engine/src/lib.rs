@@ -68,6 +68,7 @@ pub mod merge;
 pub mod merge_find;
 pub mod merge_prefs;
 pub mod merge_redo;
+pub mod look;
 pub mod moments;
 pub mod originals;
 pub mod pano_hint;
@@ -1352,7 +1353,7 @@ impl Session {
         }
         if self.moments_active() {
             // moments.: the clock offsets and the search index's pictures change the order
-            key.1.push_str(&format!("|moments {} {}", self.moments.rev, self.vision.generation));
+            key.1.push_str(&format!("|moments {} {} {}", self.moments.rev, self.vision.generation, self.moments.looks.generation()));
         }
         if self.visible_key.as_ref() != Some(&key) && self.source == LibrarySource::Merges {
             // merges.: the groups of a folder or collection, then its merged photos (no filter)

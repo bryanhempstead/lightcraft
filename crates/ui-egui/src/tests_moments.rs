@@ -171,3 +171,23 @@ fn the_clock_setting_in_settings_flips_the_moment_headers() {
     settle(&mut h);
     assert!(label(&h).ends_with(". 2:00 pm"), "{}", label(&h));
 }
+
+/// With moments on, a tile whose camera's clock was corrected shows the corrected time and where the camera's own clock
+/// had it; a tile that wasn't moved keeps its own; off, no tile changes. It follows the 12 / 24 hr setting.
+#[test]
+fn tiles_show_the_corrected_time_with_the_cameras_own_beside_it() {
+    let (mut h, ids) = wedding();
+    request(&mut h, "engine.execute", json!({"command": "moments.setOffset", "params": {"camera": "ilce-7m4", "seconds": 47}}));
+    // (the odd photos are the second shooter's; the first is the main camera's)
+    let (main_id, second_id) = (ids[0], ids[1]);
+    assert_eq!(crate::moments_ui::tile_time(&h.app, second_id), None, "moments are off: tiles show their own time");
+    click(&mut h, "check:gridMoments");
+    settle(&mut h);
+    assert_eq!(crate::moments_ui::tile_time(&h.app, main_id), None, "the main camera's time is not moved");
+    let t = crate::moments_ui::tile_time(&h.app, second_id).expect("the second shooter's tile shows both times");
+    assert!(t.contains(" · was "), "{t}");
+    // 14:00:04 + 47 s on its own clock → 2:00:04 pm corrected, 2:00:51 pm on its own
+    assert_eq!(t, "2:00:04 pm · was 2:00:51 pm");
+    h.app.ui.settings.clock_24h = true;
+    assert_eq!(crate::moments_ui::tile_time(&h.app, second_id).as_deref(), Some("14:00:04 · was 14:00:51"));
+}

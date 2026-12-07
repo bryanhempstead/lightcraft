@@ -22,6 +22,8 @@ fn photos_of(s: &mut Session, c: &str, p: &Value) -> Result<Vec<PhotoId>> {
 
 fn compute(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = photos_of(s, "moments.compute", p)?;
+    // the pictures the search index doesn't hold are read now, so the answer is complete
+    s.moment_looks_wait(&ids);
     let set = s.moment_set(&ids);
     let mut out = set.to_json(super::bool_or(p, "withIds", true));
     out["view"] = json!(s.moments.prefs.view);

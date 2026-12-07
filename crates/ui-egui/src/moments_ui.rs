@@ -63,6 +63,27 @@ pub fn runs(app: &LightcraftApp, ui: &egui::Ui, ids: &[PhotoId], generation: u64
     runs
 }
 
+/// A tile's time while moments show, so the order reads right: the photo's time on the main camera's clock, and where
+/// its own camera's clock said it was when they differ (`2:05:09 pm · was 12:10:09 pm`). `None` when moments are off or
+/// the photo's time wasn't moved (the tile keeps its own).
+pub fn tile_time(app: &LightcraftApp, id: PhotoId) -> Option<String> {
+    if !app.session.moments_active() {
+        return None;
+    }
+    let set = app.session.moments.last.as_ref()?;
+    let corrected = set.corrected(id)?;
+    let own = app.session.catalog.photo(id)?.captured.as_deref().and_then(lightcraft_catalog::dates::iso_seconds)?;
+    if corrected == own {
+        return None;
+    }
+    let h24 = app.ui.settings.clock_24h;
+    let tod = |secs: i64| -> String {
+        let day = secs.rem_euclid(86_400);
+        crate::clock::time_s((day / 3600) as u32, (day % 3600 / 60) as u32, (day % 60) as u32, h24)
+    };
+    Some(format!("{} · was {}", tod(corrected), tod(own)))
+}
+
 /// The clocks bar over the grid while moments show.
 pub fn bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !app.session.moments_active() {
@@ -92,14 +113,30 @@ pub fn bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             child.label(egui::RichText::new(crate::i18n::tr("main.")).color(t.text_dim));
         } else {
             let colour = if cam.found || cam.pinned { t.text } else { t.text_dim };
-            let o = child.label(egui::RichText::new(crate::clock::offset(cam.offset)).color(colour));
+            // no offset is claimed without evidence: the clock is taken as right and the bar says so
+            let text = if cam.pinned || cam.found {
+                crate::clock::offset(cam.offset)
+            } else if cam.synced {
+                crate::i18n::tr("synced.").to_string()
+            } else {
+                crate::i18n::tr("not sure.").to_string()
+            };
+            let o = child.label(egui::RichText::new(text).color(colour));
             crate::widgets::register(child.ctx(), format!("label:momentsOffset{i}"), o.rect);
             o.on_hover_text(if cam.pinned {
-                crate::i18n::tr("Set by hand: this camera's clock is this far ahead of the main camera")
+                crate::i18n::tr("Set by hand: this camera's clock is this far ahead of the main camera").to_string()
             } else if cam.found {
-                crate::i18n::tr("Found by matching what both cameras shot: this camera's clock is this far ahead of the main camera")
+                format!(
+                    "{} ({} of its {} bursts of shooting line up)",
+                    crate::i18n::tr("Found by matching what both cameras shot: this camera's clock is this far ahead of the main camera"),
+                    cam.matched,
+                    cam.bursts
+                )
+            } else if cam.synced {
+                crate::i18n::tr("This camera's times were synced in the catalog: its clock is taken as right").to_string()
             } else {
-                crate::i18n::tr("No match found with the main camera yet: nudge it by hand")
+                crate::i18n::tr("Not enough evidence of a different clock (the two cameras don't shoot the same events at the same seconds): taken as right. Nudge it by hand if it is not")
+                    .to_string()
             });
             if crate::widgets::text_button(&mut child, &format!("momentsMinus{i}"), "−", false).clicked() {
                 nudge = Some((who.clone(), json!({"camera": who, "delta": -step})));

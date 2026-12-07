@@ -73,6 +73,11 @@ impl Session {
         Ok(Value::Array(out))
     }
 
+    /// The path of `id`'s cached grid tile (the largest size cached), if there is one (nothing is rendered).
+    pub(crate) fn grid_tile_path(&self, id: PhotoId) -> Option<String> {
+        self.cached_thumb(id, ThumbSize::Grid).thumb
+    }
+
     /// The cached image of `size` for `id`'s current edits, if there is one.
     fn cached_thumb(&self, id: PhotoId, size: ThumbSize) -> Found {
         let Some(p) = self.catalog.photo(id).filter(|p| !p.deleted) else { return Found::default() };

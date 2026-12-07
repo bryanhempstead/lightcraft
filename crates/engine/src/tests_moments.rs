@@ -3,7 +3,7 @@
 
 use lightcraft_catalog::PhotoId;
 
-use crate::moments::{Shot, cluster, guess_label};
+use crate::moments::{Shot, cluster, cluster_with, guess_label};
 
 /// splitmix64: a deterministic stream, no `rand`.
 struct Rng(u64);
@@ -180,6 +180,219 @@ fn nothing_panics_on_degenerate_input() {
     // a camera index past the camera count and identical times
     let odd = [Shot { id: PhotoId(1), t: 5, cam: 7, emb: None }, Shot { id: PhotoId(2), t: 5, cam: 0, emb: None }];
     let _ = cluster(&odd, 1, &[None]);
+}
+
+// ---------------------------------------------------------------- no invented offsets
+
+/// A body that shoots most of the day: a shot every `lo..=hi` seconds in stretches of 5–25 minutes with pauses of 3–20
+/// between (true time, as its own clock says it).
+fn all_day(rng: &mut Rng, from: i64, to: i64, lo: i64, hi: i64) -> Vec<i64> {
+    let mut out = Vec::new();
+    let mut t = from;
+    while t < to {
+        let stretch_end = t + rng.range(300, 1500);
+        while t < stretch_end && t < to {
+            out.push(t);
+            t += rng.range(lo, hi);
+        }
+        t += rng.range(180, 1200);
+    }
+    out
+}
+
+#[test]
+fn two_synced_bodies_that_shoot_all_day_get_no_invented_offset() {
+    // different things at different seconds: whatever the shot-pair histogram's best peak is, it is not a clock offset
+    for seed in 1..=12u64 {
+        let mut rng = Rng(seed * 7919);
+        let a = all_day(&mut rng, BASE, BASE + 8 * 3600, 3, 9);
+        let b = all_day(&mut rng, BASE + 600, BASE + 8 * 3600, 4, 14);
+        let (s, n) = shots(&[(0, &a, None), (1, &b, None)]);
+        let c = cluster(&s, n, &[None, None]);
+        let off = c.days[0].offsets[1].as_ref().expect("the second body is in the day");
+        assert!(
+            !off.found && off.seconds == 0,
+            "seed {seed}: invented an offset of {} s (z {:.1}, {} of {} bursts)",
+            off.seconds,
+            off.z,
+            off.matched,
+            off.bursts
+        );
+        // every shot keeps its own time
+        assert!(s.iter().zip(&c.corrected).all(|(x, t)| x.t == *t), "seed {seed}");
+    }
+}
+
+#[test]
+fn sparse_second_shooters_with_their_own_subjects_get_no_invented_offset() {
+    // the real wedding's shape: a main camera shooting all day, two others with a few photos here and there
+    for seed in 1..=12u64 {
+        let mut rng = Rng(seed * 104_729);
+        let a = all_day(&mut rng, BASE, BASE + 10 * 3600, 5, 40);
+        let mut b: Vec<i64> = Vec::new();
+        for _ in 0..40 {
+            let at = BASE + rng.range(0, 10 * 3600);
+            let k = rng.range(1, 6);
+            b.extend((0..k).map(|i| at + i * rng.range(2, 12)));
+        }
+        b.sort_unstable();
+        let (s, n) = shots(&[(0, &a, None), (1, &b, None)]);
+        let c = cluster(&s, n, &[None, None]);
+        let off = c.days[0].offsets[1].as_ref().expect("offset");
+        assert!(!off.found && off.seconds == 0, "seed {seed}: invented an offset of {} s ({} of {} bursts)", off.seconds, off.matched, off.bursts);
+    }
+}
+
+#[test]
+fn a_body_synced_in_the_catalog_is_never_moved() {
+    let mut rng = Rng(3);
+    let (a, b) = two_cameras(&mut rng, 47);
+    let (s, n) = shots(&[(0, &a, None), (1, &b, None)]);
+    // unsynced: found (the evidence is there) …
+    let c = cluster_with(&s, n, &[None, None], &[false, false]);
+    assert!(c.days[0].offsets[1].as_ref().is_some_and(|o| o.found && (o.seconds - 47).abs() <= 3));
+    // … synced: left alone, whatever the shooting looks like
+    let c = cluster_with(&s, n, &[None, None], &[false, true]);
+    let o = c.days[0].offsets[1].as_ref().expect("offset");
+    assert!(!o.found && o.synced && o.seconds == 0);
+    assert!(s.iter().zip(&c.corrected).all(|(x, t)| x.t == *t));
+    // a hand-set pin still wins
+    let c = cluster_with(&s, n, &[None, Some(30)], &[false, true]);
+    assert_eq!(c.days[0].offsets[1].as_ref().map(|o| (o.pinned, o.seconds)), Some((true, 30)));
+}
+
+#[test]
+fn a_real_offset_is_recovered_when_a_few_events_clearly_align() {
+    // ten events over three hours; the second shooter, clock 95 s ahead, shoots seven of them (a few frames each) and
+    // some things of its own
+    let mut rng = Rng(11);
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    for e in 0..10 {
+        let at = BASE + e * 1000 + rng.range(0, 400);
+        a.extend((0..rng.range(6, 12)).map(|i| at + i * rng.range(2, 5)));
+        if e % 3 != 2 {
+            let n = rng.range(4, 8);
+            b.extend((0..n).map(|i| at + 1 + i * 3 + rng.range(0, 2) + 95));
+        }
+        b.extend((0..rng.range(1, 3)).map(|_| BASE + e * 1000 + 500 + rng.range(0, 400) + 95));
+    }
+    a.sort_unstable();
+    b.sort_unstable();
+    let (s, n) = shots(&[(0, &a, None), (1, &b, None)]);
+    let c = cluster(&s, n, &[None, None]);
+    let o = c.days[0].offsets[1].as_ref().expect("offset");
+    assert!(o.found, "{} of {} bursts, z {:.1}", o.matched, o.bursts, o.z);
+    assert!((o.seconds - 95).abs() <= 6, "95 s found as {}", o.seconds);
+    assert!(o.matched >= 5 && o.bursts >= o.matched);
+}
+
+// ---------------------------------------------------------------- the look without CLIP
+
+use crate::look::{LOOK_DIM, from_rgb8, similarity};
+
+/// A 48 x 32 picture as 8-bit sRGB from a per-pixel colour, with a little noise.
+fn tile(rng: &mut Rng, f: impl Fn(f32, f32) -> [f32; 3]) -> Vec<f32> {
+    let (w, h) = (48usize, 32usize);
+    let mut rgb = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let c = f(x as f32 / w as f32, y as f32 / h as f32);
+            rgb.extend(c.map(|v| (((v + (rng.range(-6, 6) as f32) / 255.0).clamp(0.0, 1.0)) * 255.0) as u8));
+        }
+    }
+    from_rgb8(w, h, &rgb)
+}
+
+/// Close-up of rings on a dark table.
+fn rings(rng: &mut Rng) -> Vec<f32> {
+    tile(rng, |x, y| {
+        let d = ((x - 0.5).powi(2) + (y - 0.55).powi(2)).sqrt();
+        if d < 0.12 { [0.85, 0.68, 0.3] } else { [0.14, 0.09, 0.07] }
+    })
+}
+
+/// A bright room, the bride at a window.
+fn getting_ready(rng: &mut Rng) -> Vec<f32> {
+    tile(rng, |x, y| if x > 0.6 && y < 0.6 { [0.95, 0.96, 0.98] } else { [0.78 - 0.1 * y, 0.68 - 0.1 * y, 0.64 - 0.08 * y] })
+}
+
+/// Outdoors: grass, path and sky.
+fn walkway(rng: &mut Rng) -> Vec<f32> {
+    tile(rng, |_, y| {
+        if y < 0.35 {
+            [0.55, 0.7, 0.9]
+        } else if y < 0.6 {
+            [0.3, 0.5, 0.2]
+        } else {
+            [0.62, 0.58, 0.5]
+        }
+    })
+}
+
+#[test]
+fn looks_of_one_scene_are_alike_and_other_scenes_are_not() {
+    let mut rng = Rng(5);
+    let (r1, r2, g1, w1) = (rings(&mut rng), rings(&mut rng), getting_ready(&mut rng), walkway(&mut rng));
+    assert_eq!(r1.len(), LOOK_DIM);
+    assert!(similarity(&r1, &r2) >= crate::moments::LINK_LOOK, "same scene: {}", similarity(&r1, &r2));
+    assert!(similarity(&r1, &g1) < crate::moments::SPLIT_LOOK, "rings vs getting ready: {}", similarity(&r1, &g1));
+    assert!(similarity(&g1, &w1) < crate::moments::SPLIT_LOOK, "getting ready vs walkway: {}", similarity(&g1, &w1));
+    assert!(similarity(&r1, &w1) < crate::moments::SPLIT_LOOK);
+    // not a signature: nothing alike; bad pixel data: no signature, no panic
+    assert_eq!(similarity(&r1, &[0.0; 3]), 0.0);
+    assert!(from_rgb8(4, 4, &[1, 2, 3]).is_empty() && from_rgb8(0, 0, &[]).is_empty());
+}
+
+#[test]
+fn interleaved_subjects_without_clip_split_by_look_and_join_across_bodies_only_when_alike() {
+    // 11:03-11:05 the second shooter (body 1) shoots the rings while the main camera shoots the bride getting ready;
+    // 11:05:10 the main camera shoots the rings; at 11:08 both shoot the walkway; both clocks right (0)
+    let mut rng = Rng(8);
+    let t0 = BASE;
+    let mut a: Vec<(i64, Vec<f32>)> = Vec::new();
+    let mut b: Vec<(i64, Vec<f32>)> = Vec::new();
+    for i in 0..8 {
+        a.push((t0 + i * 14, getting_ready(&mut rng)));
+        b.push((t0 + 3 + i * 14, rings(&mut rng)));
+    }
+    for i in 0..5 {
+        a.push((t0 + 170 + i * 6, rings(&mut rng)));
+    }
+    for i in 0..6 {
+        a.push((t0 + 300 + i * 7, walkway(&mut rng)));
+        b.push((t0 + 302 + i * 7, walkway(&mut rng)));
+    }
+    let mut v: Vec<Shot<'_>> = Vec::new();
+    let mut id = 0u64;
+    for (cam, list) in [(0usize, &a), (1, &b)] {
+        for (t, e) in list {
+            id += 1;
+            v.push(Shot { id: PhotoId(id), t: *t, cam, emb: Some(e.as_slice()) });
+        }
+    }
+    let c = cluster_with(&v, 2, &[None, Some(0)], &[]);
+    let kind = |m: &Vec<usize>| -> (usize, Vec<usize>) {
+        let mut cams: Vec<usize> = m.iter().map(|&i| v[i].cam).collect();
+        cams.sort_unstable();
+        cams.dedup();
+        (m.len(), cams)
+    };
+    let kinds: Vec<(usize, Vec<usize>)> = c.moments.iter().map(kind).collect();
+    // getting ready (main only), the rings (second shooter, 8 frames — and the main camera's 5 more than a minute later,
+    // beyond the 45 s link), the walkway from both
+    assert!(kinds.contains(&(8, vec![0])), "getting ready stays alone: {kinds:?}");
+    assert!(kinds.contains(&(8, vec![1])), "the rings stay alone: {kinds:?}");
+    assert!(kinds.contains(&(5, vec![0])), "the later rings are their own moment: {kinds:?}");
+    assert!(kinds.contains(&(12, vec![0, 1])), "the walkway joins across bodies: {kinds:?}");
+    assert!(c.moments.iter().all(|m| {
+        let w: Vec<i64> = m.iter().map(|&i| c.corrected[i]).collect();
+        w.windows(2).all(|x| x[0] <= x[1])
+    }));
+    // and no moment holds two different scenes
+    for m in &c.moments {
+        let first = v[m[0]].emb.expect("a look");
+        assert!(m.iter().all(|&i| similarity(first, v[i].emb.expect("a look")) > 0.6), "a moment mixes scenes: {kinds:?}");
+    }
 }
 
 // ---------------------------------------------------------------- the session: the grid's order and the export
