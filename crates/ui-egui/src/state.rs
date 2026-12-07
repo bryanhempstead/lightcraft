@@ -968,6 +968,11 @@ pub struct UiState {
     /// distance so far, a photo was stepped) — one burst steps one photo.
     #[serde(skip)]
     pub wheel_burst: (f64, f32, bool),
+    /// Whether the smooth-scroll burst above began with ⇧ down: a burst that gains or loses ⇧ half
+    /// way (momentum from before ⇧ was pressed, a tail after it was let go) is dropped, so pressing
+    /// ⇧ never turns leftover scroll into a run pick.
+    #[serde(skip)]
+    pub wheel_burst_shift: bool,
     /// A ⇧-wheel run over the photo: (the photo it runs from, what was picked before it, the photo
     /// it reached) — scrolling back shrinks the run, anything else picked ends it.
     #[serde(skip)]
@@ -1655,6 +1660,7 @@ impl Default for UiState {
             wheel_step: 25,
             wheel_mouse: false,
             wheel_burst: (f64::NEG_INFINITY, 0.0, false),
+            wheel_burst_shift: false,
             wheel_run: None,
             loupe_overlay: LoupeOverlay::default(),
             zoom_anim: false,

@@ -255,6 +255,12 @@ pub(crate) fn scroll_zooms(mode: crate::state::WheelMode, mouse: bool, alt: bool
 const WHEEL_QUIET: f64 = 0.2;
 /// Points a smooth-scroll burst travels before it steps a photo (ignores a resting finger's jitter).
 const WHEEL_POINTS: f32 = 3.0;
+/// ⇧-wheel picks photos, so it asks for more: a deliberate ⇧-scroll travels this far, a resting
+/// finger's drift does not.
+const WHEEL_POINTS_SHIFT: f32 = 8.0;
+/// Point deltas smaller than this are a resting finger's jitter, not a scroll (they neither start nor
+/// extend a ⇧ burst).
+const WHEEL_JITTER: f32 = 0.5;
 
 /// View ▸ Scroll Wheel ▸ Steps Photos: over the photo in its normal state (fit, no Crop / Masking /
 /// Remove / Red Eye / brush or other on-canvas tool, no side slider picked — a picked slider takes
@@ -273,20 +279,20 @@ pub(crate) fn photo_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
     if !normal || !resp.hovered() {
         return false;
     }
-    let (now, touch, shift, wheel) = ui.input(|i| {
-        let shift = i.modifiers.shift || i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { modifiers, .. } if modifiers.shift));
-        let wheel: Vec<(egui::MouseWheelUnit, f32)> = i
+    // (unit, delta, ⇧ as that event was made: pressing ⇧ alone is not a ⇧-scroll)
+    let (now, touch, wheel) = ui.input(|i| {
+        let wheel: Vec<(egui::MouseWheelUnit, f32, bool)> = i
             .events
             .iter()
             .filter_map(|e| match e {
                 // ⇧-wheel: macOS turns a mouse's ⇧-wheel into a sideways scroll, so either axis counts
                 egui::Event::MouseWheel { unit, delta, modifiers, .. } if !modifiers.command => {
-                    Some((*unit, if modifiers.shift { delta.y + delta.x } else { delta.y }))
+                    Some((*unit, if modifiers.shift { delta.y + delta.x } else { delta.y }, modifiers.shift))
                 }
                 _ => None,
             })
             .collect();
-        (i.time, i.multi_touch().is_some(), shift, wheel)
+        (i.time, i.multi_touch().is_some(), wheel)
     });
     if touch || wheel.is_empty() {
         return false;
@@ -296,27 +302,41 @@ pub(crate) fn photo_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
         i.events.retain(|e| !matches!(e, egui::Event::MouseWheel { modifiers, .. } if !modifiers.command));
     });
     let mut steps = 0i32;
-    for (unit, dy) in wheel {
+    let mut shift = false;
+    for (unit, dy, shift_ev) in wheel {
         if dy == 0.0 || !dy.is_finite() {
             continue;
         }
         if unit == egui::MouseWheelUnit::Point {
+            // a resting finger's jitter under ⇧ is nothing: it doesn't start or keep a burst going
+            if shift_ev && dy.abs() < WHEEL_JITTER {
+                continue;
+            }
             let (last, travel, stepped) = &mut app.ui.wheel_burst;
             if now - *last > WHEEL_QUIET {
                 *travel = 0.0;
                 *stepped = false;
+                app.ui.wheel_burst_shift = shift_ev;
             }
             *last = now;
+            // momentum that began before ⇧ went down (or runs on after it let go) belongs to the other
+            // kind of scroll: it never steps, so ⇧ alone can't pick the photos behind
+            if shift_ev != app.ui.wheel_burst_shift {
+                continue;
+            }
             if !*stepped {
                 *travel += dy;
-                if travel.abs() >= WHEEL_POINTS {
+                let need = if shift_ev { WHEEL_POINTS_SHIFT } else { WHEEL_POINTS };
+                if travel.abs() >= need {
                     steps += if *travel < 0.0 { 1 } else { -1 };
                     *stepped = true;
+                    shift = shift_ev;
                 }
             }
         } else {
             // a notched wheel: one notch, one photo
             steps += if dy < 0.0 { 1 } else { -1 };
+            shift = shift_ev;
         }
     }
     if shift {

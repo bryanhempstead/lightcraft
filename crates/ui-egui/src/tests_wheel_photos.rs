@@ -178,3 +178,100 @@ fn shift_wheel_zoomed_in_or_with_crop_open_picks_nothing() {
     assert_eq!(h.app.session.active(), Some(first), "Crop open: no step");
     assert_eq!(h.app.session.selection.ids.len(), 1, "Crop open: no run");
 }
+
+fn shift_mods() -> egui::Modifiers {
+    egui::Modifiers { shift: true, ..Default::default() }
+}
+
+/// Where the active photo is in the grid order.
+fn at(h: &mut Headless) -> usize {
+    let order = h.app.session.visible_cloned();
+    let active = h.app.session.active().expect("an active photo");
+    order.iter().position(|p| *p == active).expect("active photo is visible")
+}
+
+/// Bryan, 12-06: "sometimes when I hit shift it highlights behind me". Pressing ⇧ alone, momentum
+/// from a scroll that began before ⇧ went down, and a resting finger's jitter under ⇧ must not pick
+/// photos; only a ⇧ scroll that started with ⇧ held does.
+#[test]
+fn shift_alone_momentum_and_jitter_never_pick_photos() {
+    let mut h = demo();
+    over_photo(&mut h);
+    let order = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids": [order[3].0]})).unwrap();
+    h.step();
+    over_photo(&mut h);
+    // ⇧ pressed and let go with nothing else
+    h.hold(shift_mods());
+    h.step();
+    h.step();
+    h.hold(egui::Modifiers::NONE);
+    h.step();
+    assert_eq!((picked(&mut h).len(), at(&mut h)), (1, 3), "⇧ alone picks nothing");
+    // a plain scroll that has not reached a step yet, ⇧ goes down, the momentum goes on with ⇧
+    h.advance_time(0.5);
+    for _ in 0..2 {
+        h.advance_time(0.016);
+        scroll(&mut h, json!({"dy": -1.0}));
+    }
+    h.hold(shift_mods());
+    for _ in 0..40 {
+        h.advance_time(0.016);
+        scroll(&mut h, json!({"dy": -2.0, "shift": true}));
+    }
+    assert_eq!((picked(&mut h).len(), at(&mut h)), (1, 3), "momentum from before ⇧ never picks a run");
+    // the other way: a ⇧ scroll begins with ⇧ held, ⇧ is let go and its tail goes on
+    h.advance_time(0.5);
+    for _ in 0..2 {
+        h.advance_time(0.016);
+        scroll(&mut h, json!({"dy": -1.0, "shift": true}));
+    }
+    h.hold(egui::Modifiers::NONE);
+    for _ in 0..40 {
+        h.advance_time(0.016);
+        scroll(&mut h, json!({"dy": -2.0}));
+    }
+    assert_eq!((picked(&mut h).len(), at(&mut h)), (1, 3), "the tail of a ⇧ scroll after ⇧ is let go doesn't step either");
+    // ⇧ held, a resting finger drifting a fraction of a point a frame, for a second
+    h.advance_time(0.5);
+    h.hold(shift_mods());
+    for _ in 0..60 {
+        h.advance_time(0.016);
+        scroll(&mut h, json!({"dy": 0.2, "shift": true}));
+    }
+    assert_eq!((picked(&mut h).len(), at(&mut h)), (1, 3), "jitter under ⇧ picks nothing");
+    // a real ⇧ scroll that starts with ⇧ held still picks the run
+    h.advance_time(0.5);
+    for _ in 0..4 {
+        h.advance_time(0.016);
+        scroll(&mut h, json!({"dy": -4.0, "shift": true}));
+    }
+    assert_eq!(picked(&mut h), order[3..5].to_vec(), "a deliberate ⇧ scroll picks the next photo too");
+}
+
+/// Stepping away from a ⇧-run and back onto its last photo must not bring the run's old anchor back:
+/// the next ⇧ tick then picked everything from the anchor to here with no click at all.
+#[test]
+fn stepping_away_and_back_forgets_the_old_run_anchor() {
+    let mut h = demo();
+    over_photo(&mut h);
+    let order = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids": [order[1].0]})).unwrap();
+    h.step();
+    over_photo(&mut h);
+    for _ in 0..3 {
+        scroll(&mut h, json!({"dy": -1.0, "unit": "line", "shift": true}));
+    }
+    assert_eq!(picked(&mut h), order[1..5].to_vec(), "the run from 2 to 5");
+    h.advance_time(0.5);
+    scroll(&mut h, json!({"dy": -1.0, "unit": "line"}));
+    scroll(&mut h, json!({"dy": 1.0, "unit": "line"}));
+    assert_eq!((picked(&mut h).len(), at(&mut h)), (1, 4), "plain stepping picks just the one");
+    scroll(&mut h, json!({"dy": -1.0, "unit": "line", "shift": true}));
+    assert_eq!(picked(&mut h), order[4..6].to_vec(), "a new run from here, not from the old anchor behind");
+    // the same for a ⇧-click after stepping
+    h.app.run("library.next", json!({})).unwrap();
+    h.app.run("library.previous", json!({})).unwrap();
+    h.app.run("library.select", json!({"ids": [order[7].0], "mode": "range"})).unwrap();
+    assert_eq!(picked(&mut h), order[5..8].to_vec(), "⇧-click runs from the photo stepped to");
+}
