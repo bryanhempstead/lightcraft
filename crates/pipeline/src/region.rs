@@ -281,15 +281,8 @@ pub fn crop_samples<T: Copy + Default>(data: &[T], src_w: usize, n: usize, (x, y
 pub fn globals_key(s: &DevelopSettings) -> u64 {
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
     let e = s.effective();
-    let sig = local::plane_sigmas(&e, 1000.0, Quality::Full);
-    let needs = (
-        sig.base.is_some(),
-        sig.dark.is_some(),
-        local::dehaze_key_needed(&e),
-        // per photo the Adobe base is fixed; `true` keys every operator it could need
-        crate::scene_cr::needs(&e, true),
-        crate::settings_for(&e, &crate::RenderRequest::fit(1, 1)).hdr.enabled,
-    );
+    // (not which statistics the settings read: a measurement holds all of them, see `crate::measuring`)
+    let needs = crate::settings_for(&e, &crate::RenderRequest::fit(1, 1)).hdr.enabled;
     let mut k = e.into_owned();
     // the photo is measured whole and uncropped (`crate::globals`): no crop, straighten, aspect
     // or flip moves what it says

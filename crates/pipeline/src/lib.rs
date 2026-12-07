@@ -415,6 +415,9 @@ impl StageCache {
             if let Some((_, l)) = &e.lin {
                 add(Arc::as_ptr(l) as usize, size(l));
             }
+            if let Some((_, l)) = &e.pre {
+                add(Arc::as_ptr(l) as usize, size(l));
+            }
             let pl = &e.planes;
             let planes = pl.log_l.iter().chain(pl.base.iter().map(|x| &x.1)).chain(pl.clarity.iter().map(|x| &x.1));
             for p in planes.chain(pl.texture.iter().map(|x| &x.1)).chain(pl.dark.iter().map(|x| &x.1)) {
@@ -457,6 +460,9 @@ struct CacheEntry {
     geo: u64,
     sampled: Arc<Rgb32f>,
     lin: Option<(u64, Arc<Rgb32f>)>,
+    /// The image before the retouching ([`lin_cpu_pre`]) with its [`Plan::pre_key`]: kept, for a draft, while the
+    /// photo has spots / red eye / lens blur.
+    pre: Option<(u64, Arc<Rgb32f>)>,
     planes: local::Planes,
 }
 
@@ -486,6 +492,10 @@ pub struct Plan<'a> {
     /// render as they are ([`Plan::takes_planes`]) instead of rebuilding them for every step of a
     /// Temperature / Tint drag; the sharp render that follows does not.
     pub bridge_key: u64,
+    /// Key of the white-balanced, defringed image ([`lin_cpu_pre`]): [`Self::lin_key`] without what the retouching
+    /// after it ([`lin_cpu_post`]: spots, red eye, lens blur) and noise reduction read. A spot edit leaves it
+    /// alone, so a drag of one starts from the cached image ([`Self::retouches`]).
+    pub pre_key: u64,
     /// Red eye / pet eye corrections with their detected pupils, in output pixels.
     pub eyes: Vec<redeye::EyeK>,
     /// A region render: the requested pixels of the whole render (the `w × h` buffer is the
@@ -529,10 +539,25 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         reflection::key(s),
     ));
     let lin_key = hash_of((bridge_key, [wb_t, wb_tint].map(f64::to_bits)));
-    Plan { settings, frame, w, h, px_per_long, src_long, geo, lin_key, bridge_key, eyes, region }
+    // what `lin_cpu_pre` reads: the same terms as `bridge_key` that it reads, and the white balance
+    let pre_key = hash_of((
+        geo,
+        [info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
+        [wb_t, wb_tint].map(f64::to_bits),
+        format!("{:?}", s.optics),
+        src_long,
+        reflection::key(s),
+    ));
+    Plan { settings, frame, w, h, px_per_long, src_long, geo, lin_key, bridge_key, pre_key, eyes, region }
 }
 
 impl Plan<'_> {
+    /// Whether [`lin_cpu_post`] has work (spots, red eye, lens blur): only then is the image before it
+    /// ([`lin_cpu_pre`], keyed [`Self::pre_key`]) worth keeping, for the next edit of those.
+    pub fn retouches(&self) -> bool {
+        !self.settings.spots.is_empty() || !self.eyes.is_empty() || lens_blur::active(&self.settings)
+    }
+
     /// Whether cached spatial planes tagged `key` (the `lin_key` they were built for) and `bridge`
     /// (that render's `bridge_key`) serve this render: the same image, or, for a draft whose image
     /// is being made again (`lin_changed`: the cached one is of another key), one that differs
@@ -556,11 +581,25 @@ pub fn lin_needs_cpu(s: &DevelopSettings) -> bool {
 /// The white-balanced, defringed, retouched image (before noise reduction): the CPU part of the
 /// scene-linear stage, in place.
 pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
+    lin_cpu_pre(img, info, p);
+    lin_cpu_post(img, info, p);
+}
+
+/// The first part of [`lin_cpu`]: white balance, reflections, defringe (the image keyed [`Plan::pre_key`]).
+pub fn lin_cpu_pre(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
+    counts::PRE.with(|c| c.set(c.get() + 1));
     let s = &*p.settings;
     local::white_balance(img, info, s);
     let wb = local::wb_matrix_for(info, s);
     reflection::apply(img, s, &p.frame, wb);
     optics::defringe(img, s, p.px_per_long / optics::DEFRINGE_REF_LONG);
+}
+
+/// The rest of [`lin_cpu`], on the image [`lin_cpu_pre`] made: spot removal, red eye, lens blur. Dragging a spot
+/// runs only this (and noise reduction) again, from the cached image before it.
+pub fn lin_cpu_post(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
+    let s = &*p.settings;
+    let wb = local::wb_matrix_for(info, s);
     spots::apply_with_wb(img, &s.spots, &p.frame, p.px_per_long, wb);
     redeye::apply(img, &p.eyes);
     lens_blur::apply(img, s, &p.frame, p.px_per_long);
@@ -646,10 +685,13 @@ pub fn globals_at(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &Re
     if !needs_globals(s, info.adobe.is_some()) {
         return Globals::default();
     }
+    counts::ANALYSIS.with(|c| c.set(c.get() + 1));
     let effective = s.effective();
     let edge = edge.min(src.width.max(src.height)).max(1);
     let req = RenderRequest { max_w: edge, max_h: edge, apply_crop: false, depth: req.depth, ..RenderRequest::fit(edge, edge) };
-    let rendition = settings_for(&effective, &req);
+    // (measured with every statistic switched on, see `measuring`: what a later Highlights / Dehaze / … turn
+    // reads is there, whichever slider the photo was first measured under)
+    let rendition = measuring(settings_for(&effective, &req));
     let plan = plan(src, info, &rendition, &req);
     let s = &*plan.settings;
     let mut img = plan.frame.sample(src, plan.w, plan.h);
@@ -670,6 +712,25 @@ pub fn globals_at(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &Re
         true,
     );
     Globals { tone_stats: prep.tone_stats, p99: prep.p99, air: prep.dark.is_some().then_some(prep.air), scene_map: prep.scene_map, haze: prep.haze }
+}
+
+/// `s` as the whole-photo measurement ([`globals_at`]) renders it: Highlights / Shadows, negative Dehaze and its haze
+/// on, the masks off, so that one measurement holds every statistic ([`Globals`]) any of them reads. They are
+/// the photo's, whatever the amount of the slider that asks for them ([`region::globals_key`] leaves the sliders
+/// out): measuring only the ones the settings at hand read made the first Highlights / Shadows / Dehaze /
+/// Clarity… draft of a photo (and of every turn back from zero) measure the whole photo again (0.4–0.8 s).
+fn measuring(s: Cow<'_, DevelopSettings>) -> Cow<'_, DevelopSettings> {
+    let mut m = s.into_owned();
+    m.masks.clear();
+    if m.light.highlights == 0.0 {
+        m.light.highlights = 1.0;
+    }
+    if m.light.shadows == 0.0 {
+        m.light.shadows = 1.0;
+    }
+    m.effects.dehaze = -1.0;
+    m.disabled_sections.retain(|d| d != "effects");
+    Cow::Owned(m)
 }
 
 /// [`globals`] for a render of `src` with `s`, or `None` when the render takes its own frame's
@@ -711,25 +772,23 @@ fn analyse(
     };
     // (the scene-linear stage's key, less its geometry: also what only arrives later, generated
     // pixels, and the layers made of other data)
-    let key_of = |globals_key: u64| {
-        hash_of((
-            globals_key,
-            format!("{info:?}"),
-            req.depth == OutputDepth::F32Hdr,
-            spots::gen_state(&e.spots),
-            lens_blur::key(&e),
-            reflection::key(&e),
-        ))
+    let key_of = |globals_key: u64, generated: u64| {
+        hash_of((globals_key, format!("{info:?}"), req.depth == OutputDepth::F32Hdr, generated, lens_blur::key(&e), reflection::key(&e)))
     };
-    let key = key_of(region::globals_key(s));
-    // the same without the white balance: a draft (a Temperature / Tint drag, Bryan 2026-12-01:
-    // "there is a delay" on the Monogram) keeps the statistics it has rather than measuring the
-    // whole photo again every step; the sharp render after the drag measures them
-    let bridge = key_of(region::globals_key(&DevelopSettings { wb: Default::default(), ..s.clone() }));
+    let key = key_of(region::globals_key(s), spots::gen_state(&e.spots));
+    // the same without the white balance and the spots: a draft (a Temperature / Tint drag, Bryan 2026-12-01:
+    // "there is a delay" on the Monogram; a Remove spot dragged: every step moves the spot, not the photo's
+    // tone) keeps the statistics it has rather than measuring the whole photo again every step; the sharp
+    // render after the drag measures them
+    let bridge = key_of(region::globals_key(&DevelopSettings { wb: Default::default(), spots: Vec::new(), ..s.clone() }), 0);
     if let Some(g) = cache.analysis(shared, key, (req.quality == Quality::Draft).then_some(bridge)) {
         return Some(g);
     }
+    let mut t = profiling().then(std::time::Instant::now);
     let g = Arc::new(globals(src, info, s, req));
+    if let Some(t) = t.take() {
+        eprintln!("  analysis: measured the whole photo in {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+    }
     cache.set_analysis(shared, key, bridge, g.clone());
     Some(g)
 }
@@ -790,12 +849,30 @@ fn render_impl(
 
     let lin_cached = cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == lin_key);
     let lin_changed = lin_cached.is_none();
+    // (the image before the retouching: a draft keeps it while there is retouching, so the next spot edit of the
+    // drag starts from it and does not white-balance the photo again)
+    let mut pre = cached.as_ref().and_then(|e| e.pre.clone()).filter(|(k, _)| *k == plan.pre_key);
+    let keep_pre = shared.is_some() && req.quality == Quality::Draft && plan.retouches();
     let lin = match lin_cached {
         Some((_, img)) => img,
         None => {
-            // Without a cache the resampled buffer is ours: work on it in place.
-            let mut img = if shared.is_some() { (*sampled).clone() } else { Arc::unwrap_or_clone(sampled.clone()) };
-            lin_cpu(&mut img, info, &plan);
+            let mut img = match &pre {
+                Some((_, p)) => (**p).clone(),
+                None if keep_pre => {
+                    let mut img = (*sampled).clone();
+                    lin_cpu_pre(&mut img, info, &plan);
+                    let p = Arc::new(img);
+                    pre = Some((plan.pre_key, p.clone()));
+                    (*p).clone()
+                }
+                // Without a cache the resampled buffer is ours: work on it in place.
+                None => {
+                    let mut img = if shared.is_some() { (*sampled).clone() } else { Arc::unwrap_or_clone(sampled.clone()) };
+                    lin_cpu_pre(&mut img, info, &plan);
+                    img
+                }
+            };
+            lin_cpu_post(&mut img, info, &plan);
             let (fw, fh) = frame.full_size(w, h);
             local::denoise(&mut img, s, src_long, fw.max(fh));
             Arc::new(img)
@@ -806,6 +883,9 @@ fn render_impl(
         Some(p) if plan.takes_planes(p.key, p.bridge, req.quality, lin_changed) => p,
         _ => local::Planes { key: lin_key, bridge: plan.bridge_key, ..Default::default() },
     };
+    if !plan.retouches() {
+        pre = None;
+    }
     if let Some(g) = globals {
         seed_planes(&mut planes, g);
     }
@@ -835,7 +915,7 @@ fn render_impl(
         planes.key = !lin_key;
     }
     if let Some((a, c)) = shared {
-        c.put(CacheEntry { src: a.clone(), geo, sampled, lin: Some((lin_key, lin)), planes });
+        c.put(CacheEntry { src: a.clone(), geo, sampled, lin: Some((lin_key, lin)), pre, planes });
     }
     if req.depth != OutputDepth::U8 {
         let deep = finish::finish_deep(&prep, s, frame, info, req.space, req.depth, req.proof);
@@ -990,4 +1070,24 @@ mod tests_local;
 #[cfg(test)]
 mod tests_region;
 #[cfg(test)]
+mod tests_spot_drag;
+#[cfg(test)]
 mod tests_wb_bridge;
+
+/// How often the stages a drag must not redo have run on the calling thread (tests count them: a render runs on the
+/// thread that calls it).
+pub mod counts {
+    use std::cell::Cell;
+    thread_local! {
+        /// [`super::lin_cpu_pre`] runs.
+        pub static PRE: Cell<usize> = const { Cell::new(0) };
+        /// Whole-photo analysis renders ([`super::globals_at`] that measured something).
+        pub static ANALYSIS: Cell<usize> = const { Cell::new(0) };
+    }
+    pub fn pre() -> usize {
+        PRE.with(Cell::get)
+    }
+    pub fn analysis() -> usize {
+        ANALYSIS.with(Cell::get)
+    }
+}

@@ -8,7 +8,7 @@ use lightcraft_develop::DevelopSettings;
 use lightcraft_geom::Orientation;
 use lightcraft_pipeline::finish::{FinishParams, MASK_TERMS, mask_terms};
 use lightcraft_pipeline::geometry::SampleMode;
-use lightcraft_pipeline::{Plan, RenderRequest, Rendered, SourceInfo, local};
+use lightcraft_pipeline::{Plan, Quality, RenderRequest, Rendered, SourceInfo, local};
 use lightcraft_raster::resample::Filter;
 use lightcraft_raster::{Histogram, Plane, Rgb32f, Rgba8};
 
@@ -32,6 +32,9 @@ struct Entry {
     geo: u64,
     sampled: Arc<Buf>,
     lin: Option<(u64, Arc<Buf>)>,
+    /// The image before the CPU retouching (`lightcraft_pipeline::lin_cpu_pre`), with its `Plan::pre_key`: a draft of a
+    /// photo with spots keeps it, so dragging a spot does not read the photo back and white-balance it every step.
+    pre: Option<(u64, Arc<Rgb32f>)>,
     planes: Planes,
 }
 
@@ -130,6 +133,7 @@ impl GpuStages {
     pub fn bytes(&self) -> usize {
         let mut seen: Vec<*const Buf> = Vec::new();
         let mut total = 0;
+        let mut pre_bytes = 0;
         let mut add = |b: &Arc<Buf>| {
             let p = Arc::as_ptr(b);
             if !seen.contains(&p) {
@@ -142,6 +146,9 @@ impl GpuStages {
             if let Some((_, b)) = &e.lin {
                 add(b);
             }
+            if let Some((_, img)) = &e.pre {
+                pre_bytes += img.data.len() * 12;
+            }
             let p = &e.planes;
             p.log_l.iter().for_each(&mut add);
             p.base.iter().for_each(|(_, b)| add(b));
@@ -153,7 +160,7 @@ impl GpuStages {
         if let Some((_, b)) = &*self.source.lock().unwrap_or_else(|e| e.into_inner()) {
             add(b);
         }
-        total
+        total + pre_bytes
     }
 
     /// Drop everything (e.g. when memory is needed).
@@ -549,6 +556,10 @@ fn sample_at(cx: &mut Cx<'_>, src: &Arc<Rgb32f>, src_buf: Arc<Buf>, fr: &lightcr
 #[derive(Default)]
 struct Host {
     sampled: Option<Rgb32f>,
+    /// The cached image before the retouching (taken from the entry; the one to keep when the render is done).
+    pre: Option<(u64, Arc<Rgb32f>)>,
+    /// A draft of a view that keeps its stages: make the image before the retouching worth keeping.
+    keep_pre: bool,
     lin: Option<Arc<Rgb32f>>,
     log_l: Option<Arc<Plane>>,
 }
@@ -597,7 +608,8 @@ pub fn render(
     }
     let s = &*plan.settings;
     let cached = stages.and_then(|c| c.get(src, plan.geo));
-    let mut host = Host::default();
+    let mut host =
+        Host { pre: cached.as_ref().and_then(|e| e.pre.clone()), keep_pre: stages.is_some() && req.quality == Quality::Draft, ..Host::default() };
     let mut cx = Cx::new(gpu);
     lap("plan", &mut t, &mut cx);
 
@@ -664,7 +676,8 @@ pub fn render(
     }
     lap("planes", &mut t, &mut cx);
     if let Some(c) = stages {
-        c.put(Entry { src: src.clone(), geo: plan.geo, sampled, lin: Some((plan.lin_key, lin.clone())), planes });
+        let pre = host.pre.take().filter(|_| plan.retouches());
+        c.put(Entry { src: src.clone(), geo: plan.geo, sampled, lin: Some((plan.lin_key, lin.clone())), pre, planes });
     }
 
     // 4. masks
@@ -798,11 +811,29 @@ fn linear(cx: &mut Cx<'_>, sampled: &Buf, info: &SourceInfo, plan: &Plan<'_>, ho
     let s = &*plan.settings;
     let img = if lightcraft_pipeline::lin_needs_cpu(s) {
         // defringe / spot removal: CPU
-        let mut img = match host.sampled.take() {
-            Some(i) => i,
-            None => cx.read_rgb(sampled, w, h),
+        let mut img = match host.pre.take().filter(|(k, _)| *k == plan.pre_key) {
+            // a spot edit leaves what comes before the spots alone: start from it
+            Some((k, pre)) => {
+                let img = (*pre).clone();
+                host.pre = Some((k, pre));
+                img
+            }
+            None => {
+                let mut img = match host.sampled.take() {
+                    Some(i) => i,
+                    None => cx.read_rgb(sampled, w, h),
+                };
+                lightcraft_pipeline::lin_cpu_pre(&mut img, info, plan);
+                if host.keep_pre && plan.retouches() {
+                    let pre = Arc::new(img);
+                    host.pre = Some((plan.pre_key, pre.clone()));
+                    (*pre).clone()
+                } else {
+                    img
+                }
+            }
         };
-        lightcraft_pipeline::lin_cpu(&mut img, info, plan);
+        lightcraft_pipeline::lin_cpu_post(&mut img, info, plan);
         cx.gpu.upload(rgb_words(&img))
     } else {
         let m = local::wb_matrix_for(info, s);

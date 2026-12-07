@@ -1352,6 +1352,95 @@ fn console_dial_lag() {
     );
 }
 
+/// How fast the loupe redraws while a Remove spot is dragged: `LC_BENCH_SPOTS` (default 6) spots, all picked, moved
+/// 90 times at 30/s inside one interaction (ignored: `LC_BENCH_RAW=/path/to/24mp.dng cargo test --release -p
+/// lightcraft-ui-egui --lib -- --ignored spot_drag_lag --nocapture`). Prints each draft's render time (the first
+/// ones, the mean, the median, the worst) and the size drawn.
+#[test]
+#[ignore]
+fn spot_drag_lag() {
+    use crate::render::Slot;
+    use lightcraft_catalog::PhotoId;
+    use std::time::Instant;
+    let Some(path) = std::env::var_os("LC_BENCH_RAW") else { return eprintln!("skipped: set LC_BENCH_RAW") };
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    let id = r["imported"][0].as_u64().expect("imported");
+    s.execute("library.select", &json!({"ids": [id]})).unwrap();
+    let app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+    let size = std::env::var("LC_BENCH_SIZE")
+        .ok()
+        .and_then(|v| v.split_once('x').and_then(|(a, b)| Some([a.parse().ok()?, b.parse().ok()?])))
+        .unwrap_or([1512.0, 900.0]);
+    let mut h = Headless::new(app, size, 2.0);
+    let r = h.request("ui.set", json!({"view": "detail", "right": "remove", "leftPanel": false}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let sharp = |h: &Headless| h.app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.quick.is_none()) && !h.app.renderer.is_pending(Slot::Main);
+    assert!(h.step_until(Duration::from_secs(180), sharp), "first render");
+    h.settle(Duration::from_secs(60));
+    let n: usize = std::env::var("LC_BENCH_SPOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+    for i in 0..n {
+        let x = 0.15 + 0.7 * (i as f64 + 0.5) / n as f64;
+        let y = if i % 2 == 0 { 0.35 } else { 0.6 };
+        let mode = ["heal", "clone", "heal"][i % 3];
+        h.app.run("spot.add", json!({"mode": mode, "points": [[x, y]], "size": 0.012, "source": [0.03, 0.0]})).unwrap();
+    }
+    h.app.run("spot.select", json!({"all": true})).unwrap();
+    if std::env::var_os("LC_BENCH_EDIT").is_some() {
+        let v = json!({"light.exposure": 0.3, "light.highlights": -40, "light.shadows": 30, "effects.clarity": 15, "detail.nrLuminance": 30});
+        h.app.run("develop.set", json!({"values": v})).unwrap();
+    }
+    assert!(h.step_until(Duration::from_secs(180), sharp), "render with the spots");
+    h.settle(Duration::from_secs(60));
+    // the warm-up render of the draft size runs once the view is idle
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_millis(std::env::var("LC_BENCH_GAP").ok().and_then(|v| v.parse().ok()).unwrap_or(2500)) {
+        h.step();
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    let _ = PhotoId(id);
+    h.app.run("develop.beginInteraction", json!({"label": "Edit Spot"})).unwrap();
+    let ticks_n = std::env::var("LC_BENCH_TICKS").ok().and_then(|v| v.parse().ok()).unwrap_or(90usize);
+    let gap = Duration::from_millis(33);
+    let start = Instant::now();
+    let mut shown_key = h.app.renderer.textures.get(&Slot::Main).map(|t| t.key);
+    let mut drafts: Vec<(f64, [usize; 2])> = Vec::new();
+    let mut ticks = 0usize;
+    let mut sign = 1.0;
+    while ticks < ticks_n || start.elapsed() < gap * ticks_n as u32 + Duration::from_millis(600) {
+        if ticks < ticks_n && Instant::now() >= start + gap * ticks as u32 {
+            h.app.run("spot.move", json!({"delta": [0.0006 * sign, 0.0]})).unwrap();
+            if ticks % 20 == 19 {
+                sign = -sign;
+            }
+            ticks += 1;
+        }
+        h.step();
+        if let Some((k, ms, size)) = h.app.renderer.textures.get(&Slot::Main).map(|t| (t.key, t.ms, t.size))
+            && Some(k) != shown_key
+        {
+            shown_key = Some(k);
+            drafts.push((ms, size));
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    h.app.run("develop.endInteraction", json!({})).unwrap();
+    let ms: Vec<f64> = drafts.iter().map(|d| d.0).collect();
+    let mut sorted = ms.clone();
+    sorted.sort_by(f64::total_cmp);
+    eprintln!(
+        "{n} spots, {ticks} moves at 30/s: {} drafts shown in {:.0} ms ({:.1}/s); render ms: first ones {:?}, mean {:.0}, median {:.0}, max {:.0}; size {:?}",
+        drafts.len(),
+        start.elapsed().as_secs_f64() * 1e3,
+        drafts.len() as f64 / start.elapsed().as_secs_f64(),
+        ms.iter().take(4).map(|m| m.round()).collect::<Vec<_>>(),
+        ms.iter().sum::<f64>() / ms.len().max(1) as f64,
+        sorted.get(sorted.len() / 2).copied().unwrap_or(f64::NAN),
+        sorted.last().copied().unwrap_or(f64::NAN),
+        drafts.first().map(|d| d.1),
+    );
+}
+
 /// What committed edits cost the UI thread on a library the size of Bryan's (ignored:
 /// `LC_BENCH_RAW=/path/to.dng [LC_BENCH_PHOTOS=16000] [LC_BENCH_PRESETS=/path/to/presets.json]
 /// [LIGHTCRAFT_PROFILE=1] cargo test --release -p lightcraft-ui-egui --lib -- --ignored commit_hitch

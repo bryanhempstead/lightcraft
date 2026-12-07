@@ -1678,6 +1678,8 @@ mod tests_thumb_delete;
 #[cfg(test)]
 mod tests_validate_dng;
 #[cfg(test)]
+mod tests_warm_prime;
+#[cfg(test)]
 mod tests_video;
 #[cfg(test)]
 mod tests_view_edit;
