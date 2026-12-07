@@ -467,6 +467,9 @@ fn paste_copy_sync_boxes_keep_their_gaps() {
                 let v = (b.top() - a.bottom()).max(a.top() - b.bottom());
                 if stacked && v >= 0.0 && v < tightest && !(ia == ib) {
                     tightest = v;
+                    if v < 8.0 {
+                        eprintln!("TIGHT {ia} {a:?} / {ib} {b:?}");
+                    }
                 }
             }
         }

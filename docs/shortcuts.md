@@ -253,7 +253,7 @@ Keys are the Mac ones (⌘ = Cmd, ⌥ = Alt, ⇧ = Shift, ⌃ = Ctrl); on Window
 
 ### Photo
 
-102 items, 44 with keys.
+103 items, 45 with keys.
 
 | item | keys | command |
 |---|---|---|
@@ -351,6 +351,7 @@ Keys are the Mac ones (⌘ = Cmd, ⌥ = Alt, ⇧ = Shift, ⌃ = Ctrl); on Window
 | Remove from Library |  | `photo.removeFromLibrary` |
 | Remove and Trash Photo | `⌘⌥⇧⌫` | `photo.deleteFromDisk` |
 | Delete Rejected Photos |  | `library.deleteRejected` |
+| Develop Settings ▸ Sync Settings (last choices) | `⌘⌥S` | `develop.syncLast` |
 | Develop Settings ▸ Sync Settings… |  | `dialog.syncSettings` |
 | Video ▸ Play / Pause Video |  | `video.playPause` |
 | Video ▸ Trim Video |  | `video.trimMode` |
@@ -538,7 +539,7 @@ The keys above, unchanged.
 | `⌘K` | Keywords | `panel.keywords` |
 | `⌘⇧V` | Paste Edit Settings | `develop.paste` |
 | `⌘⇧S` | Sync Settings… | `dialog.syncSettings` |
-| `⌘⌥S` | Sync Settings | `develop.sync` |
+| `⌘⌥S` | Sync Settings (last choices) | `develop.syncLast` |
 | `⌘⇧N` | Create Preset… | `dialog.createPreset` |
 | `⌘⇧E` | Export… | `dialog.export` |
 | `⌘E` | Edit in External Editor | `photo.editInExternal` |

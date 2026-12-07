@@ -214,7 +214,8 @@ fn footer(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
     } else {
         ("prev.", "develop.pastePrevious", "Paste the settings of the photo selected before this one")
     };
-    if wide_button(&mut row, "developPrevious", label, half).on_hover_text(crate::i18n::tr(tip)).clicked()
+    let button = if n > 1 { pressing_button } else { wide_button };
+    if button(&mut row, "developPrevious", label, half).on_hover_text(crate::i18n::tr(tip)).clicked()
         && let Err(e) = app.run(cmd, json!({}))
     {
         app.toast(ui.ctx(), e);
@@ -228,12 +229,26 @@ fn footer(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
 
 /// A Classic footer button of width `w`.
 pub(crate) fn wide_button(ui: &mut egui::Ui, id: &str, label: &str, w: f32) -> egui::Response {
+    footer_button(ui, id, label, w, false)
+}
+
+/// [`wide_button`] that plays the press animation ([`crate::widgets::Press`]): the Sync buttons.
+pub(crate) fn pressing_button(ui: &mut egui::Ui, id: &str, label: &str, w: f32) -> egui::Response {
+    footer_button(ui, id, label, w, true)
+}
+
+fn footer_button(ui: &mut egui::Ui, id: &str, label: &str, w: f32, animate: bool) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let (r, resp) = ui.allocate_exact_size(vec2(w.max(40.0), 26.0), Sense::click());
     register(ui.ctx(), format!("button:{id}"), r);
-    let fill = if resp.hovered() { t.hover } else { t.button };
-    ui.painter().rect(r, 3.0, fill, egui::Stroke::new(1.0, t.button_border), egui::StrokeKind::Inside);
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, crate::i18n::tr(label), t.font(12.5), t.text);
+    let press = if animate { crate::widgets::Press::of(ui.ctx(), id, &resp) } else { Default::default() };
+    let base = if resp.hovered() { t.hover } else { t.button };
+    let fill = crate::widgets::lerp(base, egui::Color32::BLACK, 0.18 * press.down);
+    let body = press.rect(r);
+    ui.painter().rect(body, 3.0, fill, egui::Stroke::new(1.0, t.button_border), egui::StrokeKind::Inside);
+    ui.painter().text(body.center(), Align2::CENTER_CENTER, crate::i18n::tr(label), t.font(12.5), t.text);
+    // (the accent, as the app's one default colour: Sync is the action here)
+    press.ripple(ui.painter(), r, 3, t.accent);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     resp
 }

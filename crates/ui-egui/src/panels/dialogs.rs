@@ -98,6 +98,30 @@ pub(crate) fn naming_template_row(app: &mut LightcraftApp, ui: &mut egui::Ui, id
     });
 }
 
+/// `UiState::dialog_rects` key of the Synchronize Settings box.
+pub const SYNC_RECT: &str = "sync";
+/// The smallest the Synchronize Settings box is resized to: wide enough for its three columns, tall enough for a few rows.
+/// How long apply. is seen pressed before the Sync box goes.
+pub const SYNC_PRESS_SECS: f64 = 0.14;
+pub const SYNC_MIN: [f32; 2] = [520.0, 380.0];
+
+/// Where the Synchronize Settings box opens: the `[x, y, width, height]` it was left at (`None`: centred at its
+/// default size), its size kept between [`SYNC_MIN`] and the screen, pulled back fully on screen, as when the
+/// window got smaller or the display it was on is gone.
+pub fn remembered_rect(saved: Option<[f32; 4]>, screen: egui::Rect) -> egui::Rect {
+    let finite = |v: [f32; 4]| v.iter().all(|x| x.is_finite());
+    let room = egui::vec2((screen.width() - 16.0).max(1.0), (screen.height() - 16.0).max(1.0));
+    let [x, y, w, h] = saved.filter(|v| finite(*v)).unwrap_or([f32::NAN, f32::NAN, 640.0, (screen.height() - 40.0).clamp(SYNC_MIN[1], 900.0)]);
+    // (a screen smaller than the minimum wins over it: the box must fit)
+    let size = egui::vec2(w.clamp(SYNC_MIN[0].min(room.x), room.x), h.clamp(SYNC_MIN[1].min(room.y), room.y));
+    let pos = if x.is_finite() { egui::pos2(x, y) } else { screen.center() - size / 2.0 };
+    let pos = egui::pos2(
+        pos.x.clamp(screen.min.x, (screen.max.x - size.x).max(screen.min.x)),
+        pos.y.clamp(screen.min.y, (screen.max.y - size.y).max(screen.min.y)),
+    );
+    egui::Rect::from_min_size(pos, size)
+}
+
 /// About dialog tabs: (widget id suffix, label). The credits come from `crate::credits`.
 pub const ABOUT_TABS: &[(&str, &str)] = &[("about", "About"), ("contributors", "Contributors"), ("models", "Models")];
 
@@ -181,18 +205,39 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     // rather than growing the window when the options below the grid get taller (e.g. Copy).
     let import = matches!(dlg, Dialog::Import { .. });
     // (the Export dialogs too: their width must not carry over to the small dialogs)
-    let window_id = egui::Id::new(match dlg {
-        Dialog::Import { .. } => "lightcraft-import-dialog",
-        Dialog::Export { .. } => "lightcraft-export-dialog",
-        Dialog::ExportExisting { .. } => "lightcraft-export-ask-dialog",
-        // its own size: a small dialog shown before (Delete's question) doesn't narrow it
-        Dialog::Settings { .. } => "lightcraft-settings-dialog",
-        // its own too: it is as wide as its preview and options, not as the last small dialog
-        Dialog::Merge { .. } => "lightcraft-merge-dialog",
-        _ => "lightcraft-dialog",
-    });
+    let sync = matches!(dlg, Dialog::SyncSettings { .. });
+    // (the Sync box: a new window each time it opens, so the place and size it was left at apply, see `remembered_rect`)
+    let window_id = if sync {
+        egui::Id::new(("lightcraft-sync-dialog", app.ui.sync_opened))
+    } else {
+        egui::Id::new(match dlg {
+            Dialog::Import { .. } => "lightcraft-import-dialog",
+            Dialog::Export { .. } => "lightcraft-export-dialog",
+            Dialog::ExportExisting { .. } => "lightcraft-export-ask-dialog",
+            // its own size: a small dialog shown before (Delete's question) doesn't narrow it
+            Dialog::Settings { .. } => "lightcraft-settings-dialog",
+            // its own too: it is as wide as its preview and options, not as the last small dialog
+            Dialog::Merge { .. } => "lightcraft-merge-dialog",
+            _ => "lightcraft-dialog",
+        })
+    };
     let merge = matches!(dlg, Dialog::Merge { .. });
-    let shown = egui::Window::new(crate::i18n::tr(&title)).id(window_id)
+    // The checklist boxes (Sync, Paste Selected, Copy): Return is the default button's, whatever widget has the
+    // keyboard but a text box. Taken before the boxes are drawn: a checkbox or button with the keyboard (Tab) would use
+    // the Return itself, toggling and leaving the box open. Bryan, 2026-12-06: "it's making me hit the enter button
+    // twice for sync".
+    let checklist_box = matches!(dlg, Dialog::SyncSettings { .. } | Dialog::PasteSettings { .. } | Dialog::CopySettings { .. });
+    // (also with ⌘ / ⌃ still held from the key that opened the box, ⌘⇧S: Return with ⌘ down was nobody's, and the
+    // second Return, ⌘ let go, was the first that worked)
+    let return_pressed = checklist_box
+        && !ctx.text_edit_focused()
+        && ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                || i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)
+        });
+    let win = egui::Window::new(crate::i18n::tr(&title))
+        .id(window_id)
         .collapsible(false)
         // the Merge dialog draws its title centred itself
         .title_bar(!merge)
@@ -200,7 +245,6 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         .vscroll(import)
         .resize(|r| if import { r.default_height(crate::import::DIALOG_SIZE[1]) } else { r })
         .frame(frame)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(match &dlg {
             Dialog::Import { .. } => crate::import::DIALOG_SIZE[0],
             Dialog::SmartRules { .. } => 680.0,
@@ -212,8 +256,15 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             Dialog::CaptureTime { .. } => 520.0,
             Dialog::Merge { opts } => crate::merge::dialog_width_for(ctx, opts),
             _ => 380.0,
-        })
-        .show(ctx, |ui| {
+        });
+    // the Sync box can be moved and resized and opens where it was left; the others sit in the middle
+    let win = if sync {
+        let r = remembered_rect(app.ui.dialog_rects.get(SYNC_RECT).copied(), screen);
+        win.resizable(true).min_size(SYNC_MIN).default_size(r.size()).default_pos(r.min)
+    } else {
+        win.anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+    };
+    let shown = win.show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             match &mut dlg {
                 Dialog::AutoStack { gap } => {
@@ -968,7 +1019,10 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                     Dialog::SendToPipeline { .. } | Dialog::SyncSettings { .. } | Dialog::PasteSettings { .. } | Dialog::CopySettings { .. }
                 ) || matches!(&dlg, Dialog::CaptureTime { mode, .. } if mode == crate::capture_time_dialog::SYNC);
                 let r = (!ok.is_empty()).then(|| {
-                    if accent {
+                    if sync {
+                        // the press animation (Return plays it too: see `sync_confirm_at`)
+                        crate::widgets::accent_button(ui, "dialogOk", ok)
+                    } else if accent {
                         ui.add(egui::Button::new(egui::RichText::new(crate::i18n::tr(ok)).color(crate::theme::text_on(t.accent))).fill(t.accent))
                     } else {
                         ui.button(crate::i18n::tr(ok))
@@ -988,10 +1042,22 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             if import {
                 crate::import::note_dialog_bottom(ui);
             }
+            if sync {
+                // what sits below the checklist (options, buttons): the checklist leaves room for it next frame
+                let top = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new("syncChecklistBottom"))).unwrap_or(0.0);
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("syncBelow"), (ui.min_rect().bottom() - top).max(0.0)));
+            }
         });
     if let Some(w) = shown {
         ctx.move_to_top(w.response.layer_id);
         crate::widgets::register(ctx, "dialog:window", w.response.rect);
+        if sync {
+            let r = w.response.rect;
+            let now = [r.min.x, r.min.y, r.width(), r.height()];
+            if app.ui.dialog_rects.get(SYNC_RECT) != Some(&now) {
+                app.ui.dialog_rects.insert(SYNC_RECT.into(), now);
+            }
+        }
     }
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
@@ -1002,13 +1068,32 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     if ok_button.0
         && !confirm
         && !close
-        && !ctx.egui_wants_keyboard_input()
-        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+        && (return_pressed
+            || (!checklist_box && !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))))
     {
         if ok_button.1 {
             close = true;
         } else {
             confirm = true;
+        }
+    }
+    // The Sync box's apply.: the button is seen pressed (down, then a ripple) for a moment before the box goes and
+    // the sync runs, whether it was clicked or Return pressed it
+    if sync {
+        let now = ctx.input(|i| i.time);
+        if confirm && app.ui.sync_confirm_at.is_none() {
+            crate::widgets::Press::play(ctx, "dialogOk");
+            app.ui.sync_confirm_at = Some(now + SYNC_PRESS_SECS);
+        }
+        confirm = false;
+        match app.ui.sync_confirm_at {
+            Some(_) if close => app.ui.sync_confirm_at = None,
+            Some(at) if now >= at => {
+                app.ui.sync_confirm_at = None;
+                confirm = true;
+            }
+            Some(_) => ctx.request_repaint(),
+            None => {}
         }
     }
     // a dialog the action opens (Export's Existing File question) replaces this one
@@ -1301,10 +1386,21 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
         Dialog::CopySettings { groups, masks, mode, step } => {
             app.run("develop.copy", json!({"groups": groups, "masks": masks, "mode": mode, "step": step}))
         }
-        Dialog::SyncSettings { groups, match_exposure, auto_align, match_color, masks } => app.run(
-            "develop.sync",
-            json!({"groups": groups, "masks": masks, "matchExposure": match_exposure, "autoAlign": auto_align, "matchCameraColor": match_color}),
-        ),
+        Dialog::SyncSettings { groups, match_exposure, auto_align, match_color, masks } => {
+            // OK remembers every choice for Sync Settings (last choices), which runs it again with no box
+            app.ui.last_sync = Some(crate::state::LastSync {
+                groups: groups.clone(),
+                masks: masks.clone(),
+                masks_photo: app.session.sync_source().map(|id| id.0),
+                match_exposure: *match_exposure,
+                auto_align: *auto_align,
+                match_color: *match_color,
+            });
+            app.run(
+                "develop.sync",
+                json!({"groups": groups, "masks": masks, "matchExposure": match_exposure, "autoAlign": auto_align, "matchCameraColor": match_color}),
+            )
+        }
         Dialog::PasteSettings { groups, merge_masks } => {
             app.ui.sync_prefs.groups = Some(groups.clone()); // the next paste / sync box starts from these ticks
             app.run("develop.paste", json!({"groups": groups, "maskMode": if *merge_masks { "merge" } else { "replace" }}))
@@ -1493,7 +1589,9 @@ fn group_checklist(app: &mut LightcraftApp, ui: &mut egui::Ui, tag: &str, groups
             groups.push(id);
         }
     };
-    ui.set_min_width(600.0);
+    // (the Sync box can be resized: its columns may be narrower)
+    let sync = tag == "syncGroup";
+    ui.set_min_width(if sync { SYNC_MIN[0] - 40.0 } else { 600.0 });
     // checklist order (clicks, older remembered ids)
     let tidy = crate::state::normalize_groups(groups);
     if tidy != *groups {
@@ -1501,7 +1599,10 @@ fn group_checklist(app: &mut LightcraftApp, ui: &mut egui::Ui, tag: &str, groups
     }
     // the checklist scrolls in a short window rather than pushing OK off the screen
     let max_h = (ui.ctx().content_rect().height() - 380.0).max(240.0);
-    egui::ScrollArea::vertical().id_salt(("checklist", tag)).max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+    // the Sync box: the checklist fills the box, whatever its size, and scrolls inside it
+    let below = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new("syncBelow"))).unwrap_or(260.0);
+    let max_h = if sync { (ui.available_height() - below).max(120.0) } else { max_h };
+    let out = egui::ScrollArea::vertical().id_salt(("checklist", tag)).max_height(max_h).auto_shrink([false, !sync]).show(ui, |ui| {
         ui.columns(3, |cols| {
             for (col, ids) in cols.iter_mut().zip(CHECKLIST_COLUMNS) {
                 // rows 8 px apart (DESIGN.md §15; they were 4)
@@ -1588,6 +1689,10 @@ fn group_checklist(app: &mut LightcraftApp, ui: &mut egui::Ui, tag: &str, groups
             }
         });
     });
+    if sync {
+        let bottom = out.inner_rect.max.y;
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("syncChecklistBottom"), bottom));
+    }
     ui.add_space(4.0);
     let ids_of = |v: &serde_json::Value| -> Vec<String> {
         v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()

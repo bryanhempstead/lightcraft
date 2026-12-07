@@ -850,6 +850,28 @@ pub struct SyncPrefs {
     pub match_color: bool,
 }
 
+/// What the Sync Settings box said the last time it was OK'd (not just ticked: a cancelled box doesn't
+/// count), so Sync Settings (last choices) can run the same sync with no box.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LastSync {
+    pub groups: Vec<String>,
+    /// The masks that went along (`None`: all of them). Mask ids belong to one photo: see `masks_photo`.
+    pub masks: Option<Vec<u32>>,
+    /// The reference photo `masks` were ticked on; another reference syncs all its masks.
+    pub masks_photo: Option<u64>,
+    pub match_exposure: bool,
+    pub auto_align: bool,
+    pub match_color: bool,
+}
+
+impl Default for LastSync {
+    /// The box's own defaults (what it opens with before it was ever OK'd).
+    fn default() -> Self {
+        LastSync { groups: default_preset_groups(), masks: None, masks_photo: None, match_exposure: false, auto_align: false, match_color: false }
+    }
+}
+
 /// Where the Map module looks (LR-MAP-MODULE).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -937,6 +959,19 @@ pub struct UiState {
     pub import_presets: Vec<crate::import::ImportPreset>,
     /// Sync Settings: what was checked last time (kept between runs and restarts).
     pub sync_prefs: SyncPrefs,
+    /// Sync Settings (last choices): the box as it was when last OK'd (`None`: never; the box's defaults).
+    pub last_sync: Option<LastSync>,
+    /// Where dialogs the user moved or resized were last left: name → `[x, y, width, height]` in points
+    /// (`"sync"`: Synchronize Settings). Kept between runs; pulled back on screen when the box opens
+    /// (`panels::dialogs::remembered_rect`).
+    pub dialog_rects: std::collections::BTreeMap<String, [f32; 4]>,
+    /// Counts how often the Sync box was opened: each opening is a fresh window (the saved place and size
+    /// apply, not what the window had last time).
+    #[serde(skip)]
+    pub sync_opened: u32,
+    /// When the Sync box's apply. (clicked or Return) runs the sync: a moment later, so the press animation is seen.
+    #[serde(skip)]
+    pub sync_confirm_at: Option<f64>,
     pub right: RightPanel,
     /// Widths of the left sidebar and of the right panel in points (dragging their inner edge
     /// resizes them; within [`LEFT_WIDTH`] / [`RIGHT_WIDTH`]).
@@ -1645,6 +1680,10 @@ impl Default for UiState {
             import_prefs: Default::default(),
             import_presets: Vec::new(),
             sync_prefs: Default::default(),
+            last_sync: None,
+            dialog_rects: Default::default(),
+            sync_opened: 0,
+            sync_confirm_at: None,
             preset_groups_open: Vec::new(),
             left_width: LEFT_WIDTH.default,
             right_width: RIGHT_WIDTH.default,

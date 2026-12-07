@@ -93,7 +93,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "dialog.copySettings",
             "develop.paste",
             "dialog.pasteSettings",
-            "develop.sync",
+            "develop.syncLast",
             "develop.autoSync",
             "---",
             "library.selectAll",

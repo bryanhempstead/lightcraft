@@ -932,7 +932,7 @@ pub fn accent_button(ui: &mut Ui, id: &str, label: &str) -> Response {
     accent_button_min(ui, id, label, 56.0)
 }
 
-/// [`accent_button`] at least `min_w` points wide.
+/// [`accent_button`] at least `min_w` points wide. It plays the press animation ([`Press`]).
 pub fn accent_button_min(ui: &mut Ui, id: &str, label: &str, min_w: f32) -> Response {
     let label = crate::i18n::tr(label);
     let t = Tokens::get(ui.ctx());
@@ -942,16 +942,84 @@ pub fn accent_button_min(ui: &mut Ui, id: &str, label: &str, min_w: f32) -> Resp
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     register(ui.ctx(), format!("button:{id}"), r);
-    let fill = if resp.is_pointer_button_down_on() {
-        t.accent.gamma_multiply(0.85)
-    } else if resp.hovered() {
-        lerp(t.accent, Color32::WHITE, 0.12)
-    } else {
-        t.accent
-    };
-    ui.painter().rect_filled(r, CornerRadius::same(4), fill);
-    ui.painter().galley(r.center() - galley.size() / 2.0, galley, crate::theme::text_on(fill));
+    let press = Press::of(ui.ctx(), id, &resp);
+    let base = if resp.hovered() { lerp(t.accent, Color32::WHITE, 0.12) } else { t.accent };
+    let fill = lerp(base, Color32::BLACK, 0.18 * press.down);
+    let body = press.rect(r);
+    ui.painter().rect_filled(body, CornerRadius::same(4), fill);
+    let ink = crate::theme::text_on(fill);
+    ui.painter().galley(body.center() - galley.size() / 2.0, galley, ink);
+    press.ripple(ui.painter(), r, 4, ink);
     resp
+}
+
+/// A button's press animation: pressed down (scale `PRESS_SCALE`, a darker fill) in `PRESS_SECS`, then a
+/// quick ripple from the middle on release that fades in `RIPPLE_SECS`. Subtle and in the button's own
+/// colours; nothing is disabled or greyed. [`Press::play`] plays it without a mouse press (Return on a
+/// dialog's default button).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Press {
+    /// 0 = up, 1 = fully pressed.
+    pub down: f32,
+    /// 1 = a ripple just started, 0 = none (over).
+    pub ripple: f32,
+    /// How far the ripple has spread, 0..1.
+    pub spread: f32,
+}
+
+pub const PRESS_SCALE: f32 = 0.96;
+pub const PRESS_SECS: f32 = 0.12;
+pub const RIPPLE_SECS: f64 = 0.30;
+
+impl Press {
+    fn key(id: &str) -> egui::Id {
+        egui::Id::new(("lc-press", id))
+    }
+
+    /// Start the animation on button `id` (as if it was pressed and let go).
+    pub fn play(ctx: &egui::Context, id: &str) {
+        let now = ctx.input(|i| i.time);
+        ctx.data_mut(|d| d.insert_temp(Self::key(id), now));
+        ctx.request_repaint();
+    }
+
+    /// The animation's state this frame for the button `id` whose response is `resp`.
+    pub fn of(ctx: &egui::Context, id: &str, resp: &Response) -> Press {
+        let now = ctx.input(|i| i.time);
+        if resp.clicked() {
+            ctx.data_mut(|d| d.insert_temp(Self::key(id), now));
+        }
+        let started: Option<f64> = ctx.data(|d| d.get_temp(Self::key(id)));
+        let since = started.map(|s| now - s);
+        // held down by the mouse, or the first part of a played press
+        let held = resp.is_pointer_button_down_on() || since.is_some_and(|s| (0.0..f64::from(PRESS_SECS)).contains(&s));
+        let down = ctx.animate_bool_with_time(Self::key(id).with("down"), held, PRESS_SECS);
+        let (ripple, spread) = match since {
+            Some(s) if (0.0..RIPPLE_SECS).contains(&s) => {
+                ctx.request_repaint();
+                let k = (s / RIPPLE_SECS) as f32;
+                ((1.0 - k).powi(2), 1.0 - (1.0 - k).powi(2))
+            }
+            _ => (0.0, 0.0),
+        };
+        Press { down, ripple, spread }
+    }
+
+    /// The button's rect while pressed down.
+    pub fn rect(&self, r: Rect) -> Rect {
+        r.scale_from_center(1.0 - (1.0 - PRESS_SCALE) * self.down)
+    }
+
+    /// The ripple over the button (clipped to it), in `ink`.
+    pub fn ripple(&self, painter: &egui::Painter, r: Rect, radius: u8, ink: Color32) {
+        if self.ripple <= 0.0 {
+            return;
+        }
+        let p = painter.with_clip_rect(r);
+        let reach = r.width().hypot(r.height()) / 2.0 * self.spread;
+        p.circle_filled(r.center(), reach, ink.gamma_multiply(0.22 * self.ripple));
+        p.rect_stroke(r, CornerRadius::same(radius), Stroke::new(1.0, ink.gamma_multiply(0.35 * self.ripple)), StrokeKind::Inside);
+    }
 }
 
 /// A segmented control: `labels` share the available width equally, `per_row` per row. Each segment is
