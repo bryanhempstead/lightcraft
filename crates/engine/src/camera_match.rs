@@ -595,8 +595,15 @@ pub fn match_photo(
     report.insert("id".into(), json!(target.0));
     let same_camera = rp.meta.camera.trim().eq_ignore_ascii_case(tp.meta.camera.trim());
     let same_lens = lens_name(&rp).eq_ignore_ascii_case(&lens_name(&tp));
-    let scene = scene.unwrap_or_else(|| same_scene(&rp, &tp));
+    // The same camera body model and lens have the same colour path: whatever differs between two of
+    // their photos is the light and the subject, which Sync must not "correct" (the scene pass reads the
+    // content). Only a forced scene pass (`scene: true`) looks at them.
+    let same_hardware = same_camera && same_lens;
+    let scene = scene.unwrap_or_else(|| !same_hardware && same_scene(&rp, &tp));
     report.insert("sameScene".into(), json!(scene));
+    if same_hardware && !scene {
+        report.insert("skipped".into(), json!("the same camera and lens: nothing to match"));
+    }
     // 1. chart
     if !same_camera && rp.develops_raw() && tp.develops_raw() {
         match chart_match(&rp, rd, &tp, nd, scene) {

@@ -31,6 +31,7 @@ pub mod devices;
 pub mod disks;
 pub mod dust_shoot;
 pub mod enhance;
+pub mod exposure_match;
 pub mod export;
 pub mod export_lrtemplate;
 pub mod export_package;

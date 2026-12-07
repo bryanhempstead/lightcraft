@@ -350,6 +350,7 @@ pub fn settings_after(settings: &DevelopSettings, options: &Options) -> DevelopS
 
 /// Where the point `(u, v)` of a picture as shown (0..1 each way) is on the sensor's grid (0..1 each way), for a photo
 /// stored with orientation `o`.
+#[cfg(feature = "enhance")]
 fn display_to_sensor(o: lightcraft_geom::Orientation, u: f64, v: f64) -> (f64, f64) {
     let (flip, turns) = o.to_parts();
     let (x, y) = match turns % 4 {
@@ -362,6 +363,7 @@ fn display_to_sensor(o: lightcraft_geom::Orientation, u: f64, v: f64) -> (f64, f
 }
 
 /// [`display_to_sensor`] the other way round.
+#[cfg(feature = "enhance")]
 fn sensor_to_display(o: lightcraft_geom::Orientation, x: f64, y: f64) -> (f64, f64) {
     let (flip, turns) = o.to_parts();
     let x = if flip { 1.0 - x } else { x };

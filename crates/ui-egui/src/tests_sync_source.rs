@@ -272,7 +272,8 @@ fn sync_last_choices_repeat_the_box_that_was_okd() {
         assert_ne!(exposure(&h, pid(x)), 0.0, "{x}: Exposure was");
     }
     assert_eq!(*h.app.session.develop_of(pid(a)).unwrap(), *before, "the reference never changes");
-    assert_eq!(toast_text(&h), "synced 2 photos · last choices.");
+    // (demo JPEGs shot at different settings: the camera didn't say, so it was the render; the toast says how)
+    assert_eq!(toast_text(&h), "synced 2 photos · last choices · exposure by rendered brightness.");
     // kept over a restart
     let back: crate::state::UiState = serde_json::from_str(&serde_json::to_string(&h.app.ui).unwrap()).unwrap();
     let last = back.last_sync.expect("the last choices were saved");

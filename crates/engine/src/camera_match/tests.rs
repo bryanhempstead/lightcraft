@@ -178,3 +178,33 @@ fn sync_and_the_command_match_colour_without_crashing() {
     assert!(s.execute("develop.matchCameraColor", &json!({"ids": [999_999], "scene": "yes"})).is_ok());
     assert!(s.execute("develop.matchCameraColor", &json!({"ids": "nope"})).is_ok());
 }
+
+/// Photos of the same camera and lens shot together are left alone: the scene pass reads the content
+/// (a sky, a face), which is not a camera difference. Only a forced scene pass looks at them.
+#[test]
+fn the_same_camera_and_lens_shot_together_keep_their_colour() {
+    use lightcraft_catalog::{Op, PhotoId};
+    let run = |colour: bool, other_lens: bool| {
+        let mut s = Session::with_demo();
+        let ids: Vec<u64> = s.catalog.photos().take(3).map(|p| p.id.0).collect();
+        for (i, &id) in ids.iter().enumerate() {
+            s.commit("t", Op::SetCaptured { id: PhotoId(id), captured: Some("2026-08-01T10:00:00".into()) }).unwrap();
+            let mut m = s.catalog.photo(PhotoId(id)).unwrap().meta.clone();
+            (m.camera, m.lens) = ("Canon EOS R6".into(), if other_lens && i == 1 { "RF50mm F1.8 STM" } else { "RF24-105mm F4 L IS USM" }.into());
+            s.commit("t", Op::SetMeta { id: PhotoId(id), meta: Box::new(m) }).unwrap();
+        }
+        s.execute("library.select", &json!({"ids": ids})).unwrap();
+        s.selection.active = Some(PhotoId(ids[0]));
+        let r = s.execute("develop.sync", &json!({"matchCameraColor": colour})).unwrap();
+        let after: Vec<_> = ids[1..].iter().map(|i| (*s.develop_of(PhotoId(*i)).unwrap()).clone()).collect();
+        (r, after)
+    };
+    let (r, with) = run(true, false);
+    for c in r["colour"].as_array().unwrap() {
+        assert!(c["skipped"].is_string() && c.get("scene").is_none() && c.get("chart").is_none(), "{c}");
+    }
+    assert_eq!(with, run(false, false).1, "no colour change at all");
+    // another lens of the same body is not "the same": the scene pass still looks at it
+    let (r, _) = run(true, true);
+    assert!(r["colour"][0].get("scene").is_some() && r["colour"][1].get("scene").is_none(), "{r}");
+}

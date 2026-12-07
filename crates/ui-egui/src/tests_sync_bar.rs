@@ -185,3 +185,24 @@ fn a_failed_sync_shows_a_red_bar() {
     assert!(widget(&h, "progress:syncBar").is_some());
     shot(&mut h, "sync-bar-failed.png");
 }
+
+/// Photos shot at the same camera settings: Match Exposure leaves the reference's slider and the toast says
+/// it went by the camera settings, not the picture.
+#[test]
+fn match_exposure_by_camera_settings_says_so_in_the_toast() {
+    let mut h = demo();
+    let (a, others) = setup(&mut h);
+    for id in std::iter::once(a).chain(others.iter().copied()) {
+        let mut m = h.app.session.catalog.photo(id).unwrap().meta.clone();
+        (m.camera, m.lens, m.shutter, m.aperture, m.iso) = ("Canon EOS R6".into(), "RF24-105mm".into(), "1/250".into(), Some(5.6), Some(400));
+        h.app.session.commit("t", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(m) }).unwrap();
+    }
+    h.app.ui.last_sync = Some(LastSync { match_exposure: true, ..LastSync::default() });
+    exec(&mut h, "library.select", json!({"ids": [a.0]}));
+    exec(&mut h, "library.select", json!({"ids": [others[0].0, others[1].0], "mode": "toggle"}));
+    exec(&mut h, "develop.syncLast", json!({}));
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "the sync never ended");
+    h.step();
+    assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("exposure by camera settings")), "{:?}", h.app.ui.toast);
+    assert_eq!(h.app.session.develop_of(others[0]).unwrap().light.exposure, 1.25, "the reference's slider, whatever the photo shows");
+}

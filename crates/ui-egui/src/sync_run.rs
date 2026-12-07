@@ -94,7 +94,9 @@ fn advance(app: &mut LightcraftApp) -> Option<Result<Value, String>> {
     match &r {
         Ok(v) => {
             let n = v["changed"].as_u64().unwrap_or(0);
-            let ending = run.what.map(|w| format!(" · {w}.")).unwrap_or_else(|| ".".into());
+            // "· exposure by camera settings": how Match Exposure got each photo's Exposure
+            let by = v["exposureBy"].as_str().map(|b| format!(" · {b}")).unwrap_or_default();
+            let ending = run.what.map(|w| format!(" · {w}{by}.")).unwrap_or_else(|| format!("{by}."));
             app.toast_soon(format!("synced {n} photo{}{ending}", if n == 1 { "" } else { "s" }), 4.0);
         }
         Err(e) => {

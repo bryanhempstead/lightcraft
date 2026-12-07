@@ -92,10 +92,11 @@ pub struct SyncJob {
     /// The reference's settings as they were when the sync began.
     base: std::sync::Arc<DevelopSettings>,
     partial: Value,
-    /// The rendered brightness to match (matchExposure).
-    target: Option<f64>,
-    r_ev: Option<f64>,
-    r_slider: f64,
+    /// The reference as matchExposure needs it (its camera settings; its rendered brightness, when a
+    /// photo needs that).
+    exposure: Option<crate::exposure_match::ExposureRef>,
+    /// What matchExposure did to each photo (method, camera-settings difference, render correction).
+    exposure_detail: Vec<Value>,
     match_colour: bool,
     scene: Option<bool>,
     align: bool,
@@ -123,8 +124,7 @@ impl SyncJob {
         if let Some(m) = masks {
             lightcraft_develop::retain_masks(&mut partial, &m);
         }
-        let target = if match_exp { rendered_brightness(s, id, &d) } else { None };
-        let (r_ev, r_slider) = (gathered_ev(s, id), d.light.exposure);
+        let exposure = match_exp.then(|| crate::exposure_match::ExposureRef::new(s, id, d.clone()));
         let mut pending: Vec<PhotoId> = s.selection.ids.iter().copied().filter(|x| *x != id).collect();
         let total = pending.len();
         pending.reverse();
@@ -132,9 +132,8 @@ impl SyncJob {
             reference: id,
             base: d,
             partial,
-            target,
-            r_ev,
-            r_slider,
+            exposure,
+            exposure_detail: Vec::new(),
             match_colour,
             scene,
             align,
@@ -181,12 +180,11 @@ impl SyncJob {
                 if self.match_colour {
                     self.colour.push(crate::camera_match::match_photo(s, id, &self.base, x, &mut nd, self.scene));
                 }
-                if let Some(t) = self.target {
-                    // start from the camera-settings difference, then match the rendered result
-                    if let (Some(r), Some(ev)) = (self.r_ev, gathered_ev(s, x)) {
-                        nd.light.exposure = (self.r_slider + r - ev).clamp(-5.0, 5.0);
-                    }
-                    self.matched += usize::from(match_brightness(s, x, &mut nd, t));
+                if let Some(e) = self.exposure.as_mut() {
+                    // the camera-settings difference; a render only where those are missing or can't say
+                    let detail = e.adjust(s, x, &mut nd);
+                    self.matched += usize::from(detail["method"] != "none");
+                    self.exposure_detail.push(detail);
                 }
                 self.staged.push((x, nd));
             }
@@ -220,56 +218,25 @@ impl SyncJob {
         // Back then goes to the photo right after the reference (the grid's next shown photo)
         let vis = s.visible_cloned();
         s.back_after_sync = vis.iter().position(|x| *x == id).and_then(|i| vis.iter().skip(i + 1).find(|x| !s.step_skip.contains(*x)).copied());
-        Ok(json!({"changed": n, "matched": self.matched, "aligned": aligned, "colour": self.colour}))
+        let by = crate::exposure_match::summary(&self.exposure_detail);
+        Ok(json!({"changed": n, "matched": self.matched, "aligned": aligned, "colour": self.colour, "exposure": self.exposure_detail, "exposureBy": by}))
     }
 }
 
-/// How bright photo `id` comes out with settings `d`: the log-average linear luminance of a small
-/// render (the finished look, after tone curve and every other setting), or `None` if it can't render.
+/// How bright photo `id` comes out with settings `d`: the median linear luminance of a small render
+/// (the finished look), or `None` if it can't render. See [`crate::exposure_match`].
 pub(crate) fn rendered_brightness(s: &mut Session, id: PhotoId, d: &DevelopSettings) -> Option<f64> {
-    let mut job = s.render_job(id, 256, 256, false, true)?;
-    job.key ^= d.hash64();
-    job.settings = std::sync::Arc::new(d.clone());
-    (job.cache, job.stages, job.view_cache) = (None, None, None);
-    let r = job.run();
-    s.accept(&r);
-    let img = r.rendered.ok()?.image;
-    let lin = |v: u8| {
-        let c = f64::from(v) / 255.0;
-        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-    };
-    let n = img.data.len();
-    let sum: f64 = img.data.iter().map(|px| (0.2126 * lin(px[0]) + 0.7152 * lin(px[1]) + 0.0722 * lin(px[2]) + 1e-4).ln()).sum();
-    (n > 0).then(|| (sum / n as f64).exp()).filter(|b| b.is_finite() && *b > 0.0)
+    crate::exposure_match::rendered_brightness(s, id, d)
 }
 
-/// Move `d`'s Exposure until photo `id` renders as bright as `target` (render, correct, repeat:
-/// the tone curve bends the response, so one step is not enough). `false`: it couldn't render.
+/// Move `d`'s Exposure until photo `id` renders as bright as `target`. `false`: it couldn't render.
 fn match_brightness(s: &mut Session, id: PhotoId, d: &mut DevelopSettings, target: f64) -> bool {
-    for _ in 0..6 {
-        let Some(b) = rendered_brightness(s, id, d) else { return false };
-        let step = (target / b).log2();
-        if !step.is_finite() || step.abs() < 0.02 {
-            break;
-        }
-        let next = (d.light.exposure + step).clamp(-5.0, 5.0);
-        if (next - d.light.exposure).abs() < 1e-3 {
-            break; // at the slider's end
-        }
-        d.light.exposure = (next * 100.0).round() / 100.0;
-    }
-    true
+    crate::exposure_match::match_brightness_within(s, id, d, target, -5.0, 5.0)
 }
 
 /// log2 of the light photo `id` gathered (shutter s × ISO ÷ f-number²), from its metadata.
 fn gathered_ev(s: &Session, id: PhotoId) -> Option<f64> {
-    let m = &s.catalog.photo(id)?.meta;
-    let t = match m.shutter.split_once('/') {
-        Some((a, b)) => a.trim().parse::<f64>().ok()? / b.trim().parse::<f64>().ok()?,
-        None => m.shutter.trim().trim_end_matches('s').trim().parse::<f64>().ok()?,
-    };
-    let (n, iso) = (m.aperture? as f64, m.iso? as f64);
-    (t > 0.0 && n > 0.0 && iso > 0.0).then(|| (t * iso / (n * n)).log2())
+    crate::exposure_match::gathered_ev(&s.catalog.photo(id)?.meta)
 }
 
 fn crop_dims(s: &Session, id: PhotoId) -> (f64, f64) {
@@ -1437,7 +1404,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sync Settings",
             [],
             None,
-            "{groups?: [settingsGroup] | subset? (as develop.copy; default: Lightroom's default subset), masks?: [mask id], matchExposure?: bool, autoAlign?: bool, matchCameraColor?: bool, scene?: bool} — copy the active photo's settings to all selected photos; matchCameraColor then matches each one's color to the active photo across cameras / lenses / phones (develop.matchCameraColor); matchExposure sets each one's Exposure so it renders as bright as the active photo (however far over / under it was shot); autoAlign levels each one's horizon → {changed, matched, aligned, color: [per photo]}",
+            "{groups?: [settingsGroup] | subset? (as develop.copy; default: Lightroom's default subset), masks?: [mask id], matchExposure?: bool, autoAlign?: bool, matchCameraColor?: bool, scene?: bool} — copy the active photo's settings to all selected photos; matchCameraColor then matches each one's color to the active photo across cameras / lenses / phones (develop.matchCameraColor); matchExposure sets each one's Exposure from the camera settings (shutter × ISO ÷ aperture², exact stops: the same settings get exactly the active photo's slider, whatever the photo shows); a render only corrects it by at most a third of a stop for another camera / lens shot together, and does the whole match where the settings are missing or a JPEG's camera chose its own exposure; autoAlign levels each one's horizon → {changed, matched, aligned, colour: [per photo], exposure: [{id, method: camera | camera+render | render | none, evDiff, correction, reason}], exposureBy}",
             has_selection,
             |s, p| {
                 // the whole job at once (MCP, CLI, scripts); the app runs the same job a few photos a frame

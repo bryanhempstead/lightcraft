@@ -1060,6 +1060,38 @@ fn sync_can_match_exposure_and_align() {
     assert!(r["changed"].as_u64().is_some(), "{r}");
 }
 
+/// Give photo `id` this camera data (a catalog edit, as an import would have written it).
+fn set_exif(s: &mut Session, id: u64, camera: &str, lens: &str, shutter: &str, aperture: f32, iso: u32) {
+    use lightcraft_catalog::PhotoId;
+    let mut m = s.catalog.photo(PhotoId(id)).unwrap().meta.clone();
+    (m.camera, m.lens, m.shutter, m.aperture, m.iso) = (camera.into(), lens.into(), shutter.into(), Some(aperture), Some(iso));
+    s.commit("t", lightcraft_catalog::Op::SetMeta { id: PhotoId(id), meta: Box::new(m) }).unwrap();
+}
+
+/// Bryan: photos shot at the exact same exposure, synced with Match Exposure, came out darker. Two
+/// different scenes with identical shutter / aperture / ISO (same camera and lens) must get exactly the
+/// reference's Exposure slider: the scene's content must not move it.
+#[test]
+fn sync_match_exposure_same_camera_settings_keeps_the_reference_slider() {
+    use lightcraft_catalog::PhotoId;
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().take(4).map(|p| p.id.0).collect();
+    for &id in &ids {
+        set_exif(&mut s, id, "Canon EOS R6", "RF24-105mm F4 L IS USM", "1/250", 5.6, 400);
+    }
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    s.selection.active = Some(PhotoId(ids[0]));
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5, "ids": [ids[0]]})).unwrap();
+    // the other scenes are really different (the old render match pulled them away from +0.5)
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": -1.5, "ids": [ids[2]]})).unwrap();
+    let r = s.execute("develop.sync", &json!({"matchExposure": true})).unwrap();
+    assert_eq!(r["changed"].as_u64(), Some(3), "{r}");
+    for &id in &ids[1..] {
+        let e = s.develop_of(PhotoId(id)).unwrap().light.exposure;
+        assert_eq!(e, 0.5, "photo {id}: the same camera exposure gets the reference's slider, not a render match");
+    }
+}
+
 #[test]
 fn find_similar_filters_to_look_alikes() {
     let mut s = demo();
