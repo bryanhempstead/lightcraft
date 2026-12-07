@@ -1045,6 +1045,13 @@ pub struct UiState {
     /// `maskPins` true / false reads as always / never.
     #[serde(alias = "maskPins")]
     pub pins_mode: crate::overlay_pins::PinsMode,
+    /// The spot lit up on the photo because the `spot.hover` command (or a hovered row of the Remove panel's
+    /// spots. list) points at it. Not saved.
+    #[serde(skip)]
+    pub spot_hover: Option<usize>,
+    /// The row of the spots. list the pointer is over this frame (set by the panel, read by the photo).
+    #[serde(skip)]
+    pub spot_row_hover: Option<usize>,
     /// `ovl.` in the toolbar: the stroke overlay stays on the photo instead of fading ~0.6 s after
     /// a stroke (and the rendered mask overlay is on).
     pub overlay_keep: bool,
@@ -1718,6 +1725,8 @@ impl Default for UiState {
             mask_overlay_color: [230, 30, 40],
             mask_overlay_opacity: 50.0,
             pins_mode: crate::overlay_pins::PinsMode::default(),
+            spot_hover: None,
+            spot_row_hover: None,
             overlay_keep: false,
             crop_overlay: CropOverlay::Thirds,
             crop_overlay_cycle: Vec::new(),

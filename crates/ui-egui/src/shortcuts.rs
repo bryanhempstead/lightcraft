@@ -502,6 +502,19 @@ fn run_fired(app: &mut LightcraftApp, ctx: &egui::Context, f: String) {
         app.toast(ctx, label);
     } else if let Some(l) = f.strip_prefix("label:") {
         cull(app, "photo.label", json!({"label": l}), false);
+    } else if f == "panel.remove" && app.ui.right == crate::state::RightPanel::Remove && app.ui.view == crate::state::ViewMode::Detail {
+        // H (held: a tap is fav.'s heart, see `tap_or_hold_h`) in the Remove tool shows / hides the spots' overlay
+        // (Lightroom's Tool Overlay toggle)
+        if let Ok(r) = app.run("view.maskPins", json!({})) {
+            app.toast(ctx, if r["maskPins"] == true { crate::i18n::tr("Spot overlay shown") } else { crate::i18n::tr("Spot overlay hidden") });
+        }
+    } else if f == "library.selectAll"
+        && app.ui.right == crate::state::RightPanel::Remove
+        && app.ui.view == crate::state::ViewMode::Detail
+        && app.session.active().and_then(|id| app.session.develop_of(id)).is_some_and(|d| !d.spots.is_empty())
+    {
+        // ⌘A in the Remove tool picks every spot, not every photo
+        let _ = app.run("spot.select", json!({"all": true}));
     } else if f == "panel.remove" && app.ui.right == crate::state::RightPanel::Masking {
         // KEY-HIDEPINS: H while masking shows / hides the mask pins (Lightroom); elsewhere it is Remove
         if let Ok(r) = app.run("view.maskPins", json!({})) {

@@ -3160,71 +3160,128 @@ fn frame_long_norm(map: &CanvasMap) -> (f64, f64) {
 
 // ------------------------------------------------------------------------ remove
 
-/// The Remove tool on the photo: every spot's outline and pin (the selected one with its source),
-/// click a pin to select its spot, drag a target or source to move it, paint elsewhere to add one.
+/// The Remove tool on the photo (Lightroom's): every spot's outline and pin, each heal / clone spot with its source
+/// joined by a thin line, the picked ones lime and thicker, the one under the pointer (or its row of the spots.
+/// list) white. Click picks (⌘ adds / removes, ⇧ the run from the last, ⌥ deletes), a drag moves every picked spot
+/// (or the one you grab) and the photo is drawn again while it moves, a source drags alone, the edge of the shown
+/// spot resizes it, and painting elsewhere adds one. Spots compose in order, so where they overlap the later one is
+/// on top and gets the click.
 fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, d: &DevelopSettings) {
+    use crate::spots_ui::{on_body, outline_colour, paint_path, path_nearest};
     let long = (map.rect.width().max(map.rect.height())) as f64;
     let p = ui.painter_at(app.canvas_rect.unwrap_or(map.rect));
-    let active = app.session.active_spot.filter(|i| *i < d.spots.len());
-    // the spots' outlines and pins follow `pins.` (auto.: only while the pointer is over the photo);
-    // the one whose pin is hovered is outlined stronger
+    let n = d.spots.len();
+    let picked = app.session.spot_selection();
+    let active = app.session.active_spot.filter(|i| *i < n);
+    // the spots' outlines and pins follow `pins.` (auto.: while the pointer is over the photo, and the picked spots
+    // always, so what you are editing stays in view while you work the sliders)
     let mode = app.ui.pins_mode;
     let on_photo = resp.contains_pointer() || resp.dragged();
     let pin_vis = crate::overlay_pins::pins_visibility(ui.ctx(), mode, on_photo);
-    let hover_spot = resp.hover_pos().and_then(|q| {
-        d.spots
-            .iter()
-            .enumerate()
-            .filter(|(i, s)| mode.shows(Some(*i) == active, on_photo) && s.points.first().is_some_and(|t| map.screen(*t).distance(q) < 10.0))
-            .map(|(i, _)| i)
-            .next()
-    });
-    // (spot, is source, screen centre, radius) of everything that can be grabbed
-    let mut grips: Vec<(usize, bool, Pos2, f32)> = Vec::new();
+    let vis_of = |sel: bool| if sel && mode == crate::overlay_pins::PinsMode::Auto { pin_vis.max(0.7) } else { pin_vis };
+    // every spot on screen: its target path, source path and radius (screen points); a spot outside the picture
+    // (cropped away) is neither drawn nor grabbable
+    struct Shape {
+        i: usize,
+        pts: Vec<Pos2>,
+        src: Option<Vec<Pos2>>,
+        r: f32,
+        sel: bool,
+    }
+    let mut shapes: Vec<Shape> = Vec::new();
+    let img = map.rect;
     for (i, s) in d.spots.iter().enumerate() {
         let r = (s.size * long) as f32;
-        let sel = Some(i) == active;
-        let drawn = crate::overlay_pins::pin_drawn(mode, sel, pin_vis);
-        let grab = mode.shows(sel, on_photo);
-        let a = pin_vis;
-        // a spot over a whole detected object has hundreds of points: draw it quieter unless selected
-        let alpha = a * if sel {
-            crate::overlay_pins::LINE_ALPHA
-        } else if hover_spot == Some(i) {
-            0.8
-        } else if s.points.len() > 24 {
-            0.3
+        let pts: Vec<Pos2> = s.points.iter().map(|q| map.screen(*q)).collect();
+        if !pts.iter().any(|q| img.expand(r).contains(*q)) {
+            continue;
+        }
+        let src = s
+            .source_offset
+            .filter(|_| s.mode != lightcraft_develop::SpotMode::Fill && s.generative.is_none())
+            .map(|o| s.points.iter().map(|q| map.screen(Point::new(q.x + o.x, q.y + o.y))).collect());
+        shapes.push(Shape { i, pts, src, r, sel: picked.contains(&i) });
+    }
+    // the spot under the pointer: the picked ones first, then the topmost (the last applied)
+    let body_at = |q: Pos2| -> Option<usize> {
+        let mut order: Vec<&Shape> = shapes.iter().filter(|s| mode.shows(s.sel, on_photo)).collect();
+        order.sort_by_key(|s| (!s.sel, std::cmp::Reverse(s.i)));
+        order.into_iter().find(|s| on_body(&s.pts, s.r.max(8.0), q)).map(|s| s.i)
+    };
+    let dragging = app.gesture.is_some();
+    let hover_spot = if dragging { None } else { resp.hover_pos().and_then(body_at) };
+    let lit = |i: usize| hover_spot == Some(i) || app.ui.spot_hover == Some(i) || app.ui.spot_row_hover == Some(i);
+    for s in &shapes {
+        let lit = lit(s.i);
+        let drawn = lit || crate::overlay_pins::pin_drawn(mode, s.sel, vis_of(s.sel));
+        if !drawn {
+            continue;
+        }
+        let a = if lit { 1.0 } else { vis_of(s.sel) };
+        // a spot over a whole detected object has hundreds of points: quieter unless picked or lit
+        let calm = if s.pts.len() > 24 && !s.sel && !lit { 0.45 } else { 1.0 };
+        let alpha = a
+            * calm
+            * if s.sel {
+                crate::overlay_pins::LINE_ALPHA
+            } else if lit {
+                0.95
+            } else {
+                0.7
+            };
+        let width = if s.sel {
+            2.0
+        } else if lit {
+            1.75
         } else {
-            0.6
+            1.0
         };
-        if drawn {
-            for q in &s.points {
-                crate::overlay_pins::ring(&p, map.screen(*q), r, if sel { 1.5 } else { 1.0 }, alpha);
+        let col = outline_colour(s.sel, lit, alpha);
+        let tint = if lit {
+            Color32::WHITE.gamma_multiply(0.14 * a)
+        } else if s.sel {
+            crate::overlay_pins::lime(0.10 * a)
+        } else {
+            Color32::TRANSPARENT
+        };
+        let shape_at = |pts: &[Pos2], col: Color32, width: f32, tint: Color32, key: u64| {
+            if pts.len() == 1 {
+                if tint.a() > 0 {
+                    p.circle_filled(pts[0], s.r, tint);
+                }
+                p.circle_stroke(pts[0], s.r, Stroke::new(width + 1.5, Color32::from_black_alpha((70.0 * alpha) as u8)));
+                p.circle_stroke(pts[0], s.r, Stroke::new(width, col));
+            } else {
+                paint_path(ui.ctx(), &p, key, pts, s.r, tint, col, width);
             }
-        }
-        let Some(&t) = s.points.first() else { continue };
-        let tq = map.screen(t);
-        if let Some(o) = s.source_offset.filter(|_| sel && drawn) {
-            let sq = map.screen(Point::new(t.x + o.x, t.y + o.y));
-            for q in &s.points {
-                crate::overlay_pins::ring(&p, map.screen(Point::new(q.x + o.x, q.y + o.y)), r, 1.0, alpha * 0.8);
-            }
+        };
+        shape_at(&s.pts, col, width, tint, s.i as u64 * 2);
+        let Some(&tq) = s.pts.first() else { continue };
+        if let Some(src) = &s.src
+            && let Some(&sq) = src.first()
+        {
+            // the source: full for a picked spot, quiet for the rest
+            let q = if s.sel || lit { 1.0 } else { 0.55 };
+            let scol = outline_colour(s.sel, lit, alpha * q * 0.9);
+            shape_at(src, scol, if s.sel { 1.25 } else { 1.0 }, Color32::TRANSPARENT, s.i as u64 * 2 + 1);
             let dir = (tq - sq).normalized();
-            let tail = sq + dir * r;
-            let vec = (tq - sq) - dir * (2.0 * r).min((tq - sq).length());
-            p.arrow(tail, vec, Stroke::new(2.5, Color32::from_black_alpha((70.0 * alpha) as u8)));
-            p.arrow(tail, vec, Stroke::new(1.0, crate::overlay_pins::lime(alpha)));
-            if grab {
-                register(ui.ctx(), format!("spotSource:{i}"), Rect::from_center_size(sq, vec2(14.0, 14.0)));
-                grips.push((i, true, sq, r));
+            if (tq - sq).length() > 2.0 * s.r + 2.0 && dir.is_finite() {
+                let tail = sq + dir * s.r;
+                let vec = (tq - sq) - dir * (2.0 * s.r).min((tq - sq).length());
+                if s.sel {
+                    p.arrow(tail, vec, Stroke::new(2.5, Color32::from_black_alpha((70.0 * alpha) as u8)));
+                    p.arrow(tail, vec, Stroke::new(1.0, crate::overlay_pins::lime(alpha)));
+                } else {
+                    p.line_segment([tail, tail + vec], Stroke::new(1.0, scol));
+                }
+            }
+            if mode.shows(s.sel, on_photo) && s.sel {
+                register(ui.ctx(), format!("spotSource:{}", s.i), Rect::from_center_size(sq, vec2(14.0, 14.0)));
             }
         }
-        if drawn {
-            crate::overlay_pins::pin(&p, tq, sel, a);
-        }
-        if grab {
-            register(ui.ctx(), format!("spotPin:{i}"), Rect::from_center_size(tq, vec2(14.0, 14.0)));
-            grips.push((i, false, tq, r));
+        crate::overlay_pins::pin_lit(&p, tq, s.sel, lit, a);
+        if mode.shows(s.sel, on_photo) {
+            register(ui.ctx(), format!("spotPin:{}", s.i), Rect::from_center_size(tq, vec2(14.0, 14.0)));
         }
     }
     // the last stroke fades out after the pointer is released (`ovl.` keeps it)
@@ -3271,29 +3328,36 @@ fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respo
         }
     }
     let r = (app.ui.remove_size as f64 * long) as f32;
-    // a target or source under `q`: the selected spot's first, then the nearest pin
-    let hit = |q: Pos2| {
-        grips
+    // a picked spot's source under `q` (a source drags alone)
+    let source_at = |q: Pos2| -> Option<usize> {
+        shapes
             .iter()
-            .filter(|g| g.2.distance(q) < g.3.max(8.0))
-            .min_by(|a, b| {
-                (Some(a.0) != active, a.2.distance(q)).partial_cmp(&(Some(b.0) != active, b.2.distance(q))).unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .copied()
+            .filter(|s| s.sel && mode.shows(true, on_photo))
+            .filter_map(|s| Some((s, path_nearest(s.src.as_deref()?, q)?.0)))
+            .filter(|(s, dist)| *dist <= s.r.max(8.0))
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(s, _)| s.i)
     };
-    // the selected spot's edge (its target ring, ±6 px): dragging it resizes that spot
-    let edge = |q: Pos2| grips.iter().find(|g| Some(g.0) == active && !g.1 && g.3 >= 6.0 && (g.2.distance(q) - g.3).abs() <= 6.0).map(|g| (g.0, g.2));
-    let hover = resp.hover_pos().and_then(hit);
-    if let Some(h) = resp.hover_pos() {
-        if edge(h).is_some() {
+    // the shown spot's edge (its target ring, ±6 px): dragging it resizes that spot
+    let edge_at = |q: Pos2| -> Option<usize> {
+        let s = shapes.iter().find(|s| Some(s.i) == active && mode.shows(true, on_photo))?;
+        let (dist, _) = path_nearest(&s.pts, q)?;
+        (s.r >= 6.0 && (dist - s.r).abs() <= 6.0 && dist > 2.0).then_some(s.i)
+    };
+    if let Some(h) = resp.hover_pos()
+        && !dragging
+    {
+        if edge_at(h).is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-        } else if hover.is_some() {
+        } else if source_at(h).is_some() || hover_spot.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         } else {
             ui.ctx().set_cursor_icon(egui::CursorIcon::None);
             crate::overlay_pins::ring(&p, h, r, 1.0, crate::overlay_pins::LINE_ALPHA);
             crate::overlay_pins::ring(&p, h, r * (1.0 - app.ui.remove_feather / 100.0).max(0.05), 1.0, 0.45);
         }
+    } else if dragging && let Some(Gesture::SpotMove { .. } | Gesture::SpotResize { .. }) = app.gesture {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
     let press = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
     // ⌥-drag: a marquee that deletes the spots inside it (Lightroom)
@@ -3319,20 +3383,23 @@ fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respo
         return;
     }
     if resp.drag_started()
-        && let Some((spot, _)) = press.and_then(edge)
+        && let Some(spot) = press.and_then(edge_at)
     {
         let _ = app.run("develop.beginInteraction", json!({"label": "Resize Spot"}));
         app.gesture = Some(Gesture::SpotResize { spot });
     }
     if let Some(Gesture::SpotResize { spot }) = app.gesture.clone() {
-        let centre = grips.iter().find(|g| g.0 == spot && !g.1).map(|g| g.2);
         if resp.dragged()
             && let Some(q) = resp.interact_pointer_pos()
-            && let Some(c) = centre
+            && let Some(s) = d.spots.get(spot)
             && long > 0.0
         {
-            let size = (f64::from(c.distance(q)) / long).clamp(0.001, 0.25);
-            let _ = app.run("spot.update", json!({"index": spot, "size": size}));
+            // from the nearest part of the spot's path to the pointer
+            let pts: Vec<Pos2> = s.points.iter().map(|c| map.screen(*c)).collect();
+            if let Some((dist, _)) = path_nearest(&pts, q) {
+                let size = (f64::from(dist) / long).clamp(0.001, 0.25);
+                let _ = app.run("spot.update", json!({"index": spot, "size": size}));
+            }
         }
         if resp.drag_stopped() {
             app.gesture = None;
@@ -3341,13 +3408,18 @@ fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respo
         return;
     }
     if resp.drag_started()
-        && let Some((spot, source, ..)) = press.and_then(hit)
+        && let Some(q) = press
     {
-        if Some(spot) != active {
-            let _ = app.run("spot.select", json!({"index": spot}));
+        // a picked spot's source first (off the body), then whatever spot is under the pointer
+        let grab = source_at(q).map(|s| (s, true)).or_else(|| body_at(q).map(|s| (s, false)));
+        if let Some((spot, source)) = grab {
+            // grabbing one that is not picked picks just it; a picked one keeps the whole pick, and all of it moves
+            if !picked.contains(&spot) {
+                let _ = app.run("spot.select", json!({"index": spot}));
+            }
+            let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
+            app.gesture = Some(Gesture::SpotMove { spot, source });
         }
-        let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
-        app.gesture = Some(Gesture::SpotMove { spot, source });
     }
     if let Some(Gesture::SpotMove { spot, source }) = app.gesture.clone() {
         if resp.dragged()
@@ -3356,7 +3428,12 @@ fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respo
             let (n, n0) = (map.norm(q), map.norm(q - resp.drag_delta()));
             let dn = [n.x - n0.x, n.y - n0.y];
             if dn != [0.0, 0.0] {
-                let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: dn}));
+                // the photo is drawn again at once (a draft per frame), so you see it land as it moves
+                let _ = if source {
+                    app.run("spot.update", json!({"index": spot, "moveSource": dn}))
+                } else {
+                    app.run("spot.move", json!({"delta": dn}))
+                };
             }
         }
         if resp.drag_stopped() {
@@ -3366,9 +3443,16 @@ fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respo
         return;
     }
     if resp.clicked()
-        && let Some((spot, ..)) = press.and_then(hit)
+        && let Some(q) = press
+        && let Some(spot) = source_at(q).or_else(|| body_at(q))
     {
-        let _ = app.run("spot.select", json!({"index": spot}));
+        let m = ui.input(|i| i.modifiers);
+        if m.alt {
+            // ⌥-click deletes the spot (Lightroom)
+            let _ = app.run("spot.delete", json!({"index": spot}));
+        } else {
+            crate::spots_ui::pick_spot(app, spot, m.command, m.shift);
+        }
         return;
     }
     // a click on a detected object picks it (⌘ adds / removes, ⇧ the run from the last one); painting still drags
@@ -3386,7 +3470,11 @@ fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respo
         let n = map.norm(q);
         match &mut app.gesture {
             Some(Gesture::Spot { points }) => points.push(n),
-            _ => app.gesture = Some(Gesture::Spot { points: vec![n] }),
+            // a drag is recognized only after the pointer moved: the stroke starts where the button went down
+            _ => {
+                let from = press.map_or(n, |o| map.norm(o));
+                app.gesture = Some(Gesture::Spot { points: if from == n { vec![n] } else { vec![from, n] } })
+            }
         }
     }
     if let Some(Gesture::Spot { points }) = &app.gesture {

@@ -1014,10 +1014,22 @@ fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         return;
     }
     padded(ui, |ui| {
+        // with spots picked the chips show (and set) their kind, like Lightroom's Remove / Heal / Clone switch;
+        // with none they are the next spot's
+        let picked_kind = app.session.active_spot.and_then(|i| d.spots.get(i)).map(|sp| match sp.mode {
+            lightcraft_develop::SpotMode::Remove => "remove",
+            lightcraft_develop::SpotMode::Fill => "fill",
+            lightcraft_develop::SpotMode::Heal => "heal",
+            lightcraft_develop::SpotMode::Clone => "clone",
+        });
         ui.horizontal_wrapped(|ui| {
             for (label, tool) in [("rem.", "remove"), ("fill.", "fill"), ("heal.", "heal"), ("clone.", "clone")] {
-                if text_button(ui, &format!("removeMode-{tool}"), label, app.ui.tool == tool).clicked() {
+                let on = picked_kind.map_or(app.ui.tool == tool, |k| k == tool);
+                if text_button(ui, &format!("removeMode-{tool}"), label, on).clicked() {
                     app.ui.tool = tool.into();
+                    if picked_kind.is_some() {
+                        let _ = app.run("spot.update", json!({"selected": true, "mode": tool}));
+                    }
                 }
             }
         });
@@ -1028,8 +1040,8 @@ fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         ui.add_space(12.0);
         reflection_rows(app, ui, id);
         ui.add_space(8.0);
-        ui.label(crate::i18n::tr_format!("{} spot(s) on this photo", d.spots.len()));
-        ui.add_space(8.0);
+        crate::spots_ui::list(app, ui, &d.spots);
+        ui.add_space(12.0);
         if text_button(ui, "findDust", crate::i18n::tr("find.dust."), false)
             .on_hover_text(crate::i18n::tr("Find the small, soft dark spots sensor dust leaves on smooth areas, to review and apply"))
             .clicked()
@@ -1063,7 +1075,12 @@ fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             lightcraft_develop::SpotMode::Remove => "Remove",
             lightcraft_develop::SpotMode::Fill => "Fill",
         };
-        super::edit::sub_title(ui, &crate::i18n::tr_format!("{mode} spot {} of {}", i + 1, d.spots.len(), mode = mode));
+        let n = app.session.spot_selection().len();
+        if n > 1 {
+            super::edit::sub_title(ui, &crate::i18n::tr_format!("{n} spots picked, {mode} spot {} shown", i + 1, n = n, mode = mode));
+        } else {
+            super::edit::sub_title(ui, &crate::i18n::tr_format!("{mode} spot {} of {}", i + 1, d.spots.len(), mode = mode));
+        }
     }
     let plain = |id: &'static str, label: &'static str, min: f64, max: f64, default: f64| lightcraft_develop::ControlSpec {
         id,
@@ -1095,7 +1112,7 @@ fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         // Size is the brush's, for the next spot only (Bryan, 11-30: changing it must never resize the spot just
         // placed); drag a spot's edge to resize it. Feather and Opacity edit the selected spot.
         if sel.is_some() && key != "size" {
-            super::edit::apply_slider_out(app, &spec, out, |app, v| app.run("spot.update", json!({key: v / scale})));
+            super::edit::apply_slider_out(app, &spec, out, |app, v| app.run("spot.update", json!({key: v / scale, "selected": true})));
         }
     }
     if let Some((i, sp)) = &sel
@@ -1105,12 +1122,14 @@ fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         padded(ui, |ui| variations_row(app, ui, i, &g));
     }
     if sel.as_ref().is_some_and(|(_, sp)| sp.generative.is_none()) {
+        ui.add_space(6.0); // 12 px below the Opacity slider's row (DESIGN.md §15)
         padded(ui, |ui| {
             ui.horizontal(|ui| {
-                if text_button(ui, "spotRefresh", crate::i18n::tr("Refresh Source (/)"), false).clicked() {
+                if text_button(ui, "spotRefresh", "source.", false).on_hover_text(crate::i18n::tr("Pick another source for this spot (/)")).clicked()
+                {
                     let _ = app.run("spot.refreshSource", json!({}));
                 }
-                if text_button(ui, "spotDelete", crate::i18n::tr("Delete (⌫)"), false).clicked() {
+                if text_button(ui, "spotDelete", "delete.", false).on_hover_text(crate::i18n::tr("Delete the picked spots (⌫)")).clicked() {
                     let _ = app.run("spot.delete", json!({}));
                 }
             });
@@ -1146,10 +1165,13 @@ fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         app.ui.spots_threshold = v as f32;
     }
     padded(ui, |ui| {
-        if !d.spots.is_empty() && text_button(ui, "removeClear", crate::i18n::tr("Delete all spots"), false).clicked() {
-            for i in (0..d.spots.len()).rev() {
-                let _ = app.run("spot.delete", json!({"index": i}));
-            }
+        if !d.spots.is_empty()
+            && text_button(ui, "removeClear", "delete.all.", false)
+                .on_hover_text(crate::i18n::tr("Delete every spot on this photo (one undo step)"))
+                .clicked()
+        {
+            let all: Vec<usize> = (0..d.spots.len()).collect();
+            let _ = app.run("spot.delete", json!({"indices": all}));
         }
     });
 }

@@ -1156,8 +1156,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let id = s.active().ok_or_else(|| bad("spot.add", "no active photo"))?;
                 let generative = bool_or(p, "generative", false);
                 let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
-                if spot.source_offset.is_none() && !generative {
+                if spot.source_offset.is_none() && !generative && mode != SpotMode::Fill {
                     // resolve the automatic source now: it gets a pin and stays put at every size
+                    // (Fill rebuilds the spot from its surroundings and has no source to show)
                     spot.source_offset = pick_source(s, id, &dd, &spot, None);
                 }
                 dd.spots.push(spot);
@@ -1167,6 +1168,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 s.set_develop(id, dd, if generative { "Generative Remove" } else { "Remove" })?;
                 s.active_spot = Some(n - 1);
+                s.spot_sel = vec![n - 1];
+                s.spot_anchor = Some(n - 1);
                 if !generative {
                     return Ok(json!({"index": n - 1}));
                 }
@@ -1180,81 +1183,173 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(out)
             }
         ),
-        cmd!("spot.select", "Select Spot", [], None, "{index|null}", has_active, |s, p| {
-            let n = spots_len(s);
-            s.active_spot = match p.get("index").and_then(Value::as_u64) {
-                Some(i) if (i as usize) < n => Some(i as usize),
-                Some(_) => return Err(bad("spot.select", "no such spot")),
-                None => None,
-            };
-            Ok(json!({"activeSpot": s.active_spot}))
-        }),
+        cmd!(
+            "spot.select",
+            "Select Spot",
+            [],
+            None,
+            "{index|null (null: none), indices?: [index…], mode?: set (default) | add (⌘-click) | toggle | range (⇧-click: the run from the last one clicked, added to the picked), all?: true (⌘A / all.)} → {activeSpot, selected: [index…]}; the spot clicked last is the one the panel shows",
+            has_active,
+            |s, p| {
+                let n = spots_len(s);
+                let cur = s.spot_selection();
+                if bool_or(p, "all", false) {
+                    s.spot_sel = (0..n).collect();
+                    if s.active_spot.is_none_or(|a| a >= n) {
+                        s.active_spot = n.checked_sub(1);
+                    }
+                    s.spot_anchor = s.active_spot;
+                    return Ok(json!({"activeSpot": s.active_spot, "selected": s.spot_selection()}));
+                }
+                let picks: Vec<usize> = match p.get("indices").and_then(Value::as_array) {
+                    Some(a) => {
+                        let v: Vec<usize> = a.iter().filter_map(Value::as_u64).map(|v| v as usize).collect();
+                        if v.iter().any(|i| *i >= n) {
+                            return Err(bad("spot.select", "no such spot"));
+                        }
+                        v
+                    }
+                    None => match p.get("index").and_then(Value::as_u64) {
+                        Some(i) if (i as usize) < n => vec![i as usize],
+                        Some(_) => return Err(bad("spot.select", "no such spot")),
+                        None => Vec::new(),
+                    },
+                };
+                let mode = p.get("mode").and_then(Value::as_str).unwrap_or("set");
+                let Some(&last) = picks.last() else {
+                    s.active_spot = None;
+                    s.spot_sel.clear();
+                    return Ok(json!({"activeSpot": null, "selected": []}));
+                };
+                let mut sel: Vec<usize> = match mode {
+                    "set" => picks.clone(),
+                    "add" => cur.iter().copied().chain(picks.iter().copied()).collect(),
+                    "toggle" => {
+                        let mut v = cur.clone();
+                        for i in &picks {
+                            match v.iter().position(|x| x == i) {
+                                Some(k) => {
+                                    v.remove(k);
+                                }
+                                None => v.push(*i),
+                            }
+                        }
+                        v
+                    }
+                    "range" => {
+                        let a = s.spot_anchor.filter(|a| *a < n).or(s.active_spot).unwrap_or(last);
+                        cur.iter().copied().chain(a.min(last)..=a.max(last)).collect()
+                    }
+                    other => return Err(bad("spot.select", format!("mode is set|add|toggle|range, not `{other}`"))),
+                };
+                sel.sort_unstable();
+                sel.dedup();
+                // the spot clicked last is the one the panel shows (a toggled-off one hands over to the highest left)
+                s.active_spot = if sel.contains(&last) { Some(last) } else { sel.last().copied() };
+                s.spot_sel = sel;
+                if mode != "range" {
+                    s.spot_anchor = Some(last);
+                }
+                Ok(json!({"activeSpot": s.active_spot, "selected": s.spot_selection()}))
+            }
+        ),
         cmd!(
             "spot.update",
             "Edit Spot",
             [],
             None,
-            "{index? (the selected spot), move?: [dx,dy] (the target, normalized), source?: [dx,dy] (offset from the target), moveSource?: [dx,dy], size?, feather?, opacity?, mode?, generative?: bool (fill it with Generative Remove, or not), quick?: bool (a generative spot: LaMa alone, or the diffusion model)}",
+            "{index? (the selected spot), selected?: true (every picked spot: Feather, Opacity and mode follow the whole pick), move?: [dx,dy] (the target, normalized), source?: [dx,dy] (offset from the target), moveSource?: [dx,dy], size?, feather?, opacity?, mode?, generative?: bool (fill it with Generative Remove, or not), quick?: bool (a generative spot: LaMa alone, or the diffusion model)}",
             has_active,
             |s, p| {
                 let c = "spot.update";
-                let i = spot_index(s, p, c)?;
+                let targets: Vec<usize> = if bool_or(p, "selected", false) {
+                    let v = s.spot_selection();
+                    if v.is_empty() {
+                        return Err(bad(c, "no spot selected"));
+                    }
+                    v
+                } else {
+                    vec![spot_index(s, p, c)?]
+                };
+                let i = targets[0];
                 let mode: Option<SpotMode> = match p.get("mode") {
                     Some(m) => Some(serde_json::from_value(m.clone()).map_err(|e| bad(c, e.to_string()))?),
                     None => None,
                 };
                 // only size / feather / opacity: a run of those on one spot is one undo step
                 let tweaks: Vec<&str> = ["size", "feather", "opacity"].into_iter().filter(|k| p.get(*k).is_some()).collect();
-                let plain = p.as_object().is_some_and(|o| o.keys().all(|k| k == "index" || tweaks.contains(&k.as_str())));
-                let key = (plain && !tweaks.is_empty()).then(|| format!("spot{i}:{}", tweaks.join("+")));
+                let plain = p.as_object().is_some_and(|o| o.keys().all(|k| k == "index" || k == "selected" || tweaks.contains(&k.as_str())));
+                let at = targets.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+                let key = (plain && !tweaks.is_empty()).then(|| format!("spot{at}:{}", tweaks.join("+")));
+                // Fill has no source; a spot that becomes a heal / clone / remove one gets its automatic source now
+                // (so it has a pin to show and stays put)
+                let mut resolved: Vec<(usize, Option<Point>)> = Vec::new();
+                if let (Some(m), Some(id)) = (mode, s.active())
+                    && m != SpotMode::Fill
+                {
+                    let dd = (*s.develop_of(id).unwrap_or_default()).clone();
+                    for &ti in &targets {
+                        if let Some(sp) = dd.spots.get(ti).filter(|sp| sp.source_offset.is_none() && sp.generative.is_none()) {
+                            let found = pick_source(s, id, &dd, sp, None);
+                            resolved.push((ti, found));
+                        }
+                    }
+                }
                 spots_edit_keyed(s, c, "Edit Spot", key.as_deref(), |spots| {
-                    let sp = &mut spots[i];
-                    if let Some(d) = point(p, "move") {
-                        sp.points.iter_mut().for_each(|q| *q = Point::new(q.x + d.x, q.y + d.y));
-                        // the source moves along (its offset is relative to the target)
-                    }
-                    if let Some(o) = point(p, "source") {
-                        sp.source_offset = Some(o);
-                    }
-                    if let Some(d) = point(p, "moveSource") {
-                        let o = sp.source_offset.unwrap_or(Point::new(0.0, 0.0));
-                        sp.source_offset = Some(Point::new(o.x + d.x, o.y + d.y));
-                    }
-                    if let Some(v) = p.get("size").and_then(Value::as_f64) {
-                        sp.size = v.clamp(SPOT_SIZE.0, SPOT_SIZE.1);
-                    }
-                    if let Some(v) = p.get("feather").and_then(Value::as_f64) {
-                        sp.feather = v.clamp(0.0, 100.0);
-                    }
-                    if let Some(v) = p.get("opacity").and_then(Value::as_f64) {
-                        sp.opacity = v.clamp(0.0, 100.0);
-                    }
-                    if let Some(m) = mode {
-                        sp.mode = m;
-                    }
-                    match p.get("generative").and_then(Value::as_bool) {
-                        Some(true) if sp.generative.is_none() => {
-                            sp.mode = SpotMode::Fill;
-                            sp.source_offset = None;
-                            sp.generative = Some(lightcraft_develop::Generative {
-                                variation: 0,
-                                count: crate::genremove::VARIATIONS,
-                                key: String::new(),
-                                quick: bool_or(p, "quick", false),
-                            });
+                    for &ti in &targets {
+                        let Some(sp) = spots.get_mut(ti) else { continue };
+                        if let Some(d) = point(p, "move") {
+                            sp.points.iter_mut().for_each(|q| *q = Point::new(q.x + d.x, q.y + d.y));
+                            // the source moves along (its offset is relative to the target)
                         }
-                        Some(false) => sp.generative = None,
-                        _ => {}
-                    }
-                    if let (Some(q), Some(g)) = (p.get("quick").and_then(Value::as_bool), sp.generative.as_mut()) {
-                        // the other engine: its own key (rekeyed below), the first variation shown
-                        if g.quick != q {
-                            g.quick = q;
-                            g.variation = 0;
+                        if let Some(o) = point(p, "source") {
+                            sp.source_offset = Some(o);
                         }
-                    }
-                    if sp.mode != SpotMode::Fill {
-                        sp.generative = None;
+                        if let Some(d) = point(p, "moveSource") {
+                            let o = sp.source_offset.unwrap_or(Point::new(0.0, 0.0));
+                            sp.source_offset = Some(Point::new(o.x + d.x, o.y + d.y));
+                        }
+                        if let Some(v) = p.get("size").and_then(Value::as_f64) {
+                            sp.size = v.clamp(SPOT_SIZE.0, SPOT_SIZE.1);
+                        }
+                        if let Some(v) = p.get("feather").and_then(Value::as_f64) {
+                            sp.feather = v.clamp(0.0, 100.0);
+                        }
+                        if let Some(v) = p.get("opacity").and_then(Value::as_f64) {
+                            sp.opacity = v.clamp(0.0, 100.0);
+                        }
+                        if let Some(m) = mode {
+                            sp.mode = m;
+                            if m == SpotMode::Fill {
+                                sp.source_offset = None;
+                            } else if sp.source_offset.is_none() {
+                                sp.source_offset = resolved.iter().find(|r| r.0 == ti).and_then(|r| r.1);
+                            }
+                        }
+                        match p.get("generative").and_then(Value::as_bool) {
+                            Some(true) if sp.generative.is_none() => {
+                                sp.mode = SpotMode::Fill;
+                                sp.source_offset = None;
+                                sp.generative = Some(lightcraft_develop::Generative {
+                                    variation: 0,
+                                    count: crate::genremove::VARIATIONS,
+                                    key: String::new(),
+                                    quick: bool_or(p, "quick", false),
+                                });
+                            }
+                            Some(false) => sp.generative = None,
+                            _ => {}
+                        }
+                        if let (Some(q), Some(g)) = (p.get("quick").and_then(Value::as_bool), sp.generative.as_mut()) {
+                            // the other engine: its own key (rekeyed below), the first variation shown
+                            if g.quick != q {
+                                g.quick = q;
+                                g.variation = 0;
+                            }
+                        }
+                        if sp.mode != SpotMode::Fill {
+                            sp.generative = None;
+                        }
                     }
                     Ok(())
                 })?;
@@ -1447,20 +1542,126 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(s.reflection_status(id))
             }
         ),
-        cmd!("spot.delete", "Delete Spot", [], None, "{index? (the selected spot)}", has_active, |s, p| {
-            let c = "spot.delete";
-            let i = spot_index(s, p, c)?;
-            spots_edit(s, c, "Delete Spot", |spots| {
-                spots.remove(i);
-                Ok(())
-            })?;
-            s.active_spot = match s.active_spot {
-                Some(a) if a == i => None,
-                Some(a) if a > i => Some(a - 1),
-                a => a,
-            };
-            ok()
-        }),
+        cmd!(
+            "spot.delete",
+            "Delete Spot",
+            [],
+            None,
+            "{index? | indices?: [index…] (default: every picked spot, else the selected one)} — one undo step; nothing stays picked → {deleted}",
+            has_active,
+            |s, p| {
+                let c = "spot.delete";
+                let n = spots_len(s);
+                let mut gone: Vec<usize> = match p.get("indices").and_then(Value::as_array) {
+                    Some(a) => a.iter().filter_map(Value::as_u64).map(|v| v as usize).collect(),
+                    None if p.get("index").is_some() => vec![spot_index(s, p, c)?],
+                    None => s.spot_selection(),
+                };
+                if gone.iter().any(|i| *i >= n) {
+                    return Err(bad(c, "no such spot"));
+                }
+                gone.sort_unstable();
+                gone.dedup();
+                if gone.is_empty() {
+                    return Err(bad(c, "no spot selected (give `index`)"));
+                }
+                let (active, picked) = (s.active_spot, s.spot_selection());
+                spots_edit(s, c, "Delete Spot", |spots| {
+                    for i in gone.iter().rev() {
+                        spots.remove(*i);
+                    }
+                    Ok(())
+                })?;
+                // the indices behind a deleted spot step down; what was picked and stays, stays picked
+                let after = |i: usize| (!gone.contains(&i)).then(|| i - gone.iter().filter(|g| **g < i).count());
+                s.active_spot = active.and_then(after);
+                s.spot_sel = picked.iter().filter_map(|i| after(*i)).collect();
+                s.spot_anchor = s.spot_anchor.and_then(after);
+                Ok(json!({"deleted": gone.len()}))
+            }
+        ),
+        cmd!(
+            "spot.move",
+            "Move Spots",
+            [],
+            None,
+            "{delta: [dx,dy] (normalized), source?: true (move the sources instead of the targets), indices?: [index…] (default: every picked spot)} — dragging a picked spot moves all of them; one edit",
+            has_active,
+            |s, p| {
+                let c = "spot.move";
+                let d = point(p, "delta").ok_or_else(|| bad(c, "missing delta"))?;
+                if !(d.x.is_finite() && d.y.is_finite()) {
+                    return Err(bad(c, "delta must be finite"));
+                }
+                let n = spots_len(s);
+                let mut at: Vec<usize> = match p.get("indices").and_then(Value::as_array) {
+                    Some(a) => a.iter().filter_map(Value::as_u64).map(|v| v as usize).collect(),
+                    None => s.spot_selection(),
+                };
+                at.retain(|i| *i < n);
+                at.sort_unstable();
+                at.dedup();
+                if at.is_empty() {
+                    return Err(bad(c, "no spot selected"));
+                }
+                let source = bool_or(p, "source", false);
+                spots_edit(s, c, "Edit Spot", |spots| {
+                    for i in &at {
+                        let Some(sp) = spots.get_mut(*i) else { continue };
+                        if source {
+                            let o = sp.source_offset.unwrap_or(Point::new(0.0, 0.0));
+                            sp.source_offset = Some(Point::new(o.x + d.x, o.y + d.y));
+                        } else {
+                            sp.points.iter_mut().for_each(|q| *q = Point::new(q.x + d.x, q.y + d.y));
+                        }
+                    }
+                    Ok(())
+                })?;
+                Ok(json!({"moved": at}))
+            }
+        ),
+        cmd!(
+            "spot.reorder",
+            "Reorder Spots",
+            [],
+            None,
+            "{index? (the selected spot), to?: new position | delta?: ±n (later = on top: spots compose in this order, each on the result of those before it)} → {index}; the spot stays picked",
+            has_active,
+            |s, p| {
+                let c = "spot.reorder";
+                let from = spot_index(s, p, c)?;
+                let n = spots_len(s);
+                let to = match (p.get("to").and_then(Value::as_i64), p.get("delta").and_then(Value::as_i64)) {
+                    (Some(t), _) => t,
+                    (None, Some(d)) => from as i64 + d,
+                    (None, None) => return Err(bad(c, "give `to` or `delta`")),
+                }
+                .clamp(0, n as i64 - 1) as usize;
+                if to != from {
+                    let (active, picked, anchor) = (s.active_spot, s.spot_selection(), s.spot_anchor);
+                    spots_edit(s, c, "Reorder Spots", |spots| {
+                        let sp = spots.remove(from);
+                        spots.insert(to, sp);
+                        Ok(())
+                    })?;
+                    let at = |i: usize| {
+                        if i == from {
+                            to
+                        } else if from < to && (from + 1..=to).contains(&i) {
+                            i - 1
+                        } else if to < from && (to..from).contains(&i) {
+                            i + 1
+                        } else {
+                            i
+                        }
+                    };
+                    s.active_spot = active.map(at);
+                    s.spot_sel = picked.iter().map(|i| at(*i)).collect();
+                    s.spot_anchor = anchor.map(at);
+                }
+                Ok(json!({"index": to}))
+            }
+        ),
         cmd!(
             "spot.deleteInRect",
             "Delete Spots in Rectangle",

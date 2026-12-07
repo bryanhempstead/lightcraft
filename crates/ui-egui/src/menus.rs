@@ -87,6 +87,10 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.maskPins", "Show Mask Pins", None, "View"),
     // pins. in the toolbar under the photo: auto. / always. / selected. / never.; ovl. keeps the stroke overlay on
     ("view.pinsMode", "Pins on the Photo", None, ""),
+    // Lightroom's Tool Overlay (Auto / Always / Selected / Never) for the Remove and Masking tools: {mode?}, else the next one
+    ("view.toolOverlay", "Tool Overlay", None, ""),
+    // the spot the pointer rests on in the Remove panel's spots. list ({index|null}): its outline lights up on the photo
+    ("spot.hover", "Hover Spot", None, ""),
     ("view.overlayKeep", "Keep Tool Overlay", None, ""),
     ("view.visualizeSpots", "Visualize Spots", Some("A"), "View"),
     ("view.cropOverlay", "Cycle Crop Overlay", Some("Shift+O"), "View"),
@@ -1436,6 +1440,24 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
                 app.ui.pins_mode = mode;
             }
             Ok(json!({"mode": app.ui.pins_mode.id()}))
+        }
+        "view.toolOverlay" => {
+            use crate::overlay_pins::PinsMode;
+            app.ui.pins_mode = match p.get("mode") {
+                Some(m) => match m.as_str().and_then(PinsMode::parse) {
+                    Some(mode) => mode,
+                    None => return Some(Err("view.toolOverlay: `mode` is one of auto|always|selected|never".into())),
+                },
+                None => {
+                    let i = PinsMode::ALL.iter().position(|m| *m == app.ui.pins_mode).unwrap_or(0);
+                    PinsMode::ALL[(i + 1) % PinsMode::ALL.len()]
+                }
+            };
+            Ok(json!({"mode": app.ui.pins_mode.id()}))
+        }
+        "spot.hover" => {
+            app.ui.spot_hover = p.get("index").and_then(Value::as_u64).map(|i| i as usize);
+            Ok(json!({"hover": app.ui.spot_hover}))
         }
         "view.overlayKeep" => {
             app.ui.overlay_keep = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.overlay_keep);

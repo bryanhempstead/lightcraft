@@ -289,3 +289,14 @@ pub fn draw_ghost(
     }
     true
 }
+
+/// [`pin`], white when `lit` (the spot under the pointer or its row of the spots. list is hovered).
+pub fn pin_lit(p: &Painter, c: Pos2, sel: bool, lit: bool, vis: f32) {
+    if !lit {
+        return pin(p, c, sel, vis);
+    }
+    let v = vis.clamp(0.0, 1.0);
+    p.circle_filled(c, 6.5, Color32::WHITE.gamma_multiply(v));
+    p.circle_stroke(c, 6.5, Stroke::new(1.0, Color32::from_black_alpha((90.0 * v) as u8)));
+    p.circle_stroke(c, 7.5, Stroke::new(1.5, if sel { lime(v) } else { Color32::WHITE.gamma_multiply(v) }));
+}
