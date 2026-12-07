@@ -1766,13 +1766,31 @@ pub fn flush_nudges(app: &mut crate::LightcraftApp) {
     }
 }
 
+/// Which way the crop dials point: the Crop tool shows the photo turned under an upright frame
+/// (Lightroom's, since 2026-11-30), so there x / y are the frame's own axes (`frame`: the straightened
+/// frame the crop lives in, no flips) and the photo slides under it; elsewhere they are the cropped
+/// photo's (`crop`: flips honoured). Bryan, 2026-12-06: with the tool open and the photo rotated the
+/// frame ran along the unturned photo's axes, a tilted line on screen, and stopped against the edge.
+fn crop_dial_axes(app: &crate::LightcraftApp) -> &'static str {
+    if app.ui.right == crate::state::RightPanel::Crop && !app.ui.fullscreen { "frame" } else { "crop" }
+}
+
+/// A Monogram slider on the crop's position (`CropPositionX = 128,0,100`): the crop that far across
+/// the room it has (Lightroom plugin's `setPosition`), wherever the slider is.
+fn crop_pot(app: &mut crate::LightcraftApp, control: &str, pos: f64) -> Result<Value, String> {
+    console_begin(app, control);
+    let key = if control == "crop.x" { "xAt" } else { "yAt" };
+    let r = app.run("crop.nudge", json!({key: pot_position(pos).clamp(0.0, 255.0) / 255.0, "axes": crop_dial_axes(app)}));
+    if r.is_ok() {
+        hud(app, control);
+    }
+    r
+}
+
 fn apply_nudge(app: &mut crate::LightcraftApp, control: &str, delta: f64) -> Result<Value, String> {
     // every dial turn (the crop's move / scale too: Bryan, 2026-11-23 "super laggy") is one drag
     console_begin(app, control);
-    // the Crop tool shows the whole photo unstraightened with the crop as a tilted frame: move it
-    // along the screen's axes there, along the cropped photo's elsewhere (Bryan, 2026-11-23: "the
-    // crop adjustment horizontal is … going both vertical and horizontal")
-    let axes = if app.ui.right == crate::state::RightPanel::Crop && !app.ui.fullscreen { "image" } else { "crop" };
+    let axes = crop_dial_axes(app);
     let r = match control {
         "crop.x" => app.run("crop.nudge", json!({"x": delta, "axes": axes})),
         "crop.y" => app.run("crop.nudge", json!({"y": delta, "axes": axes})),
@@ -2088,6 +2106,7 @@ pub fn lr_input(app: &mut crate::LightcraftApp, line: &str) -> Result<Value, Str
             let cur = current_value(app, control).ok_or_else(|| format!("{name}: no value to turn (no photo, or no such element)"))?;
             set_control(app, control, dial_value(control, cur, sign * d.abs(), line_range(line)))
         }
+        (None, [pos, ..]) if matches!(control, "crop.x" | "crop.y") => crop_pot(app, control, *pos),
         (None, [pos]) => pot_input(app, name, control, *pos, None),
         (None, [pos, min, max]) => pot_input(app, name, control, *pos, Some((*min, *max))),
         _ => Err(format!("{line}: no value")),

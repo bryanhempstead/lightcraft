@@ -1055,22 +1055,13 @@ fn crop_of(h: &Headless) -> lightcraft_geom::CropGeometry {
 }
 
 /// CropPositionX moves the crop sideways only, CropPositionY up/down only, as the photo is shown —
-/// also on a straightened photo: in the loupe (the cropped photo) along the crop's axes, where the
-/// slide-back-inside used to pull it towards the image centre on both axes; in the Crop tool (the
-/// whole photo, the crop a tilted frame) along the screen's (Bryan, 2026-11-23: "the crop
-/// adjustment horizontal is being buggy and going both vertical and horizontal").
+/// also on a straightened photo, in the loupe (the cropped photo) and in the Crop tool (the photo
+/// turned under an upright frame: the frame's own axes, which are the screen's; Bryan, 2026-11-23: "the
+/// crop adjustment horizontal is being buggy and going both vertical and horizontal"; on 2026-12-06 it
+/// ran along the unturned photo's axes there, a tilted line under the upright frame). A detent the
+/// rotated photo has room for moves one axis only; against a tilted edge it goes on along the edge.
 #[test]
 fn crop_dials_move_one_axis_only() {
-    // the crop's centre on screen: in the cropped photo's frame, or turned back onto the photo
-    fn centre(c: &lightcraft_geom::CropGeometry, tool: bool, w: f64, h: f64) -> (f64, f64) {
-        let m = c.rect.center();
-        if !tool {
-            return (m.x, m.y);
-        }
-        let a = -c.angle.to_radians();
-        let (px, py) = ((m.x - 0.5) * w, (m.y - 0.5) * h);
-        ((px * a.cos() - py * a.sin()) / w, (px * a.sin() + py * a.cos()) / h)
-    }
     for tool in [false, true] {
         for angle in [0.0, 4.0, -7.5] {
             let mut h = demo();
@@ -1086,29 +1077,42 @@ fn crop_dials_move_one_axis_only() {
             let p = h.app.session.catalog.photo(id).unwrap();
             let (w, hh) = if p.develop.orientation.swaps_axes() { (p.height as f64, p.width as f64) } else { (p.width as f64, p.height as f64) };
             let start = crop_of(&h);
-            let (sx, sy) = centre(&start, tool, w, hh);
+            let (sx, sy) = (start.rect.center().x, start.rect.center().y);
             let (w0, h0) = (start.rect.width(), start.rect.height());
             // far enough right to hit the (rotated) edge
+            let mut fits = 0;
             for _ in 0..120 {
+                let before = crop_of(&h);
                 exec(&mut h, "keys.lrinput", json!({"line": "CropPositionX = ^0.5,-100,100"}));
                 let c = crop_of(&h);
-                let (_, y) = centre(&c, tool, w, hh);
-                assert!((y - sy).abs() < 1e-9, "x dial moved y at {angle}° (tool {tool}): {c:?}");
+                // (the whole detent fits: it is that and nothing else)
+                let pure = lightcraft_geom::CropGeometry { rect: before.rect.translate(lightcraft_geom::Vec2::new(0.005, 0.0)), angle };
+                if pure.is_within_image(w, hh) {
+                    fits += 1;
+                    assert!((c.rect.center().y - before.rect.center().y).abs() < 1e-9, "x dial moved y with room at {angle}° (tool {tool}): {c:?}");
+                    assert!((c.rect.center().x - before.rect.center().x - 0.005).abs() < 1e-9, "x dial detent at {angle}° (tool {tool}): {c:?}");
+                }
                 assert!((c.rect.width() - w0).abs() < 1e-9 && (c.rect.height() - h0).abs() < 1e-9, "x dial resized the crop at {angle}°: {c:?}");
                 assert!(c.is_within_image(w, hh));
             }
+            assert!(fits > 3, "it had room to move");
             let right = crop_of(&h);
-            assert!(centre(&right, tool, w, hh).0 > sx + 0.05, "it moved right at {angle}° (tool {tool}): {right:?}");
-            // (against a slanted edge it may not go up at all: start again from the middle)
+            assert!(right.rect.center().x > sx + 0.05, "it moved right at {angle}° (tool {tool}): {right:?}");
+            // against a slanted edge it may not go up at all: start again from the middle
             exec(&mut h, "crop.set", json!({"rect": [0.3, 0.25, 0.6, 0.55]}));
             let mid = crop_of(&h);
-            let (mx, my) = centre(&mid, tool, w, hh);
+            let (mx, my) = (mid.rect.center().x, mid.rect.center().y);
             for _ in 0..120 {
+                let before = crop_of(&h);
                 exec(&mut h, "keys.lrinput", json!({"line": "CropPositionY = v0.5,-100,100"}));
                 let c = crop_of(&h);
-                assert!((centre(&c, tool, w, hh).0 - mx).abs() < 1e-9, "y dial moved x at {angle}° (tool {tool}): {c:?}");
+                let pure = lightcraft_geom::CropGeometry { rect: before.rect.translate(lightcraft_geom::Vec2::new(0.0, -0.005)), angle };
+                if pure.is_within_image(w, hh) {
+                    assert!((c.rect.center().x - before.rect.center().x).abs() < 1e-9, "y dial moved x with room at {angle}° (tool {tool}): {c:?}");
+                }
             }
-            assert!(centre(&crop_of(&h), tool, w, hh).1 < my - 0.05, "it moved up at {angle}° (tool {tool})");
+            let _ = (mx, sy);
+            assert!(crop_of(&h).rect.center().y < my - 0.05, "it moved up at {angle}° (tool {tool})");
             assert!((crop_of(&h).angle - angle).abs() < 1e-9, "the angle stays");
         }
     }
