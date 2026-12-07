@@ -164,6 +164,35 @@ fn in_place_denoise_renders_from_the_cache_and_can_be_removed() {
 }
 
 #[test]
+fn models_status_says_what_is_on_disk_and_what_is_wrong() {
+    if !crate::enhance::AVAILABLE {
+        return;
+    }
+    let dir = temp_dir("models-state");
+    let (mut s, _) = session_with(&dir);
+    s.enhancer.models_root = dir.join("models");
+    let fill = |s: &mut Session| {
+        let m = s.execute("enhance.models", &json!({})).unwrap();
+        m["models"].as_array().unwrap().iter().find(|m| m["model"] == "gen-fill").unwrap().clone()
+    };
+    let m = fill(&mut s);
+    assert_eq!((m["installed"].as_bool(), m["have"].as_u64()), (Some(false), Some(0)), "{m}");
+    assert_eq!(m["problems"].as_array().unwrap().len(), 3, "{m}");
+    // the finished vae and half of the main file (what an interrupted download leaves) count, and the rest is named
+    let d = dir.join("models/gen-fill");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::File::create(d.join("vae.safetensors")).unwrap().set_len(167_335_342).unwrap();
+    std::fs::File::create(d.join("unet.safetensors.part")).unwrap().set_len(800_000_000).unwrap();
+    let m = fill(&mut s);
+    assert_eq!(m["have"].as_u64(), Some(967_335_342), "{m}");
+    let why = m["problems"].to_string();
+    assert!(
+        why.contains("unet.safetensors is half downloaded") && why.contains("text_encoder.safetensors is missing") && !why.contains("vae"),
+        "{why}"
+    );
+}
+
+#[test]
 fn missing_models_say_how_to_get_them() {
     if !crate::enhance::AVAILABLE {
         return;

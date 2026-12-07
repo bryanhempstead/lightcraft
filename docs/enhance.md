@@ -29,7 +29,10 @@ rawDetails, superResolution, inPlace, stack}`, `enhance.preview {…, beforePath
 The models live in `~/Library/Application Support/LightCraft/Models/Enhance/<model>/` (override:
 `LIGHTCRAFT_ENHANCE_MODELS`). The dialog and the Lens Blur panel offer each missing model with its size and licence
 (**download.**); `enhance.model.download {model, acknowledged: true}` does the same. Each download is size- and
-SHA-256-pinned (`crates/enhance/src/models.rs`).
+SHA-256-pinned (`crates/enhance/src/models.rs`). Files already in the folder are reused: finished ones are kept (the
+hash is checked once), a cut-off `.part` resumes where it stopped (the row says **resume.** with how much is there).
+A download that fails, or ends with the model still unusable, shows the reason in the row (`⚠ …`, with **retry.**);
+`enhance.models` has `download.error`, `have` (bytes on disk) and `problems` (which file is missing or the wrong size).
 
 Denoise and Raw Details need a Bayer raw (X-Trans, Foveon and already-demosaiced files such as iPhone ProRAW are
 refused with a message; RawNIND's linear variant could cover them later). Super Resolution works on any raw.
