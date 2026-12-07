@@ -1,5 +1,28 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-06 21:00 — main session: 7 fixes from Bryan's evening list — LIVE (restarted, his "install it when they're done")
+- **HSL** (87d628007): switching hue./sat./lum. with the targeted tool armed left it on `tat:hue` (drag kept moving Hue while Sat
+  showed) — tool now follows the tab (`follow_tab_tool`). Lightroom-like band colours, 4 px gradient tracks, round clr. chips with a
+  ring, redrawn Icon::Target (original vectors), clr. view tracks aligned. Render: no bug found (hue+sat applied together from the
+  original colour, as Camera Raw tables); Camera Raw oracle not run.
+- **Caps Lock = previous slider** (28c323647): slider.next/slider.prev commands; Tab/⇧Tab/F18 defaults, rebindable on shrt.;
+  only while a slider is picked. Hammerspoon (scrn.brd a6e9c7b) passes F18 through when LightCraft is frontmost and not recording.
+- **Before/After uncropped corner** (68b9b8735): `view.beforeAfterUncropped`, corner thumb = uncropped before, click swaps, hover 1.3×.
+- **Model download** (01b4f429c): cause NOT found — his disk never had a gen-fill/ folder (download never started). Now a failed or
+  unusable end shows ⚠ reason + retry., partial shows resume. N of M MB, 10 attempts. He clicks download. once and reports any ⚠.
+- **⇧ picks behind** (b8e75707d): step() now clears pick_anchor (old anchor came back after stepping away/back); ⇧ wheel takes ⇧
+  per event, drops momentum from before ⇧, ignores <0.5 pt drift, needs 8 pt.
+- **Sync** (67a426846): ⌘⌥S = `develop.syncLast` (last OK'd box's every choice, toast); Return under ⌘ ran nothing (needed a 2nd
+  press); press animation on apply./Sync Settings (apply. runs 140 ms later); Sync box resizable, rect remembered (dialog_rects).
+- **Crop dials** (crop-dial-reach): `CropGeometry::shifted` stopped dead at first contact with a tilted edge — now slides along it
+  to the true limit (0.1 px); Crop tool uses `axes: frame`; CropPositionX/Y sliders work (`xAt`/`yAt`). Behaviour change: against a
+  tilted edge the other axis creeps (≈ sin angle). Monogram plugin Crop.lua disassembled (scratchpad dis51.py).
+- **Monogram contrast lag**: NOT reproduced — contrast draft = exposure (12–33 ms), step 1/detent, slider is absolute 0..255. Live
+  recording caught no moves; ask him to move it while recording. Found instead: first Highlights draft each turn 0.4–0.8 s (whole-photo
+  analysis redone) — not fixed.
+- Missing originals L1009275/6: not on any drive or Trash — real.
+- Left: fmt drift on main in codecs/galleries/gallery_* (not ours); tests_ahead / tests_sequences flake under load (pass alone).
+
 ## 12-06 11:55 — main session: sync fix, merge faces./patch fill/pano first, shoot dust — LIVE (restarted with Bryan's "install it when they're done")
 - **Sync Settings after a ⇧-wheel run** (2a594ebb7): library.select replace set sync_from = active (photo stepped to) → Sync copied
   the last-scrolled photo onto his reference. Now sync_from = first id of a replaced selection. tests_sync_source.rs (6 routes ×
