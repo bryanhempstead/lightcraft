@@ -1,5 +1,15 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-07 11:25 — side session: Back after sync + sync keys swapped + denoise model check — LIVE (restarted, his "install it when they're done")
+- **Back after a sync** (8c02782c7): develop.sync stores `Session::back_after_sync` = next shown photo after the reference;
+  the next library.previous (←, mouse back) or top-bar back arrow lands there once; any pick/step drops it.
+- **Sync keys swapped** (Classic profile): ⇧⌘S = develop.syncLast (no box), ⌥⌘S = dialog.syncSettings (box). Buttons and
+  copy (⇧⌘C) / paste (⇧⌘V) already open their boxes. docs/shortcuts.md regenerated.
+- **Raw-denoise model**: Models/Enhance/raw-denoise/model_bayer.onnx present; running app's `enhance.models` says installed,
+  no problems. Not run end to end on a photo.
+- Red on main, not ours: engine `thumb_key_golden` (develop key moved since a9516d197 — colour NR / WIP merges); `cargo xtask ci`
+  stops at fmt drift in files others committed (lib.rs, slideshow*, tests_enhance…).
+
 ## 12-07 07:00 — main session: Remove/spots like Lightroom + faster spot drags — LIVE (restarted, his "install it when they're done")
 - **Spots** (718cc373f): spots always drawn (pins. always.), picked/hovered/quiet looks, ⌘/⇧-click multi-pick, drag moves every
   picked spot (spot.move), spots. list in the Remove panel with all./none. and layering (spot.reorder), held H hides, ⌘A picks all,
