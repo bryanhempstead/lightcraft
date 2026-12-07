@@ -91,6 +91,8 @@ mod tests_crop_drag;
 #[cfg(test)]
 mod tests_crop_flash;
 #[cfg(test)]
+mod tests_crop_reach;
+#[cfg(test)]
 mod tests_crop_margin;
 #[cfg(test)]
 mod tests_curve;

@@ -80,19 +80,40 @@ impl CropGeometry {
         CropGeometry { rect: nr.scale(1.0 / w, 1.0 / h), angle: self.angle }
     }
 
-    /// The crop moved by `(dx, dy)` (normalized) along that line only, as far as it can go while it
-    /// stays inside the rotated image (a console's CropPositionX / Y: the other axis never moves).
-    /// A crop that is already outside the image moves the whole way.
+    /// The crop moved by `(dx, dy)` (normalized) as far as it can go while it stays inside the rotated
+    /// image, the way Lightroom clamps a crop pushed against an edge (a console's CropPositionX / Y).
+    /// Along its own line while there is room (the other axis never moves); a crop that meets a tilted
+    /// edge keeps sliding along that edge, as far as the rotated photo allows, instead of stopping dead
+    /// (it is the nearest crop of the same size the photo holds to where the move would have put it).
+    /// A crop that is outside the image to start with is first put at the nearest place inside it.
     pub fn shifted(&self, dx: f64, dy: f64, w: f64, h: f64) -> CropGeometry {
-        if !(dx.is_finite() && dy.is_finite()) {
+        if !(dx.is_finite() && dy.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
             return *self;
         }
         let at = |t: f64| CropGeometry { rect: self.rect.translate(Vec2::new(dx * t, dy * t)), angle: self.angle };
         let full = at(1.0);
-        if full.is_within_image(w, h) || !self.is_within_image(w, h) {
+        if full.is_within_image(w, h) {
             return full;
         }
-        // the translations that keep a rectangle inside a convex shape are convex: bisect the last one
+        if !self.is_within_image(w, h) {
+            // (a crop that is outside the photo, by a hair after rounding or by a lot: the nearest place
+            // inside it first, the move from there, not a pull towards the photo's centre on both axes)
+            return match self.nearest_translation(0.0, 0.0, w, h, true) {
+                Some((ux, uy)) => {
+                    let inside = CropGeometry { rect: self.rect.translate(Vec2::new(ux / w, uy / h)), angle: self.angle };
+                    if inside.is_within_image(w, h) { inside.shifted(dx, dy, w, h) } else { full }
+                }
+                None => full,
+            };
+        }
+        if let Some((ux, uy)) = self.nearest_translation(dx * w, dy * h, w, h, false) {
+            let cand = CropGeometry { rect: self.rect.translate(Vec2::new(ux / w, uy / h)), angle: self.angle };
+            if cand.is_within_image(w, h) {
+                return cand;
+            }
+        }
+        // (numerically odd: the straight line as far as it goes; the translations that keep a rectangle
+        // inside a convex shape are convex, so bisect the last one)
         let (mut lo, mut hi) = (0.0, 1.0);
         for _ in 0..40 {
             let mid = (lo + hi) / 2.0;
@@ -103,6 +124,115 @@ impl CropGeometry {
             }
         }
         at(lo)
+    }
+
+    /// The crop put `fraction` (0..1) of the way across the room the rotated photo gives it in x
+    /// (`vertical` false) or y: 0 against the farthest it goes left / up, 1 the farthest right / down
+    /// (a console's CropPositionX / Y slider, Lightroom's `setPosition`). The other axis stays where
+    /// it is while the photo has room for that, else it moves as little as it has to.
+    pub fn placed(&self, fraction: f64, vertical: bool, w: f64, h: f64) -> CropGeometry {
+        if !(fraction.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) || !self.is_within_image(w, h) {
+            return *self;
+        }
+        let (n, k) = if vertical { (1, 0) } else { (0, 1) };
+        // the farthest it goes each way on this axis (px): a corner of the polygon of places it fits
+        let limits = self.translation_limits(w, h, false);
+        let eps = 1e-7 * w.max(h);
+        let (mut lo_a, mut hi_a) = (0.0f64, 0.0f64);
+        for (i, (p, b)) in limits.iter().enumerate() {
+            for (p2, b2) in limits.iter().skip(i + 1) {
+                let det = p[0] * p2[1] - p[1] * p2[0];
+                if det.abs() <= 1e-9 {
+                    continue;
+                }
+                let u = [(b * p2[1] - p[1] * b2) / det, (p[0] * b2 - b * p2[0]) / det];
+                if u[0].is_finite() && u[1].is_finite() && limits.iter().all(|(q, c)| q[0] * u[0] + q[1] * u[1] <= c + eps) {
+                    lo_a = lo_a.min(u[n]);
+                    hi_a = hi_a.max(u[n]);
+                }
+            }
+        }
+        // (the translations are measured from where the crop is: 0 is here)
+        let a_px = lo_a + fraction.clamp(0.0, 1.0) * (hi_a - lo_a);
+        let a = a_px / if vertical { h } else { w };
+        // the other axis at that place: where it is, or the nearest it can be
+        let (mut lo_b, mut hi_b) = (f64::NEG_INFINITY, f64::INFINITY);
+        for (p, b) in self.translation_limits(w, h, false) {
+            // p[n]·a + p[k]·b ≤ limit
+            let rest = b - p[n] * a_px + 1e-7 * w.max(h);
+            if p[k].abs() < 1e-12 {
+                if rest < 0.0 {
+                    return self.shifted(if vertical { 0.0 } else { a }, if vertical { a } else { 0.0 }, w, h);
+                }
+            } else if p[k] > 0.0 {
+                hi_b = hi_b.min(rest / p[k]);
+            } else {
+                lo_b = lo_b.max(rest / p[k]);
+            }
+        }
+        if lo_b > hi_b {
+            return self.shifted(if vertical { 0.0 } else { a }, if vertical { a } else { 0.0 }, w, h);
+        }
+        let b_px = 0.0f64.clamp(lo_b, hi_b);
+        let b = b_px / if vertical { w } else { h };
+        let cand = CropGeometry { rect: self.rect.translate(if vertical { Vec2::new(b, a) } else { Vec2::new(a, b) }), angle: self.angle };
+        if cand.is_within_image(w, h) { cand } else { self.shifted(if vertical { 0.0 } else { a }, if vertical { a } else { 0.0 }, w, h) }
+    }
+
+    /// The translations (pixels of the rotated frame) that keep this crop inside the rotated image,
+    /// as half-planes `a·u ≤ b`: each crop corner must stay within the photo's four edges. A convex
+    /// polygon that holds (0, 0) when the crop fits now (empty when `exact` and the crop is bigger than
+    /// the photo holds).
+    fn translation_limits(&self, w: f64, h: f64, exact: bool) -> Vec<([f64; 2], f64)> {
+        let r = self.rect_px(w, h);
+        let (s, c) = (-self.angle.to_radians()).sin_cos();
+        let (cx, cy) = (w / 2.0, h / 2.0);
+        // (the photo's x / y of a corner moves by R·u)
+        let mut planes: Vec<([f64; 2], f64)> = Vec::with_capacity(16);
+        for p in r.corners() {
+            let (qx, qy) = (cx + (p.x - cx) * c - (p.y - cy) * s, cy + (p.x - cx) * s + (p.y - cy) * c);
+            let (ax, ay) = ([c, -s], [s, c]);
+            // (a crop a hair outside counts as touching, unless the true limits are asked for)
+            let lift = |b: f64| if exact { b } else { b.max(0.0) };
+            planes.push((ax, lift(w - qx)));
+            planes.push(([-ax[0], -ax[1]], lift(qx)));
+            planes.push((ay, lift(h - qy)));
+            planes.push(([-ay[0], -ay[1]], lift(qy)));
+        }
+        planes
+    }
+
+    /// The translation (pixels of the rotated frame) of this crop, inside the rotated image, nearest to
+    /// `(tx, ty)`: the translations that fit are a convex polygon, so the nearest point is the target
+    /// itself, its foot on one edge of the polygon, or one of its corners.
+    fn nearest_translation(&self, tx: f64, ty: f64, w: f64, h: f64, exact: bool) -> Option<(f64, f64)> {
+        let planes = self.translation_limits(w, h, exact);
+        let eps = 1e-7 * w.max(h);
+        let inside = |u: (f64, f64)| planes.iter().all(|(a, b)| a[0] * u.0 + a[1] * u.1 <= b + eps);
+        let mut best: Option<((f64, f64), f64)> = None;
+        let mut offer = |u: (f64, f64)| {
+            if u.0.is_finite() && u.1.is_finite() && inside(u) {
+                let d = (u.0 - tx).hypot(u.1 - ty);
+                if best.is_none_or(|(_, bd)| d < bd) {
+                    best = Some((u, d));
+                }
+            }
+        };
+        offer((tx, ty));
+        for (i, (a, b)) in planes.iter().enumerate() {
+            let n2 = a[0] * a[0] + a[1] * a[1];
+            // the target's foot on this edge
+            let k = (a[0] * tx + a[1] * ty - b) / n2;
+            offer((tx - k * a[0], ty - k * a[1]));
+            // and where this edge meets each other one
+            for (a2, b2) in planes.iter().skip(i + 1) {
+                let det = a[0] * a2[1] - a[1] * a2[0];
+                if det.abs() > 1e-9 {
+                    offer(((b * a2[1] - a[1] * b2) / det, (a[0] * b2 - b * a2[0]) / det));
+                }
+            }
+        }
+        best.map(|(u, _)| u)
     }
 
     /// The crop scaled by `k` about its centre, keeping its shape (a console's CropScale): never
@@ -365,7 +495,8 @@ mod tests {
     }
 
     /// The old console nudge slid a crop that left a straightened photo back with `constrained`,
-    /// which pulls it towards the image centre on both axes: an x move also moved y.
+    /// which pulls it towards the image centre on both axes: an x move also moved y. A move that the
+    /// rotated photo has room for stays on its own axis.
     #[test]
     fn shifted_moves_along_one_axis_only() {
         let (w, h) = (600.0, 400.0);
@@ -374,16 +505,132 @@ mod tests {
         let pushed = CropGeometry { rect: c.rect.translate(Vec2::new(0.35, 0.0)), angle: 6.0 };
         assert!(!pushed.is_within_image(w, h));
         assert!((pushed.constrained(w, h).rect.y0 - c.rect.y0).abs() > 1e-3, "the old way drifts in y");
-        let s = c.shifted(0.35, 0.0, w, h);
+        // room for it: x only
+        let s = c.shifted(0.1, 0.0, w, h);
         assert!(s.is_within_image(w, h));
         assert_eq!((s.rect.y0, s.rect.y1), (c.rect.y0, c.rect.y1));
         assert!((s.rect.width() - c.rect.width()).abs() < 1e-12);
+        assert!((s.rect.x0 - c.rect.x0 - 0.1).abs() < 1e-12, "{s:?}");
+        // pushed against the tilted edge: it goes on along the edge, never out
+        let s = c.shifted(0.35, 0.0, w, h);
+        assert!(s.is_within_image(w, h));
+        assert!((s.rect.width() - c.rect.width()).abs() < 1e-12 && (s.rect.height() - c.rect.height()).abs() < 1e-12);
         assert!(s.rect.x0 > c.rect.x0 + 0.01, "{s:?}");
-        let v = c.shifted(0.0, -0.4, w, h);
+        let v = c.shifted(0.0, -0.05, w, h);
         assert_eq!((v.rect.x0, v.rect.x1), (c.rect.x0, c.rect.x1));
         assert!(v.is_within_image(w, h) && v.rect.y0 < c.rect.y0);
+        let v = c.shifted(0.0, -0.4, w, h);
+        assert!(v.is_within_image(w, h) && v.rect.y0 < c.rect.y0 - 0.05, "{v:?}");
         // nonsense: unchanged
         assert_eq!(c.shifted(f64::NAN, 0.0, w, h), c);
+        assert_eq!(c.shifted(0.1, 0.0, 0.0, h), c);
+        assert_eq!(c.shifted(0.1, 0.0, f64::NAN, h), c);
+    }
+
+    /// The farthest a crop gets in direction `sign` along x (`axis` 0) or y (`axis` 1) over every place
+    /// the rotated photo holds it, found without `shifted`: for a given x the y-range of each corner is
+    /// an interval, the crops that fit are where those intervals meet (a bisection on x).
+    fn farthest(c: &CropGeometry, axis: usize, sign: f64, w: f64, h: f64) -> f64 {
+        let r = c.rect_px(w, h);
+        let (s, k) = (-c.angle.to_radians()).sin_cos();
+        let (cx, cy) = (w / 2.0, h / 2.0);
+        let back: Vec<(f64, f64)> =
+            r.corners().iter().map(|p| (cx + (p.x - cx) * k - (p.y - cy) * s, cy + (p.x - cx) * s + (p.y - cy) * k)).collect();
+        // translation u = (a along `axis`, b along the other): is there a b for this a?
+        let feasible = |a: f64| {
+            let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+            for &(qx, qy) in &back {
+                // photo x = qx + k·ux − s·uy, photo y = qy + s·ux + k·uy
+                let (cxa, cxb, cya, cyb) = if axis == 0 { (k, -s, s, k) } else { (-s, k, k, s) };
+                for (q, ca, cb, max) in [(qx, cxa, cxb, w), (qy, cya, cyb, h)] {
+                    // 0 ≤ q + ca·a + cb·b ≤ max
+                    let (l, u) = (-q - ca * a, max - q - ca * a);
+                    if cb.abs() < 1e-12 {
+                        if l > 1e-9 || u < -1e-9 {
+                            return false;
+                        }
+                    } else if cb > 0.0 {
+                        lo = lo.max(l / cb);
+                        hi = hi.min(u / cb);
+                    } else {
+                        lo = lo.max(u / cb);
+                        hi = hi.min(l / cb);
+                    }
+                }
+            }
+            lo <= hi + 1e-9
+        };
+        let (mut ok, mut bad) = (0.0, sign * 10.0 * w.max(h));
+        for _ in 0..80 {
+            let mid = (ok + bad) / 2.0;
+            if feasible(mid) {
+                ok = mid;
+            } else {
+                bad = mid;
+            }
+        }
+        ok
+    }
+
+    /// Bryan, 2026-12-06: "if I rotate it just blocks me from getting over there". A console's x / y
+    /// dial, turned detent by detent, carries a straightened crop all the way to the rotated photo's
+    /// edge in that direction (within a pixel), along the tilted edge when it meets one, and it does
+    /// not drift while it has room.
+    #[test]
+    fn a_dial_reaches_the_rotated_photos_edge() {
+        let (w, h) = (6000.0, 4000.0);
+        for angle in [0.0, 3.0, 5.0, -8.0, 15.0, -30.0] {
+            for punch in [0.4, 0.6, 0.9, 1.0] {
+                let big = crop_fit_angle(w, h, angle, Some(0.8));
+                let c = CropGeometry { rect: Rect::from_center(big.rect.center(), big.rect.width() * punch, big.rect.height() * punch), angle };
+                assert!(c.is_within_image(w, h), "{angle} {punch}");
+                for (axis, sign) in [(0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0)] {
+                    let tag = format!("angle {angle} punch {punch} axis {axis} sign {sign}");
+                    let reach = farthest(&c, axis, sign, w, h);
+                    let mut g = c;
+                    for i in 0..1500 {
+                        let step = if axis == 0 { (sign * 0.02, 0.0) } else { (0.0, sign * 0.02) };
+                        let n = g.shifted(step.0, step.1, w, h).constrained(w, h);
+                        assert!(n.is_within_image(w, h), "{tag}: step {i}");
+                        assert!((n.rect.width() - c.rect.width()).abs() < 1e-9 && (n.rect.height() - c.rect.height()).abs() < 1e-9, "{tag}: size");
+                        // no drift while the whole detent fits
+                        if g.shifted(step.0, step.1, w, h) == (CropGeometry { rect: g.rect.translate(Vec2::new(step.0, step.1)), angle }) {
+                            let other = if axis == 0 { (n.rect.y0 - g.rect.y0).abs() } else { (n.rect.x0 - g.rect.x0).abs() };
+                            assert!(other < 1e-12, "{tag}: drifted while it had room");
+                        }
+                        g = n;
+                    }
+                    let got = if axis == 0 { (g.rect.x0 - c.rect.x0) * w } else { (g.rect.y0 - c.rect.y0) * h };
+                    assert!((got - reach).abs() < 1.0, "{tag}: reached {got:.2} px of {reach:.2} px");
+                }
+            }
+        }
+    }
+
+    /// A crop that touches the tilted edge already (the angle was just turned) is not stuck there: the
+    /// dial slides it along the edge, and it stops at the corner of the photo.
+    #[test]
+    fn a_crop_against_a_tilted_edge_is_not_stuck() {
+        let (w, h) = (6000.0, 4000.0);
+        let big = crop_fit_angle(w, h, 5.0, Some(1.5));
+        // a smaller frame in the corner where the tilted top and left edges meet
+        let c = CropGeometry { rect: Rect::from_center(big.rect.center(), big.rect.width() * 0.5, big.rect.height() * 0.5), angle: 5.0 };
+        let right = c.shifted(2.0, 0.0, w, h);
+        assert!(right.is_within_image(w, h));
+        // park it against the tilted top edge, then ask for y- (up): pure translation has no room
+        let up = c.shifted(0.0, -2.0, w, h);
+        assert!(up.is_within_image(w, h));
+        let (a, b) = (up.shifted(0.0, -0.01, w, h), up.shifted(0.01, 0.0, w, h));
+        assert!(a.is_within_image(w, h) && b.is_within_image(w, h));
+        assert!(b.rect.x0 - up.rect.x0 > 0.009, "x goes on along the edge: {up:?} -> {b:?}");
+        assert!(a.rect.y0 <= up.rect.y0 + 1e-9, "{up:?} -> {a:?}");
+        // x to the far end, then more: the edge of the photo is the limit, not an earlier stop
+        let mut g = up;
+        for _ in 0..800 {
+            g = g.shifted(0.02, 0.0, w, h);
+        }
+        let reach = farthest(&up, 0, 1.0, w, h);
+        assert!(((g.rect.x0 - up.rect.x0) * w - reach).abs() < 1.0, "{} of {reach}", (g.rect.x0 - up.rect.x0) * w);
     }
 
     #[test]
@@ -492,6 +739,79 @@ mod tests {
                 let _ = Vec2::new(0.0, 0.0);
             }
         }
+    }
+
+    /// A crop a hair outside the photo (Camera Raw's fields carry six decimals, a hand drag floats) used
+    /// to be moved the whole way and then pulled towards the photo's centre on both axes by
+    /// `constrained`: the dial seemed to be blocked, and zooming in a little (so it fit) freed it. It is
+    /// put back inside where it is first.
+    #[test]
+    fn a_crop_a_hair_outside_is_not_stuck() {
+        let (w, h) = (6000.0, 4000.0);
+        for angle in [0.0, 5.0, -12.0] {
+            let big = crop_fit_angle(w, h, angle, Some(0.8));
+            let c = CropGeometry { rect: Rect::from_center(big.rect.center(), big.rect.width() * 0.5, big.rect.height() * 0.5), angle };
+            // as far right as it goes (along the tilted edge too), then a hair too far
+            let mut far = c;
+            for _ in 0..400 {
+                far = far.shifted(0.05, 0.0, w, h);
+            }
+            for over in [0.5, 5.0, 40.0] {
+                let out = CropGeometry { rect: far.rect.translate(Vec2::new(over / w, 0.0)), angle };
+                assert!(!out.is_within_image(w, h), "{angle} {over}");
+                for (dx, dy) in [(0.0, 0.01), (0.0, -0.01), (0.01, 0.0), (-0.01, 0.0)] {
+                    let n = out.shifted(dx, dy, w, h);
+                    assert!(n.is_within_image(w, h), "{angle} {over} {dx} {dy}: {n:?}");
+                    // it moved the way it was asked, to within the hair it was out by (and what a tilted
+                    // edge makes of it), not towards the centre
+                    let (mx, my) = ((n.rect.center().x - out.rect.center().x) * w, (n.rect.center().y - out.rect.center().y) * h);
+                    let (ax, ay) = (dx.abs() * w, dy.abs() * h);
+                    assert!(
+                        mx.abs() < over * 1.2 + ax * 1.05 + ay * 0.3 + 2.0 && my.abs() < over * 0.6 + ay * 1.05 + ax * 0.3 + 2.0,
+                        "{angle} {over} {dx} {dy}: moved ({mx:.1}, {my:.1})"
+                    );
+                }
+            }
+        }
+        // a crop bigger than the photo holds has no place: it is moved as asked, never a panic
+        let huge = CropGeometry { rect: Rect::new(-0.5, -0.5, 1.5, 1.5), angle: 3.0 };
+        let _ = huge.shifted(0.1, 0.0, w, h);
+        let _ = CropGeometry { rect: Rect::new(0.2, 0.2, 0.4, 0.4), angle: f64::NAN }.shifted(0.1, 0.0, w, h);
+    }
+
+    /// A console's slider puts the crop that far across the room the rotated photo gives it: both
+    /// ends reach the farthest place, the middle is the middle, and the other axis stays where it is
+    /// while the photo has room for it.
+    #[test]
+    fn placed_goes_to_both_ends_and_the_middle() {
+        let (w, h) = (6000.0, 4000.0);
+        for angle in [0.0, 4.0, -9.0] {
+            let big = crop_fit_angle(w, h, angle, Some(0.8));
+            let c = CropGeometry { rect: Rect::from_center(big.rect.center(), big.rect.width() * 0.5, big.rect.height() * 0.5), angle };
+            for vertical in [false, true] {
+                let tag = format!("{angle} {vertical}");
+                let at = |g: &CropGeometry| if vertical { g.rect.center().y } else { g.rect.center().x };
+                let (lo, hi) = (c.placed(0.0, vertical, w, h), c.placed(1.0, vertical, w, h));
+                let dim = if vertical { h } else { w };
+                for g in [&lo, &hi] {
+                    assert!(g.is_within_image(w, h), "{tag}: {g:?}");
+                    assert!((g.rect.width() - c.rect.width()).abs() < 1e-12);
+                }
+                let axis = usize::from(vertical);
+                assert!(((at(&lo) - at(&c)) * dim - farthest(&c, axis, -1.0, w, h)).abs() < 1.0, "{tag}: start");
+                assert!(((at(&hi) - at(&c)) * dim - farthest(&c, axis, 1.0, w, h)).abs() < 1.0, "{tag}: end");
+                let mid = c.placed(0.5, vertical, w, h);
+                assert!((at(&mid) - (at(&lo) + at(&hi)) / 2.0).abs() * dim < 1.0, "{tag}: middle");
+                assert!(mid.is_within_image(w, h));
+                if angle == 0.0 {
+                    let other = |g: &CropGeometry| if vertical { g.rect.center().x } else { g.rect.center().y };
+                    assert!((other(&lo) - other(&c)).abs() < 1e-12 && (other(&hi) - other(&c)).abs() < 1e-12, "{tag}: one axis");
+                }
+            }
+        }
+        assert_eq!(CropGeometry::default().placed(f64::NAN, false, w, h), CropGeometry::default());
+        let c = CropGeometry { rect: Rect::new(0.4, 0.4, 0.6, 0.6), angle: 0.0 };
+        assert_eq!(c.placed(0.5, false, 0.0, h), c);
     }
 
     /// Turning the angle keeps the centre and the punch-in, shrinks only when the rotated photo

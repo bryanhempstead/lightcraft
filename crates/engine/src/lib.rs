@@ -1542,6 +1542,8 @@ mod tests_dust_shoot;
 #[cfg(test)]
 mod tests_edit_in_roundtrip;
 #[cfg(test)]
+mod tests_crop_reach;
+#[cfg(test)]
 mod tests_edit_runs;
 #[cfg(test)]
 mod tests_enhance;

@@ -654,17 +654,21 @@ pub fn specs() -> Vec<CommandSpec> {
             "Nudge Crop",
             [],
             None,
-            "{x?, y?, scale?, axes?: crop|image} in percent of the image — moves the crop right (+x) / down (+y) as the photo is shown, only along that axis and only as far as the photo goes: axes crop (default) = the cropped photo's axes (flips honoured), image = the uncropped, unstraightened photo's (the Crop tool, where a straightened crop is a tilted frame); scale + zooms in, − out, about the crop's centre, keeping its shape (a console's CropPositionX / CropPositionY / CropScale)",
+            "{x?, y?, scale?, xAt?, yAt?, axes?: crop|frame|image} — x / y: percent of the image, the crop moves right (+x) / down (+y) along that axis, as far as the photo goes (a crop that meets the rotated photo's tilted edge goes on along it, like Lightroom's); axes crop (default) = the cropped photo's axes (flips honoured), frame = the straightened frame's (what the Crop tool shows: an upright frame over the turned photo), image = the uncropped, unstraightened photo's; scale: + zooms in, − out, about the crop's centre, keeping its shape (a console's CropPositionX / CropPositionY / CropScale); xAt / yAt: 0..1, put the crop that far across the room it has in that axis (a console's slider: 0 = against the left / top edge, 1 = the right / bottom)",
             has_active,
             |s, p| {
                 let id = active(s, "crop.nudge")?;
                 let (w, h) = crop_dims(s, id);
                 let f = |k: &str| p.get(k).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(0.0) / 100.0;
+                let at = |k: &str| p.get(k).and_then(Value::as_f64).filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
                 let (dx, dy, k) = (f("x"), f("y"), (1.0 - f("scale")).clamp(0.05, 20.0));
-                let image_axes = match str_param(p, "axes") {
-                    None | Some("crop") => false,
-                    Some("image") => true,
-                    Some(other) => return Err(bad("crop.nudge", format!("unknown axes `{other}` (crop|image)"))),
+                let (x_at, y_at) = (at("xAt"), at("yAt"));
+                // which way the dial's +x / +y point: in the cropped photo, the straightened frame, the photo
+                let (image_axes, frame_axes) = match str_param(p, "axes") {
+                    None | Some("crop") => (false, false),
+                    Some("frame") => (false, true),
+                    Some("image") => (true, false),
+                    Some(other) => return Err(bad("crop.nudge", format!("unknown axes `{other}` (crop|frame|image)"))),
                 };
                 edit_crop(s, "crop.nudge", "Crop", |d| {
                     let (dx, dy) = if image_axes {
@@ -673,16 +677,25 @@ pub fn specs() -> Vec<CommandSpec> {
                         let (sin, cos) = a.sin_cos();
                         let (px, py) = (dx * w, dy * h);
                         ((px * cos - py * sin) / w, (px * sin + py * cos) / h)
+                    } else if frame_axes {
+                        (dx, dy)
                     } else {
                         // the rect lives before the flips: a flipped photo moves the other way
                         (if d.crop.flip_h { -dx } else { dx }, if d.crop.flip_v { -dy } else { dy })
                     };
+                    let flipped = |v: bool| v && !frame_axes && !image_axes;
                     let mut g = d.crop.geometry;
                     if k != 1.0 {
                         g = g.scaled(k, w, h);
                     }
                     if dx != 0.0 || dy != 0.0 {
                         g = g.shifted(dx, dy, w, h);
+                    }
+                    // a console's slider: that far across the room the photo leaves the crop in that axis
+                    for (fraction, vertical) in [(x_at, false), (y_at, true)] {
+                        let Some(fraction) = fraction else { continue };
+                        let fraction = if flipped(if vertical { d.crop.flip_v } else { d.crop.flip_h }) { 1.0 - fraction } else { fraction };
+                        g = g.placed(fraction, vertical, w, h);
                     }
                     d.crop.geometry = g.constrained(w, h);
                     Ok(())
