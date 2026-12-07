@@ -56,6 +56,8 @@ pub enum Slot {
     Import(u32),
     /// The second window's view of the active photo.
     Second,
+    /// The Quick Look pop-out's photo, rendered large for its card ([`crate::quick_look`]).
+    Peek,
     /// A small HDR rendition of the active photo at its own HDR Limit, for the HDR histogram
     /// ([`Tex::hdr_histogram`]; `crate::panels::hdr_histogram`).
     HdrMaster,

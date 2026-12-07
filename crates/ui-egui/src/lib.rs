@@ -48,6 +48,7 @@ pub mod pan_zoom;
 pub mod panels;
 pub mod pano_hint;
 pub mod publish_ui;
+pub mod quick_look;
 pub mod recheck;
 pub mod remerge;
 pub mod render;
@@ -177,6 +178,8 @@ mod tests_panels;
 mod tests_pano_hint;
 #[cfg(test)]
 mod tests_paste_box;
+#[cfg(test)]
+mod tests_quick_look;
 #[cfg(test)]
 mod tests_people;
 #[cfg(test)]
@@ -473,6 +476,8 @@ pub struct LightcraftApp {
     pub sequences: sequences::SeqState,
     /// The "merge as panorama?" card for neighbouring selected photos ([`pano_hint`]).
     pub pano_hint: pano_hint::PanoHint,
+    /// Space in the grid: the photo popped out large over the grid ([`quick_look`]).
+    pub quick_look: quick_look::QuickLook,
     /// Develop's `merge.` drop-down for merged photos ([`remerge`]).
     pub remerge: remerge::Remerge,
     /// Photo ▸ Enhance: its dialog's preview and the running Enhance.
@@ -629,6 +634,7 @@ impl LightcraftApp {
             merge: merge::MergeState::default(),
             sequences: Default::default(),
             pano_hint: Default::default(),
+            quick_look: Default::default(),
             remerge: Default::default(),
             enhance: enhance::EnhanceState::default(),
             import: None,
@@ -1593,6 +1599,7 @@ impl LightcraftApp {
         remerge::show(self, &ctx, canvas.response.rect);
         panels::edge_toggles(self, &ctx);
         panels::second::show(self, &ctx);
+        quick_look::show(self, &ctx);
         panels::notices::show(self, &ctx);
         panels::dialogs::show(self, &ctx);
         sequences::show(self, &ctx);
