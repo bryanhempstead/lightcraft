@@ -162,10 +162,12 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             } else {
                 let mut c = ui.new_child(
                     egui::UiBuilder::new()
-                        .max_rect(Rect::from_min_size(hr.left_top() + vec2(16.0, 0.0), vec2(96.0, hr.height())))
+                        .max_rect(Rect::from_min_size(hr.left_top() + vec2(16.0, 0.0), vec2(200.0, hr.height())))
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
-                crate::time_sync::info_checkbox(app, &mut c).right() + 16.0
+                crate::time_sync::info_checkbox(app, &mut c);
+                // moments.: the photos of one thing that was happening, together
+                crate::moments_ui::checkbox(app, &mut c).right() + 16.0
             };
             // the title gives way to the count: a long album or folder name is trimmed, in full on hover
             let room = (hr.width() - (title_x - hr.left()) - count_w - 36.0).max(0.0);
@@ -184,6 +186,8 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     crate::time_sync::banner(app, ui);
     // Missing Photos: all. / none. / find. / remove.missing.
     crate::missing::bar(app, ui);
+    // moments.: each camera's clock against the main camera's
+    crate::moments_ui::bar(app, ui);
     if app.session.source == lightcraft_engine::LibrarySource::Merges {
         // merges.: its own bar (with its kind. / confidence. / camera. drop-downs) and its own view
         // (each group a tile, a stacked wave of its frames); the filter bar doesn't apply to it
@@ -236,10 +240,13 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         _ => Some(app.session.sort.key),
     };
     let runs_key = (generation, group_key, by);
+    // moments.: a header per moment, in place of the dates
+    let moment_runs = app.session.moments_active().then(|| crate::moments_ui::runs(app, ui, &ids, generation));
     let stats = &mut app.caches.grid_stats;
-    let runs = match app.session.source {
+    let runs = match (app.session.source, moment_runs) {
         // a published collection: New / Modified / Published / Deleted, not dates
-        lightcraft_engine::LibrarySource::Published(c) => publish_runs(ui, &app.session.catalog, c, &ids, generation),
+        (lightcraft_engine::LibrarySource::Published(c), _) => publish_runs(ui, &app.session.catalog, c, &ids, generation),
+        (_, Some(m)) => m,
         _ => app.caches.grid.runs(stats, &app.session.catalog, &ids, runs_key),
     };
     // the layout only changes with the photos (and their shapes), the grouping, the width and
@@ -537,8 +544,13 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
     // the triangle folds; a click on the rest of the header still picks the group's photos
     let r = group_fold(ui, run, full, pinned);
     let p = ui.painter();
-    let title =
-        if run.key.starts_with("publish:") { crate::i18n::tr(&run.label).to_string() } else { crate::i18n::date_group_label(&run.key, false) };
+    let title = if run.key.starts_with("publish:") {
+        crate::i18n::tr(&run.label).to_string()
+    } else if run.key.starts_with("moment:") {
+        run.label.clone()
+    } else {
+        crate::i18n::date_group_label(&run.key, false)
+    };
     let g = p.layout_no_wrap(title, t.semibold(15.0), if resp.hovered() { t.text } else { t.text_label });
     let x = r.left() + 8.0;
     let gw = g.size().x;

@@ -147,6 +147,13 @@ fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         let mut english = 0u8;
         choices(ui, "settingsLanguage", &[(0u8, "english.")], &mut english);
     });
+    // clock.: 12 or 24 hour times (the moment headers, camera clock offsets)
+    row(ui, t, "clock:", |ui| {
+        let mut h24 = app.ui.settings.clock_24h;
+        if choices(ui, "settingsClock", &[(false, "12 hr."), (true, "24 hr.")], &mut h24) {
+            app.ui.settings.clock_24h = h24;
+        }
+    });
     if heading(ui, t, "settings.general.library", crate::i18n::tr("Library")) {
         let location = match &app.session.library {
             Some(l) => l.dir.display().to_string(),

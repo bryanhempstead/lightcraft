@@ -484,6 +484,9 @@ pub struct AppSettings {
     /// info.: every cell shows its camera, date and time ("X-T2 · 14 Jun · 3:42:07 pm") with a
     /// colour dot per camera (camera clock sync, the checkbox at the left of the grid header).
     pub grid_capture_info: bool,
+    /// clock.: times in the app's own text (the moment headers, a camera's clock offset) as 24 hour (`14:02`) or 12 hour
+    /// (`2:02 pm`, the default; Bryan, 2026-12-07). See [`crate::clock`].
+    pub clock_24h: bool,
     pub grid_tint: bool,
     pub grid_rotate: bool,
     pub grid_tooltips: bool,
@@ -586,6 +589,7 @@ impl Default for AppSettings {
             grid_flags: true,
             grid_edit_badge: true,
             grid_capture_info: true,
+            clock_24h: false,
             grid_tint: true,
             grid_rotate: true,
             grid_tooltips: false,

@@ -68,6 +68,7 @@ pub mod merge;
 pub mod merge_find;
 pub mod merge_prefs;
 pub mod merge_redo;
+pub mod moments;
 pub mod originals;
 pub mod pano_hint;
 pub mod people;
@@ -316,6 +317,8 @@ pub struct Session {
     pub album_part: Option<album_parts::AlbumPart>,
     /// Library ▸ Shoots: pinned and removed shoots, names of their own, the sort (prefs.json).
     pub shoot_prefs: cmd::shoots::ShootPrefs,
+    /// `moments.`: the grid's moments toggle, hand-set clock offsets (prefs.json) and the cached moments.
+    pub moments: moments::State,
     /// Catalog backup settings (prefs.json; see [`backup`]).
     pub backup: backup::BackupPrefs,
     /// The user's file-name templates (Lightroom's Filename Template presets; prefs.json).
@@ -580,6 +583,7 @@ impl Session {
             library_folder_subfolders: None,
             album_part: None,
             shoot_prefs: Default::default(),
+            moments: Default::default(),
             backup: Default::default(),
             naming_templates: Vec::new(),
             naming_counters: Default::default(),
@@ -1346,6 +1350,10 @@ impl Session {
         if self.source == LibrarySource::Merges {
             key.1.push_str(&format!("|merges {:?}", self.merges_scope));
         }
+        if self.moments_active() {
+            // moments.: the clock offsets and the search index's pictures change the order
+            key.1.push_str(&format!("|moments {} {}", self.moments.rev, self.vision.generation));
+        }
         if self.visible_key.as_ref() != Some(&key) && self.source == LibrarySource::Merges {
             // merges.: the groups of a folder or collection, then its merged photos (no filter)
             let scope = self.merges_scope.clone().unwrap_or_default();
@@ -1406,6 +1414,10 @@ impl Session {
                 // only the photos the query kept (library photos, not Local browse records) are checked
                 let (cat, avail) = (&self.catalog, &self.media.availability);
                 visible.retain(|id| cmd::missing::is_missing(cat, avail, *id));
+            }
+            if self.moments_active() {
+                // moments.: the photos of one thing that was happening together, in time order
+                visible = self.moment_order(visible);
             }
             if let LibrarySource::Published(c) = self.source {
                 // grouped by state, in the order the photos were added (stacks don't fold here)
@@ -1634,6 +1646,8 @@ mod tests_merges;
 mod tests_metadata_status;
 #[cfg(test)]
 mod tests_missing;
+#[cfg(test)]
+mod tests_moments;
 #[cfg(test)]
 mod tests_multi_exposure;
 #[cfg(test)]

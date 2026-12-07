@@ -115,6 +115,9 @@ pub struct Metadata {
     pub lens_spec: Option<[f64; 4]>,
     // capture
     pub capture_time: Option<DateTime>,
+    /// Exif `DateTimeDigitized`: written by `moments.` exports, which move the capture time and keep the camera's own here.
+    #[serde(default)]
+    pub date_digitized: Option<DateTime>,
     /// Seconds.
     pub exposure_time: Option<f64>,
     pub f_number: Option<f64>,
