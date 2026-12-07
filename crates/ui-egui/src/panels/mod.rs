@@ -1,5 +1,6 @@
 //! Window regions and panels.
 
+pub mod ba_thumb;
 pub mod bottombar;
 pub mod chips;
 pub mod columns;

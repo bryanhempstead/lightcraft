@@ -33,6 +33,9 @@ pub enum Slot {
     /// The loupe's stand-in until `Main` has the photo.
     Preview,
     Before,
+    /// Before/After's corner thumbnail: the before picture with the crop the main views do not show
+    /// (uncropped beside cropped views, cropped beside uncropped ones), small.
+    BeforeThumb,
     Compare(u8),
     /// Background preparation of a neighbouring photo (no texture: its decoded source and view
     /// render are cached by the engine). 0 = next, 1 = previous.
@@ -289,6 +292,7 @@ impl Renderer {
                     Slot::Before => Some(1),
                     Slot::Hover => Some(2),
                     Slot::Second => Some(3),
+                    Slot::BeforeThumb => Some(4),
                     _ => None,
                 })));
                 pool

@@ -979,6 +979,10 @@ pub struct UiState {
     #[serde(skip)]
     pub zoom_anim: bool,
     pub before_after: BeforeAfter,
+    /// A two-view Before/After shows the whole uncropped frames (the corner thumbnail then holds
+    /// the cropped one). Off each time Before/After is opened; `view.beforeAfterUncropped`.
+    #[serde(skip)]
+    pub before_after_uncropped: bool,
     pub thumb_size: f32,
     /// Open Edit sections by id.
     pub open_sections: Vec<String>,
@@ -1655,6 +1659,7 @@ impl Default for UiState {
             loupe_overlay: LoupeOverlay::default(),
             zoom_anim: false,
             before_after: BeforeAfter::Off,
+            before_after_uncropped: false,
             thumb_size: 220.0,
             open_sections: vec!["basic".into()],
             open_flyouts: vec![],
