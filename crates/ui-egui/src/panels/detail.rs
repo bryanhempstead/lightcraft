@@ -456,7 +456,16 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // the full-screen preview shows the photo only: no tool overlays
     let right = if fullscreen { RightPanel::None } else { app.ui.right };
     let crop_tool = right == RightPanel::Crop;
-    let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, &d, !crop_tool, photo.embedded_lens.as_ref());
+    // Before/After as whole uncropped frames (`view.beforeAfterUncropped`): its renders are the Crop tool's (the whole
+    // frame, no crop or straighten), the cropped before goes to the corner thumbnail. Off whenever no two-view is open.
+    let two_view = matches!(app.ui.before_after, BeforeAfter::SideBySide | BeforeAfter::TopBottom | BeforeAfter::Split | BeforeAfter::SplitTopBottom);
+    if !two_view {
+        app.ui.before_after_uncropped = false;
+    }
+    let ba_uncropped = two_view && !crop_tool && app.ui.before_after_uncropped;
+    // what the renders and the frame leave uncropped
+    let uncut = crop_tool || ba_uncropped;
+    let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, &d, !uncut, photo.embedded_lens.as_ref());
     let aspect = frame.aspect() as f32;
     let ppp = ui.ctx().pixels_per_point();
     let area = canvas.shrink(if fullscreen {
@@ -517,7 +526,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // Follow the texture only where it really differs (an unsupported raw's embedded JPEG with
     // another crop): a texture's whole-pixel size is a little off the exact aspect, and the crop
     // tool's overlays need the frame's own geometry.
-    let display_aspect = visible_texture_aspect.filter(|a| !crop_tool && (a / aspect - 1.0).abs() > 0.02).unwrap_or(aspect);
+    let display_aspect = visible_texture_aspect.filter(|a| !uncut && (a / aspect - 1.0).abs() > 0.02).unwrap_or(aspect);
     let resp = ui.interact(canvas, egui::Id::new("loupe"), Sense::click_and_drag());
     let mut target_rect = fit_rect(main_area, display_aspect, view_zoom, native, ppp, app.ui.pan);
     let mut img_rect = animated_rect(ui.ctx(), &mut app.ui.zoom_anim, target_rect);
@@ -559,7 +568,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !interacting && !crop_tool && !legacy {
         note_active(app, ui.ctx(), id);
     }
-    let reframing = !legacy && !crop_tool && app.console_drag.as_ref().is_some_and(|(_, c)| c.starts_with("crop."));
+    let reframing = !legacy && !uncut && app.console_drag.as_ref().is_some_and(|(_, c)| c.starts_with("crop."));
     let scale = if !interacting {
         1.0
     } else if reframing {
@@ -583,14 +592,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         app.note_reframe_key(job.as_ref().map(|j| j.key));
         job
     } else if interacting && !legacy {
-        app.session.view_draft_job(id, rw.max(8), rh.max(8), !crop_tool, view_edge)
+        app.session.view_draft_job(id, rw.max(8), rh.max(8), !uncut, view_edge)
     } else {
         // (only the Fit loupe's own picture is kept as the photo's standard preview: not a zoomed render or the Crop
         // tool's uncropped one)
-        if !crop_tool && !interacting && app.ui.zoom == Zoom::Fit {
+        if !uncut && !interacting && app.ui.zoom == Zoom::Fit {
             app.session.standard_loupe_job(id, rw.max(8), rh.max(8))
         } else {
-            app.session.loupe_job(id, rw.max(8), rh.max(8), !crop_tool).map(|j| if interacting { j.draft() } else { j })
+            app.session.loupe_job(id, rw.max(8), rh.max(8), !uncut).map(|j| if interacting { j.draft() } else { j })
         }
     };
     // what the loupe shows until it has the photo's own picture: its standard preview, a cached render, the embedded
@@ -598,7 +607,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let mut quick = if app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == id) {
         None
     } else {
-        app.session.quick_view_job(id, want.max(8), !crop_tool)
+        app.session.quick_view_job(id, want.max(8), !uncut)
     };
     if let Some(job) = job {
         app.ui.alt_down = ui.input(|i| i.modifiers.alt);
@@ -616,12 +625,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         if picker {
             app.renderer.need_main_pixels();
         }
-        let mut adopted = !interacting && !crop_tool && !picker && (app.renderer.take_ahead(id, job.key) || app.renderer.adopt_ahead(id, job.key));
+        let mut adopted = !interacting && !uncut && !picker && (app.renderer.take_ahead(id, job.key) || app.renderer.adopt_ahead(id, job.key));
         // the photo's standard preview at this size (the loupe's own render of its current edits, kept from the last
         // time) is the picture: it becomes the loupe's, and nothing replaces it. Until it has been read from disk
         // the render is not started (it is a few milliseconds away, a render is seconds).
         let std_ok = !interacting
-            && !crop_tool
+            && !uncut
             && !picker
             && !legacy
             && app.ui.zoom == Zoom::Fit
@@ -646,7 +655,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 && app.renderer.quick_in_flight(qkey);
         }
         // (a render that has not started is not asked for while a held key still flicks through the photos)
-        let held = !interacting && !crop_tool && !legacy && !adopted && !app.renderer.is_current(Slot::Main, job.key) && hold_main(app, ui.ctx());
+        let held = !interacting && !uncut && !legacy && !adopted && !app.renderer.is_current(Slot::Main, job.key) && hold_main(app, ui.ctx());
         if adopted || held {
             // (the loupe's render of the photo just left is of no use any more: a queued one goes, a running one's
             // result is ignored, and neither keeps the read-ahead waiting for "the loupe is busy")
@@ -660,7 +669,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // hovering a preset or profile: the photo with that look, shown instead of the loupe render
     // once it is ready (nothing is committed)
     let hover_key = match app.hover_preview.clone() {
-        Some(h) if !interacting => app.session.preview_job(id, rw.max(8), rh.max(8), !crop_tool, &h.settings).map(|job| {
+        Some(h) if !interacting => app.session.preview_job(id, rw.max(8), rh.max(8), !uncut, &h.settings).map(|job| {
             let key = job.key;
             app.renderer.request(Slot::Hover, job, 105);
             (key, h.label)
@@ -672,14 +681,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // (not in the Crop tool: nothing there is dragged through the render, so no draft stages to keep)
     if !interacting
         && !legacy
-        && !crop_tool
+        && !uncut
         && !app.renderer.is_pending(Slot::Main)
         // (a standard preview taken as it is decoded nothing and has no stages: the first drag pays for them, a step does not)
         && app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == id && t.quick.is_none() && app.renderer.adopted_standard != Some((id, t.key)))
     {
         let dw = (target_rect.width().max(target_rect.height()) * ppp * DRAFT_SCALE).min(max_edge) as usize;
         let (ww, wh) = if aspect >= 1.0 { (dw, (dw as f32 / aspect) as usize) } else { ((dw as f32 * aspect) as usize, dw) };
-        if let Some(job) = app.session.view_draft_job(id, ww.max(8), wh.max(8), !crop_tool, view_edge) {
+        if let Some(job) = app.session.view_draft_job(id, ww.max(8), wh.max(8), !uncut, view_edge) {
             let job = job.with_overlay(view_overlay(app, &d)).with_proof(app.ui.soft_proof.then_some(app.ui.proof));
             app.renderer.warm(Slot::Main, job, PREFETCH_PRIORITY + 1);
         }
@@ -687,7 +696,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // read ahead: the photos the next steps land on are rendered in the background (what the loupe will
     // draw, as textures: stepping to one shows it at once), and those further along into the preview cache
     // (not in the Crop tool: nobody steps on from there, and their crops aren't what it shows)
-    if !interacting && !crop_tool && !legacy {
+    if !interacting && !uncut && !legacy {
         read_ahead(app, ui.ctx(), id, main_area, ppp, max_edge);
     } else {
         app.renderer.retain_ahead(None, &[]);
@@ -703,9 +712,19 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     app.trace.mark("loupe.quick");
     let show_before = app.ui.before_after == BeforeAfter::Original || ui.input(|i| i.key_down(egui::Key::Backslash));
     if (split || show_before || split_view)
-        && let Some(job) = app.session.render_job(id, rw.max(8), rh.max(8), true, !crop_tool)
+        && let Some(job) = app.session.render_job(id, rw.max(8), rh.max(8), true, !uncut)
     {
         app.renderer.request(Slot::Before, job, 90);
+    }
+    // Before/After's corner thumbnail: the before with the crop the main pair does not show
+    let ba_thumb = two_view && !crop_tool && !fullscreen;
+    let thumb_aspect = if ba_thumb {
+        Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, &d, ba_uncropped, photo.embedded_lens.as_ref()).aspect() as f32
+    } else {
+        aspect
+    };
+    if ba_thumb {
+        super::ba_thumb::request(app, canvas, ppp, id, thumb_aspect, ba_uncropped);
     }
     let p = ui.painter_at(canvas);
     // the Crop tool shows the whole photo turned by the crop's angle under an upright frame
@@ -841,7 +860,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // (the crop tool's turned photo is drawn as a mesh the detail tiles can't follow)
     let turned = crop_view.is_some_and(|v| v.angle != 0.0 || v.off != (0.0, 0.0));
     let detail_ok = !hdr_view && !turned && hover_key.is_none() && matches!(shown, "render" | "preview" | "thumb");
-    let at = DetailAt { photo: id, ppp, max_edge, apply_crop: !crop_tool, interacting, now: ui.input(|i| i.time) };
+    let at = DetailAt { photo: id, ppp, max_edge, apply_crop: !uncut, interacting, now: ui.input(|i| i.time) };
     let mut used: Vec<u8> = Vec::new();
     if detail_ok {
         let (view, before) = if show_before && !split { (3u8, true) } else { (0u8, false) };
@@ -909,15 +928,19 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             t.look = None;
         }
     }
-    if app.ui.show_clipping && !show_before && !fullscreen {
+    if app.ui.show_clipping && !show_before && !fullscreen && !ba_uncropped {
         clipping_overlay(app, &p, img_rect);
+    }
+    // (over the photo, its 1:1 detail and the split line)
+    if ba_thumb {
+        super::ba_thumb::show(app, ui, &p, canvas, id, thumb_aspect);
     }
     register(ui.ctx(), "canvas:image", img_rect);
     // LRC-VIEW-LOUPEOVERLAY: grid / guides / layout image / composition guides / frames on the
     // photo as shown (the crop tool draws its own guides on the uncropped frame)
-    let guide_drag = !crop_tool && !show_before && super::crop_overlay::loupe(app, ui, &resp, img_rect, main_area.intersect(canvas));
+    let guide_drag = !crop_tool && !ba_uncropped && !show_before && super::crop_overlay::loupe(app, ui, &resp, img_rect, main_area.intersect(canvas));
     // a crop dial turned outside the crop tool: the thirds over the (cropped) photo while it moves
-    if !crop_tool && !show_before && crop_grid_on(app, ui.ctx()) {
+    if !crop_tool && !ba_uncropped && !show_before && crop_grid_on(app, ui.ctx()) {
         let p = ui.painter_at(main_area.intersect(canvas));
         let guide = Stroke::new(0.8, crate::theme::CROP.gamma_multiply(0.6));
         for line in super::crop_overlay::paths(crate::state::CropOverlay::Thirds, 0, img_rect.width(), img_rect.height()) {

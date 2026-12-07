@@ -90,6 +90,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.cropOverlayOrientation", "Cycle Crop Overlay Orientation", None, "View"),
     ("view.cropOverlaysToCycle", "Choose Crop Overlays to Cycle", None, ""),
     ("view.beforeAfterCycle", "Cycle Before/After Layouts", None, "View"),
+    ("view.beforeAfterUncropped", "Before/After Uncropped", None, "View"),
     ("app.viewSpace", "Photo Color Space", None, ""),
     ("app.identityPlate", "Identity Plate", None, ""),
     ("app.accents", "Accent Colors", None, ""),
@@ -375,8 +376,15 @@ fn before_after(app: &mut LightcraftApp, mode: BeforeAfter) {
     if app.ui.module != Module::Develop {
         enter_develop(app);
         app.ui.before_after = mode;
+        app.ui.before_after_uncropped = false;
+    } else if app.ui.before_after == mode {
+        app.ui.before_after = BeforeAfter::Off;
     } else {
-        app.ui.before_after = if app.ui.before_after == mode { BeforeAfter::Off } else { mode };
+        // (a layout change inside Before/After keeps the choice; opening it starts on the cropped pair)
+        if matches!(app.ui.before_after, BeforeAfter::Off | BeforeAfter::Original) {
+            app.ui.before_after_uncropped = false;
+        }
+        app.ui.before_after = mode;
     }
 }
 
@@ -1501,9 +1509,21 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
                 None => Ok(view_space_state(app)),
             }
         }
+        "view.beforeAfterUncropped" => {
+            // {show?} (toggles when omitted): the Before / After pair as whole uncropped frames, the cropped
+            // before in the corner thumbnail; only while a two-view Before/After is open
+            if !matches!(app.ui.before_after, BeforeAfter::SideBySide | BeforeAfter::TopBottom | BeforeAfter::Split | BeforeAfter::SplitTopBottom) {
+                return Some(Err("view.beforeAfterUncropped: open Before/After first (Y)".into()));
+            }
+            app.ui.before_after_uncropped = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.before_after_uncropped);
+            Ok(json!({"uncropped": app.ui.before_after_uncropped}))
+        }
         "view.beforeAfterCycle" => {
             // the toolbar's Before & After button: the next layout (Left / Right → Top / Bottom →
             // Left / Right Split → Top / Bottom Split → …), as Lightroom's button cycles them
+            if matches!(app.ui.before_after, BeforeAfter::Off | BeforeAfter::Original) {
+                app.ui.before_after_uncropped = false;
+            }
             app.ui.before_after = match app.ui.before_after {
                 BeforeAfter::SideBySide => BeforeAfter::TopBottom,
                 BeforeAfter::TopBottom => BeforeAfter::Split,

@@ -121,7 +121,7 @@ Keys are the Mac ones (⌘ = Cmd, ⌥ = Alt, ⇧ = Shift, ⌃ = Ctrl); on Window
 
 ### View
 
-124 items, 29 with keys.
+125 items, 29 with keys.
 
 | item | keys | command |
 |---|---|---|
@@ -145,6 +145,7 @@ Keys are the Mac ones (⌘ = Cmd, ⌥ = Alt, ⇧ = Shift, ⌃ = Ctrl); on Window
 | Show Original | `\` | `view.showOriginal` |
 | Compare Before and After | `Y` | `view.beforeAfter` |
 | Before/After Split | `⇧Y` | `view.beforeAfterSplit` |
+| Before/After Uncropped |  | `view.beforeAfterUncropped` |
 | Before/After Settings ▸ Copy After's Settings to Before |  | `beforeAfter.copyAfterToBefore` |
 | Before/After Settings ▸ Copy Before's Settings to After |  | `beforeAfter.copyBeforeToAfter` |
 | Before/After Settings ▸ Swap Before and After Settings |  | `beforeAfter.swap` |
