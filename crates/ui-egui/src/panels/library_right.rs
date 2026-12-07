@@ -254,9 +254,7 @@ fn quick_develop(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 /// catalog, and the window never waits for it.
 fn quick_adjust(app: &mut LightcraftApp, ctl: &str, delta: f64) {
     let ids: Vec<PhotoId> = app.session.targets(&json!({}));
-    let params = move |ids: &[PhotoId], ctl: &str| {
-        json!({"control": ctl, "delta": delta, "decode": false, "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})
-    };
+    let params = move |ids: &[PhotoId], ctl: &str| json!({"control": ctl, "delta": delta, "decode": false, "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()});
     if matches!(ctl, "wb.temp" | "wb.tint") {
         let jobs = app.session.facts_jobs(&ids);
         if !jobs.is_empty() {
@@ -468,7 +466,7 @@ fn footer(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
         }
     }
     let tip = "Copy the active photo's develop settings to the other selected photos";
-    if super::right::wide_button(&mut row, "syncSettings", "Sync Settings", half).on_hover_text(crate::i18n::tr(tip)).clicked() {
+    if super::right::pressing_button(&mut row, "syncSettings", "Sync Settings", half).on_hover_text(crate::i18n::tr(tip)).clicked() {
         if app.session.selection.ids.len() > 1 {
             let _ = app.run("dialog.syncSettings", json!({}));
         } else {

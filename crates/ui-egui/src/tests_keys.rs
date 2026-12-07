@@ -564,7 +564,10 @@ fn sync_copies_from_the_first_pick_and_return_presses_ok() {
     h.step();
     assert_eq!(h.app.session.catalog.photo(pid(2)).unwrap().rating, rating, "keys don't reach the grid behind the box");
     h.request("ui.key", json!({"key": "enter"}), T);
-    h.step();
+    // (apply. is seen pressed for a moment first)
+    for _ in 0..20 {
+        h.step();
+    }
     assert!(h.app.ui.dialog.is_none(), "Return pressed OK");
     for i in [1, 2] {
         assert_eq!(h.app.session.develop_of(pid(i)).unwrap().light.exposure, 1.25, "photo {i} synced from the first pick");

@@ -181,6 +181,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("dialog.copySettings", "Choose Edit Settings to Copy…", Some("Cmd+Shift+C"), "Edit"),
     ("dialog.pasteSettings", "Paste Selected Settings…", Some("Cmd+V"), "Edit"),
     ("dialog.syncSettings", "Sync Settings…", None, "Photo>Develop Settings"),
+    ("develop.syncLast", "Sync Settings (last choices)", Some("Cmd+Alt+S"), "Photo>Develop Settings"),
     ("library.syncMetadata", "Sync Metadata", None, "Library"),
     ("view.previousImport", "Previous Import", None, "Library"),
     ("view.focusSearch", "Find…", Some("Cmd+F"), "Edit"),
@@ -612,6 +613,24 @@ fn open_paste_dialog(app: &mut LightcraftApp) {
         _ => all,
     };
     app.ui.dialog = Some(Dialog::PasteSettings { groups, merge_masks: false });
+}
+
+/// Sync Settings (last choices): `develop.sync` with everything the Sync Settings box said the last time
+/// it was OK'd (the box's defaults before that), no box. The reference is the first photo picked, as
+/// always (`Session::sync_source`).
+fn sync_last(app: &mut LightcraftApp) -> Result<Value, String> {
+    let last = app.ui.last_sync.clone().unwrap_or_default();
+    let groups = crate::state::normalize_groups(&last.groups);
+    // mask ids belong to the photo they were ticked on: another reference syncs all its masks
+    let masks = last.masks.filter(|_| last.masks_photo == app.session.sync_source().map(|id| id.0));
+    let r = app.run(
+        "develop.sync",
+        json!({"groups": groups, "masks": masks, "matchExposure": last.match_exposure, "autoAlign": last.auto_align, "matchCameraColor": last.match_color}),
+    )?;
+    let n = r["changed"].as_u64().unwrap_or(0);
+    let what = if app.ui.last_sync.is_some() { "last choices" } else { "defaults" };
+    app.toast_soon(format!("synced {n} photo{} · {what}.", if n == 1 { "" } else { "s" }), 4.0);
+    Ok(r)
 }
 
 pub fn paste_meets_masks(app: &LightcraftApp, p: &Value) -> bool {
@@ -1771,7 +1790,10 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
             app.ui.focus_search = true;
             Ok(Value::Null)
         }
+        "develop.syncLast" => sync_last(app),
         "dialog.syncSettings" => {
+            app.ui.sync_opened = app.ui.sync_opened.wrapping_add(1);
+            app.ui.sync_confirm_at = None;
             let groups = crate::state::default_preset_groups();
             // what was checked last time (Match exposure / Auto align / Match camera & lens color start off)
             let prefs = app.ui.sync_prefs.clone();
@@ -2522,7 +2544,7 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
         s if s.starts_with("panel.") || s.starts_with("tool.") || s.starts_with("section.") => {
             app.session.active().is_some() || s == "panel.close" || crate::panels::order::COMMANDS.contains(&s)
         }
-        "dialog.syncSettings" => app.session.selection.ids.len() > 1,
+        "dialog.syncSettings" | "develop.syncLast" => app.session.selection.ids.len() > 1,
         "merge.remergeOptions" => app.session.active().is_some_and(|id| app.session.merge_recipe(id).is_some()) && app.merge.final_task.is_none(),
         "dialog.publish" => matches!(app.session.source, lightcraft_engine::LibrarySource::Published(_)),
         "dialog.exportToPhotos" => app.session.active().is_some() && lightcraft_engine::apple_photos::available(),

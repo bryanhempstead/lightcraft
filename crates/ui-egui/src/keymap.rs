@@ -60,7 +60,7 @@ pub const CLASSIC: &[(&str, &str, &str)] = &[
     ("Cmd+K", "panel.keywords", "{}"),
     ("Cmd+Shift+V", "develop.paste", "{}"),
     ("Cmd+Shift+S", "dialog.syncSettings", "{}"),
-    ("Cmd+Alt+S", "develop.sync", "{}"),
+    ("Cmd+Alt+S", "develop.syncLast", "{}"),
     ("Cmd+Shift+N", "dialog.createPreset", "{}"),
     ("Cmd+Shift+E", "dialog.export", "{}"),
     ("Cmd+E", "photo.editInExternal", "{}"),
