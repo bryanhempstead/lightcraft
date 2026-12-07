@@ -618,12 +618,12 @@ const MISSING_BADGE: f32 = 18.0;
 pub const BACKGROUND_THUMB_PRIORITY: u32 = 3;
 
 /// A grid cell's info tooltip: file name, dimensions, capture date and exposure.
-pub(crate) fn cell_tooltip(photo: &lightcraft_catalog::Photo) -> String {
+pub(crate) fn cell_tooltip(photo: &lightcraft_catalog::Photo, h24: bool) -> String {
     let mut lines = vec![photo.file_name.clone(), format!("{} × {}", photo.width, photo.height)];
     if let Some(c) = photo.captured.as_deref() {
-        lines.push(lightcraft_catalog::dates::display_time(c));
+        lines.push(lightcraft_catalog::dates::display_time_h(c, h24));
     }
-    if let Some(e) = super::detail::info_line(crate::state::LoupeInfoField::Exposure, photo).filter(|e| !e.starts_with("No exposure")) {
+    if let Some(e) = super::detail::info_line(crate::state::LoupeInfoField::Exposure, photo, h24).filter(|e| !e.starts_with("No exposure")) {
         lines.push(e);
     }
     lines.join("\n")
@@ -663,7 +663,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &spoken));
     if app.ui.settings.grid_tooltips && resp.hovered() {
         // Grid View Options ▸ Show Image Info Tooltips: name, size, capture date, exposure
-        resp.clone().on_hover_text(cell_tooltip(&photo));
+        resp.clone().on_hover_text(cell_tooltip(&photo, app.ui.settings.clock_24h));
     }
     let active = state == lightcraft_engine::SelectionState::Active;
     let p = ui.painter();
@@ -716,7 +716,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
     // the pills above it make room
     let show_info = app.ui.settings.grid_capture_info && crate::time_sync::info_shown(&photo, img_rect);
     let info_h = if show_info { crate::time_sync::INFO_H } else { 0.0 };
-    let info_rect = if show_info { crate::time_sync::paint_cell_info(p, &t, &photo, img_rect) } else { None };
+    let info_rect = if show_info { crate::time_sync::paint_cell_info(p, &t, &photo, img_rect, app.ui.settings.clock_24h) } else { None };
     if let Some(r) = info_rect {
         register(ui.ctx(), format!("info:{}", id.0), r);
     }
@@ -738,7 +738,11 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
                 .collect();
                 if parts.is_empty() { "—".to_string() } else { parts.join(" · ") }
             }
-            "date" => photo.captured.as_deref().map(lightcraft_catalog::dates::display_time).unwrap_or_else(|| crate::i18n::tr("No date").into()),
+            "date" => photo
+                .captured
+                .as_deref()
+                .map(|c| lightcraft_catalog::dates::display_time_h(c, app.ui.settings.clock_24h))
+                .unwrap_or_else(|| crate::i18n::tr("No date").into()),
             _ => photo.file_name.rsplit_once('.').map(|(n, _)| n.to_string()).unwrap_or(photo.file_name.clone()),
         };
         let name = if app.ui.settings.grid_index { format!("{}  {name}", index + 1) } else { name };
@@ -751,7 +755,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
     }
     if square && app.ui.settings.grid_expanded {
         // second header line: dimensions and capture date
-        let date = photo.captured.as_deref().map(lightcraft_catalog::dates::display_time).unwrap_or_default();
+        let date = photo.captured.as_deref().map(|c| lightcraft_catalog::dates::display_time_h(c, app.ui.settings.clock_24h)).unwrap_or_default();
         let line =
             if date.is_empty() { format!("{} × {}", photo.width, photo.height) } else { format!("{} × {}  ·  {date}", photo.width, photo.height) };
         let g = p.layout_no_wrap(line, t.font(9.5), Color32::PLACEHOLDER);

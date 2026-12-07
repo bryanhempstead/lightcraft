@@ -747,6 +747,7 @@ fn cell_ui(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, i: 
         let shown = if folder.is_empty() { crate::i18n::tr("(destination)").to_string() } else { folder };
         clip.text(pos2(rect.left() + 2.0, img.bottom() + 24.0), Align2::LEFT_CENTER, shown, t.font(10.0), t.text_dim);
     }
+    let h24 = app.ui.settings.clock_24h;
     let tip = format!(
         "{}\n{} × {} · {} · {:.1} MB{}",
         c.path,
@@ -754,7 +755,7 @@ fn cell_ui(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, i: 
         c.height,
         c.format,
         c.file_size as f64 / 1e6,
-        c.captured.as_deref().map(|d| format!("\n{}", d.replace('T', " "))).unwrap_or_default()
+        c.captured.as_deref().map(|d| format!("\n{}", crate::time_sync::field_at(d, h24))).unwrap_or_default()
     );
     let resp = resp.on_hover_text(tip);
     if resp.clicked() && ok {

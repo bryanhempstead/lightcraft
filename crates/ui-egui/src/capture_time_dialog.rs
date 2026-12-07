@@ -37,11 +37,12 @@ pub const STEPS: &[(&str, i64)] = &[("\u{2212}1d.", -86_400), ("\u{2212}1h.", -3
 /// the photos the command will change (else the active photo, else the first).
 pub fn open(app: &LightcraftApp, p: &Value) -> Dialog {
     let s = &app.session;
+    let h24 = app.ui.settings.clock_24h;
     let targets = s.targets(&json!({}));
     let wanted = p.get("anchor").and_then(Value::as_u64).filter(|a| targets.contains(&PhotoId(*a)));
     let anchor = wanted.map(|a| json!({"anchor": a})).unwrap_or_else(|| json!({}));
     let anchor = lightcraft_engine::capture_time::anchor_of(s, &anchor, &targets).map(|a| a.0).unwrap_or(0);
-    let time = s.catalog.photo(PhotoId(anchor)).map(|p| field_text(p.date())).unwrap_or_default();
+    let time = s.catalog.photo(PhotoId(anchor)).map(|p| field_text(p.date(), h24)).unwrap_or_default();
     let mode = p.get("mode").and_then(Value::as_str).filter(|m| MODES.iter().any(|x| x.0 == *m)).unwrap_or("set").to_string();
     Dialog::CaptureTime { mode, anchor, reference: 0, time, days: 0, hours: 0, minutes: 0, zone: 0.0 }
 }
@@ -49,16 +50,17 @@ pub fn open(app: &LightcraftApp, p: &Value) -> Dialog {
 /// sync.time.: photo `b` (from the camera whose clock is wrong) against reference photo `a`, B's
 /// new time pre-filled with A's.
 pub fn open_sync(app: &LightcraftApp, b: u64, a: u64) -> Dialog {
-    let time = app.session.catalog.photo(PhotoId(a)).map(|p| field_text(p.date())).unwrap_or_default();
+    let h24 = app.ui.settings.clock_24h;
+    let time = app.session.catalog.photo(PhotoId(a)).map(|p| field_text(p.date(), h24)).unwrap_or_default();
     Dialog::CaptureTime { mode: SYNC.into(), anchor: b, reference: a, time, days: 0, hours: 0, minutes: 0, zone: 0.0 }
 }
 
 /// The mode of the camera sync dialog (not one of the chips in [`MODES`]).
 pub const SYNC: &str = "sync";
 
-/// `2026-06-13T14:34:12` → `2026-06-13 2:34:12 pm` (what the field shows).
-fn field_text(iso: &str) -> String {
-    crate::time_sync::field12(iso)
+/// `2026-06-13T14:34:12` → `2026-06-13 2:34:12 pm` or `2026-06-13 14:34:12` (what the field shows).
+fn field_text(iso: &str, h24: bool) -> String {
+    crate::time_sync::field_at(iso, h24)
 }
 
 /// [`request`], with the camera sync's shift worked out from the two photos' times: the typed
@@ -110,9 +112,9 @@ fn cached_plan(app: &LightcraftApp, ctx: &egui::Context, req: &Value) -> Result<
     plan
 }
 
-/// "Jun 13 · 2:34:12 pm" (the list's short form).
-fn short(iso: &str) -> String {
-    let long = crate::time_sync::long12(iso);
+/// "Jun 13 · 2:34:12 pm" or "Jun 13 · 14:34:12" (the list's short form).
+fn short(iso: &str, h24: bool) -> String {
+    let long = crate::time_sync::long_at(iso, h24);
     // "Sat, Jun 13 2026 · 2:34:12 pm" → "Jun 13 · 2:34:12 pm"
     match (long.split_once(", "), long.split_once(" · ")) {
         (Some((_, rest)), Some((_, time))) => {
@@ -128,6 +130,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) -> boo
     let Dialog::CaptureTime { mode, anchor, reference, time, days, hours, minutes, zone } = dlg else { return false };
     let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
+    let h24 = app.ui.settings.clock_24h;
     if mode.as_str() == SYNC {
         return sync_body(app, ui, &t, *anchor, *reference, time);
     }
@@ -160,7 +163,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) -> boo
             let camera = if ap.meta.camera.trim().is_empty() { crate::i18n::tr("Unknown camera").to_string() } else { ap.meta.camera.clone() };
             let scope = if n_sel > 1 { format!("{camera} · 1 of {n} selected", camera = camera, n = n_sel) } else { camera };
             ui.label(egui::RichText::new(scope).color(t.text_dim));
-            let r = ui.label(egui::RichText::new(crate::time_sync::long12(ap.date())).font(t.semibold(17.0)).color(t.text));
+            let r = ui.label(egui::RichText::new(crate::time_sync::long_at(ap.date(), h24)).font(t.semibold(17.0)).color(t.text));
             crate::widgets::register(ui.ctx(), "captureTime:current", r.rect);
             if ap.captured.is_none() {
                 ui.label(egui::RichText::new(crate::i18n::tr("No capture time: this is its import time")).color(t.caution));
@@ -188,8 +191,8 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) -> boo
                 }))
                 .color(t.text_label),
             );
-            apply |= time_field(ui, &t, time, ap.date());
-            calendar(ui, &t, time, ap.date());
+            apply |= time_field(ui, &t, time, ap.date(), h24);
+            calendar(ui, &t, time, ap.date(), h24);
         }
         "shift" => {
             ui.horizontal(|ui| {
@@ -232,7 +235,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) -> boo
             zone: *zone,
         });
         match req.filter(|_| !(mode == "match" && *reference == 0)).map(|r| cached_plan(app, &ctx, &r)) {
-            Some(Ok(plan)) => summary(app, ui, &t, &plan),
+            Some(Ok(plan)) => summary(app, ui, &t, &plan, h24),
             Some(Err(e)) => {
                 ui.label(egui::RichText::new(e.trim_start_matches("photo.setCaptureTime: ")).color(t.caution));
             }
@@ -265,7 +268,7 @@ fn sync_side(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &lightcr
             ui.painter().circle_filled(dot.center(), 4.0, crate::time_sync::camera_colour(&crate::time_sync::camera_key(&p.meta)));
             ui.label(egui::RichText::new(crate::time_sync::camera_name(&p.meta)).color(t.text_label));
         });
-        let r = ui.label(egui::RichText::new(crate::time_sync::long12(p.date())).font(t.semibold(13.0)).color(t.text));
+        let r = ui.label(egui::RichText::new(crate::time_sync::long_at(p.date(), app.ui.settings.clock_24h)).font(t.semibold(13.0)).color(t.text));
         crate::widgets::register(ui.ctx(), format!("{key}:time"), r.rect);
     });
 }
@@ -322,8 +325,9 @@ fn sync_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, b: u64, a: 
         ))
         .color(t.text_label),
     );
-    let enter = time_field(ui, t, time, pa.date());
-    calendar(ui, t, time, pa.date());
+    let h24 = app.ui.settings.clock_24h;
+    let enter = time_field(ui, t, time, pa.date(), h24);
+    calendar(ui, t, time, pa.date(), h24);
     ui.add_space(4.0);
     let req = request_with(
         app,
@@ -384,7 +388,7 @@ fn sync_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, b: u64, a: 
 
 /// The corrected-time field, focused with its text selected when the dialog opens, and the step
 /// buttons. Returns true on Enter.
-fn time_field(ui: &mut egui::Ui, t: &Tokens, time: &mut String, current: &str) -> bool {
+fn time_field(ui: &mut egui::Ui, t: &Tokens, time: &mut String, current: &str, h24: bool) -> bool {
     let mut enter = false;
     let id = egui::Id::new("captureTime-field");
     // just opened: not drawn in the previous pass
@@ -399,7 +403,7 @@ fn time_field(ui: &mut egui::Ui, t: &Tokens, time: &mut String, current: &str) -
         ui.spacing_mut().item_spacing.x = 8.0;
         let out = egui::TextEdit::singleline(time)
             .id(id)
-            .hint_text("3:34 pm")
+            .hint_text(if h24 { "15:34" } else { "3:34 pm" })
             .desired_width(180.0)
             .min_size(vec2(180.0, 24.0))
             .vertical_align(egui::Align::Center)
@@ -430,7 +434,7 @@ fn time_field(ui: &mut egui::Ui, t: &Tokens, time: &mut String, current: &str) -
             if r.clicked()
                 && let Some(s) = target.as_deref().and_then(iso_seconds)
             {
-                *time = field_text(&civil(s + secs));
+                *time = field_text(&civil(s + secs), h24);
             }
         }
     });
@@ -438,7 +442,7 @@ fn time_field(ui: &mut egui::Ui, t: &Tokens, time: &mut String, current: &str) -
 }
 
 /// A small month calendar (opened by date.): a day keeps the typed time of day.
-fn calendar(ui: &mut egui::Ui, t: &Tokens, time: &mut String, current: &str) {
+fn calendar(ui: &mut egui::Ui, t: &Tokens, time: &mut String, current: &str, h24: bool) {
     let open_id = egui::Id::new("captureTime-calendar");
     let target = parse_time_input(time, current).unwrap_or_else(|| civil(iso_seconds(current).unwrap_or(0)));
     let day0 = iso_seconds(&target).unwrap_or(0).div_euclid(86_400);
@@ -479,7 +483,7 @@ fn calendar(ui: &mut egui::Ui, t: &Tokens, time: &mut String, current: &str) {
                         crate::widgets::register(ui.ctx(), format!("button:captureDay-{day}"), r.rect);
                         if r.clicked() {
                             let tod = target.get(10..19).unwrap_or("T00:00:00");
-                            *time = field_text(&format!("{y:04}-{m:02}-{day:02}{tod}"));
+                            *time = field_text(&format!("{y:04}-{m:02}-{day:02}{tod}"), h24);
                         }
                     } else {
                         ui.add_sized([32.0, 24.0], egui::Label::new(""));
@@ -512,7 +516,13 @@ fn match_reference(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, ap: &ligh
         .into_iter()
         .filter_map(|id| app.session.catalog.photo(id))
         .filter(|p| !p.meta.camera.trim().is_empty() && p.meta.camera.trim() != camera)
-        .map(|p| ((iso_seconds(p.date()).unwrap_or(0) - at).abs(), p.id, format!("{} · {} · {}", p.file_name, p.meta.camera.trim(), short(p.date()))))
+        .map(|p| {
+            (
+                (iso_seconds(p.date()).unwrap_or(0) - at).abs(),
+                p.id,
+                format!("{} · {} · {}", p.file_name, p.meta.camera.trim(), short(p.date(), app.ui.settings.clock_24h)),
+            )
+        })
         .collect();
     others.sort();
     ui.label(
@@ -544,7 +554,7 @@ fn match_reference(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, ap: &ligh
 
 /// The result: the anchor's new time, the offset, how many photos move, and before → after
 /// for the first, the anchor and the last.
-fn summary(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, plan: &lightcraft_engine::capture_time::Plan) {
+fn summary(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, plan: &lightcraft_engine::capture_time::Plan, h24: bool) {
     let Some(anchor) = plan.anchor else { return };
     let n = plan.rows.len();
     let after = plan.rows.iter().find(|r| r.id == anchor).map(|r| r.to.clone());
@@ -552,7 +562,7 @@ fn summary(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, plan: &lightcraft
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(egui::RichText::new("\u{2192}").font(t.semibold(15.0)).color(t.text_dim));
-            let r = ui.label(egui::RichText::new(crate::time_sync::long12(a)).font(t.semibold(15.0)).color(t.text));
+            let r = ui.label(egui::RichText::new(crate::time_sync::long_at(a, h24)).font(t.semibold(15.0)).color(t.text));
             crate::widgets::register(ui.ctx(), "captureTime:after", r.rect);
             if let Some(d) = plan.delta {
                 ui.label(egui::RichText::new(format!("({})", display_delta(d))).font(t.semibold(13.0)).color(t.accent));
@@ -618,10 +628,10 @@ fn summary(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, plan: &lightcraft
                 let strong = row.id == anchor;
                 let color = if strong { t.text } else { t.text_label };
                 ui.label(egui::RichText::new(name).color(color));
-                let from = p.map(|p| short(p.date())).unwrap_or_default();
+                let from = p.map(|p| short(p.date(), h24)).unwrap_or_default();
                 ui.label(egui::RichText::new(from).color(t.text_dim));
                 ui.label(egui::RichText::new("\u{2192}").color(t.text_dim));
-                ui.label(egui::RichText::new(short(&row.to)).color(color));
+                ui.label(egui::RichText::new(short(&row.to, h24)).color(color));
                 ui.end_row();
             }
         });
@@ -634,7 +644,8 @@ mod tests {
 
     #[test]
     fn short_form_and_request() {
-        assert_eq!(short("2026-06-13T14:34:12"), "Jun 13 · 2:34:12 pm");
+        assert_eq!(short("2026-06-13T14:34:12", false), "Jun 13 · 2:34:12 pm");
+        assert_eq!(short("2026-06-13T14:34:12", true), "Jun 13 · 14:34:12");
         let d = Dialog::CaptureTime { mode: "set".into(), anchor: 7, reference: 0, time: "3:34 pm".into(), days: 0, hours: 0, minutes: 0, zone: 0.0 };
         assert_eq!(request(&d), Some(json!({"time": "3:34 pm", "anchor": 7})));
         let d = Dialog::CaptureTime { mode: "match".into(), anchor: 7, reference: 9, time: String::new(), days: 0, hours: 0, minutes: 0, zone: 0.0 };

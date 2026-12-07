@@ -69,7 +69,7 @@ pub fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
 }
 
 /// The dialog's body: what a sync brings, and the rule for photos changed on both sides.
-pub fn body(ui: &mut egui::Ui, catalog: &str, report: Option<&Value>, conflicts: &mut String, error: Option<&str>) {
+pub fn body(ui: &mut egui::Ui, catalog: &str, report: Option<&Value>, conflicts: &mut String, error: Option<&str>, h24: bool) {
     let t = Tokens::get(ui.ctx());
     ui.label(egui::RichText::new(catalog).color(t.text_dim));
     if let Some(e) = error {
@@ -87,7 +87,7 @@ pub fn body(ui: &mut egui::Ui, catalog: &str, report: Option<&Value>, conflicts:
     let line = |ui: &mut egui::Ui, text: String| {
         ui.label(egui::RichText::new(text).color(t.text_label));
     };
-    let since = r["since"].as_str().map(|s| s.replace('T', " ")).unwrap_or_else(|| "the migration".into());
+    let since = r["since"].as_str().map(|s| crate::time_sync::field_at(s, h24)).unwrap_or_else(|| "the migration".into());
     ui.label(egui::RichText::new(format!("Changed in Lightroom since {since}:")).color(t.text_dim));
     let np = &r["newPhotos"];
     line(ui, format!("{} to import", photos(n(&np["found"]), "new photo")));

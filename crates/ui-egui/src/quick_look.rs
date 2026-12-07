@@ -187,23 +187,15 @@ pub fn caption(name: &str, time: Option<&str>, camera: &str, room: f32, width: i
     crate::widgets::elide_head(name, room, width)
 }
 
-/// The capture time as the caption writes it, 12-hour ("Sep 4 · 2:14 pm"). One local function so the shared 12 / 24-hour
-/// setting's helper can replace it. A time that does not read as an ISO date is shown as it is.
-pub fn caption_time(iso: &str) -> String {
+/// The capture time as the caption writes it ("Sep 4 · 2:14 pm" or "Sep 4 · 14:14", by Settings ▸ General ▸ clock.). A
+/// time that does not read as an ISO date is shown as it is.
+pub fn caption_time(iso: &str, h24: bool) -> String {
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let num = |r: std::ops::Range<usize>| iso.get(r).and_then(|v| v.parse::<u32>().ok());
     let (Some(mo), Some(d)) = (num(5..7), num(8..10)) else { return iso.to_string() };
     let Some(month) = MONTHS.get((mo as usize).wrapping_sub(1)) else { return iso.to_string() };
     match (num(11..13), num(14..16)) {
-        (Some(h), Some(m)) if h < 24 => {
-            let (h12, ampm) = match h {
-                0 => (12, "am"),
-                1..=11 => (h, "am"),
-                12 => (12, "pm"),
-                _ => (h - 12, "pm"),
-            };
-            format!("{month} {d} · {h12}:{m:02} {ampm}")
-        }
+        (Some(h), Some(m)) if h < 24 => format!("{month} {d} · {}", crate::clock::time(h, m, h24)),
         _ => format!("{month} {d}"),
     }
 }
@@ -381,7 +373,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         let right_w = stars_w + PAD + FLAG;
         let right = strip.right() - PAD;
         let room = (strip.width() - 2.0 * PAD - right_w - PAD).max(0.0);
-        let time = photo.captured.as_deref().map(caption_time);
+        let time = photo.captured.as_deref().map(|c| caption_time(c, app.ui.settings.clock_24h));
         let name = photo.copy_name.as_ref().map_or_else(|| photo.file_name.clone(), |c| format!("{} ({c})", photo.file_name));
         let measure = |s: &str| cap.layout_no_wrap(s.to_string(), t.font(12.5), t.text).size().x;
         let text = caption(&name, time.as_deref(), &photo.meta.camera, room, measure);
@@ -444,12 +436,13 @@ mod tests {
     }
 
     #[test]
-    fn the_capture_time_is_12_hour() {
-        assert_eq!(caption_time("2026-09-04T14:14:09"), "Sep 4 · 2:14 pm");
-        assert_eq!(caption_time("2026-09-04T00:05:00"), "Sep 4 · 12:05 am");
-        assert_eq!(caption_time("2026-09-04T12:00:00"), "Sep 4 · 12:00 pm");
-        assert_eq!(caption_time("2026-09-04"), "Sep 4");
-        assert_eq!(caption_time("garbage"), "garbage");
+    fn the_capture_time_follows_the_clock_setting() {
+        assert_eq!(caption_time("2026-09-04T14:14:09", false), "Sep 4 · 2:14 pm");
+        assert_eq!(caption_time("2026-09-04T00:05:00", false), "Sep 4 · 12:05 am");
+        assert_eq!(caption_time("2026-09-04T12:00:00", false), "Sep 4 · 12:00 pm");
+        assert_eq!(caption_time("2026-09-04T14:14:09", true), "Sep 4 · 14:14");
+        assert_eq!(caption_time("2026-09-04", false), "Sep 4");
+        assert_eq!(caption_time("garbage", true), "garbage");
     }
 
     #[test]

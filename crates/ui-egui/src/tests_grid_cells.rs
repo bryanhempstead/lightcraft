@@ -56,6 +56,6 @@ fn grid_view_option_switches() {
     assert!(!w.contains("cellRotateLeft"), "no rotation buttons when switched off");
     shot(&mut h, "grid-options-off.png");
     let p = h.app.session.catalog.photo(id).unwrap().clone();
-    let tip = crate::panels::grid::cell_tooltip(&p);
+    let tip = crate::panels::grid::cell_tooltip(&p, false);
     assert!(tip.starts_with(&p.file_name) && tip.contains(&format!("{} × {}", p.width, p.height)), "{tip}");
 }

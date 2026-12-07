@@ -674,7 +674,10 @@ fn backup_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         if check(ui, "settings.backupOptimize", &mut optimize, "Optimize the catalog after backing up") {
             let _ = app.run("library.backupSettings", json!({"optimize": optimize}));
         }
-        let last = cur["last"].as_str().map(lightcraft_engine::catalog::dates::display_time).unwrap_or_else(|| crate::i18n::tr("never").to_string());
+        let last = cur["last"]
+            .as_str()
+            .map(|l| lightcraft_engine::catalog::dates::display_time_h(l, app.ui.settings.clock_24h))
+            .unwrap_or_else(|| crate::i18n::tr("never").to_string());
         row(ui, t, crate::i18n::tr("Last backup"), |ui| {
             ui.label(RichText::new(last).color(t.text));
         });

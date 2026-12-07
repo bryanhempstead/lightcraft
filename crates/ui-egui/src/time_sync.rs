@@ -5,7 +5,7 @@
 //! … and when i hit apply have the photos from the 2nd photo all the images associated with that
 //! camera adjust accordingly to the time difference".
 //!
-//! - **Helpers**: [`camera_key`] (model + body serial), [`time12`] (`3:42:07 pm`), [`date_short`]
+//! - **Helpers**: [`camera_key`] (model + body serial), [`time_at`] (`3:42:07 pm` or `15:42:07`, by Settings ▸ General ▸ clock.), [`date_short`]
 //!   (`14 Jun`), [`camera_colour`] (a stable colour per camera).
 //! - **Commands** (UI commands, [`run`]): `photo.syncTime {reference?}` starts the pick (photo A,
 //!   default the active photo), `{pick: id}` is the click on photo B, `{next: true}` picks another
@@ -17,7 +17,7 @@
 //! - **Panel** ([`capture_section`]): the Library right panel's capture. section.
 
 use egui::{Align, Align2, Color32, Layout, Rect, Sense, Stroke, pos2, vec2};
-use lightcraft_catalog::dates::{MONTHS, civil, display_delta, display_long, iso_seconds};
+use lightcraft_catalog::dates::{MONTHS, civil, display_delta, display_long_h, iso_seconds};
 use lightcraft_catalog::{Meta, Photo, PhotoId};
 use serde_json::{Value, json};
 
@@ -68,16 +68,10 @@ fn parts(iso: &str) -> Option<(u32, u32, u32, u32, u32, u32)> {
     Some((n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?))
 }
 
-/// `2030-06-13T15:42:07` → `3:42:07 pm` (empty when it doesn't parse).
-pub fn time12(iso: &str) -> String {
+/// `2030-06-13T15:42:07` → `3:42:07 pm` / `15:42:07` by the clock setting (empty when it doesn't parse).
+pub fn time_at(iso: &str, h24: bool) -> String {
     let Some((_, _, _, h, mi, s)) = parts(iso) else { return String::new() };
-    let (h12, ap) = match h {
-        0 => (12, "am"),
-        1..=11 => (h, "am"),
-        12 => (12, "pm"),
-        _ => (h - 12, "pm"),
-    };
-    format!("{h12}:{mi:02}:{s:02} {ap}")
+    crate::clock::time_s(h, mi, s, h24)
 }
 
 /// `2030-06-13T15:42:07` → `13 Jun` (empty when it doesn't parse).
@@ -87,26 +81,26 @@ pub fn date_short(iso: &str) -> String {
     format!("{d} {mon}")
 }
 
-/// `2030-06-13T15:42:07` → `2030-06-13 3:42:07 pm`: what the capture-time fields show.
-pub fn field12(iso: &str) -> String {
-    let t = time12(iso);
+/// `2030-06-13T15:42:07` → `2030-06-13 3:42:07 pm` / `2030-06-13 15:42:07`: what the capture-time fields show.
+pub fn field_at(iso: &str, h24: bool) -> String {
+    let t = time_at(iso, h24);
     if t.is_empty() { iso.replace('T', " ") } else { format!("{} {t}", iso.get(..10).unwrap_or(iso)) }
 }
 
-/// `Sat, Jun 14 2026 · 3:42:07 pm`: [`display_long`] with a lower-case am / pm.
-pub fn long12(iso: &str) -> String {
-    display_long(iso).replace(" AM", " am").replace(" PM", " pm")
+/// `Sat, Jun 14 2026 · 3:42:07 pm` / `… · 15:42:07`: [`display_long_h`] with a lower-case am / pm.
+pub fn long_at(iso: &str, h24: bool) -> String {
+    display_long_h(iso, h24).replace(" AM", " am").replace(" PM", " pm")
 }
 
 /// "X-T2 · 14 Jun · 3:42:07 pm" for a photo (the parts it has).
-pub fn info_text(p: &Photo) -> String {
+pub fn info_text(p: &Photo, h24: bool) -> String {
     let Some(c) = p.captured.as_deref() else { return String::new() };
     let mut v: Vec<String> = Vec::new();
     if !p.meta.camera.trim().is_empty() {
         v.push(p.meta.camera.trim().to_string());
     }
     v.push(date_short(c));
-    v.push(time12(c));
+    v.push(time_at(c, h24));
     v.join(" · ")
 }
 
@@ -328,7 +322,7 @@ pub fn banner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     ui.painter().line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(2.0, t.accent));
     crate::widgets::register(ui.ctx(), "banner:timeSync", r);
     let camera = camera_name(&pa.meta);
-    let when = pa.captured.as_deref().map(long12).unwrap_or_default();
+    let when = pa.captured.as_deref().map(|c| long_at(c, app.ui.settings.clock_24h)).unwrap_or_default();
     let text = if s.done {
         match app.ui.last_time_sync.as_ref() {
             Some(l) => synced_text(l),
@@ -389,14 +383,14 @@ pub fn info_shown(photo: &Photo, img: Rect) -> bool {
 /// Paint the camera / date / time line along `img`'s bottom edge (a strip [`INFO_H`] high with a
 /// colour dot for the camera). Returns the time text's rect, the double-click target. `None`
 /// (nothing drawn) when the thumbnail is too narrow or the photo has no capture time.
-pub fn paint_cell_info(p: &egui::Painter, t: &Tokens, photo: &Photo, img: Rect) -> Option<Rect> {
+pub fn paint_cell_info(p: &egui::Painter, t: &Tokens, photo: &Photo, img: Rect, h24: bool) -> Option<Rect> {
     let iso = photo.captured.as_deref().filter(|_| info_shown(photo, img))?;
     let strip = Rect::from_min_max(pos2(img.left(), img.bottom() - INFO_H), img.right_bottom());
     p.rect_filled(strip, 0.0, Color32::from_black_alpha(165));
     let key = camera_key(&photo.meta);
     let cam = photo.meta.camera.trim();
     let font = t.font(9.5);
-    let (date, time) = (date_short(iso), time12(iso));
+    let (date, time) = (date_short(iso), time_at(iso, h24));
     let dot_w = 12.0;
     let avail = (strip.width() - 12.0 - dot_w).max(0.0);
     let width = |s: &str| p.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x;
@@ -475,7 +469,8 @@ pub fn capture_section(app: &mut LightcraftApp, ui: &mut egui::Ui, active: Photo
     let photos: Vec<Photo> = ids.iter().filter_map(|i| app.session.catalog.photo(*i).map(|p| (**p).clone())).collect();
     let Some(ap) = app.session.catalog.photo(active).map(|p| (**p).clone()) else { return };
     let date_of = |p: &Photo| p.date().get(..10).unwrap_or_default().to_string();
-    let time_of = |p: &Photo| time12(p.date());
+    let h24 = app.ui.settings.clock_24h;
+    let time_of = |p: &Photo| time_at(p.date(), h24);
     let date = common(&photos, date_of);
     let time = common(&photos, time_of);
     let camera = common(&photos, |p| p.meta.camera.trim().to_string());
@@ -544,7 +539,7 @@ pub fn capture_section(app: &mut LightcraftApp, ui: &mut egui::Ui, active: Photo
             apply_time |= enter(ui, &r);
         });
         row(ui, "time", &mut |ui| {
-            let r = field(ui, "panelCaptureTime", &mut buf.time, if time.is_some() { "3:42:07 pm" } else { MIXED });
+            let r = field(ui, "panelCaptureTime", &mut buf.time, if time.is_some() { if h24 { "15:42:07" } else { "3:42:07 pm" } } else { MIXED });
             apply_time |= enter(ui, &r);
         });
         let ro = |ui: &mut egui::Ui, id: &str, text: String| {

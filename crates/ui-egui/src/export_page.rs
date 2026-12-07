@@ -1652,7 +1652,7 @@ fn tile_ui(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, id: PhotoId, 
     if resp.hovered()
         && let Some(photo) = app.session.catalog.photo(id)
     {
-        resp.clone().on_hover_text(crate::panels::grid::cell_tooltip(photo));
+        resp.clone().on_hover_text(crate::panels::grid::cell_tooltip(photo, app.ui.settings.clock_24h));
     }
     // the box (a click on it toggles just this photo)
     let cb = Rect::from_min_size(r.min + vec2(6.0, 6.0), vec2(20.0, 20.0));
@@ -2406,7 +2406,7 @@ fn recent_section(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 {
                     again = Some(i);
                 }
-                let text = format!("{} · {}", r.when, r.label);
+                let text = format!("{} · {}", crate::clock::restyle(&r.when, app.ui.settings.clock_24h), r.label);
                 let l = ui.add(egui::Label::new(egui::RichText::new(text).font(t.font(12.5)).color(t.text_label)).truncate());
                 l.on_hover_text(&r.dir);
             });

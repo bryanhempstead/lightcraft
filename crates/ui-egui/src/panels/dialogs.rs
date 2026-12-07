@@ -787,7 +787,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                     crate::missing::sync_body(ui, path, new_files.len(), *missing, import_new, remove_missing)
                 }
                 Dialog::LightroomSync { catalog, report, conflicts, error, .. } => {
-                    crate::lr_sync::body(ui, catalog, report.as_ref(), conflicts, error.as_deref());
+                    crate::lr_sync::body(ui, catalog, report.as_ref(), conflicts, error.as_deref(), app.ui.settings.clock_24h);
                 }
                 Dialog::About => {
                     ui.set_min_width(680.0);
@@ -1477,7 +1477,8 @@ fn backups_body(app: &mut LightcraftApp, ui: &mut egui::Ui, pick: &mut Option<St
         ui.spacing_mut().item_spacing.y = 4.0;
         for (i, b) in rows.iter().enumerate() {
             let path = b["path"].as_str().unwrap_or("").to_string();
-            let when = b["created"].as_str().map(lightcraft_engine::catalog::dates::display_time).unwrap_or_default();
+            let when =
+                b["created"].as_str().map(|c| lightcraft_engine::catalog::dates::display_time_h(c, app.ui.settings.clock_24h)).unwrap_or_default();
             let bytes = b["bytes"].as_u64().unwrap_or(0) as f64;
             let size = if bytes < 1_048_576.0 { format!("{:.0} KB", bytes / 1024.0) } else { format!("{:.1} MB", bytes / 1_048_576.0) };
             let mut text = format!("{when} · {n} photos · {size}", when = when, n = b["photos"].as_u64().unwrap_or(0), size = size);

@@ -1472,7 +1472,7 @@ pub(crate) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         // the read-only groups fold to their titles (remembered, crate::folds)
         let group = |ui: &mut egui::Ui, id: &str, title: &str| crate::folds::header_sized(ui, &format!("metadata.{id}"), title, 12.0, 22.0);
         if has("exif") && group(ui, "exif", "EXIF") {
-            exif_rows(ui, &p);
+            exif_rows(ui, &p, app.ui.settings.clock_24h);
         }
         if has("iptcExt") && group(ui, "iptc.extension", "IPTC Extension") {
             iptc_ext_rows(app, ui, &p);
@@ -1556,7 +1556,8 @@ pub(crate) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             if let Some(day) = p.captured.as_deref().and_then(|c| c.get(..10)) {
                 field_arrow(app, ui, "date", "day. →", "Show the photos taken that day", json!({"date": day}));
             }
-            let cap = p.captured.as_deref().map(lightcraft_catalog::dates::display_time).unwrap_or_else(|| "—".into());
+            let cap =
+                p.captured.as_deref().map(|c| lightcraft_catalog::dates::display_time_h(c, app.ui.settings.clock_24h)).unwrap_or_else(|| "—".into());
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add(egui::Label::new(egui::RichText::new(cap).size(12.5).color(t.text)).truncate());
             });
@@ -1625,12 +1626,12 @@ fn iptc_ext_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, p: &lightcraft_cata
 }
 
 /// Read-only EXIF rows (the EXIF view): dimensions, capture settings, flash.
-fn exif_rows(ui: &mut egui::Ui, p: &lightcraft_catalog::Photo) {
+fn exif_rows(ui: &mut egui::Ui, p: &lightcraft_catalog::Photo, h24: bool) {
     let t = Tokens::get(ui.ctx());
     let m = &p.meta;
     let rows = [
         ("Dimensions", Some(format!("{} × {}", p.width, p.height))),
-        ("Date Time Original", p.captured.as_deref().map(lightcraft_catalog::dates::display_time)),
+        ("Date Time Original", p.captured.as_deref().map(|c| lightcraft_catalog::dates::display_time_h(c, h24))),
         ("Exposure", (!m.shutter.is_empty()).then(|| format!("{} sec", m.shutter))),
         ("F-stop", m.aperture.map(|f| format!("f / {f:.1}"))),
         ("ISO Speed Rating", m.iso.map(|i| format!("ISO {i}"))),
@@ -2203,7 +2204,7 @@ pub(crate) fn versions(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
                 t.text,
             );
             let painter = ui.painter().with_clip_rect(r);
-            painter.text(pos2(x, r.top() + 38.0), Align2::LEFT_CENTER, short_time(&v.created), t.font(11.0), t.text_dim);
+            painter.text(pos2(x, r.top() + 38.0), Align2::LEFT_CENTER, short_time(&v.created, app.ui.settings.clock_24h), t.font(11.0), t.text_dim);
             if current {
                 paint(ui.painter(), Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(14.0, 14.0)), Icon::Check, t.accent);
             }
@@ -2241,17 +2242,19 @@ pub(crate) fn versions(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
 }
 
 /// "Sep 30, 2026, 12:00 PM" from an ISO time.
-fn short_time(iso: &str) -> String {
-    let long = lightcraft_catalog::dates::display_time(iso);
+fn short_time(iso: &str, h24: bool) -> String {
+    let long = lightcraft_catalog::dates::display_time_h(iso, h24);
     // "September 30, 2026 at 12:00:00 PM" → month abbreviated, seconds dropped
     let (date, time) = long.split_once(" at ").map_or((long.as_str(), None), |(d, t)| (d, Some(t)));
     let date = match date.split_once(' ') {
         Some((m, rest)) => format!("{} {rest}", m.chars().take(3).collect::<String>()),
         None => date.to_string(),
     };
-    match time.and_then(|t| t.rsplit_once(' ')) {
+    let Some(time) = time else { return date };
+    // seconds dropped: "12:00:05 PM" → "12:00 PM", "14:00:05" → "14:00"
+    match time.rsplit_once(' ') {
         Some((hms, ampm)) => format!("{date}, {} {ampm}", hms.rsplit_once(':').map_or(hms, |x| x.0)),
-        None => date,
+        None => format!("{date}, {}", time.rsplit_once(':').map_or(time, |x| x.0)),
     }
 }
 
@@ -2307,7 +2310,7 @@ pub(crate) fn activity(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
             paint(ui.painter(), Rect::from_min_size(r.min + vec2(0.0, 4.0), vec2(16.0, 16.0)), Icon::Clock, t.text_dim);
             ui.painter().text(pos2(r.left() + 24.0, r.center().y), Align2::LEFT_CENTER, &st.label, t.font(12.5), t.text_dim);
             let resp = match &st.at {
-                Some(at) => resp.on_hover_text(short_time(at)),
+                Some(at) => resp.on_hover_text(short_time(at, app.ui.settings.clock_24h)),
                 None => resp,
             };
             if resp.clicked() {
@@ -2347,7 +2350,8 @@ mod tests {
 
     #[test]
     fn short_times() {
-        assert_eq!(super::short_time("2026-09-30T12:00:05"), "Sep 30, 2026, 12:00 PM");
-        assert_eq!(super::short_time("2026-01-02"), "Jan 2, 2026");
+        assert_eq!(super::short_time("2026-09-30T12:00:05", false), "Sep 30, 2026, 12:00 PM");
+        assert_eq!(super::short_time("2026-09-30T14:00:05", true), "Sep 30, 2026, 14:00");
+        assert_eq!(super::short_time("2026-01-02", false), "Jan 2, 2026");
     }
 }

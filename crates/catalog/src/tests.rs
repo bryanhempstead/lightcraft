@@ -233,6 +233,17 @@ fn capture_times_display_like_the_info_panel() {
 }
 
 #[test]
+fn capture_times_display_on_a_24_hour_clock_too() {
+    use crate::dates::{display_long_h, display_time_h};
+    assert_eq!(display_time_h("2022-03-30T22:05:01.5-04:00", true), "March 30, 2022 at 22:05:01");
+    assert_eq!(display_time_h("2022-01-02T00:00:00", true), "January 2, 2022 at 00:00:00");
+    assert_eq!(display_time_h("2022-03-30T22:05:01", false), "March 30, 2022 at 10:05:01 PM");
+    assert_eq!(display_time_h("2022-07-04", true), "July 4, 2022");
+    assert_eq!(display_long_h("2026-06-14T14:34:12", true), "Sun, Jun 14 2026 · 14:34:12");
+    assert_eq!(display_long_h("2026-06-14T14:34:12", false), "Sun, Jun 14 2026 · 2:34:12 PM");
+}
+
+#[test]
 fn folder_paths() {
     use crate::query::in_folder;
     assert!(in_folder("/a/b/c.jpg", "/a/b", false));

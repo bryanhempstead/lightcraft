@@ -162,6 +162,11 @@ fn parse_clock(s: &str, keep_secs: u32) -> Option<(u32, u32, u32)> {
 /// "Sat, Jun 14 2026 · 2:34:12 PM" (the date alone when there's no time; the input unchanged
 /// when it doesn't parse).
 pub fn display_long(iso: &str) -> String {
+    display_long_h(iso, false)
+}
+
+/// [`display_long`] on a 12 hour (`2:34:12 PM`) or 24 hour (`14:34:12`) clock.
+pub fn display_long_h(iso: &str, h24: bool) -> String {
     let Some(secs) = iso_seconds(iso) else { return iso.to_string() };
     let c = civil(secs);
     let num = |r: std::ops::Range<usize>| c.get(r).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
@@ -171,6 +176,9 @@ pub fn display_long(iso: &str) -> String {
     let date = format!("{wd}, {mon} {d} {y}");
     if iso.trim().len() < 16 {
         return date;
+    }
+    if h24 {
+        return format!("{date} · {h:02}:{mi:02}:{s:02}");
     }
     let (h12, ampm) = match h {
         0 => (12, "AM"),
@@ -252,11 +260,17 @@ pub struct DateRun {
 /// A capture time for display: `2022-03-30T22:11:11` → "March 30, 2022 at 10:11:11 PM" (the
 /// date alone when there is no time; the input unchanged when it doesn't parse).
 pub fn display_time(iso: &str) -> String {
+    display_time_h(iso, false)
+}
+
+/// [`display_time`] on a 12 hour (`10:11:11 PM`) or 24 hour (`22:11:11`) clock.
+pub fn display_time_h(iso: &str, h24: bool) -> String {
     let num = |r: std::ops::Range<usize>| iso.get(r).and_then(|v| v.parse::<u32>().ok());
     let (Some(y), Some(mo), Some(d)) = (num(0..4), num(5..7), num(8..10)) else { return iso.to_string() };
     let Some(month) = MONTHS.get((mo as usize).wrapping_sub(1)) else { return iso.to_string() };
     let date = format!("{month} {d}, {y}");
     match (num(11..13), num(14..16), num(17..19)) {
+        (Some(h), Some(mi), s) if h24 => format!("{date} at {:02}:{mi:02}:{:02}", h % 24, s.unwrap_or(0)),
         (Some(h), Some(mi), s) => {
             let (h12, ampm) = match h {
                 0 => (12, "AM"),

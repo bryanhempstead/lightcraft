@@ -992,9 +992,9 @@ pub fn moments_summary(o: &ExportOptions) -> String {
         return "Off".into();
     }
     match o.moments.folders {
-        M::None => "in moment order".into(),
-        M::Only => "a folder per moment".into(),
-        M::Also => "in moment order + a folder per moment".into(),
+        M::None => "in order".into(),
+        M::Only => "per moment".into(),
+        M::Also => "both".into(),
     }
 }
 
@@ -1006,7 +1006,7 @@ pub(crate) fn moments(ui: &mut egui::Ui, o: &mut ExportOptions) {
     ui.spacing_mut().item_spacing.y = 12.0;
     row(ui, "", |ui| {
         check(ui, "exportMoments", &mut o.moments.order, "order by moments.");
-        ui.label(egui::RichText::new(crate::i18n::tr("001, 002 … in the order things happened, times moved to match")).color(t.text_dim));
+        ui.label(egui::RichText::new(crate::i18n::tr("001, 002 … times moved to match")).color(t.text_dim));
     });
     row(ui, "Folders:", |ui| {
         for (i, (v, label)) in [(M::None, "one.folder."), (M::Only, "per.moment."), (M::Also, "both.")].into_iter().enumerate() {

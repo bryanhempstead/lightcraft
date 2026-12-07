@@ -1080,7 +1080,7 @@ fn brief_info(app: &mut LightcraftApp, ctx: &egui::Context, id: lightcraft_catal
 }
 
 /// One line of the info overlay for `photo` (`None`: nothing to say, the line is left out).
-pub(crate) fn info_line(field: crate::state::LoupeInfoField, photo: &lightcraft_catalog::Photo) -> Option<String> {
+pub(crate) fn info_line(field: crate::state::LoupeInfoField, photo: &lightcraft_catalog::Photo, h24: bool) -> Option<String> {
     use crate::state::LoupeInfoField as F;
     let m = &photo.meta;
     let text = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
@@ -1093,7 +1093,7 @@ pub(crate) fn info_line(field: crate::state::LoupeInfoField, photo: &lightcraft_
             Some(c) => format!("{} / {c}", photo.file_name),
             None => photo.file_name.clone(),
         }),
-        F::CaptureDate => Some(pretty_date(photo.captured.as_deref().unwrap_or(&photo.imported))),
+        F::CaptureDate => Some(pretty_date(photo.captured.as_deref().unwrap_or(&photo.imported), h24)),
         F::Dimensions => Some(format!("{} × {}", photo.width, photo.height)),
         F::Exposure => {
             let mut exp = Vec::new();
@@ -1144,7 +1144,8 @@ pub(crate) fn info_overlay_lines(app: &LightcraftApp, photo: &lightcraft_catalog
         InfoOverlay::Basic => &info.info1,
         InfoOverlay::Exposure => &info.info2,
     };
-    let lines: Vec<String> = fields.iter().filter_map(|f| info_line(*f, photo)).collect();
+    let h24 = app.ui.settings.clock_24h;
+    let lines: Vec<String> = fields.iter().filter_map(|f| info_line(*f, photo, h24)).collect();
     (!lines.is_empty()).then_some(lines)
 }
 
@@ -1590,10 +1591,15 @@ fn preview_only_pill(ui: &mut egui::Ui, canvas: Rect, reason: &str, below: f32) 
     ui.interact(r, egui::Id::new("preview-only-pill"), Sense::hover()).on_hover_text(crate::widgets::preview_only_explanation(reason));
 }
 
-/// `2026-09-30T12:00:00` → `2026-09-30 12:00`.
-fn pretty_date(iso: &str) -> String {
-    let d = iso.replacen('T', " ", 1);
-    d.get(..16).map(str::to_string).unwrap_or(d)
+/// `2026-09-30T14:00:00` → `2026-09-30 2:00 pm` (`2026-09-30 14:00` on the 24 hour clock); a date alone stays a date.
+fn pretty_date(iso: &str, h24: bool) -> String {
+    match (iso.get(..10), crate::clock::hms(iso).filter(|_| iso.len() >= 16)) {
+        (Some(day), Some((h, m, _))) => format!("{day} {}", crate::clock::time(h, m, h24)),
+        _ => {
+            let d = iso.replacen('T', " ", 1);
+            d.get(..16).map(str::to_string).unwrap_or(d)
+        }
+    }
 }
 
 /// Room left under a before / after pair for the labels hanging below the photos.

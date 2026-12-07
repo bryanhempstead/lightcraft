@@ -127,7 +127,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     if app.backup_prompt {
         let last = match &app.session.backup.last {
-            Some(l) => lightcraft_engine::catalog::dates::display_time(l),
+            Some(l) => lightcraft_engine::catalog::dates::display_time_h(l, app.ui.settings.clock_24h),
             None => crate::i18n::tr("never").to_string(),
         };
         let dir = app.session.backup_root().map(|d| d.display().to_string()).unwrap_or_default();

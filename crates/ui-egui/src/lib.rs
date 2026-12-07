@@ -8,6 +8,7 @@
 
 pub mod accents;
 pub mod capture_time_dialog;
+pub mod clock;
 pub mod control;
 pub mod credits;
 pub mod crop_cursor;
@@ -37,13 +38,12 @@ pub mod links;
 pub mod lr_migrate;
 pub mod lr_sync;
 pub mod menubar;
-pub mod clock;
-pub mod moments_ui;
 pub mod menus;
 pub mod merge;
 pub mod merge_page;
 pub mod merges;
 pub mod missing;
+pub mod moments_ui;
 pub mod multi_exposure;
 pub mod overlay_pins;
 pub mod pan_zoom;
@@ -56,7 +56,6 @@ pub mod remerge;
 pub mod render;
 pub mod sb_pipeline;
 pub mod sequences;
-pub mod sync_run;
 pub mod shortcuts;
 pub mod shortcuts_page;
 pub mod softpaint;
@@ -64,6 +63,7 @@ pub mod spots_ui;
 pub mod state;
 pub mod step_trace;
 pub mod suggest;
+pub mod sync_run;
 pub mod tasks;
 pub mod theme;
 pub mod tiles;
@@ -92,15 +92,17 @@ mod tests_capture_time;
 #[cfg(test)]
 mod tests_classic;
 #[cfg(test)]
+mod tests_clock;
+#[cfg(test)]
 mod tests_collection_parts;
 #[cfg(test)]
 mod tests_crop_drag;
 #[cfg(test)]
 mod tests_crop_flash;
 #[cfg(test)]
-mod tests_crop_reach;
-#[cfg(test)]
 mod tests_crop_margin;
+#[cfg(test)]
+mod tests_crop_reach;
 #[cfg(test)]
 mod tests_curve;
 #[cfg(test)]
@@ -123,6 +125,8 @@ mod tests_fav_keep;
 mod tests_filmstrip;
 #[cfg(test)]
 mod tests_fixnotes;
+#[cfg(test)]
+mod tests_folder_done;
 #[cfg(test)]
 mod tests_folds;
 #[cfg(test)]
@@ -168,9 +172,9 @@ mod tests_merges;
 #[cfg(test)]
 mod tests_metadata_views;
 #[cfg(test)]
-mod tests_moments;
-#[cfg(test)]
 mod tests_missing_badge;
+#[cfg(test)]
+mod tests_moments;
 #[cfg(test)]
 mod tests_monogram;
 #[cfg(test)]
@@ -186,8 +190,6 @@ mod tests_pano_hint;
 #[cfg(test)]
 mod tests_paste_box;
 #[cfg(test)]
-mod tests_quick_look;
-#[cfg(test)]
 mod tests_people;
 #[cfg(test)]
 mod tests_pick_mixed;
@@ -195,6 +197,8 @@ mod tests_pick_mixed;
 mod tests_places;
 #[cfg(test)]
 mod tests_publish;
+#[cfg(test)]
+mod tests_quick_look;
 #[cfg(test)]
 mod tests_quit_unsaved;
 #[cfg(test)]
@@ -228,13 +232,11 @@ mod tests_suggest;
 #[cfg(test)]
 mod tests_suggest_shoot;
 #[cfg(test)]
+mod tests_switch_library;
+#[cfg(test)]
 mod tests_sync_bar;
 #[cfg(test)]
-mod tests_folder_done;
-#[cfg(test)]
 mod tests_sync_source;
-#[cfg(test)]
-mod tests_switch_library;
 #[cfg(test)]
 mod tests_tab_folder;
 #[cfg(test)]
