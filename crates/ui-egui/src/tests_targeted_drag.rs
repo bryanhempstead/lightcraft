@@ -224,3 +224,70 @@ fn cmd_alt_shift_g_arms_the_bw_mix_target_on_a_black_and_white_photo_only() {
     let d = h.app.session.develop_of(h.app.session.active().unwrap()).unwrap();
     assert!(d.bw_mix.bands().iter().any(|v| *v > 0.0), "{:?}", d.bw_mix.bands());
 }
+
+#[test]
+fn switching_the_hsl_tab_retargets_the_tool_so_a_drag_moves_what_the_panel_shows() {
+    // Bryan: "if i use hue and go to saturation and change it doesnt do a good job and seems
+    // glitchy": the tool armed on hue. kept moving Hue after the sat. tab was opened.
+    let mut h = headless(chart_session("tabs"));
+    req(&mut h, "ui.set", json!({"view": "detail", "right": "edit", "leftPanel": false}));
+    settle(&mut h);
+    req(&mut h, "engine.execute", json!({"command": "tool.targetedAdjustment", "params": {"target": "hue"}}));
+    settle(&mut h);
+    assert_eq!(h.app.ui.tool, "tat:hue");
+    req(&mut h, "ui.clickWidget", json!({"id": "button:hslAttr-saturation"}));
+    settle(&mut h);
+    assert_eq!(h.app.ui.mixer_mode, "saturation");
+    assert_eq!(h.app.ui.tool, "tat:sat", "the tool follows the tab");
+    drag(&mut h, 0.125, 0.25, -60.0);
+    let m = mixer(&h);
+    assert!(m.red.sat >= 15.0, "{:?}", m.bands());
+    assert!(m.bands().iter().all(|b| b.hue == 0.0 && b.lum == 0.0), "only the tab's attribute moves");
+    // and on to lum.
+    req(&mut h, "ui.clickWidget", json!({"id": "button:hslAttr-luminance"}));
+    settle(&mut h);
+    assert_eq!(h.app.ui.tool, "tat:lum");
+    // a tool that isn't on stays off
+    req(&mut h, "engine.execute", json!({"command": "tool.targetedAdjustment", "params": {"target": "luminance", "on": false}}));
+    settle(&mut h);
+    req(&mut h, "ui.clickWidget", json!({"id": "button:hslAttr-hue"}));
+    settle(&mut h);
+    assert_eq!(h.app.ui.tool, "", "switching tabs never arms the tool");
+}
+
+#[test]
+fn follow_tab_tool_leaves_other_tools_and_the_all_tab_alone() {
+    use crate::panels::edit::follow_tab_tool;
+    let run = |tool: &str, mode: &str| {
+        let mut t = tool.to_string();
+        follow_tab_tool(&mut t, mode);
+        t
+    };
+    assert_eq!(run("tat:hue", "saturation"), "tat:sat");
+    assert_eq!(run("tat:sat", "luminance"), "tat:lum");
+    assert_eq!(run("tat:lum", "hue"), "tat:hue");
+    assert_eq!(run("tat:lum", "all"), "tat:lum", "All has a target per attribute");
+    assert_eq!(run("tat:curve", "saturation"), "tat:curve", "the tone curve's tool is not the mixer's");
+    assert_eq!(run("crop", "saturation"), "crop");
+    assert_eq!(run("", "saturation"), "");
+}
+
+#[test]
+fn the_clr_view_lines_its_three_tracks_up() {
+    // the Blue Hue / Blue Saturation / Blue Luminance rows each widened their label column to fit,
+    // so the three tracks started and ended at different places
+    let mut h = headless(chart_session("clr"));
+    req(&mut h, "ui.set", json!({"view": "detail", "right": "edit", "leftPanel": false, "openSections": ["hsl"]}));
+    settle(&mut h);
+    req(&mut h, "ui.clickWidget", json!({"id": "button:hslTab-color"}));
+    settle(&mut h);
+    req(&mut h, "ui.clickWidget", json!({"id": "mixerBand:blue"}));
+    settle(&mut h);
+    shot(&mut h, "hsl-clr.png");
+    let tracks = ["hue", "sat", "lum"].map(|k| crate::tests_merges::rect_of(&h, &format!("slider:mixer.blue.{k}")));
+    let first = tracks[0].expect("the hue track is on screen");
+    for t in tracks {
+        let t = t.expect("the track is on screen");
+        assert_eq!((t.left().round(), t.right().round()), (first.left().round(), first.right().round()), "{tracks:?}");
+    }
+}

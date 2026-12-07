@@ -1361,6 +1361,26 @@ fn tat_choices(app: &mut LightcraftApp, ui: &mut egui::Ui, items: &[(&str, &str)
     });
 }
 
+/// The targeted colour tool follows the HSL tab shown: with it on (`tat:hue` / `tat:sat` / `tat:lum`),
+/// the tab's own attribute is what a drag on the photo moves. It used to stay on the attribute it was
+/// started from (hue) while the panel showed another (saturation): the drag moved sliders the panel
+/// wasn't showing (Bryan: "if i use hue and go to saturation and change it … seems glitchy"). The All
+/// tab has a target per attribute and keeps whichever is on; the tone curve's tool is left alone.
+pub(crate) fn follow_tab_tool(tool: &mut String, mixer_mode: &str) {
+    if !tool.starts_with("tat:") || tool == "tat:curve" {
+        return;
+    }
+    let want = match mixer_mode {
+        "hue" => "tat:hue",
+        "saturation" => "tat:sat",
+        "luminance" => "tat:lum",
+        _ => return,
+    };
+    if tool != want {
+        *tool = want.to_string();
+    }
+}
+
 fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
     let t = Tokens::get(ui.ctx());
     let bands = lightcraft_develop::MIXER_BANDS;
@@ -1395,6 +1415,7 @@ fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
         if let Some(i) = pick {
             app.ui.mixer_mode = attrs[i].to_string();
         }
+        follow_tab_tool(&mut app.ui.tool, &app.ui.mixer_mode);
         // targeted adjustment for the attribute shown (All: one per section, as Lightroom)
         if app.ui.mixer_mode == "all" {
             tat_choices(app, ui, &[("hue", "hue."), ("sat", "sat."), ("lum", "lum.")]);
@@ -1413,7 +1434,7 @@ fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
                         ui,
                         &format!("tatMixer-{key}"),
                         Icon::Target,
-                        vec2(24.0, 24.0),
+                        vec2(28.0, 28.0),
                         active,
                         true,
                         "Targeted adjustment: drag up/down on the photo (⌘⌥⇧H / S / L); Esc to leave",
@@ -1455,14 +1476,14 @@ fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
     let sel = bands.iter().position(|b| *b == app.ui.mixer_mode).unwrap_or(0);
     egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 20, top: 8, bottom: 4 }).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.spacing_mut().item_spacing.x = 0.0;
             for (i, b) in bands.iter().enumerate() {
-                let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                // small round chips (14 px, 12 px apart) with a thin ring round the picked one
+                let (r, resp) = ui.allocate_exact_size(vec2(26.0, 24.0), Sense::click());
                 register(ui.ctx(), format!("mixerBand:{b}"), r);
-                ui.painter().circle_filled(r.center(), 9.0, hex(BAND_COLORS[i]));
+                ui.painter().circle_filled(r.center(), 7.0, hex(BAND_COLORS[i]));
                 if i == sel {
-                    ui.painter().circle_stroke(r.center(), 10.5, Stroke::new(1.5, t.text));
-                    ui.painter().circle_filled(r.center(), 2.0, Color32::WHITE);
+                    ui.painter().circle_stroke(r.center(), 10.0, Stroke::new(1.25, t.text));
                 }
                 if resp.clicked() {
                     app.ui.mixer_mode = b.to_string();
@@ -1493,8 +1514,13 @@ fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
         }
     } else {
         let b = bands[sel];
-        for k in ["hue", "sat", "lum"] {
-            control(app, ui, d, &format!("mixer.{b}.{k}"), true);
+        // short names (the picked colour is the heading): one label column, so the three tracks line up
+        for (k, name) in [("hue", "Hue"), ("sat", "Saturation"), ("lum", "Luminance")] {
+            let id = format!("mixer.{b}.{k}");
+            let Some(spec) = controls::find(&id) else { continue };
+            let v = controls::get(d, &id).unwrap_or(spec.default);
+            let out = slider(ui, spec, v, true, Some(name));
+            apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": id, "value": v})));
         }
     }
 }

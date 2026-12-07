@@ -181,34 +181,51 @@ pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
 }
 
-/// Band colours for the 8 colour-mixer bands (swatches and tracks).
-pub const BAND_COLORS: [&str; 8] = ["#aa0000", "#bb6600", "#aaaa00", "#009900", "#00aaaa", "#0044cc", "#7722aa", "#aa0077"];
+/// Band colours for the 8 colour-mixer bands (clr. swatches and slider tracks): clear, saturated
+/// colours like Lightroom Classic's Color Mixer shows, not dark muddy ones.
+pub const BAND_COLORS: [&str; 8] = ["#e23b3b", "#f08c1e", "#e8d22a", "#3cb44b", "#2cc4c4", "#2f6be0", "#8a4be0", "#d63ca8"];
+
+/// A band slider track's thickness (px): the Hue / Saturation / Luminance tracks of the colour mixer.
+const BAND_TRACK_H: f32 = 4.0;
+
+/// The mid grey the Saturation track starts from.
+const SAT_TRACK_GREY: &str = "#808080";
+
+/// Stops of a colour-mixer band's track (`i` = the band): Hue runs from the colour a step towards the
+/// previous band, through the band's own, to the next band's; Saturation from grey to the full
+/// colour; Luminance from near black through the colour to a light pastel (Lightroom Classic).
+fn band_track_stops(track: &Track) -> Option<Vec<Color32>> {
+    Some(match track {
+        Track::Hue { band } => {
+            let i = *band as usize % 8;
+            let prev = hex(BAND_COLORS[(i + 7) % 8]);
+            let next = hex(BAND_COLORS[(i + 1) % 8]);
+            let me = hex(BAND_COLORS[i]);
+            vec![prev, lerp(prev, me, 0.5), me, lerp(me, next, 0.5), next]
+        }
+        Track::Sat { band } => vec![hex(SAT_TRACK_GREY), hex(BAND_COLORS[*band as usize % 8])],
+        Track::Lum { band } => {
+            let c = hex(BAND_COLORS[*band as usize % 8]);
+            vec![lerp(Color32::BLACK, c, 0.22), c, lerp(c, Color32::WHITE, 0.72)]
+        }
+        _ => return None,
+    })
+}
 
 fn track_stops(track: &Track) -> Option<Vec<Color32>> {
+    if let Some(s) = band_track_stops(track) {
+        return Some(s);
+    }
     Some(match track {
         Track::Plain | Track::Centered => return None,
         Track::Temp => ["#193961", "#47566a", "#60666d", "#70705b", "#737339", "#75742a"].iter().map(|h| hex(h)).collect(),
         Track::Tint => ["#246123", "#2c552c", "#394739", "#4a3d4c", "#6b336b", "#872c87"].iter().map(|h| hex(h)).collect(),
         Track::Gradient { from, to } => vec![hex(from), hex(to)],
-        Track::Hue { band } => {
-            let i = *band as usize;
-            let prev = hex(BAND_COLORS[(i + 7) % 8]);
-            let next = hex(BAND_COLORS[(i + 1) % 8]);
-            let me = hex(BAND_COLORS[i]);
-            vec![
-                prev.gamma_multiply(0.7),
-                lerp(prev, me, 0.5).gamma_multiply(0.7),
-                me.gamma_multiply(0.7),
-                lerp(me, next, 0.5).gamma_multiply(0.7),
-                next.gamma_multiply(0.7),
-            ]
+        Track::Hue { .. } | Track::Sat { .. } | Track::Lum { .. } => return None,
+        Track::Rainbow => {
+            let c = |i: usize| hex(BAND_COLORS[i]);
+            vec![c(0), c(2), c(3), c(4), c(5), c(7), c(0)]
         }
-        Track::Sat { band } => vec![hex("#454343"), lerp(hex("#454343"), hex(BAND_COLORS[*band as usize]), 0.6), hex(BAND_COLORS[*band as usize])],
-        Track::Lum { band } => {
-            let c = hex(BAND_COLORS[*band as usize]);
-            vec![c.gamma_multiply(0.2), c.gamma_multiply(0.55), lerp(c, Color32::WHITE, 0.35), lerp(c, Color32::WHITE, 0.6)]
-        }
-        Track::Rainbow => ["#aa0000", "#aaaa00", "#009900", "#00aaaa", "#0044cc", "#aa0077", "#aa0000"].iter().map(|h| hex(h)).collect(),
     })
 }
 
@@ -217,18 +234,30 @@ fn paint_track(ui: &Ui, rect: Rect, track: &Track, t: &Tokens, thumb_x: f32, rin
     let y = rect.center().y;
     let h = 1.0;
     if let Some(stops) = track_stops(track) {
-        // gradient: segments between stops
+        // gradient: one mesh with a colour at each stop (a strip per colour step left seams)
         let n = stops.len().max(2) - 1;
-        let steps = 48;
-        for i in 0..steps {
-            let (a, b) = (i as f32 / steps as f32, (i + 1) as f32 / steps as f32);
-            let seg = (a * n as f32).floor() as usize;
-            let local = a * n as f32 - seg as f32;
-            let c = lerp(stops[seg.min(n)], stops[(seg + 1).min(n)], local);
-            let x0 = rect.left() + rect.width() * a;
-            let x1 = rect.left() + rect.width() * b;
-            p.rect_filled(Rect::from_min_max(pos2(x0, y - h - 0.5), pos2(x1 + 0.5, y + h + 0.5)), 0.0, c);
+        // (the colour-mixer bands' tracks are a little thicker, as Lightroom Classic's are)
+        let half = if band_track_stops(track).is_some() { BAND_TRACK_H / 2.0 } else { h + 0.5 };
+        let ppp = ui.ctx().pixels_per_point().max(1.0);
+        let snap = |v: f32| (v * ppp).round() / ppp;
+        let (y0, y1) = (snap(y - half), snap(y + half).max(snap(y - half) + 1.0 / ppp));
+        let mut mesh = egui::epaint::Mesh::default();
+        let steps = 64;
+        for i in 0..=steps {
+            let f = i as f32 / steps as f32;
+            let m = f * n as f32;
+            let seg = (m.floor() as usize).min(n - 1);
+            let c = lerp(stops[seg], stops[seg + 1], m - seg as f32);
+            let x = rect.left() + rect.width() * f;
+            mesh.colored_vertex(pos2(x, y0), c);
+            mesh.colored_vertex(pos2(x, y1), c);
+            if i > 0 {
+                let k = (i * 2) as u32;
+                mesh.add_triangle(k - 2, k - 1, k);
+                mesh.add_triangle(k - 1, k + 1, k);
+            }
         }
+        p.add(egui::Shape::mesh(mesh));
     } else {
         p.rect_filled(Rect::from_min_max(pos2(rect.left(), y - h), pos2(rect.right(), y + h)), 1.0, t.track);
         if let Some((from, c)) = fill {
@@ -1019,6 +1048,35 @@ pub fn dropdown_h(ui: &mut Ui, id: &str, text: &str, font: egui::FontId, color: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn band_tracks_read_like_lightrooms_hsl_sliders() {
+        let hsv = |c: Color32| {
+            let (mx, mn) = (c.r().max(c.g()).max(c.b()) as f32, c.r().min(c.g()).min(c.b()) as f32);
+            ((mx - mn) / mx.max(1.0), mx / 255.0)
+        };
+        for (i, name) in lightcraft_develop::MIXER_BANDS.iter().enumerate() {
+            // clear, saturated band colours (the old ones were dark and muddy)
+            let (sat, val) = hsv(hex(BAND_COLORS[i]));
+            assert!(sat >= 0.6 && val >= 0.7, "{name}: {sat} {val}");
+            let b = i as u8;
+            // hue: previous band's colour .. own .. next band's, at full strength
+            let h = band_track_stops(&Track::Hue { band: b }).unwrap();
+            assert_eq!(h[0], hex(BAND_COLORS[(i + 7) % 8]), "{name}");
+            assert_eq!(h[2], hex(BAND_COLORS[i]), "{name}");
+            assert_eq!(*h.last().unwrap(), hex(BAND_COLORS[(i + 1) % 8]), "{name}");
+            // saturation: grey .. the full colour
+            let s = band_track_stops(&Track::Sat { band: b }).unwrap();
+            assert_eq!(hsv(s[0]).0, 0.0, "{name}: starts grey");
+            assert_eq!(*s.last().unwrap(), hex(BAND_COLORS[i]), "{name}");
+            // luminance: dark .. the colour .. a light pastel
+            let l = band_track_stops(&Track::Lum { band: b }).unwrap();
+            assert!(hsv(l[0]).1 <= 0.3, "{name}: dark start");
+            let (psat, pval) = hsv(*l.last().unwrap());
+            assert!(pval >= 0.9 && psat <= 0.4, "{name}: pastel end {psat} {pval}");
+        }
+        assert!(band_track_stops(&Track::Plain).is_none());
+    }
 
     #[test]
     fn nudges_are_a_sensible_step() {
