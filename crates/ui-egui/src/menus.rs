@@ -57,6 +57,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.zoomFit", "Zoom to Fit", Some("Cmd+Shift+0"), "View"),
     ("view.zoom100", "Zoom 100%", Some("Cmd+Alt+0"), "View"),
     ("view.zoomToggle", "Toggle Zoom", Some("Z"), "View"),
+    // Space in the grid views: the photo pops out large over the grid (`crate::quick_look`)
+    ("view.quickLook", "Quick Look", None, "View"),
     // the ratio a click (and Z / Space) zooms to
     ("view.clickZoom", "Click Zoom Ratio", None, ""),
     ("view.wheelZoom", "Scroll Wheel Zoom", None, ""),
@@ -658,6 +660,9 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         return Some(r);
     }
     if let Some(r) = crate::time_sync::run(app, id, p) {
+        return Some(r);
+    }
+    if let Some(r) = crate::quick_look::run(app, id, p) {
         return Some(r);
     }
     // another module tab: the merge. tab is left, and Library shows the folder / collection the

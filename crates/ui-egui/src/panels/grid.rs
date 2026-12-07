@@ -136,6 +136,8 @@ pub fn rows_between(rows: &[GridRow], top: f32, bottom: f32) -> &[GridRow] {
 }
 
 fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    // (the tile the pointer rests on is what Space pops out when nothing is picked: `crate::quick_look`)
+    app.quick_look.hover = None;
     let t = Tokens::get(ui.ctx());
     let (generation, ids) = app.session.visible_shared();
     // header: source title + count
@@ -621,6 +623,9 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     let resp = ui.interact(r, egui::Id::new(("cell", id.0)), Sense::click_and_drag());
     register(ui.ctx(), format!("thumb:{}", id.0), r);
+    if resp.hovered() {
+        app.quick_look.hover = Some(id);
+    }
     let state = app.session.selection.state_of(id);
     let selected = state != lightcraft_engine::SelectionState::NotSelected;
     // the original is gone (deleted outside, moved, its disk not connected): Lightroom's "!" badge at

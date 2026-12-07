@@ -100,6 +100,7 @@ pub fn inspect_with(app: &LightcraftApp, ctx: &egui::Context, with_memory: bool)
             "hdrHeadroom": app.hdr_view.as_ref().and_then(|v| v.headroom()),
             "hdrPeak": app.renderer.textures.get(&crate::render::Slot::Main).and_then(|t| t.hdr.as_ref()).map(|h| h.peak)})),
         "hoverPreview": app.hover_preview.as_ref().map(|h| h.label.clone()),
+        "quickLook": app.quick_look.photo().map(|p| json!({"photo": p.0, "open": app.quick_look.is_open()})),
         "status": app.ui.status,
         "notices": app.notices,
         "quitPrompt": app.quit_prompt,

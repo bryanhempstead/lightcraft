@@ -16,7 +16,8 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("F7", "view.leftPanel", "{}"),
     ("Shift+E", "dialog.export", "{}"),
     // ⌘E is the external editor (Bryan 11-23); Export with Previous stays ⌘⌥⇧E
-    ("Space", "view.zoomToggle", "{}"),
+    // Space: Quick Look in the grid views (the photo pops out large), the zoom toggle everywhere else (`run_aliased`)
+    ("Space", "view.quickLook", "{}"),
     ("Shift+M", "version.create", "{}"),
     ("Shift+X", "photo.flag", r#"{"flag": "reject", "advance": true}"#),
     ("Shift+Z", "photo.flag", r#"{"flag": "pick", "advance": true}"#),
@@ -285,6 +286,10 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     if app.ui.dialog.is_some() {
         return;
     }
+    // Quick Look open: Esc shrinks it back to its tile (Space is its alias; arrows and the rating keys act as usual)
+    if crate::quick_look::keys(app, ctx) {
+        return;
+    }
     tap_or_hold_h(app, ctx);
     if ctrl_as_cmd(app, ctx) {
         return;
@@ -439,6 +444,9 @@ fn cull(app: &mut LightcraftApp, id: &str, mut params: serde_json::Value, advanc
 }
 
 fn run_aliased(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: serde_json::Value) {
+    // Space is Quick Look where the grid shows photos, and what it always was (zoom toggle, video play / pause,
+    // slideshow pause) everywhere else
+    let id = if id == "view.quickLook" && !crate::quick_look::applies(app) { "view.zoomToggle" } else { id };
     // Space plays / pauses a video in the Loupe (KEY-VIDEO-PLAY)
     if id == "view.zoomToggle" && crate::video_ui::wants_space(app) {
         if let Err(e) = app.run("video.playPause", json!({})) {

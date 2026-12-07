@@ -121,7 +121,7 @@ Keys are the Mac ones (⌘ = Cmd, ⌥ = Alt, ⇧ = Shift, ⌃ = Ctrl); on Window
 
 ### View
 
-125 items, 29 with keys.
+126 items, 29 with keys.
 
 | item | keys | command |
 |---|---|---|
@@ -140,6 +140,7 @@ Keys are the Mac ones (⌘ = Cmd, ⌥ = Alt, ⇧ = Shift, ⌃ = Ctrl); on Window
 | Histogram | `⌘0` | `view.histogram` |
 | Navigator |  | `view.navigator` |
 | Cycle Info Overlay | `⌘I` | `view.infoOverlay` |
+| Quick Look |  | `view.quickLook` |
 | Full Screen Preview | `F` | `view.fullScreenPreview` |
 | Enter Full Screen | `⌘⇧F` | `view.enterFullScreen` |
 | Show Original | `\` | `view.showOriginal` |

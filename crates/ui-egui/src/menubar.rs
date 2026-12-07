@@ -152,6 +152,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "view.navigator",
             "view.infoOverlay",
             "---",
+            "view.quickLook",
             "view.fullScreenPreview",
             "view.enterFullScreen",
             "---",
