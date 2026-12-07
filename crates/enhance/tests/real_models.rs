@@ -57,8 +57,8 @@ fn enhance_a_real_raw() {
     let _ = std::fs::remove_file(&onnx);
     let with_model = Models { denoise: Some(std::sync::Arc::new(model)), super_resolution: None };
     let runs: [(&str, Options, &Models); 4] = [
-        ("ahd", Options { denoise: 0.0, raw_details: false, super_resolution: false }, &Models::default()),
-        ("rcd", Options { denoise: 0.0, raw_details: true, super_resolution: false }, &Models::default()),
+        ("ahd", Options { denoise: 0.0, raw_details: false, super_resolution: false, ..Default::default() }, &Models::default()),
+        ("rcd", Options { denoise: 0.0, raw_details: true, super_resolution: false, ..Default::default() }, &Models::default()),
         ("builtin", Options { denoise: 100.0, ..Default::default() }, &Models::default()),
         ("rawnind", Options { denoise: 100.0, ..Default::default() }, &with_model),
     ];

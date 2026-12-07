@@ -76,13 +76,27 @@ fn cursor_at(h: &mut Headless, at: egui::Pos2) -> egui::CursorIcon {
 fn open_with_preview(h: &mut Headless) {
     let id = h.app.session.active().or_else(|| h.app.session.visible_cloned().first().copied()).expect("a photo");
     h.app.enhance.ids = vec![id];
-    h.app.enhance.view = crate::enhance::initial_view();
+    let photo = crate::enhance::photo_size(&h.app);
+    h.app.enhance.view = crate::enhance::initial_view_for(photo);
     let opts = crate::enhance::EnhanceDialog::default();
     h.app.ui.dialog = Some(crate::state::Dialog::Enhance { opts: opts.clone() });
-    let (before, after) = (picture(&h.view.ctx, "t-before", 640, 640, false), picture(&h.view.ctx, "t-after", 640, 640, true));
-    h.app.enhance.preview = Some((before, after, [640, 640], opts, json!({"denoiser": "builtin", "seconds": {"denoise": 1.2}})));
+    // the whole photo, in the photo's shape
+    let (w, hh) = (640, (640 * photo[1] / photo[0].max(1)).max(1));
+    let pair = crate::enhance::PreviewPair {
+        before: picture(&h.view.ctx, "t-before", w, hh, false),
+        after: picture(&h.view.ctx, "t-after", w, hh, true),
+        size: [w, hh],
+        rect: [0.0, 0.0, 1.0, 1.0],
+    };
+    h.app.enhance.preview = Some(crate::enhance::PreviewSet {
+        whole: Some(pair),
+        part: None,
+        options: opts.clone(),
+        info: json!({"denoiser": "builtin", "seconds": {"denoise": 1.2}}),
+    });
     h.app.enhance.error = None;
-    h.app.enhance.failed_options = None;
+    // (a demo photo can't be enhanced: no new regions are asked for)
+    h.app.enhance.failed_options = Some(opts);
     h.settle(SETTLE);
 }
 
@@ -114,16 +128,19 @@ fn enhance_previews_pan_and_zoom_together_and_ok_sits_under_the_options() {
     // a grab hand over either preview
     assert_eq!(cursor_at(&mut h, after.center()), egui::CursorIcon::Grab);
     assert_eq!(cursor_at(&mut h, before.center()), egui::CursorIcon::Grab);
-    // opens at 1:1 on the middle
+    // opens at 1:1 on the middle of the photo
     let v0 = h.app.enhance.view;
-    assert!((v0.zoom - 640.0 / 360.0).abs() < 1e-3 && v0.center == egui::vec2(0.5, 0.5), "{v0:?}");
+    let photo = crate::enhance::photo_size(&h.app);
+    let long = photo[0].max(photo[1]) as f32;
+    assert!((v0.zoom - long / 360.0).abs() < 1e-3 && v0.center == egui::vec2(0.5, 0.5), "{v0:?}");
     // drag the After preview 60 pt right: both show more of the left (one shared view)
     let a = after.center();
     h.request("ui.drag", json!({"x": a.x, "y": a.y, "toX": a.x + 60.0, "toY": a.y + 30.0, "steps": 10}), T);
     h.settle(SETTLE);
     let v1 = h.app.enhance.view;
-    assert!((v1.center.x - (0.5 - 60.0 / 640.0)).abs() < 0.01, "{v1:?}");
-    assert!((v1.center.y - (0.5 - 30.0 / 640.0)).abs() < 0.01, "{v1:?}");
+    // (at 1:1 a point is a photo pixel)
+    assert!((v1.center.x - (0.5 - 60.0 / photo[0] as f32)).abs() < 0.01, "{v1:?}");
+    assert!((v1.center.y - (0.5 - 30.0 / photo[1] as f32)).abs() < 0.01, "{v1:?}");
     assert_eq!(v1.zoom, v0.zoom, "a drag doesn't zoom");
     // the wheel over Before zooms in around the pointer; a pinch zooms out
     let p = before.center() + egui::vec2(40.0, -30.0);
@@ -260,8 +277,9 @@ fn the_zoom_buttons_over_the_previews_set_both_panes() {
     let (a, b) = (widget(&h, "button:enhanceZoom-fit"), widget(&h, "button:enhanceZoom-100"));
     assert!(b.left() - a.right() >= 8.0 - 0.5, "8 pt apart");
     let side = 360.0_f32;
-    for (id, zoom) in [("enhanceZoom-fit", 1.0), ("enhanceZoom-100", 640.0 / side), ("enhanceZoom-200", 2.0 * 640.0 / side), ("enhanceZoom-fit", 1.0)]
-    {
+    let photo = crate::enhance::photo_size(&h.app);
+    let long = photo[0].max(photo[1]) as f32;
+    for (id, zoom) in [("enhanceZoom-fit", 1.0), ("enhanceZoom-100", long / side), ("enhanceZoom-200", 2.0 * long / side), ("enhanceZoom-fit", 1.0)] {
         let r = h.request("ui.clickWidget", json!({"id": format!("button:{id}")}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.settle(SETTLE);

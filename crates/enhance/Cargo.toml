@@ -11,6 +11,9 @@ workspace = true
 [dependencies]
 lightcraft-raster = { workspace = true }
 lightcraft-raw = { workspace = true }
+# colour noise removal reuses Develop's chroma filter (LC-CNR)
+lightcraft-develop = { workspace = true }
+lightcraft-pipeline = { workspace = true }
 # the fork offers the RawNIND (GPL-3.0) download: Bryan's decision, 2026-11-21 (CLAUDE.md, Fork rules)
 lightcraft-denoise-core = { workspace = true, features = ["rawnind-model"] }
 serde = { workspace = true }

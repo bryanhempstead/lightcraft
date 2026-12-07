@@ -62,7 +62,8 @@ pub fn cache_dir() -> PathBuf {
 pub fn options_of(s: &DevelopSettings) -> Options {
     let e = &s.enhance;
     let denoise = if e.denoise.is_finite() { e.denoise.clamp(0.0, 100.0) as f32 } else { 0.0 };
-    Options { denoise, raw_details: e.raw_details, super_resolution: e.super_resolution }
+    let color_noise = if e.color_noise.is_finite() { e.color_noise.clamp(0.0, 100.0) as f32 } else { 0.0 };
+    Options { denoise, raw_details: e.raw_details, super_resolution: e.super_resolution, color_noise }
 }
 
 /// An in-place Enhance result a source is decoded from.
@@ -150,8 +151,11 @@ pub struct EnhanceJob {
     pub sources: Vec<(PhotoId, String)>,
     /// In place: where each source's result goes.
     pub products: Vec<Option<Enhanced>>,
-    /// A preview: the part `[x0, y0, x1, y1]` (normalised, unrotated sensor) of the first photo, rendered at most
-    /// `side` pixels with the photo's settings, before and after.
+    /// A preview: the part `[x0, y0, x1, y1]` (normalised, of the photo as shown: rotated by its orientation, inside
+    /// its default crop) of the first photo, rendered at most `side` pixels with the photo's settings, before and
+    /// after. Denoise and colour noise removal run on the **original raw data** of that part; the settings are
+    /// applied on top of both pictures (the "after" with the noise reduction the Enhance takes over switched off),
+    /// so grain and every other look stays in both and is never taken for noise.
     pub preview: Option<PreviewSpec>,
     pub read: ByteReader,
     pub models_root: PathBuf,
@@ -178,6 +182,9 @@ pub struct EnhancedPhoto {
 pub struct EnhanceOutput {
     pub photos: Vec<std::result::Result<EnhancedPhoto, (PhotoId, String)>>,
     pub preview: Option<(lightcraft_raster::Rgba8, lightcraft_raster::Rgba8)>,
+    /// The part of the photo the preview shows: the part asked for, moved onto the sensor's even pixels
+    /// (`[x0, y0, x1, y1]`, the photo as shown, 0..1).
+    pub preview_rect: Option<[f64; 4]>,
 }
 
 pub type ProgressFn<'a> = dyn Fn(f32, &str) -> bool + Sync + 'a;
@@ -254,6 +261,7 @@ impl EnhanceJob {
             let n = self.sources.len().max(1);
             let mut photos = Vec::new();
             let mut preview = None;
+            let mut preview_rect = None;
             for (i, (id, path)) in self.sources.iter().enumerate() {
                 let (a, b) = (i as f32 / n as f32, (i + 1) as f32 / n as f32);
                 let sub = |f: f32, s: &str| progress(a + (b - a) * f, s);
@@ -262,8 +270,9 @@ impl EnhanceJob {
                 }
                 let r = self.one(*id, path, &models, &sub);
                 match r {
-                    Ok((p, pv)) => {
+                    Ok((p, pv, rect)) => {
                         preview = preview.or(pv);
+                        preview_rect = preview_rect.or(rect);
                         photos.push(Ok(p));
                     }
                     Err(e) if e == "cancelled" => return Err(e),
@@ -274,7 +283,7 @@ impl EnhanceJob {
                 }
             }
             progress(1.0, "Done");
-            Ok(EnhanceOutput { photos, preview })
+            Ok(EnhanceOutput { photos, preview, preview_rect })
         }
     }
 
@@ -286,7 +295,7 @@ impl EnhanceJob {
         path: &str,
         models: &lightcraft_enhance::job::Models,
         progress: &ProgressFn,
-    ) -> std::result::Result<(EnhancedPhoto, Option<(lightcraft_raster::Rgba8, lightcraft_raster::Rgba8)>), String> {
+    ) -> std::result::Result<(EnhancedPhoto, Option<(lightcraft_raster::Rgba8, lightcraft_raster::Rgba8)>, Option<[f64; 4]>), String> {
         let bytes = (self.read)(path)?;
         if lightcraft_raw::probe(&bytes).is_none() {
             return Err(format!("{path}: Enhance works on raw files"));
@@ -296,8 +305,11 @@ impl EnhanceJob {
         drop(bytes);
         // geometric lens corrections stay with the develop settings ("Enable Profile Corrections"), as on load
         raw.opcodes.list3.retain(|op| !op.is_lens_correction());
+        let mut shown = None;
         if let Some(pv) = &self.preview {
-            raw = crop_raw(&raw, pv.rect)?;
+            let (part, rect) = crop_raw(&raw, pv.rect)?;
+            raw = part;
+            shown = Some(rect);
         }
         let out = lightcraft_enhance::job::run(&raw, &self.options, models, progress).map_err(|e| e.to_string())?;
         let mut info = json!({
@@ -313,27 +325,68 @@ impl EnhanceJob {
         let preview = match &self.preview {
             Some(pv) => {
                 let before = raw.develop(lightcraft_raw::Method::Ahd).map_err(|e| e.to_string())?;
-                let render = |img: &Rgb32f| render_crop(img, &raw, &photo.metadata, &pv.settings, pv.side);
-                Some((render(&before)?, render(&photo.image)?))
+                let render = |img: &Rgb32f, settings: &DevelopSettings| render_crop(img, &raw, &photo.metadata, settings, pv.side);
+                Some((render(&before, &pv.settings)?, render(&photo.image, &settings_after(&pv.settings, &self.options))?))
             }
             None => None,
         };
         info["ok"] = json!(true);
-        Ok((EnhancedPhoto { info, ..photo }, preview))
+        Ok((EnhancedPhoto { info, ..photo }, preview, shown))
     }
 }
 
-/// The part `rect` (normalised, unrotated) of a raw as a raw of its own (on the colour filter's phase), for
-/// previews.
+/// What the photo's settings are once `options` are enhanced in place: the noise reduction the Enhance takes over is
+/// off (the same change [`Session::finish_enhance`] makes); everything else, grain included, stays.
+pub fn settings_after(settings: &DevelopSettings, options: &Options) -> DevelopSettings {
+    let mut s = settings.clone();
+    if options.denoise > 0.0 {
+        s.detail.nr_luminance = 0.0;
+    }
+    if options.denoise > 0.0 || options.color_noise > 0.0 {
+        s.detail.nr_color = 0.0;
+    }
+    s
+}
+
+/// Where the point `(u, v)` of a picture as shown (0..1 each way) is on the sensor's grid (0..1 each way), for a photo
+/// stored with orientation `o`.
+fn display_to_sensor(o: lightcraft_geom::Orientation, u: f64, v: f64) -> (f64, f64) {
+    let (flip, turns) = o.to_parts();
+    let (x, y) = match turns % 4 {
+        0 => (u, v),
+        1 => (v, 1.0 - u),
+        2 => (1.0 - u, 1.0 - v),
+        _ => (1.0 - v, u),
+    };
+    (if flip { 1.0 - x } else { x }, y)
+}
+
+/// [`display_to_sensor`] the other way round.
+fn sensor_to_display(o: lightcraft_geom::Orientation, x: f64, y: f64) -> (f64, f64) {
+    let (flip, turns) = o.to_parts();
+    let x = if flip { 1.0 - x } else { x };
+    match turns % 4 {
+        0 => (x, y),
+        1 => (1.0 - y, x),
+        2 => (1.0 - x, 1.0 - y),
+        _ => (y, 1.0 - x),
+    }
+}
+
+/// The part `rect` (normalised, as the photo is shown) of a raw as a raw of its own (on the colour filter's phase), for
+/// previews, and the part of the photo it really is (the asked-for part moved onto even sensor pixels).
 #[cfg(feature = "enhance")]
-fn crop_raw(raw: &lightcraft_raw::RawImage, rect: [f64; 4]) -> std::result::Result<lightcraft_raw::RawImage, String> {
+fn crop_raw(raw: &lightcraft_raw::RawImage, rect: [f64; 4]) -> std::result::Result<(lightcraft_raw::RawImage, [f64; 4]), String> {
     let c = raw.crop.clipped(raw.active_area.width, raw.active_area.height);
     let (ox, oy, w, h) = if c.width > 1 && c.height > 1 {
         (raw.active_area.x + c.x, raw.active_area.y + c.y, c.width, c.height)
     } else {
         (raw.active_area.x, raw.active_area.y, raw.active_area.width, raw.active_area.height)
     };
-    let [x0, y0, x1, y1] = rect.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
+    let [u0, v0, u1, v1] = rect.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
+    // the corners on the sensor
+    let (a, b) = (display_to_sensor(raw.orientation, u0, v0), display_to_sensor(raw.orientation, u1, v1));
+    let (x0, x1, y0, y1) = (a.0.min(b.0), a.0.max(b.0), a.1.min(b.1), a.1.max(b.1));
     let even = |v: f64, n: usize| ((v * n as f64) as usize).min(n) & !1;
     let (cx0, cy0, cx1, cy1) = (even(x0, w), even(y0, h), even(x1, w).max(even(x0, w) + 32), even(y1, h).max(even(y0, h) + 32));
     let (cw, ch) = (cx1.min(w).saturating_sub(cx0) & !1, cy1.min(h).saturating_sub(cy0) & !1);
@@ -344,7 +397,12 @@ fn crop_raw(raw: &lightcraft_raw::RawImage, rect: [f64; 4]) -> std::result::Resu
     out.active_area = lightcraft_raw::Rect { x: ox + cx0, y: oy + cy0, width: cw, height: ch };
     out.crop = lightcraft_raw::Rect { x: 0, y: 0, width: cw, height: ch };
     out.opcodes = Default::default();
-    Ok(out)
+    // which part of the photo that really is
+    let (p, q) = (
+        sensor_to_display(raw.orientation, cx0 as f64 / w as f64, cy0 as f64 / h as f64),
+        sensor_to_display(raw.orientation, (cx0 + cw) as f64 / w as f64, (cy0 + ch) as f64 / h as f64),
+    );
+    Ok((out, [p.0.min(q.0), p.1.min(q.1), p.0.max(q.0), p.1.max(q.1)]))
 }
 
 /// The colour tags of the DNG an enhanced `raw` is written as (camera RGB stays camera RGB): the file's own tags,
@@ -422,8 +480,7 @@ pub fn denoised_camera_rgb(
         if !lightcraft_enhance::job::bayer(raw) {
             return Ok(None);
         }
-        let options =
-            Options { denoise: if amount.is_finite() { amount.clamp(1.0, 100.0) } else { 50.0 }, raw_details: false, super_resolution: false };
+        let options = Options { denoise: if amount.is_finite() { amount.clamp(1.0, 100.0) } else { 50.0 }, ..Default::default() };
         let models = lightcraft_enhance::job::Models { denoise: loaded::denoise(models_root)?, super_resolution: None };
         let stopped = std::sync::atomic::AtomicBool::new(false);
         let watch = |f: f32, s: &str| {
@@ -455,13 +512,18 @@ pub fn parse_options(cmd: &str, p: &Value) -> Result<Options> {
         }
         Some(v) => v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad("denoise: a number 0..100 (or true for 50)"))?.clamp(0.0, 100.0),
     };
+    let color_noise = match p.get("colorNoise") {
+        None | Some(Value::Null) => 0.0,
+        Some(v) => v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad("colorNoise: a number 0..100"))?.clamp(0.0, 100.0),
+    };
     let o = Options {
         denoise: denoise as f32,
         raw_details: p.get("rawDetails").and_then(Value::as_bool).unwrap_or(false),
         super_resolution: p.get("superResolution").and_then(Value::as_bool).unwrap_or(false),
+        color_noise: color_noise as f32,
     };
     if !o.any() {
-        return Err(bad("choose denoise (1..100), rawDetails or superResolution"));
+        return Err(bad("choose denoise (1..100), colorNoise (1..100), rawDetails or superResolution"));
     }
     Ok(o)
 }
@@ -477,7 +539,7 @@ impl Session {
         preview: Option<([f64; 4], usize)>,
     ) -> Result<EnhanceJob> {
         if !options.any() {
-            return Err(EngineError::Other("choose Denoise, Raw Details or Super Resolution".into()));
+            return Err(EngineError::Other("choose Denoise, Colour noise, Raw Details or Super Resolution".into()));
         }
         let mut sources = Vec::new();
         let mut products = Vec::new();
@@ -533,18 +595,19 @@ impl Session {
                     .map_err(|err| EngineError::Other(format!("could not keep the enhanced picture: {err}")))?;
                 if let Some(d) = self.develop_of(photo.id) {
                     let mut d = (*d).clone();
-                    if job.options.denoise > 0.0 && d.enhance.denoise <= 0.0 {
+                    if (job.options.denoise > 0.0 || job.options.color_noise > 0.0) && d.enhance.denoise <= 0.0 && d.enhance.color_noise <= 0.0 {
                         // (a second Enhance keeps what the first one saved: the sliders are 0 by now)
                         d.enhance.nr_luminance_before = d.detail.nr_luminance;
                         d.enhance.nr_color_before = d.detail.nr_color;
                     }
                     d.enhance.denoise = f64::from(job.options.denoise);
+                    d.enhance.color_noise = f64::from(job.options.color_noise);
                     d.enhance.raw_details = job.options.raw_details;
                     d.enhance.super_resolution = job.options.super_resolution;
-                    if job.options.denoise > 0.0 {
-                        d.detail.nr_luminance = 0.0;
-                        d.detail.nr_color = 0.0;
-                    }
+                    // the noise reduction Enhance took over is the model's job now
+                    let after = settings_after(&d, &job.options);
+                    d.detail.nr_luminance = after.detail.nr_luminance;
+                    d.detail.nr_color = after.detail.nr_color;
                     self.media.forget(photo.id);
                     self.set_develop(photo.id, d, "Enhance")?;
                 }
@@ -584,10 +647,9 @@ impl Session {
                 if let Some(d) = self.develop_of(photo.id) {
                     let mut d = (*d).clone();
                     d.enhance = Default::default();
-                    if job.options.denoise > 0.0 {
-                        d.detail.nr_luminance = 0.0;
-                        d.detail.nr_color = 0.0;
-                    }
+                    let after = settings_after(&d, &job.options);
+                    d.detail.nr_luminance = after.detail.nr_luminance;
+                    d.detail.nr_color = after.detail.nr_color;
                     self.set_develop(id, d, "Enhance")?;
                 }
                 if job.stack

@@ -21,6 +21,17 @@ fn noisy_dng(w: usize, h: usize) -> Vec<u8> {
 
 /// [`noisy_dng`] with a noise of its own.
 fn noisy_dng_seeded(w: usize, h: usize, seed: u64) -> Vec<u8> {
+    noisy_dng_with(w, h, seed, 0.06, lightcraft_raw::Orientation::Normal)
+}
+
+/// [`noisy_dng`] with the noise `amp` (0: none) and the orientation it is stored with.
+fn noisy_dng_with(w: usize, h: usize, seed: u64, amp: f32, orientation: lightcraft_raw::Orientation) -> Vec<u8> {
+    noisy_dng_kind(w, h, seed, amp, orientation, false)
+}
+
+/// [`noisy_dng_with`]; `colour_only`: the noise is on the red and blue photosites only (green stays clean), so the
+/// demosaiced picture has colour noise but little luminance noise.
+fn noisy_dng_kind(w: usize, h: usize, seed: u64, amp: f32, orientation: lightcraft_raw::Orientation, colour_only: bool) -> Vec<u8> {
     use lightcraft_raw::*;
     let cfa = Cfa::bayer("RGGB").unwrap();
     let mut seed = seed;
@@ -34,7 +45,10 @@ fn noisy_dng_seeded(w: usize, h: usize, seed: u64) -> Vec<u8> {
         .map(|i| {
             let (x, y) = (i % w, i / w);
             let base = 0.2 + 0.4 * x as f32 / w as f32 + if (x / 12) % 2 == 0 && y > h / 3 { 0.15 } else { 0.0 };
-            let v = 256.0 + (base + 0.06 * noise()) * 15000.0;
+            let n = noise();
+            // RGGB: red at (even, even), blue at (odd, odd)
+            let n = if colour_only && (x % 2) != (y % 2) { 0.0 } else { n };
+            let v = 256.0 + (base + amp * n) * 15000.0;
             v.clamp(0.0, 16000.0) as u16
         })
         .collect();
@@ -50,7 +64,7 @@ fn noisy_dng_seeded(w: usize, h: usize, seed: u64) -> Vec<u8> {
         white: vec![16000.0],
         active_area: Rect::new(0, 0, w, h),
         crop: Rect::new(0, 0, w, h),
-        orientation: Orientation::Normal,
+        orientation,
         color: ColorData {
             illuminant: [17, 21],
             color_matrix: [
@@ -336,8 +350,10 @@ fn a_merged_dng_is_not_a_mosaic_so_denoise_cannot_run_on_it() {
 fn dng_noise(dng: &[u8]) -> f32 {
     let (img, _) = crate::files::load_bytes(dng, 4096).unwrap();
     let (w, h) = (img.width, img.height);
-    let v: Vec<f32> =
-        (h / 10..h / 4).flat_map(|y| (w / 10..w / 3).map(move |x| (x, y))).map(|(x, y)| img.data[y * w + x + 1][1] - img.data[y * w + x][1]).collect();
+    let v: Vec<f32> = (h / 10..h / 4)
+        .flat_map(|y| (w / 10..w / 3).map(move |x| (x, y)))
+        .map(|(x, y)| img.data[y * w + x + 1][1] - img.data[y * w + x][1])
+        .collect();
     (v.iter().map(|d| d * d).sum::<f32>() / v.len() as f32).sqrt()
 }
 
@@ -357,7 +373,8 @@ fn a_merge_denoises_its_raw_frames_before_merging_them() {
     // no model installed: the built-in denoiser
     s.enhancer.models_root = dir.join("no-models");
     let r = s.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
-    let ids: Vec<lightcraft_catalog::PhotoId> = r["imported"].as_array().unwrap().iter().map(|v| lightcraft_catalog::PhotoId(v.as_u64().unwrap())).collect();
+    let ids: Vec<lightcraft_catalog::PhotoId> =
+        r["imported"].as_array().unwrap().iter().map(|v| lightcraft_catalog::PhotoId(v.as_u64().unwrap())).collect();
     assert_eq!(ids.len(), 2);
     let run = |s: &mut Session, params: serde_json::Value, preview: bool| {
         let (kind, finish) = crate::merge::parse("merge.focus", &params).unwrap();
@@ -397,10 +414,225 @@ fn a_merge_with_denoise_leaves_frames_without_a_mosaic_as_they_are() {
     let mut s = Session::new().with_fs();
     s.enhancer.models_root = dir.join("no-models");
     let r = s.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
-    let ids: Vec<lightcraft_catalog::PhotoId> = r["imported"].as_array().unwrap().iter().map(|v| lightcraft_catalog::PhotoId(v.as_u64().unwrap())).collect();
+    let ids: Vec<lightcraft_catalog::PhotoId> =
+        r["imported"].as_array().unwrap().iter().map(|v| lightcraft_catalog::PhotoId(v.as_u64().unwrap())).collect();
     let (kind, finish) = crate::merge::parse("merge.hdr", &json!({"denoise": 50})).unwrap();
     let out = s.plan_merge(kind, finish, &ids, false).unwrap().run(&|_, _| true).unwrap();
     assert_eq!(out.info["denoise"]["denoised"], 0, "{}", out.info);
     assert_eq!(out.info["denoise"]["skipped"].as_array().map(Vec::len), Some(2), "{}", out.info);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- the Enhance dialog's preview: any part of the photo, colour noise on its own, edits on top ----
+
+fn session_with_bytes(dir: &std::path::Path, bytes: &[u8]) -> (Session, u64) {
+    let p = dir.join("IMG_0002.dng");
+    std::fs::write(&p, bytes).unwrap();
+    let mut s = Session::new().with_fs();
+    s.enhancer.models_root = dir.join("no-models");
+    let r = s.execute("library.import", &json!({"paths": [p.to_string_lossy()]})).unwrap();
+    let id = r["imported"][0].as_u64().unwrap();
+    s.selection = crate::Selection::single(lightcraft_catalog::PhotoId(id));
+    (s, id)
+}
+
+/// Run a preview of `rect` of photo `id` (display coordinates), `side` px: (before, after, the part really shown).
+fn preview_of(
+    s: &Session,
+    id: u64,
+    options: crate::enhance::Options,
+    rect: [f64; 4],
+    side: usize,
+) -> (lightcraft_raster::Rgba8, lightcraft_raster::Rgba8, [f64; 4]) {
+    let job = s.plan_enhance(options, &[lightcraft_catalog::PhotoId(id)], false, false, Some((rect, side))).unwrap();
+    let out = job.run(&|_, _| true).unwrap();
+    let (b, a) = out.preview.expect("a preview");
+    (b, a, out.preview_rect.expect("the part shown"))
+}
+
+fn mean_luma(img: &lightcraft_raster::Rgba8, rows: std::ops::Range<usize>) -> f32 {
+    let mut sum = 0.0;
+    let mut n = 0.0;
+    for y in rows {
+        for x in 0..img.width {
+            let p = img.data[y * img.width + x];
+            sum += 0.3 * f32::from(p[0]) + 0.59 * f32::from(p[1]) + 0.11 * f32::from(p[2]);
+            n += 1.0;
+        }
+    }
+    sum / n
+}
+
+/// RMS of the neighbour difference of channel `ch` over the top-left smooth patch (the noise / grain, not the gradient).
+fn hf_energy(img: &lightcraft_raster::Rgba8, ch: usize) -> f32 {
+    let (w, h) = (img.width, img.height);
+    let v: Vec<f32> = (h / 10..h / 4)
+        .flat_map(|y| (w / 10..w / 3).map(move |x| (x, y)))
+        .map(|(x, y)| f32::from(img.data[y * w + x + 1][ch]) - f32::from(img.data[y * w + x][ch]))
+        .collect();
+    (v.iter().map(|d| d * d).sum::<f32>() / v.len() as f32).sqrt()
+}
+
+/// Chroma noise: neighbour-to-neighbour spread of the chromaticity (R - B over R + G + B, so the luminance noise
+/// does not count) over the same patch, in 1/255ths.
+fn chroma_energy(img: &lightcraft_raster::Rgba8) -> f32 {
+    let (w, h) = (img.width, img.height);
+    let c = |x: usize, y: usize| {
+        let p = img.data[y * w + x];
+        255.0 * (f32::from(p[0]) - f32::from(p[2])) / (f32::from(p[0]) + f32::from(p[1]) + f32::from(p[2])).max(1.0)
+    };
+    let v: Vec<f32> = (h / 10..h / 4).flat_map(|y| (w / 10..w / 3).map(move |x| (x, y))).map(|(x, y)| c(x + 1, y) - c(x, y)).collect();
+    (v.iter().map(|d| d * d).sum::<f32>() / v.len() as f32).sqrt()
+}
+
+/// Spread of the neighbour difference of `f` over the top-left smooth patch of a camera RGB picture.
+fn patch_noise(img: &lightcraft_raster::Rgb32f, f: impl Fn([f32; 3]) -> f32) -> f32 {
+    let (w, h) = (img.width, img.height);
+    let v: Vec<f32> = (h / 10..h / 4)
+        .flat_map(|y| (w / 10..w / 3).map(move |x| (x, y)))
+        .map(|(x, y)| f(img.data[y * w + x + 1]) - f(img.data[y * w + x]))
+        .collect();
+    (v.iter().map(|d| d * d).sum::<f32>() / v.len() as f32).sqrt()
+}
+
+/// Colour noise of camera RGB (white-balanced chromaticity R - B over R + G + B, 1/100ths).
+fn chroma_noise(img: &lightcraft_raster::Rgb32f) -> f32 {
+    patch_noise(img, |p| {
+        let (r, b) = (p[0] * 2.0, p[2] / 0.7);
+        100.0 * (r - b) / (r + p[1] + b).max(1e-4)
+    })
+}
+
+/// Luminance noise of camera RGB (relative: green over its own level).
+fn luma_noise(img: &lightcraft_raster::Rgb32f) -> f32 {
+    patch_noise(img, |p| p[1])
+}
+
+fn rect_close(a: [f64; 4], b: [f64; 4], tol: f64) -> bool {
+    a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= tol)
+}
+
+/// The whole photo, or any part of it, can be previewed (the part as the photo is shown, turned by its
+/// orientation); what comes back says which part it really is.
+#[test]
+fn the_preview_can_show_the_whole_photo_and_any_part_of_it() {
+    if !crate::enhance::AVAILABLE {
+        return;
+    }
+    let dir = temp_dir("preview-rect");
+    // stored 256 x 192 turned 90 degrees: shown 192 wide, 256 tall; the gradient runs along the sensor's x = down the picture
+    let bytes = noisy_dng_with(256, 192, 7, 0.0, lightcraft_raw::Orientation::Rotate90);
+    let (s, id) = session_with_bytes(&dir, &bytes);
+    let rd = crate::enhance::Options { raw_details: true, ..Default::default() };
+    let (_, whole, shown) = preview_of(&s, id, rd, [0.0, 0.0, 1.0, 1.0], 256);
+    assert!(rect_close(shown, [0.0, 0.0, 1.0, 1.0], 0.02), "the whole photo: {shown:?}");
+    assert_eq!((whole.width, whole.height), (192, 256), "the whole photo as it is shown");
+    let (top, bottom) = (mean_luma(&whole, 0..128), mean_luma(&whole, 128..256));
+    assert!(bottom > top + 10.0, "the picture gets brighter downwards: {top} {bottom}");
+    // the top half and the bottom half, asked for as the photo is shown
+    let (_, up, up_rect) = preview_of(&s, id, rd, [0.0, 0.0, 1.0, 0.5], 256);
+    assert!(rect_close(up_rect, [0.0, 0.0, 1.0, 0.5], 0.02), "{up_rect:?}");
+    assert!((up.width as f32 / up.height as f32 - 192.0 / 128.0).abs() < 0.05, "{}x{}", up.width, up.height);
+    let (_, down, down_rect) = preview_of(&s, id, rd, [0.0, 0.5, 1.0, 1.0], 256);
+    assert!(rect_close(down_rect, [0.0, 0.5, 1.0, 1.0], 0.02), "{down_rect:?}");
+    let (mu, md) = (mean_luma(&up, 0..up.height), mean_luma(&down, 0..down.height));
+    assert!((mu - top).abs() < 6.0, "the top half is the top of the whole: {mu} vs {top}");
+    assert!((md - bottom).abs() < 6.0, "the bottom half is the bottom of the whole: {md} vs {bottom}");
+    // a part in the middle (not even-aligned asked for): what it really is comes back, within a few pixels
+    let (_, mid, mid_rect) = preview_of(&s, id, rd, [0.31, 0.27, 0.74, 0.58], 256);
+    assert!(rect_close(mid_rect, [0.31, 0.27, 0.74, 0.58], 0.02), "{mid_rect:?}");
+    assert!(mid.width > 0 && mid.height > 0);
+}
+
+/// Colour noise is removed on its own: with Denoise off the luminance noise stays, the colour noise goes; the option
+/// reaches the in-place settings and `enhance.remove` puts the photo's own colour noise reduction back.
+#[test]
+fn colour_noise_is_removed_on_its_own() {
+    if !crate::enhance::AVAILABLE {
+        return;
+    }
+    let dir = temp_dir("colour-noise");
+    // noise on the red and blue photosites only: colour noise, little luminance noise
+    let bytes = noisy_dng_kind(384, 256, 11, 0.2, lightcraft_raw::Orientation::Normal, true);
+    let (mut s, id) = session_with_bytes(&dir, &bytes);
+    let colour = crate::enhance::Options { color_noise: 80.0, ..Default::default() };
+    assert!(colour.any() && colour.suffix() == "Enhanced-NR");
+    let whole = [0.0, 0.0, 1.0, 1.0];
+    // the camera RGB the job makes from the raw, against the plain demosaic of the same raw (floats: no 8-bit floor)
+    let pid = lightcraft_catalog::PhotoId(id);
+    let job = s.plan_enhance(colour, &[pid], false, false, Some((whole, 256))).unwrap();
+    let after = job.run(&|_, _| true).unwrap().photos.into_iter().next().unwrap().ok().unwrap().image;
+    let before = lightcraft_raw::decode(&bytes).unwrap().develop(lightcraft_raw::Method::Ahd).unwrap();
+    assert_eq!((before.width, before.height), (after.width, after.height));
+    let (cb, ca) = (chroma_noise(&before), chroma_noise(&after));
+    assert!(ca < cb * 0.5, "colour noise {cb} -> {ca}");
+    let (lb, la) = (luma_noise(&before), luma_noise(&after));
+    assert!(la > lb * 0.7, "the luminance noise stays when only colour is asked for: {lb} -> {la}");
+    // the panes show it too, with the edits on top
+    let (pb, pa, _) = preview_of(&s, id, colour, whole, 384);
+    assert!(chroma_energy(&pa) < chroma_energy(&pb), "the after pane has less colour noise");
+    // the command layer: colourNoise alone is an Enhance; in place keeps it in the settings
+    s.execute("develop.set", &json!({"control": "detail.nrColor", "value": 30.0})).unwrap();
+    let r = s.execute("photo.enhance", &json!({"colorNoise": 60, "inPlace": true})).unwrap();
+    assert_eq!(r["photos"][0]["ok"], true, "{r}");
+    let d = s.develop_of(lightcraft_catalog::PhotoId(id)).unwrap();
+    assert_eq!(d.enhance.color_noise, 60.0);
+    assert_eq!(d.enhance.denoise, 0.0);
+    assert_eq!(d.detail.nr_color, 0.0, "the raw is clean of it now");
+    assert_eq!(d.enhance.nr_color_before, 30.0);
+    assert_eq!(crate::enhance::options_of(&d).color_noise, 60.0);
+    s.execute("enhance.remove", &json!({})).unwrap();
+    let d = s.develop_of(lightcraft_catalog::PhotoId(id)).unwrap();
+    assert_eq!(d.detail.nr_color, 30.0, "its own colour noise reduction is back");
+    assert_eq!(d.enhance.color_noise, 0.0);
+}
+
+/// Denoise and colour noise read the raw, never a developed picture: whatever the photo's edits are, the picture the
+/// Enhance makes is the same, and a grain added in Develop is still in both panes (it is an edit on top, not noise).
+#[test]
+fn edits_stay_on_top_and_the_denoiser_reads_the_raw() {
+    if !crate::enhance::AVAILABLE {
+        return;
+    }
+    let dir = temp_dir("edits-on-top");
+    let noisy = noisy_dng_with(384, 256, 5, 0.06, lightcraft_raw::Orientation::Normal);
+    let clean = noisy_dng_with(384, 256, 5, 0.0, lightcraft_raw::Orientation::Normal);
+    let opts = crate::enhance::Options { denoise: 80.0, color_noise: 50.0, ..Default::default() };
+    let whole = [0.0, 0.0, 1.0, 1.0];
+
+    // 1. the denoise input is the raw: the camera RGB the job makes does not move with the photo's edits
+    let (mut s, id) = session_with_bytes(&dir, &noisy);
+    let pid = lightcraft_catalog::PhotoId(id);
+    let job = s.plan_enhance(opts, &[pid], false, false, Some((whole, 256))).unwrap();
+    let p0 = job.run(&|_, _| true).unwrap().photos.into_iter().next().unwrap().ok().unwrap().image;
+    for (control, value) in [("grain.amount", 80.0), ("light.exposure", 1.5), ("light.contrast", 60.0), ("detail.sharpenAmount", 90.0)] {
+        s.execute("develop.set", &json!({"control": control, "value": value})).unwrap();
+    }
+    let job = s.plan_enhance(opts, &[pid], false, false, Some((whole, 256))).unwrap();
+    let p1 = job.run(&|_, _| true).unwrap().photos.into_iter().next().unwrap().ok().unwrap().image;
+    assert_eq!(p0.data, p1.data, "the denoised picture is made from the raw, whatever the edits are");
+
+    // 2. grain on a clean raw is in both panes alike (denoise leaves clean data alone: grain is not taken for noise)
+    let dir2 = temp_dir("edits-on-top-clean");
+    let (mut c, cid) = session_with_bytes(&dir2, &clean);
+    c.execute("develop.set", &json!({"control": "grain.amount", "value": 70.0})).unwrap();
+    let (cb, ca, _) = preview_of(&c, cid, crate::enhance::Options { denoise: 80.0, ..Default::default() }, whole, 384);
+    let (gb, ga) = (hf_energy(&cb, 1), hf_energy(&ca, 1));
+    assert!(gb > 1.0, "the grain is there in the original: {gb}");
+    assert!(ga > gb * 0.8, "grain stays in the denoised pane: {gb} -> {ga}");
+
+    // 3. a noisy raw: Denoise takes its noise away; the same grain on top is as strong in the after pane as in the
+    //    before pane (what grain adds to the energy: sqrt(with^2 - without^2))
+    let dir3 = temp_dir("edits-on-top-noisy");
+    let (mut n, nid) = session_with_bytes(&dir3, &noisy);
+    let nr = crate::enhance::Options { denoise: 80.0, ..Default::default() };
+    let (nb0, na0, _) = preview_of(&n, nid, nr, whole, 384);
+    let (e_b0, e_a0) = (hf_energy(&nb0, 1), hf_energy(&na0, 1));
+    assert!(e_a0 < e_b0 * 0.7, "denoise takes the raw's noise: {e_b0} -> {e_a0}");
+    n.execute("develop.set", &json!({"control": "grain.amount", "value": 70.0})).unwrap();
+    let (nb1, na1, _) = preview_of(&n, nid, nr, whole, 384);
+    let (e_b1, e_a1) = (hf_energy(&nb1, 1), hf_energy(&na1, 1));
+    let (grain_before, grain_after) = ((e_b1 * e_b1 - e_b0 * e_b0).max(0.0).sqrt(), (e_a1 * e_a1 - e_a0 * e_a0).max(0.0).sqrt());
+    assert!(grain_before > 1.0, "grain is in the before pane: {grain_before}");
+    assert!(grain_after > grain_before * 0.7, "the same grain is in the after pane: before {grain_before}, after {grain_after}");
 }

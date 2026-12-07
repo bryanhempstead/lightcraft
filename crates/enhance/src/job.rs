@@ -79,7 +79,7 @@ pub fn bayer(raw: &RawImage) -> bool {
 /// Run `opts` on `raw`.
 pub fn run(raw: &RawImage, opts: &Options, models: &Models, progress: &Progress) -> Result<Output> {
     if !opts.any() {
-        return Err(Error::Input("choose Denoise, Raw Details or Super Resolution".into()));
+        return Err(Error::Input("choose Denoise, Colour noise, Raw Details or Super Resolution".into()));
     }
     if opts.super_resolution && models.super_resolution.is_none() {
         return Err(Error::Input("the Super Resolution model is not installed".into()));
@@ -151,6 +151,15 @@ pub fn run(raw: &RawImage, opts: &Options, models: &Models, progress: &Progress)
     }
     let mut image = image.map_err(|e| Error::Input(e.to_string()))?;
     timings.push((if opts.denoise > 0.0 { "denoise" } else { "demosaic" }, t0.elapsed().as_secs_f64()));
+    if opts.color_noise > 0.0 {
+        // the original raw's colour noise (chroma only), before Super Resolution would blow it up
+        let t = std::time::Instant::now();
+        if !progress(span.min(0.9), "Colour noise") {
+            return Err(Error::Cancelled);
+        }
+        crate::chroma::reduce_colour_noise(&mut image, crate::chroma::gains_of(raw), opts.color_noise);
+        timings.push(("colorNoise", t.elapsed().as_secs_f64()));
+    }
     if opts.super_resolution
         && let Some(sr) = &models.super_resolution
     {

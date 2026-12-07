@@ -1194,6 +1194,9 @@ pub struct Enhance {
     /// now); `enhance.remove` puts them back (0 = nothing to restore).
     pub nr_luminance_before: f64,
     pub nr_color_before: f64,
+    /// Colour noise removed from the original raw data, 1..100 (0: off), separate from `denoise`.
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub color_noise: f64,
 }
 
 /// HDR editing (Lightroom's HDR button in the Basic panel, `crs:HDREditMode`). When enabled, an
