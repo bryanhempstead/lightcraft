@@ -1,5 +1,19 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-07 15:10 — side session: match exposure, denoise box, Quick Look — LIVE (restarted); folder done. merged, not yet live
+- **Match exposure** (2a67a06c5): same camera+lens+settings = reference slider exactly (new exposure_match module, exact
+  stops, Leica no-aperture handled, median of unclipped pixels, render correction capped ±0.33 EV only for other cameras);
+  camera_match skips the scene nudge for the same body+lens. Histograms: scratchpad expo/*_compare.png.
+- **Denoise box** (11ed1a39f, merged 28efc182d): fit. = whole photo, pan anywhere (region renders in background), clr.
+  colour-noise slider on the raw, edits on top of both panes.
+- **Quick Look** (a118626e8): Space in Library grids pops the photo out; 12-hour caption (quick_look::caption_time).
+- **Folder done.** (795520956, merged 60864807e): catalog format 14 → 15. Install must also rebuild target/release/
+  lightcraft-cli — Second Brain reads the library with it (src/crafts.js lcCliBin); an old CLI refuses a v15 library.
+- 42 photos gone from the 11:22 backup = Bryan's own Delete from Disk (Erika & Connor GR3/X-T2); he confirmed, keep deleted.
+- Load-flaky under load ~150: tests_quick_look card-grow test, tests_keys crop/dial render tests, tests_warm_prime — pass alone.
+- Open: moments grouping + 12-hour clock setting (engineer worktree agent-a4be3ed7c7736f687); then sweep the clock helper
+  over every time display.
+
 ## 12-07 13:30 — side session: camera folder through merge. tab + sync progress bar — LIVE (restarted, his "install it when they're done")
 - **merge. tab kept the camera folder** (b05996462): leaving merge. replayed library.source on the shoot root and dropped
   album_part (camera folder picked under its shoot). merges::remember_back / go_back restore it. tests_tab_folder (3).
