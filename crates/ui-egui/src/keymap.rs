@@ -59,8 +59,10 @@ pub const CLASSIC: &[(&str, &str, &str)] = &[
     // (Lightroom puts Increase / Decrease Flag on ⌘↑ / ⌘↓; Bryan's window manager owns ⌘-arrows — left unbound)
     ("Cmd+K", "panel.keywords", "{}"),
     ("Cmd+Shift+V", "develop.paste", "{}"),
-    ("Cmd+Shift+S", "dialog.syncSettings", "{}"),
-    ("Cmd+Alt+S", "develop.syncLast", "{}"),
+    // Bryan (2026-12-07): Lightroom's Sync key syncs straight away with the last choices; ⌘⌥S (and the
+    // sync. buttons) open the box
+    ("Cmd+Shift+S", "develop.syncLast", "{}"),
+    ("Cmd+Alt+S", "dialog.syncSettings", "{}"),
     ("Cmd+Shift+N", "dialog.createPreset", "{}"),
     ("Cmd+Shift+E", "dialog.export", "{}"),
     ("Cmd+E", "photo.editInExternal", "{}"),

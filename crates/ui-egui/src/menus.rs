@@ -188,8 +188,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("dialog.autoStack", "Auto-Stack by Capture Time…", None, "Photo>Stack"),
     ("dialog.copySettings", "Choose Edit Settings to Copy…", Some("Cmd+Shift+C"), "Edit"),
     ("dialog.pasteSettings", "Paste Selected Settings…", Some("Cmd+V"), "Edit"),
-    ("dialog.syncSettings", "Sync Settings…", None, "Photo>Develop Settings"),
-    ("develop.syncLast", "Sync Settings (last choices)", Some("Cmd+Alt+S"), "Photo>Develop Settings"),
+    ("dialog.syncSettings", "Sync Settings…", Some("Cmd+Alt+S"), "Photo>Develop Settings"),
+    // ⌘⇧S in the Lightroom Classic keys (keymap::CLASSIC); the built-in keys give ⌘⇧S to Create Version
+    ("develop.syncLast", "Sync Settings (last choices)", None, "Photo>Develop Settings"),
     ("library.syncMetadata", "Sync Metadata", None, "Library"),
     ("view.previousImport", "Previous Import", None, "Library"),
     ("view.focusSearch", "Find…", Some("Cmd+F"), "Edit"),

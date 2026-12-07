@@ -80,10 +80,10 @@ fn sync_and_check(h: &mut Headless, a: u64, way: Way, what: &str) {
             assert_eq!(r["ok"], true, "{what}: {r}");
         }
         Way::NoBox => {
-            // ⌥⌘S is Lightroom Classic's key
+            // ⇧⌘S is Lightroom Classic's Sync key: here it syncs without the box (Bryan, 2026-12-07)
             exec(h, "keys.set", json!({"profile": "classic"}));
             h.step();
-            let r = h.request("ui.key", json!({"key": "S", "cmd": true, "alt": true}), T);
+            let r = h.request("ui.key", json!({"key": "S", "cmd": true, "shift": true}), T);
             assert_eq!(r["ok"], true, "{what}: {r}");
             h.step();
         }
@@ -295,11 +295,12 @@ fn sync_last_choices_start_from_the_box_defaults_and_ignore_a_cancelled_box() {
     assert_eq!(toast_text(&h), "synced 2 photos · defaults.");
 }
 
-/// The key (⌥⌘S in Lightroom's profile) and the menu item are `develop.syncLast`.
+/// The key (⇧⌘S in Lightroom's profile; ⌥⌘S opens the box) and the menu item are `develop.syncLast`.
 #[test]
 fn sync_last_choices_has_a_menu_item_and_the_lightroom_key() {
-    assert!(crate::menus::ui_commands().any(|c| c.0 == "develop.syncLast" && c.3 == "Photo>Develop Settings" && c.2 == Some("Cmd+Alt+S")));
-    assert!(crate::keymap::CLASSIC.iter().any(|(k, id, _)| *k == "Cmd+Alt+S" && *id == "develop.syncLast"));
+    assert!(crate::menus::ui_commands().any(|c| c.0 == "develop.syncLast" && c.3 == "Photo>Develop Settings"));
+    assert!(crate::keymap::CLASSIC.iter().any(|(k, id, _)| *k == "Cmd+Shift+S" && *id == "develop.syncLast"));
+    assert!(crate::keymap::CLASSIC.iter().any(|(k, id, _)| *k == "Cmd+Alt+S" && *id == "dialog.syncSettings"));
 }
 
 // ---- the Sync box remembers where it was left ---------------------------------------------------------
@@ -548,4 +549,35 @@ fn apply_button_animates_before_the_sync_runs() {
         assert!(h.app.ui.dialog.is_none(), "{via}: the box went");
         assert_eq!(exposure(&h, pid(ids[1])), 1.25, "{via}: and the sync ran");
     }
+}
+
+/// After a sync, Back (Left arrow / the top bar's back arrow) lands on the photo right after the
+/// reference, once; the next Left is an ordinary step back. Bryan, 2026-12-07: "if I do a sync and I hit
+/// the arrow back button have it return to the photo right after the one I synced from".
+#[test]
+fn back_after_sync_lands_after_the_reference() {
+    for (view, way) in [("detail", Way::Box), ("detail", Way::NoBox), ("library", Way::Box)] {
+        let mut h = demo(view);
+        let ids: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+        let a = ids[2];
+        edit_reference(&mut h, a);
+        exec(&mut h, "library.select", json!({"ids": [ids[6]], "mode": "range"}));
+        assert_eq!(h.app.session.active(), Some(pid(ids[6])), "{view}: arrowed to the end of the run");
+        sync_and_check(&mut h, a, way, view);
+        let r = h.request("ui.key", json!({"key": "ArrowLeft"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        assert_eq!(h.app.session.active(), Some(pid(ids[3])), "{view} / {way:?}: Back lands right after the reference");
+        exec(&mut h, "library.previous", json!({}));
+        assert_eq!(h.app.session.active(), Some(pid(ids[2])), "{view}: the next Back is one photo back");
+    }
+    // any other pick in between: Back is ordinary again
+    let mut h = demo("detail");
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    edit_reference(&mut h, ids[2]);
+    exec(&mut h, "library.select", json!({"ids": [ids[6]], "mode": "range"}));
+    sync_and_check(&mut h, ids[2], Way::NoBox, "detail");
+    exec(&mut h, "library.select", json!({"ids": [ids[5]]}));
+    exec(&mut h, "library.previous", json!({}));
+    assert_eq!(h.app.session.active(), Some(pid(ids[4])), "a pick after the sync drops the jump");
 }

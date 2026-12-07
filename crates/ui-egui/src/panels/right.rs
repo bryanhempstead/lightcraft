@@ -210,7 +210,7 @@ fn footer(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
     let mut row = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     row.spacing_mut().item_spacing.x = 8.0;
     let (label, cmd, tip) = if n > 1 {
-        ("sync.", "dialog.syncSettings", "Copy the active photo's settings to the other selected photos (⌘⇧S)")
+        ("sync.", "dialog.syncSettings", "Copy the active photo's settings to the other selected photos (⌘⇧S syncs without asking)")
     } else {
         ("prev.", "develop.pastePrevious", "Paste the settings of the photo selected before this one")
     };

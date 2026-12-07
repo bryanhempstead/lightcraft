@@ -201,6 +201,15 @@ fn step(s: &mut Session, d: isize) -> Result<Value> {
     if vis.is_empty() {
         return ok();
     }
+    // the first Back after Sync Settings goes to the photo right after the sync reference
+    if let Some(t) = s.back_after_sync.take().filter(|t| d < 0 && vis.contains(t)) {
+        s.end_interaction()?;
+        s.selection = Selection::single(t);
+        s.pick_anchor = None;
+        s.active_mask = None;
+        s.active_spot = None;
+        return Ok(json!({"active": t.0}));
+    }
     let cur = s.selection.active.and_then(|a| vis.iter().position(|x| *x == a));
     // the next photo in that direction the grid shows (a folded group's photos are stepped over);
     // at the end, or when every one is hidden, it stays put
@@ -602,6 +611,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     return Err(bad("library.select", format!("no such photo {}", id.0)));
                 }
                 s.end_interaction()?;
+                s.back_after_sync = None;
                 let first = ids.first().copied();
                 let mut range_anchor = None;
                 // the photo the selection grows from: kept while ⌘- / ⇧-clicks add to it

@@ -306,7 +306,7 @@ fn bottom_buttons(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 const SELECTION_ACTIONS: &[(&str, &str, &str)] = &[
     ("compare.", "view.compare", "Compare the active photo with the next selected one (C)"),
     ("survey.", "view.survey", "All the selected photos side by side (N)"),
-    ("sync.", "dialog.syncSettings", "Copy the active photo's settings to the others — with Match exposure / Auto align (⌘⇧S)"),
+    ("sync.", "dialog.syncSettings", "Copy the active photo's settings to the others — with Match exposure / Auto align (⌘⇧S syncs without asking)"),
     ("match.", "develop.matchBrightness", "Set each photo's Exposure so it comes out as bright as the active one (⌘⌥⇧M)"),
     ("align.", "develop.autoAlign", "Level every selected photo's horizon (⌘⌥⇧U)"),
     ("merge.", "dialog.merge", "Merge — pick HDR, panorama, HDR panorama, focus stack or best take (⌃⌥M)"),

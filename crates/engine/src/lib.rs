@@ -242,6 +242,10 @@ pub struct Session {
     /// from it even after ⌘- / ⇧-clicks moved the active photo (Bryan, 2026-11-23). See
     /// [`Session::sync_source`].
     pub sync_from: Option<PhotoId>,
+    /// Set by Sync Settings: the photo right after the sync reference (grid order). The next Back
+    /// (Left arrow, mouse back, the top bar's back arrow) lands there instead of one photo back (Bryan,
+    /// 2026-12-07). Any other step or pick drops it.
+    pub back_after_sync: Option<PhotoId>,
     /// The photo ⇧-click runs start from: the one clicked last (even when that ⌘-click took it out of the
     /// selection), with the active photo right after that click. It holds only while the active photo is
     /// still that one; anything else that moved the selection (arrow keys, other commands) drops it and ⇧-click
@@ -543,6 +547,7 @@ impl Session {
             sort: Sort::default(),
             selection: Selection::default(),
             sync_from: None,
+            back_after_sync: None,
             pick_anchor: None,
             visible: Vec::new().into(),
             visible_key: None,

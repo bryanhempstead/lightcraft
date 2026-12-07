@@ -103,7 +103,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 }
                 ui.add_space(8.0);
                 if icon_button(ui, "back", Icon::Back, vec2(30.0, 30.0), false, true, "Back").clicked() {
-                    let _ = app.run("view.back", json!({}));
+                    // right after Sync Settings: back to the photo after the sync reference
+                    let cmd = if app.session.back_after_sync.is_some() { "library.previous" } else { "view.back" };
+                    let _ = app.run(cmd, json!({}));
                 }
                 icon_button(ui, "forward", Icon::Forward, vec2(30.0, 30.0), false, false, "Forward");
                 ui.add_space(8.0);

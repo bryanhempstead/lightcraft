@@ -1341,6 +1341,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let n = ops.len();
                 s.commit("Sync Settings", Op::Batch { ops })?;
+                // Back then goes to the photo right after the reference (the grid's next shown photo)
+                let vis = s.visible_cloned();
+                s.back_after_sync =
+                    vis.iter().position(|x| *x == id).and_then(|i| vis.iter().skip(i + 1).find(|x| !s.step_skip.contains(*x)).copied());
                 Ok(json!({"changed": n, "matched": matched, "aligned": aligned, "colour": colour}))
             }
         ),
