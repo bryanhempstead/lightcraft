@@ -217,6 +217,9 @@ fn step(s: &mut Session, d: isize) -> Result<Value> {
     };
     s.end_interaction()?;
     s.selection = Selection::single(vis[next]);
+    // stepping away ends ⇧-click / ⇧-wheel runs from the photo clicked last: stepping back onto that
+    // photo must not bring the old anchor back (a ⇧ tick then picked everything behind)
+    s.pick_anchor = None;
     s.active_mask = None;
     s.active_spot = None;
     Ok(json!({"active": vis[next].0}))

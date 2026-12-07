@@ -207,6 +207,12 @@ impl Headless {
         self.time += secs.max(0.0);
     }
 
+    /// Announce the held modifier keys (⇧ down / up) with no other input, as the OS does when a
+    /// modifier key alone is pressed or released.
+    pub fn hold(&mut self, m: egui::Modifiers) {
+        self.events.push(egui::Event::ModifiersChanged(m));
+    }
+
     /// `app.quit` was requested.
     pub fn quit_requested(&self) -> bool {
         self.quit
