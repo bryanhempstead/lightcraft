@@ -145,3 +145,39 @@ fn export_page_leaves_out_deleted_files_without_a_warning() {
     let st = h.app.export_page.stats();
     assert_eq!((st.total, st.checked, st.offline), (4, 4, 0), "no warning for a deleted file");
 }
+
+/// The other half: a photo on a drive that isn't connected stays listed and is warned about
+/// (it comes back with the drive), while a deleted file next to it leaves quietly.
+#[test]
+fn export_page_still_warns_for_a_drive_that_isnt_connected() {
+    let (dir, mut s) = library("export-off", 3);
+    let gone = id_of(&s, "IMG_001.png");
+    let off = PhotoId(s.catalog.photos().map(|p| p.id.0).max().unwrap_or(0) + 1);
+    let photo = lightcraft_catalog::Photo::new(
+        off,
+        Source::File { path: "/Volumes/lightcraft-test-unplugged-disk-0001/DCIM/IMG_0001.jpg".into() },
+        "IMG_0001.jpg",
+        "JPEG",
+        60,
+        40,
+        "2026-01-01T10:00:00",
+    );
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let mut h = headless(s);
+    h.app.run("view.export", json!({})).unwrap();
+    settle(&mut h);
+    std::fs::remove_file(dir.0.join("IMG_001.png")).unwrap();
+    h.app.session.sweep_missing(std::time::Duration::ZERO);
+    let unplugged = "/Volumes/lightcraft-test-unplugged-disk-0001";
+    assert!(h.step_until(std::time::Duration::from_secs(30), |h| {
+        let a = &h.app.session.media.availability;
+        a.exists(&dir.0.join("IMG_001.png").to_string_lossy()) == Some(false) && a.exists(unplugged).is_some()
+    }));
+    settle(&mut h);
+    settle(&mut h);
+    let all = h.app.export_page.all_ids();
+    assert!(!all.contains(&gone), "the deleted file's photo is not listed");
+    assert!(all.contains(&off), "the unplugged drive's photo stays listed");
+    let st = h.app.export_page.stats();
+    assert_eq!((st.total, st.offline), (3, 1), "only the unplugged drive's photo is warned about");
+}
