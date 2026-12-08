@@ -84,6 +84,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let v = s.moment_vectors(&ids);
         std::fs::write(path, serde_json::to_string(&v)?)?;
     }
+    if let (Some(from), Some(to)) = (std::env::var_os("MOMENTS_PROMPTS"), std::env::var_os("MOMENTS_PROMPTS_OUT")) {
+        // for tuning labels: the CLIP text vector of each prompt in the JSON list `MOMENTS_PROMPTS`
+        let prompts: Vec<String> = serde_json::from_slice(&std::fs::read(from)?)?;
+        std::fs::write(to, serde_json::to_string(&s.moment_embed_prompts(&prompts))?)?;
+    }
     let mut o = set.to_json(true);
     o["photos"] = json!(photos);
     o["ms"] = json!(ms);

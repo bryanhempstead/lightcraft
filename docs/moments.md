@@ -1,77 +1,87 @@
 # moments.
 
 A wedding with a second shooter: two cameras shoot at once, often at different things, so the time-ordered library
-reads ring shot, something else, ring shot, two of something else, ring shot. A *moment* is the photos of one thing
-that was happening, from every camera, together and in time order.
+reads one shooter's frame, the other's, one shooter's again. `moments.` puts the day in order and cuts it into a few
+parts. Two jobs, in this order (Bryan, 2026-12-07: "time signature could be the most important thing … and then
+secondary is doing basic grouping", then "simplified into like 7 parts in a wedding").
 
-## How it works (`crates/engine/src/moments.rs`, `look.rs`)
+## 1. The clocks (`crates/engine/src/moments.rs`, `estimate`)
 
-1. **Clock offsets: 0 unless the evidence is strong.** A camera body (model + serial from the catalog; no file is
-   read; photos that don't record a serial join the model's only known serial) is compared with the main camera of
-   its shoot day (the body with most photos; a day ends at an 8 hour gap). Its shooting is cut into *bursts* (a pause
-   of a minute ends one). For each lag the share of the body's shots that have a main-camera shot within 6 s is added up per burst
-   (a burst shot at the same moment counts 1), over ±12 h. A candidate lag (the strongest shot-pair peaks, refined to
-   the second) is taken only when
-   - it is within ±15 min, or (beyond that) lines up at least half of the body's bursts with ≥ 10 of them and an
-     overwhelming shot-pair peak;
-   - it lines up at least 30 % of the body's bursts (≥ 5), clearly more than lag 0 does (by 4 bursts plus a tenth;
-     a lag within 20 s of 0 can't be told from it by bursts), 6 deviations (8 far) over how many line up at other lags,
-     and at least 80 % of the best lag around it.
+Every body's clock is **0** (taken as right) unless the evidence says otherwise. For each body but the day's main
+camera (the body with most photos; a day ends at an 8 hour gap) the offset is *searched*, wherever it is within
+±12 h (whole and half hours are the likely mistakes, but any value is allowed):
 
-   Two bodies that shoot all day, or a second shooter with their own subjects, leave no such lag: the offset stays 0
-   and the bar says `not sure.` A body whose capture times were **synced in the catalog** (`photo.syncTime`,
-   `captured_original` set on half its photos) is never moved (`synced.`). With CLIP embeddings the look of the
-   frames also ranks candidates. `moments.setOffset {camera, seconds | delta | seconds: null}` pins an offset (kept in
-   the library's `prefs.json`; `null` = the estimate again). The catalog's capture times never change.
-2. **Look** (what a frame shows). The search index's CLIP vector when the photo has one; else a cheap signature
-   (`look.rs`: 4 x 4 mean colours, hue histogram weighted by chroma, lightness histogram, edge energy of 3 x 3 cells)
-   of the cached grid tile, or for a photo with no tile its embedded preview. Signatures are read on a background
-   thread (`moments.compute` waits for them), kept per photo for the session, and the grid re-orders as they arrive.
-3. **Moments.** Each body's photos are cut into runs (a gap in its own shooting, scaled to its pace, 30–90 s; or the
-   picture changing: unlike both the last four frames and the last one). Runs join, in time order, the moment whose
-   mean look they match and that ended less than 45 s before they start (so a body's wide shot and detail of one
-   subject stay together, and a moment can't drift one run at a time); runs of two bodies with no look to compare
-   join only when they overlap within 5 s (`time only.`). A last pass lumps a scene shot in bursts: neighbouring
-   moments join when they look alike (mean look at or above the link limit) and are at most 3 min apart, with no moment
-   of the same bodies between them (a moment of another body in between is fine); a single frame within 90 s joins a
-   neighbour that is nearly alike (link limit minus 0.05); with CLIP, two moments with the same label join when at most
-   2 min apart. A lump never grows past 20 min and never crosses a look change, so interleaved subjects (rings,
-   getting ready, rings) stay apart. Moments are ordered by their first photo's corrected time. Photos without a
-   capture time are in no moment.
-4. **Labels.** With the search model installed a moment is named by the closest of a list of wedding scenes
-   (`getting ready`, `rings`, `first look`, `ceremony`, `kiss`, `portraits`, `toast`, `first dance`…), else `moment N`.
+1. Every photo of the body is compared with every photo of the main camera (CLIP image vectors from the AI search
+   index; a cheap colour/light signature when there is none, which is too weak to claim an offset in practice). A pair
+   whose cosine is at least 0.74 (0.90 for the cheap signature) is *look-alike*: the same moment, or the same place.
+   Each photo keeps its 5 best look-alikes; each pair votes for a lag (the body's time minus the main camera's).
+2. Votes are counted in **events**, 2-minute stretches of the body's shooting, one vote per event per lag (±45 s). So a
+   burst of 30 frames is one event, not 30.
+3. The lag with most events is the candidate (refined to the middle of its supporting pairs). It is **claimed** only
+   when it has at least 6 events, spread over at least 3 stretches of the day (20 minutes apart), and beats the best
+   rival lag (one more than 5 minutes away) by 1.5 x and 3 events. When it is a whole or half hour (to 2 minutes, 15
+   minutes or more), the likely time-zone / daylight-saving mistakes, 4 events, 2 stretches, 1.3 x and 2 more are
+   enough. A candidate within 30 s of 0 is "in sync": claimed (no spread needed) but 0, looks can't tell seconds.
+4. Otherwise the body stays at **0 and `not sure.`**; the candidate and its evidence (`candidate`, `matched`, `rival`,
+   `events`, `spread`) are still in `moments.compute` and the tooltip.
+
+A body whose capture times were **synced in the catalog** (`photo.syncTime`, `captured_original` on half its photos)
+or **pinned by hand** (`moments.setOffset`, kept in the library's `prefs.json`; `null` = the search again) is never
+searched. The catalog's capture times never change; tiles show the corrected time and where the camera's clock said it
+was (`2:05:09 pm · was 12:10:09 pm`).
+
+## 2. The groups (`phased_groups`)
+
+With the search model installed, every photo is scored against CLIP text prompts (`SCENES`, several per phase) and the
+day, on the corrected clock, is cut into the phases of a wedding (`PHASES`): **getting ready** (the guys and the girls
+apart), **details**, **first look**, **ceremony**, **family**, **wedding party**, **couple**, **reception** (speeches,
+toasts, dances, cake, the party: all one).
+
+- Photos are decoded in corrected-time order into runs of one phase by the cheapest path (Viterbi over the softmax
+  costs); changing phase costs 15, so a blip of a few photos (a kiss among the dances, a ring shot while getting ready)
+  stays in the phase around it.
+- A run shorter than a 45th of the day (at least 8 photos) joins the neighbour it fits better; neighbouring runs of one
+  phase are one group, across gaps, but never across a gap of an hour (`PHASE_GAP`). A photo with no look follows its
+  neighbours.
+- Day order: when the day has a ceremony, a run before it is never `reception` (or `ceremony`), and nothing after the
+  first look or the ceremony is `getting ready`; such a run gets its best allowed phase (a stretch of family, couple
+  and venue shots before the ceremony reads `details`, not `reception`), and merges with a same-label neighbour.
+- A getting-ready run is split into `guys getting ready` and `girls getting ready`, each shooter's photos decided on their
+  own (two shooters work at the same time in two places: the one allowed overlap in time). Fewer than 4 photos on
+  one side: one group named for the side with most photos (never a plain `getting ready`). Everything else is strictly in corrected-time order and does not overlap.
+- Groups of fewer than 4 photos only remain when alone in time.
+
+On the Erika and Connor wedding (1410 photos) this is 10 groups (getting ready girls / details / girls / guys / first look / wedding party / couple / details / ceremony / reception). **Without CLIP** (no AI search index, or no text
+model) there is no naming and no phase: the photos are cut at time gaps over 5 minutes and at clear changes of look
+(`groups_of`; labels are `moment N`), which gives many more groups.
 
 ## In the app
 
-- `moments.` box at the left of the grid header (`view.moments`): the grid keeps time order but each moment sits under
-  `rings. 2:02 pm`. It turns sorting to capture date on (the one order moments have); newest first reverses the moments
-  and the photos inside. Off = the plain order, unchanged.
-- Tiles show the **corrected** time where a camera's clock was corrected (`2:05:09 pm · was 12:10:09 pm`: the
-  caption, the expanded line and the tooltip); a tile that wasn't moved keeps its own. Photos inside a moment are in
-  corrected-time order.
-- `clocks.` bar over the grid while it is on: each camera with its offset (`+47 s`), `not sure.` (no evidence: taken
-  as right) or `synced.`; `−` / `+` nudge by a second (⇧: ten), `auto.` after a hand setting goes back to the estimate.
-  Hover for the evidence (`9 of its 13 bursts line up`).
-- Settings ▸ General ▸ `clock:` 12 hr. / 24 hr. (`crate::clock::time`, default 12 hour).
+- `moments.` box at the left of the grid header (`view.moments`): the grid keeps time order but each group sits under
+  `ceremony. 2:02 pm`. It turns sorting to capture date on; newest first reverses the groups and the photos inside.
+  Off = the plain order, unchanged.
+- `clocks.` bar over the grid while it is on: each camera with its offset (`+116 s`), `in sync.`, `not sure.` (taken as
+  right) or `synced.`; `−` / `+` nudge by a second (⇧: ten), `auto.` after a hand setting goes back to the search. Hover
+  for the evidence.
+- Settings ▸ General ▸ `clock:` 12 hr. / 24 hr.
 - Export (dialog and export. page), Moments section: `order by moments.` and `folders:` `one.folder.` / `per.moment.` /
-  `both.`. Files are numbered `001-name` (a name that has `{seq}` keeps its own), each file's capture time (EXIF
-  DateTimeOriginal and the XMP date) is on the main camera's clock and moved on where moments overlap so a time sort
-  shows moment order; the camera's own time goes to DateTimeDigitized. Needs metadata on (all) and a rendered format
-  (an Original export is only numbered and foldered). Folders are `03-rings-1402`.
+  `both.`. Files are numbered `001-name`; each file's capture time (EXIF DateTimeOriginal and the XMP date) is on the
+  main camera's clock and moved on where groups overlap (guys/girls) so a time sort shows group order; the camera's own
+  time goes to DateTimeDigitized. Folders are `03-ceremony-1402`.
 
 ## Commands
 
-`view.moments {on?}`, `moments.compute {source?: view|all|selection, ids?, withIds?}` (cameras carry `offset`,
-`found`, `synced`, `matched` / `bursts`), `moments.setOffset`, and the `moments: {order?, folders?: none|only|also}`
-export option (`app.export`, MCP, CLI).
+`view.moments {on?}`, `moments.compute {source?: view|all|selection, ids?, withIds?}` (cameras carry `offset`, `found`,
+`synced`, `candidate`, `matched`, `rival`, `events`, `spread`), `moments.setOffset {camera, seconds | delta | seconds:
+null}`, and the `moments: {order?, folders?: none|only|also}` export option (`app.export`, MCP, CLI).
 
 ## Measured
 
-On a real wedding (1410 photos: Leica M262 1073, X-T2 207, GR III 130, one day, no catalog time sync): the old
-estimate invented offsets of −1 h 55 m (GR III), −2 h 10 m (X-T2) and −8 h 39 m (a "second" Leica that was the same
-body, its serial recorded on only some photos); every one was a coincidence of a few shots (only 16–26 % of the body's
-bursts line up at those lags, no more than at lag 0). The new rule leaves all three at 0. Look limits
-(`SPLIT_SIM` 0.52 / `LINK_SIM` 0.62 for CLIP, `SPLIT_LOOK` 0.50 / `LINK_LOOK` 0.62 for the cheap signature) were set
-from the similarity of consecutive frames (CLIP median 0.81) against pairs half an hour apart (median 0.48).
-`cargo run --release -p lightcraft-engine --example moments_dump <library copy> <folder> <out.json>` dumps the
-cameras, moments and per-photo corrected times of a library COPY for contact sheets.
+On a real wedding (1410 photos: Leica M262 1073, X-T2 207, GR III 130, one day, no catalog time sync) the old
+shot-time-pair estimate invented offsets of hours for all three bodies. The look-alike search finds the **X-T2 +116 s**
+ahead of the Leica (8 events line up, the best rival lag 4; 23 of its events have any look-alike; four stretches of the
+day; the matched pairs are the same ceremony / balcony / reception-screen frames, CLIP cosine 0.76–0.83), the **GR III
+in sync** (best lag −23 s, 10 events against 6). `cargo run --release -p lightcraft-engine --example moments_dump
+<library copy> <folder> <out.json>` dumps the cameras, groups and per-photo corrected times of a library COPY for
+contact sheets (`MOMENTS_VECTORS=<file>` also writes every photo's look vector, `MOMENTS_PROMPTS` / `MOMENTS_PROMPTS_OUT`
+the text vectors of a list of prompts, for trying labels).

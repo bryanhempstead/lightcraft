@@ -85,7 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Moments",
             [],
             None,
-            "{on?: bool} → {on, active} — the grid keeps time order but groups the photos of one thing that was happening (every camera) under a `rings. 14:02` header; off = the plain order. Only while sorted by capture time",
+            "{on?: bool} → {on, active} — the grid keeps time order but groups the photos of one stretch of the day (every camera) under a `getting ready. 14:02` header; off = the plain order. Only while sorted by capture time",
             always,
             view_moments
         ),
@@ -94,7 +94,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Moments",
             [],
             None,
-            "{source?: view|all|selection, ids?: [photo ids], withIds?: bool (list each moment's photo ids; default true)} → {visual, count, untimed, cameras: [{key, name, photos, offset, pinned, found, main, confidence}], moments: [{key, n, label, heading, start, end, count, cameras, ids}]} — the moments of the photos: bodies' clock offsets found by matching what both shot, then each body's runs joined by time (and, with the AI search index, by look)",
+            "{source?: view|all|selection, ids?: [photo ids], withIds?: bool (list each moment's photo ids; default true)} → {visual, count, untimed, cameras: [{key, name, photos, offset, pinned, found, main, synced, candidate, matched, rival, events, spread}], moments: [{key, n, label, heading, start, end, count, cameras, ids}]} — broad groups of the photos: first each body's clock offset against the main camera (found by matching look-alike photos of the two bodies over ±12 h; `candidate`/`matched`/`rival`/`events`/`spread` are the evidence, claimed or not), then the photos on the corrected clock cut at time gaps (> 5 min) and clear scene changes, named broadly (`getting ready`, `ceremony`, `dances`…)",
             always,
             compute
         ),
