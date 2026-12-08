@@ -133,10 +133,10 @@ fn the_export_page_has_a_moments_section() {
     request(&mut h, "engine.execute", json!({"command": "library.selectAll", "params": {}}));
     h.app.run("view.export", json!({})).unwrap();
     settle(&mut h);
-    assert!(widget(&h, "section:export-moments").is_some(), "a Moments section");
-    // closed while off; opening it shows the box and the folders choice
-    click(&mut h, "section:export-moments");
-    settle(&mut h);
+    // the folders card is always there: three pictures (one folder, by moments, both) and, with one folder, the box
+    for i in 0..3 {
+        assert!(widget(&h, &format!("button:exportMomentFolders-{i}")).is_some(), "folder picture {i}");
+    }
     assert!(widget(&h, "check:exportMoments").is_some());
     click(&mut h, "check:exportMoments");
     assert!(h.app.export_page.opts.opts.moments.on());
@@ -145,6 +145,58 @@ fn the_export_page_has_a_moments_section() {
     let p = crate::export_dialog::params_of(&h.app.export_page.opts.opts, true, &Default::default(), 0);
     assert_eq!(p["moments"], json!({"order": true, "folders": "also"}));
     shot(&mut h, "export-moments.png");
+}
+
+/// The export. page's folders card (Bryan, 2026-12-07: "exporting in a main folder with folders inside it for the
+/// timeline section"): by.moments. draws the tree from the real moments of the checked photos, and export. writes every
+/// photo into its moment's numbered folder, nothing loose in the main folder; both. adds the copies there.
+#[test]
+fn by_moments_exports_into_numbered_moment_folders_and_the_tree_shows_them_first() {
+    let (mut h, ids) = wedding();
+    let out = crate::tests_library2::temp("export-by-moments");
+    let main = out.0.join("Smith Wedding");
+    h.app.run("view.export", json!({})).unwrap();
+    settle(&mut h);
+    {
+        let st = &mut h.app.export_page.opts;
+        st.dir = main.to_string_lossy().to_string();
+        st.full_size = false;
+        st.resize = lightcraft_engine::export::Resize::long_edge(48);
+        st.opts.export_to = lightcraft_engine::export::ExportTo::SpecificFolder;
+    }
+    // the folders the export will make: the same moments the grid shows, in time order, numbered
+    let all: Vec<PhotoId> = h.app.export_page.checked_ids().to_vec();
+    assert_eq!(all.len(), ids.len(), "every photo is checked");
+    let folders = h.app.session.moment_folder_list(&all);
+    assert!(folders.len() >= 3, "{folders:?}");
+    assert!(folders.iter().enumerate().all(|(i, (n, _))| n.starts_with(&format!("{:02}-", i + 1))), "numbered in time order: {folders:?}");
+    assert_eq!(folders.iter().map(|(_, c)| c).sum::<usize>(), all.len(), "every photo is in one");
+    // by.moments.: the tree is drawn, and one folder's box is gone
+    click(&mut h, "button:exportMomentFolders-1");
+    assert_eq!(h.app.export_page.opts.opts.moments.folders, lightcraft_engine::export::MomentFolders::Only);
+    assert!(widget(&h, "label:exportMomentTree").is_some(), "the folder tree");
+    assert!(widget(&h, "check:exportMoments").is_none(), "the numbering box is for one folder");
+    shot(&mut h, "export-by-moments-tree.png");
+    click(&mut h, "button:exportPageGo");
+    let names = |d: &std::path::Path| -> Vec<String> {
+        let mut v: Vec<String> =
+            std::fs::read_dir(d).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+        v.sort();
+        v
+    };
+    let subs = names(&main);
+    assert_eq!(subs, folders.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(), "a folder per moment and nothing loose");
+    for (name, count) in &folders {
+        assert_eq!(names(&main.join(name)).len(), *count, "{name}");
+    }
+    // both.: the main folder has every file too
+    std::fs::remove_dir_all(&main).unwrap();
+    click(&mut h, "button:exportMomentFolders-2");
+    click(&mut h, "button:exportPageGo");
+    let top = names(&main);
+    assert_eq!(top.iter().filter(|n| n.ends_with(".jpg") || n.ends_with(".JPG")).count(), all.len(), "{top:?}");
+    assert!(folders.iter().all(|(n, _)| top.contains(n)), "{top:?}");
+    shot(&mut h, "export-both-tree.png");
 }
 
 /// Settings ▸ General ▸ clock.: the 24 hr. button changes the headers, 12 hr. changes them back, and it is kept with the

@@ -154,7 +154,8 @@ fn export_page_opens_on_the_last_album_with_everything_checked() {
     let all_w = request(&mut h, "ui.widgets", json!({}));
     for w in all_w["result"].as_array().unwrap() {
         let id = w["id"].as_str().unwrap();
-        if id.starts_with("button:") && id != "button:exportPageGo" {
+        // (the folder layout's pictures are tiles, not buttons)
+        if id.starts_with("button:") && id != "button:exportPageGo" && !id.starts_with("button:exportMomentFolders-") {
             let r = w["rect"].as_array().unwrap();
             assert!(r[3].as_f64().unwrap() < go[3], "{id} is not taller than export.");
         }
@@ -409,7 +410,8 @@ fn export_page_metadata_sets_premade_edited_new_and_written_to_the_files() {
     h.app.run("exportPage.setTick", json!({"id": "name", "on": true})).unwrap();
     settle(&mut h);
     assert_eq!(h.app.export_page.ticked_keywords(&h.app.ui.export_page), ["Smith Wedding", "first dance", "Ann", "Bo"]);
-    // the sets are on the page: a card, a tick and chips
+    // the sets are on the page, in the keywords. row that opens when clicked: a card, a tick and chips
+    click(&mut h, "section:export-sets");
     for id in ["check:exportSet-name", "button:exportSetNew", "field:exportSetAdd-name"] {
         assert!(widget(&mut h, id).is_some(), "{id}");
     }
@@ -653,6 +655,109 @@ fn export_page_screenshots_and_spacing() {
         h.app.run("exportPage.full", json!({})).unwrap();
         settle(&mut h);
     }
+}
+
+/// A wedding of `n` photos in the album "Smith Wedding": moments of four, two cameras, 40 minutes apart.
+fn looks_library(n: usize) -> lightcraft_engine::Session {
+    use lightcraft_catalog::{Op, PhotoId};
+    let (mut s, _a, mine, _b, _o) = library(n);
+    s.execute("photo.setMeta", &json!({"ids": mine, "keywords": ["Wedding", "Lisbon"]})).unwrap();
+    for (i, id) in mine.iter().enumerate() {
+        let (m, k) = (i as i64 / 4, i as i64 % 4);
+        let secs = 14 * 3600 + m * 2400 + k * 20;
+        let when = format!("2030-06-13T{:02}:{:02}:{:02}", secs / 3600, secs % 3600 / 60, secs % 60);
+        let mut meta = s.catalog.photo(PhotoId(*id)).unwrap().meta.clone();
+        meta.camera = if k % 2 == 0 { "Canon EOS R6".into() } else { "ILCE-7M4".into() };
+        s.commit("t", Op::SetMeta { id: PhotoId(*id), meta: Box::new(meta) }).unwrap();
+        s.commit("t", Op::SetCaptured { id: PhotoId(*id), captured: Some(when) }).unwrap();
+    }
+    s
+}
+
+/// The options pane in both looks (Bryan, 2026-12-07: `classic.` the app's colours, `glass.` frosted cards): everything
+/// collapsed, `by.moments.` chosen with the folder tree, and the naming row opened; a spacing audit of each, and the look
+/// kept in the settings. With `LIGHTCRAFT_TEST_SHOTS=<dir>` the screenshots are written to `<dir>/exportui/`.
+#[test]
+fn export_page_options_in_classic_and_glass_looks() {
+    use crate::theme::Look;
+    let dir = temp("export-page-looks");
+    let mut h = headless(looks_library(20));
+    h.size = egui::vec2(1600.0, 1000.0);
+    h.app.run("view.export", json!({})).unwrap();
+    settle(&mut h);
+    set_out(&mut h, &dir.0.join("Smith Wedding"));
+    h.app.run("exportPage.locationSave", json!({"path": "/Users/me/Pictures/Weddings 2026"})).unwrap();
+    h.app.run("exportPage.locationSave", json!({"path": "/Volumes/Unplugged/Prints"})).unwrap();
+    h.app.run("exportPage.setNew", json!({"name": "Clients", "keywords": ["Ann", "Bo"]})).unwrap();
+    h.app.run("exportPage.setTick", json!({"id": "name", "on": true})).unwrap();
+    // the demo photos have no search index here, so the moments come out as `moment 1` …; the pictures use the names a
+    // wedding would have (put where the tree reads them)
+    let names = ["girls-getting-ready-0912", "details-1014", "ceremony-1402", "family-1451", "reception-1633"];
+    let fake = |h: &mut Headless| {
+        use std::hash::{Hash, Hasher};
+        let ids = h.app.export_page.checked_ids();
+        let mut st = std::collections::hash_map::DefaultHasher::new();
+        ids.hash(&mut st);
+        let list: Vec<(String, usize)> = names.iter().enumerate().map(|(i, n)| (format!("{:02}-{n}", i + 1), 4)).collect();
+        let key = egui::Id::new("export-moment-tree");
+        h.view.ctx.data_mut(|d| d.insert_temp(key, (st.finish(), f64::MAX, std::sync::Arc::new(list))));
+    };
+    for (look_kind, name) in [(Look::Classic, "classic"), (Look::Glass, "glass")] {
+        click(&mut h, &format!("button:exportLook-{}", if look_kind == Look::Classic { 0 } else { 1 }));
+        assert_eq!(h.app.ui.settings.export_look, look_kind, "the pane's own buttons set the look");
+        crate::export_look::set_open(&h.view.ctx, "");
+        h.app.export_page.opts.opts.moments.folders = lightcraft_engine::export::MomentFolders::None;
+        settle(&mut h);
+        look(&mut h, &format!("exportui/{name}-1-collapsed.png"));
+        crate::tests_spacing_export_page::audit(&mut h, &format!("{name} collapsed"));
+        crate::tests_spacing_export_page::audit_cards(&mut h, &format!("{name} collapsed"));
+        // by.moments.: the folder tree from the real moments (here `moment 1` …)
+        click(&mut h, "button:exportMomentFolders-1");
+        let real = h.app.session.moment_folder_list(&h.app.export_page.checked_ids());
+        assert_eq!(real.len(), 5, "{real:?}");
+        look(&mut h, &format!("exportui/{name}-2-by-moments-real-names.png"));
+        crate::tests_spacing_export_page::audit(&mut h, &format!("{name} by moments"));
+        fake(&mut h);
+        settle(&mut h);
+        look(&mut h, &format!("exportui/{name}-3-by-moments.png"));
+        crate::tests_spacing_export_page::audit(&mut h, &format!("{name} by moments (wedding names)"));
+        let (gap, room) = crate::tests_spacing_export_page::audit_cards(&mut h, &format!("{name} by moments"));
+        eprintln!("AUDIT {name}: cards {gap:.1} px apart, controls {room:.1} px inside their cards");
+        click(&mut h, "button:exportMomentFolders-2");
+        fake(&mut h);
+        settle(&mut h);
+        look(&mut h, &format!("exportui/{name}-4-both.png"));
+        click(&mut h, "button:exportMomentFolders-0");
+        // file naming opened: one row open at a time
+        click(&mut h, "section:export-naming");
+        assert_eq!(crate::export_look::open_row(&h.view.ctx), "naming");
+        assert!(widget(&mut h, "check:exportRenameTo").is_some(), "the naming row's content");
+        look(&mut h, &format!("exportui/{name}-5-naming-open.png"));
+        crate::tests_spacing_export_page::audit(&mut h, &format!("{name} naming open"));
+        click(&mut h, "section:export-file");
+        assert_eq!(crate::export_look::open_row(&h.view.ctx), "file", "opening one closes the other");
+        assert!(widget(&mut h, "check:exportRenameTo").is_none());
+        look(&mut h, &format!("exportui/{name}-6-file-open.png"));
+        crate::tests_spacing_export_page::audit(&mut h, &format!("{name} file open"));
+    }
+    // a small window: the options pane at its narrowest, with the tree showing and the size row open
+    let mut n = headless(looks_library(20));
+    n.size = egui::vec2(1100.0, 800.0);
+    n.app.run("view.export", json!({})).unwrap();
+    settle(&mut n);
+    set_out(&mut n, &dir.0.join("Smith Wedding"));
+    click(&mut n, "button:exportMomentFolders-1");
+    fake(&mut n);
+    click(&mut n, "section:export-sizing");
+    settle(&mut n);
+    let pane = widget(&mut n, "pane:export-options").unwrap();
+    assert!(pane[2] <= 450.0, "the narrowest the options pane gets: {pane:?}");
+    look(&mut n, "exportui/glass-7-narrow.png");
+    crate::tests_spacing_export_page::audit(&mut n, "glass narrow");
+    crate::tests_spacing_export_page::audit_cards(&mut n, "glass narrow");
+    // kept with the other settings
+    let saved = serde_json::to_value(&h.app.ui.settings).unwrap();
+    assert_eq!(saved["exportLook"], "glass");
 }
 
 #[test]

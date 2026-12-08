@@ -22,8 +22,15 @@ const BAR: [&str; 8] = [
     "button:exportGalleryCopy",
 ];
 
+/// What else stays above the options' scroll: the header buttons and the destination card.
+const PINNED: [&str; 6] =
+    ["button:exportLook", "button:exportFull", "field:exportFolder", "field:exportLocName", "button:exportLoc", "chip:exportLoc"];
+
 fn exempt(id: &str) -> bool {
-    ["check:exportPhoto-", "source:", "pane:", "divider:", "page:", "scroll:", "section:", "fold:"].iter().any(|p| id.starts_with(p))
+    // (combo:exportIccProfile is the colour space combo's second name)
+    ["check:exportPhoto-", "source:", "pane:", "divider:", "page:", "scroll:", "section:", "fold:", "combo:exportIccProfile"]
+        .iter()
+        .any(|p| id.starts_with(p))
 }
 
 /// Audit the visible panes; fails with every violation found.
@@ -48,6 +55,11 @@ pub(crate) fn audit(h: &mut Headless, state: &str) {
             if exempt(id) || !bounds.contains(r.center()) {
                 return false;
             }
+            // the options' destination and export cards stay put above the scroll; anything else above its top has scrolled away
+            let pinned = BAR.iter().chain(PINNED.iter()).any(|p| id.starts_with(p));
+            if pane == "options" && !pinned && view.is_some_and(|v| r.center().y < v.top()) {
+                return false;
+            }
             !id.starts_with("button:exportDate-") || dates.is_some_and(|d| d.contains_rect(r))
         };
         let region = Region { name: &format!("{state} / {pane}"), bounds, y_edges: false, view, fixed: &fixed, member: &member };
@@ -58,4 +70,52 @@ pub(crate) fn audit(h: &mut Headless, state: &str) {
     }
     assert!(looked > 0, "{state}: nothing to audit");
     assert!(bad.is_empty(), "spacing violations in {state}:\n{}", bad.join("\n"));
+}
+
+/// The options pane's cards (Bryan, 2026-12-07): two cards stacked are at least 12 apart, and nothing inside a card
+/// (where., go, folders.) is closer than 10 to its edge. Returns (the smallest gap between stacked cards, the smallest
+/// room between a control and its card's edge) and prints both.
+pub(crate) fn audit_cards(h: &mut Headless, state: &str) -> (f32, f32) {
+    let all = collect(h);
+    let mut cards: Vec<(String, Rect)> = all.iter().filter(|(i, _)| i.starts_with("section:exportCard-")).cloned().collect();
+    cards.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
+    assert!(cards.len() >= 4, "{state}: where, go, folders and the two lists: {cards:?}");
+    let mut gap = f32::MAX;
+    // (the where and go cards stay put; the cards under them scroll beneath, so each group is measured on its own)
+    let pinned_card = |id: &str| id.ends_with("where") || id.ends_with("go");
+    for group in [cards.iter().filter(|c| pinned_card(&c.0)).collect::<Vec<_>>(), cards.iter().filter(|c| !pinned_card(&c.0)).collect::<Vec<_>>()] {
+        for w in group.windows(2) {
+            if let [a, b] = w {
+                gap = gap.min(b.1.top() - a.1.bottom());
+            }
+        }
+    }
+    let view_top = all.iter().find(|(i, _)| i == "scroll:exportSettings").map(|(_, r)| r.top());
+    let mut room = f32::MAX;
+    let mut worst = String::new();
+    for (cid, c) in cards.iter().filter(|(i, _)| ["where", "go", "folders"].iter().any(|n| i.ends_with(n))) {
+        for (id, r) in &all {
+            let control = ["button:", "check:", "field:", "chip:", "combo:", "label:", "progress:"].iter().any(|p| id.starts_with(p));
+            let pinned = BAR.iter().chain(PINNED.iter()).any(|p| id.starts_with(p));
+            // (the folders card scrolls: judge it where it is in view)
+            let in_view = !pinned && cid.ends_with("folders") && view_top.is_none_or(|t| r.center().y >= t);
+            if !control
+                || !((pinned && !cid.ends_with("folders")) || in_view)
+                || id.starts_with("button:exportLook")
+                || id.starts_with("button:exportFull")
+                || !c.contains(r.center())
+            {
+                continue;
+            }
+            let m = (r.left() - c.left()).min(c.right() - r.right()).min(r.top() - c.top()).min(c.bottom() - r.bottom());
+            if m < room {
+                room = m;
+                worst = format!("{id} in {cid}");
+            }
+        }
+    }
+    eprintln!("{state}: {} cards, closest stacked pair {gap:.1} px apart; tightest control {room:.1} px from its card's edge ({worst})", cards.len());
+    assert!(gap >= 12.0, "{state}: cards stacked {gap:.1} px apart, under 12");
+    assert!(room >= 10.0, "{state}: {worst} is {room:.1} px from its card's edge, under 10");
+    (gap, room)
 }

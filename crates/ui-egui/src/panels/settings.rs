@@ -154,6 +154,13 @@ fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             app.ui.settings.clock_24h = h24;
         }
     });
+    // look.: the export. page's options pane, classic. (the app's colours) or glass. (frosted cards)
+    row(ui, t, "look:", |ui| {
+        let mut look = app.ui.settings.export_look;
+        if choices(ui, "settingsExportLook", &crate::theme::Look::ALL, &mut look) {
+            app.ui.settings.export_look = look;
+        }
+    });
     if heading(ui, t, "settings.general.library", crate::i18n::tr("Library")) {
         let location = match &app.session.library {
             Some(l) => l.dir.display().to_string(),

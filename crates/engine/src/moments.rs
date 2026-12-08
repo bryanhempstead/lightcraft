@@ -1566,6 +1566,19 @@ impl Session {
         runs
     }
 
+    /// The folders an export of `ids` makes with a folder per moment, in order: (`03-ceremony-1402`, photos in it).
+    /// Photos with no capture time are in `no-time`, last. What the export page draws as the tree before exporting.
+    pub fn moment_folder_list(&mut self, ids: &[PhotoId]) -> Vec<(String, usize)> {
+        let set = self.moment_set(ids);
+        let mut out: Vec<(String, usize)> = set.moments.iter().enumerate().map(|(n, m)| (folder_name(&set, n), m.ids.len())).collect();
+        let seen: usize = out.iter().map(|(_, c)| *c).sum();
+        let rest = ids.len().saturating_sub(seen);
+        if rest > 0 {
+            out.push(("no-time".into(), rest));
+        }
+        out
+    }
+
     /// An export of `ids` in moment order: numbered in order, each photo's capture time on the main camera's clock and
     /// moved on, if moments overlap in time, so that sorting by time gives moment order.
     pub fn moment_export_plan(&mut self, ids: &[PhotoId]) -> ExportPlan {
