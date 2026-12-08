@@ -18,6 +18,7 @@ pub mod dial;
 pub mod display_p3;
 pub mod enhance;
 pub mod export_dialog;
+pub mod export_look;
 pub mod export_page;
 pub mod export_sets;
 pub mod export_task;

@@ -252,7 +252,8 @@ pub(crate) fn example_name(app: &LightcraftApp, o: &ExportOptions) -> String {
 /// A right-aligned field label then `add` (one row, one control height).
 pub(crate) fn row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let t = Tokens::get(ui.ctx());
-    ui.horizontal(|ui| {
+    // (a row too long for a narrow export. pane wraps instead of running out of it)
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.allocate_ui_with_layout(vec2(LABEL_W, ROW_H), Layout::right_to_left(Align::Center), |ui| {
             ui.set_min_width(LABEL_W);
@@ -269,6 +270,8 @@ pub(crate) fn row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui:
 pub(crate) fn combo<V: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, width: f32, options: &[(V, &str)], value: &mut V) -> bool {
     let shown = options.iter().find(|(v, _)| v == value).map_or("", |(_, l)| l);
     let before = *value;
+    // never wider than the room (a narrow export. pane)
+    let width = width.min((ui.available_size_before_wrap().x - 4.0).max(80.0));
     let r = egui::ComboBox::from_id_salt(format!("export-{id}")).width(width).selected_text(crate::i18n::tr(shown)).show_ui(ui, |ui| {
         for (i, (v, l)) in options.iter().enumerate() {
             let r = ui.selectable_label(*value == *v, crate::i18n::tr(l));
@@ -912,12 +915,21 @@ pub(crate) fn settings(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State
 }
 
 pub(crate) fn location(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
+    location_to(app, ui, s, true);
+    location_rest(ui, s);
+}
+
+/// Export To: and what it means; `folder_row` = the specific folder's own field (the export. page has it in its
+/// destination card instead).
+pub(crate) fn location_to(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>, folder_row: bool) {
     let t = Tokens::get(ui.ctx());
     let choices: Vec<(ExportTo, &str)> = ExportTo::ALL.to_vec();
     row(ui, "Export To:", |ui| combo(ui, "exportTo", 300.0, &choices, &mut s.opts.export_to));
     match s.opts.export_to {
         ExportTo::SpecificFolder => {
-            row(ui, "Folder:", |ui| folder_field(app, ui, s.dir));
+            if folder_row {
+                row(ui, "Folder:", |ui| folder_field(app, ui, s.dir));
+            }
         }
         ExportTo::ChooseLater => {
             row(ui, "", |ui| ui.label(egui::RichText::new(crate::i18n::tr("The folder is asked for when you click export.")).color(t.text_dim)));
@@ -932,6 +944,10 @@ pub(crate) fn location(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State
             row(ui, "Folder:", |ui| ui.label(egui::RichText::new(short_path(&d)).color(t.text_label)));
         }
     }
+}
+
+/// Put in Subfolder, Add to This Catalog and Existing Files.
+pub(crate) fn location_rest(ui: &mut egui::Ui, s: &mut State<'_>) {
     // Put in Subfolder: the name is kept while it's off
     let mut sub_on = memo_bool(ui, "subfolder", !s.opts.subfolder.trim().is_empty());
     row(ui, "", |ui| {
@@ -1125,7 +1141,7 @@ pub(crate) fn naming(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'
     });
 }
 
-fn video(ui: &mut egui::Ui, o: &mut ExportOptions, videos: usize) {
+pub(crate) fn video(ui: &mut egui::Ui, o: &mut ExportOptions, videos: usize) {
     use lightcraft_engine::video::{VideoFormat as VF, VideoQuality as VQ};
     let t = Tokens::get(ui.ctx());
     row(ui, "", |ui| check(ui, "exportVideoInclude", &mut o.video.include, "Include Video Files"));
@@ -1553,7 +1569,7 @@ pub(crate) fn metadata(ui: &mut egui::Ui, o: &mut ExportOptions) {
     }
 }
 
-fn watermarking(app: &mut LightcraftApp, ui: &mut egui::Ui, o: &mut ExportOptions) {
+pub(crate) fn watermarking(app: &mut LightcraftApp, ui: &mut egui::Ui, o: &mut ExportOptions) {
     use lightcraft_engine::export::Anchor as P;
     let t = Tokens::get(ui.ctx());
     let simple = lightcraft_engine::export::simple_copyright_watermark();
@@ -1712,7 +1728,7 @@ fn watermarking(app: &mut LightcraftApp, ui: &mut egui::Ui, o: &mut ExportOption
 /// Post-Processing ▸ After Export: Do nothing, Show in Finder, Open in Adobe Photoshop (when
 /// installed), Open in the external editor (Settings), Open in Other Application…, the Export
 /// Actions, and Go to Export Actions Folder Now.
-fn post_processing(app: &mut LightcraftApp, ui: &mut egui::Ui, o: &mut ExportOptions) {
+pub(crate) fn post_processing(app: &mut LightcraftApp, ui: &mut egui::Ui, o: &mut ExportOptions) {
     let t = Tokens::get(ui.ctx());
     let actions = lightcraft_engine::export::export_actions();
     let editor = app.ui.settings.external_editor.trim().to_string();
@@ -1890,7 +1906,7 @@ pub fn estimate_for(app: &mut LightcraftApp, ctx: &egui::Context, s: &State<'_>,
     }
 }
 
-fn preview(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
+pub(crate) fn preview(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
     let t = Tokens::get(ui.ctx());
     match estimate(app, ui.ctx(), s) {
         None => {

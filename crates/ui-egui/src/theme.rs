@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, Visuals};
+use serde::{Deserialize, Serialize};
 
 pub const FONT_SEMIBOLD: &str = "semibold";
 
@@ -31,6 +32,64 @@ pub fn label_toast_colors(label: lightcraft_catalog::ColorLabel) -> (Color32, Co
 
 /// Crop frame, handles, guides and straighten line: Second Brain's neon green (--ac #AACC00, Bryan 2026-11-24).
 pub const CROP: Color32 = Color32::from_rgb(170, 204, 0);
+
+/// The look of a page that offers two (Bryan, 2026-12-07: "make it in the primary colors we use … but you come up with
+/// something and I'll pick"). `classic.` is the app's own colours (dark surfaces, the accent); `glass.` is frosted
+/// translucent cards over a warm backdrop. The export. page's options pane wears it first
+/// ([`crate::export_look`]); the colours live here so other pages can pick it up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Look {
+    Classic,
+    #[default]
+    Glass,
+}
+
+impl Look {
+    pub const ALL: [(Look, &'static str); 2] = [(Look::Classic, "classic."), (Look::Glass, "glass.")];
+}
+
+/// The frosted-glass palette (white or a warm tint with an alpha, over [`glass::BACKDROP`]).
+pub mod glass {
+    use egui::Color32;
+
+    /// The corners of the backdrop's gradient: top left, top right, bottom left, bottom right (deep indigo to warm plum).
+    pub const BACKDROP: [Color32; 4] =
+        [Color32::from_rgb(44, 36, 82), Color32::from_rgb(64, 40, 88), Color32::from_rgb(30, 44, 80), Color32::from_rgb(82, 44, 76)];
+    /// Soft glows on the backdrop: (centre x, centre y as shares of the pane, radius as a share of its width, colour, strength).
+    pub const GLOWS: [(f32, f32, f32, Color32, f32); 3] = [
+        (0.88, 0.04, 0.80, Color32::from_rgb(255, 156, 112), 0.42),
+        (0.04, 0.94, 0.75, Color32::from_rgb(96, 156, 255), 0.36),
+        (0.55, 0.50, 0.50, Color32::from_rgb(214, 124, 224), 0.14),
+    ];
+    pub const INK: Color32 = Color32::from_rgb(246, 242, 250);
+    pub const INK_LABEL: Color32 = Color32::from_rgb(216, 208, 228);
+    pub const INK_DIM: Color32 = Color32::from_rgb(168, 160, 186);
+    /// The warm accent: coral into amber (the export. button, the picked tile).
+    pub const ACCENT: Color32 = Color32::from_rgb(255, 132, 98);
+    pub const ACCENT_HI: Color32 = Color32::from_rgb(255, 178, 92);
+    /// White at `a` / 255.
+    pub const fn white(a: u8) -> Color32 {
+        Color32::from_rgba_unmultiplied_const(255, 255, 255, a)
+    }
+    /// The tints of the icon tiles (like the coloured squares of a settings list), in the order the export. rows use them.
+    pub const TINTS: [Color32; 14] = [
+        Color32::from_rgb(94, 155, 255),
+        Color32::from_rgb(255, 159, 74),
+        Color32::from_rgb(76, 208, 143),
+        Color32::from_rgb(176, 140, 255),
+        Color32::from_rgb(111, 211, 232),
+        Color32::from_rgb(255, 122, 168),
+        Color32::from_rgb(224, 107, 255),
+        Color32::from_rgb(255, 200, 87),
+        Color32::from_rgb(196, 154, 108),
+        Color32::from_rgb(255, 138, 92),
+        Color32::from_rgb(138, 160, 255),
+        Color32::from_rgb(168, 208, 96),
+        Color32::from_rgb(125, 211, 192),
+        Color32::from_rgb(160, 168, 184),
+    ];
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Tokens {
@@ -157,6 +216,28 @@ impl Tokens {
             t.pick = badges;
         }
         t
+    }
+    /// These tokens as the frosted-glass look wears them: white-alpha buttons and fields, light ink, the warm accent.
+    pub fn glass(&self) -> Tokens {
+        let a = glass::white;
+        Tokens {
+            button: a(22),
+            button_border: a(52),
+            hover: a(40),
+            pressed: a(58),
+            tool_active: a(58),
+            inset: Color32::from_rgba_unmultiplied_const(12, 8, 24, 70),
+            field: Color32::from_rgba_unmultiplied_const(12, 8, 24, 90),
+            field_border: a(44),
+            divider: a(30),
+            text: glass::INK,
+            text_label: glass::INK_LABEL,
+            text_dim: glass::INK_DIM,
+            icon: glass::INK_LABEL,
+            accent: glass::ACCENT,
+            tools_accent: Some(glass::ACCENT),
+            ..*self
+        }
     }
     pub fn font(&self, size: f32) -> FontId {
         FontId::proportional(size)

@@ -95,6 +95,18 @@ pub enum Icon {
     FaceBox,
     /// Draw Face Region: a dashed box being drawn, a small face in it and a plus at its corner.
     FaceDraw,
+    /// File naming (the export. page): a page with a folded corner and two lines of name.
+    Naming,
+    /// Image sizing: a square with an arrow growing out of its corner.
+    Resize,
+    /// Output sharpening: a cut gem.
+    Gem,
+    /// Metadata: a circled c.
+    Copyright,
+    /// Watermark: a drop.
+    Drop,
+    /// Post-processing: a bolt.
+    Bolt,
 }
 
 struct Pen<'a> {
@@ -517,6 +529,29 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             pen.circle(10.0, 8.5, 2.4);
             pen.arc(10.0, 16.0, 4.5, 215.0, 325.0);
         }
+        Naming => {
+            pen.closed(&[(5.0, 2.5), (12.0, 2.5), (15.0, 5.5), (15.0, 17.5), (5.0, 17.5)]);
+            pen.line(&[(12.0, 2.5), (12.0, 5.5), (15.0, 5.5)]);
+            pen.line(&[(7.5, 9.5), (12.5, 9.5)]);
+            pen.line(&[(7.5, 12.5), (11.0, 12.5)]);
+        }
+        Resize => {
+            pen.rect(3.0, 8.0, 12.0, 17.0, 1.0);
+            pen.line(&[(10.5, 9.5), (17.0, 3.0)]);
+            pen.line(&[(12.5, 3.0), (17.0, 3.0), (17.0, 7.5)]);
+        }
+        Gem => {
+            pen.closed(&[(6.0, 3.5), (14.0, 3.5), (17.5, 8.0), (10.0, 17.0), (2.5, 8.0)]);
+            pen.line(&[(2.5, 8.0), (17.5, 8.0)]);
+            pen.line(&[(6.0, 3.5), (7.5, 8.0), (10.0, 17.0)]);
+            pen.line(&[(14.0, 3.5), (12.5, 8.0), (10.0, 17.0)]);
+        }
+        Copyright => {
+            pen.circle(10.0, 10.0, 7.5);
+            pen.arc(10.0, 10.0, 3.2, 45.0, 315.0);
+        }
+        Drop => pen.closed(&[(10.0, 2.5), (14.5, 8.5), (15.5, 12.0), (13.5, 15.8), (10.0, 17.5), (6.5, 15.8), (4.5, 12.0), (5.5, 8.5)]),
+        Bolt => pen.closed(&[(11.5, 2.5), (5.0, 11.0), (9.5, 11.0), (8.5, 17.5), (15.0, 8.5), (10.5, 8.5)]),
         FaceDraw => {
             for (a, b) in [((2.5, 2.5), (5.5, 2.5)), ((8.5, 2.5), (11.5, 2.5)), ((2.5, 2.5), (2.5, 5.5)), ((2.5, 8.5), (2.5, 11.5))] {
                 pen.line(&[a, b]);

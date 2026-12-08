@@ -487,6 +487,9 @@ pub struct AppSettings {
     /// clock.: times in the app's own text (the moment headers, a camera's clock offset) as 24 hour (`14:02`) or 12 hour
     /// (`2:02 pm`, the default; Bryan, 2026-12-07). See [`crate::clock`].
     pub clock_24h: bool,
+    /// look.: how the export. page's options pane looks — `classic.` (the app's colours) or `glass.` (frosted cards,
+    /// a warm accent; Bryan, 2026-12-07). The pane's own header has the same two buttons.
+    pub export_look: crate::theme::Look,
     pub grid_tint: bool,
     pub grid_rotate: bool,
     pub grid_tooltips: bool,
@@ -590,6 +593,7 @@ impl Default for AppSettings {
             grid_edit_badge: true,
             grid_capture_info: true,
             clock_24h: false,
+            export_look: crate::theme::Look::default(),
             grid_tint: true,
             grid_rotate: true,
             grid_tooltips: false,
