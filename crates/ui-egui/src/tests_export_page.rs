@@ -1085,7 +1085,15 @@ fn export_page_v2_is_classic_with_related_fields_side_by_side() {
         assert!(r[0] + r[2] <= col[0] + col[2] - 12.0, "{card} panel stays inside the column: {r:?} {col:?}");
     };
     let same_row = |h: &mut Headless, a: &str, b: &str| {
-        let (ra, rb) = (widget(h, a).unwrap_or_else(|| panic!("{a}")), widget(h, b).unwrap_or_else(|| panic!("{b}")));
+        // (both rects from ONE frame: a card that has just opened is still scrolling into place, and two frames apart the
+        // same row would read as 40 px apart)
+        let w = request(h, "ui.widgets", json!({}));
+        let find = |id: &str| -> [f64; 4] {
+            let r = w["result"].as_array().and_then(|l| l.iter().rev().find(|x| x["id"] == id)).and_then(|x| x["rect"].as_array());
+            let n = |i: usize| r.and_then(|r| r.get(i)).and_then(Value::as_f64).unwrap_or_else(|| panic!("{id}"));
+            [n(0), n(1), n(2), n(3)]
+        };
+        let (ra, rb) = (find(a), find(b));
         assert!((ra[1] + ra[3] / 2.0 - (rb[1] + rb[3] / 2.0)).abs() < 3.0, "{a} and {b} share a row: {ra:?} {rb:?}");
     };
     crate::export_look::set_open(&h.view.ctx, "");
