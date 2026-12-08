@@ -701,6 +701,10 @@ impl Shot {
     fn level(&self) -> f64 {
         self.shutter.map(f64::log2).unwrap_or(0.0) + f64::from(self.bias.unwrap_or(0.0))
     }
+    /// Seconds after this frame the next one may come and still be fired with it ([`RUN_GAP`], and its own exposure).
+    fn pause(&self) -> f64 {
+        RUN_GAP + self.shutter.unwrap_or(0.0).min(60.0)
+    }
     /// One body, lens and focal length, one treatment (colour / black & white) and orientation.
     fn same_rig(&self, o: &Shot) -> bool {
         self.folder == o.folder
@@ -813,6 +817,69 @@ fn spread(v: &[f64]) -> f64 {
     if hi >= lo { hi - lo } else { 0.0 }
 }
 
+/// What the AI search model (CLIP) says of how frames look (Bryan 2026-12-07: "have this also be used
+/// for the merge possibilities page"): the photos' embeddings from the library's search index, unit
+/// length, by photo. Used only where every frame it is asked about has one — a photo the index hasn't
+/// reached leaves the finder's decision as it was ([`Clips::alike`] and [`Clips::lowest`] say nothing).
+#[derive(Clone, Default, PartialEq)]
+pub struct Clips(HashMap<PhotoId, Arc<[f32]>>);
+
+impl std::fmt::Debug for Clips {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Clips({} embeddings)", self.0.len())
+    }
+}
+
+impl Clips {
+    /// `v` made unit length (empty or non-finite: not kept).
+    pub fn insert(&mut self, id: PhotoId, v: &[f32]) {
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if v.is_empty() || !n.is_finite() || n < 1e-6 {
+            return;
+        }
+        self.0.insert(id, v.iter().map(|x| x / n).collect());
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// The embeddings of `ids`, when every one of them has one (else none: a run the index has only half reached is
+    /// judged as it was before).
+    fn of_all(&self, ids: &[PhotoId]) -> Clips {
+        let got: HashMap<PhotoId, Arc<[f32]>> = ids.iter().filter_map(|id| self.0.get(id).map(|v| (*id, v.clone()))).collect();
+        if got.len() == ids.len() { Clips(got) } else { Clips::default() }
+    }
+    /// Cosine of two photos' embeddings (`None`: one has none).
+    pub fn cos(&self, a: PhotoId, b: PhotoId) -> Option<f32> {
+        let (x, y) = (self.0.get(&a)?, self.0.get(&b)?);
+        (x.len() == y.len()).then(|| x.iter().zip(y.iter()).map(|(p, q)| p * q).sum::<f32>()).filter(|c| c.is_finite())
+    }
+    /// The two photos look like one scene (`None`: no say).
+    pub fn alike(&self, a: PhotoId, b: PhotoId) -> bool {
+        self.cos(a, b).is_some_and(|c| c >= CLIP_ALIKE)
+    }
+    /// The lowest cosine between neighbouring frames of `photos` (in order), when every frame has an embedding.
+    pub fn lowest(&self, photos: &[PhotoId]) -> Option<f32> {
+        let mut lo: Option<f32> = None;
+        for w in photos.windows(2) {
+            let c = self.cos(*w.first()?, *w.get(1)?)?;
+            lo = Some(lo.map_or(c, |l| l.min(c)));
+        }
+        lo
+    }
+}
+
+/// CLIP image–image cosine at or above which two frames look like one scene (the moments finder's
+/// own link level for the same model; frames of one panorama, bracket or stack measured 0.8–1.0).
+pub const CLIP_ALIKE: f32 = 0.80;
+/// … below which two neighbouring frames of a found group look like different scenes: the group is dropped.
+pub const CLIP_APART: f32 = 0.60;
+/// Seconds two frames that look alike may be apart and still be one run (a handheld panorama's frames
+/// 6–18 s apart; the 5 s of [`RUN_GAP`] alone cut them in two).
+pub const CLIP_GAP: f64 = 20.0;
+
 /// A found merge, before it is stored.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Candidate {
@@ -828,6 +895,8 @@ pub struct Candidate {
 pub struct Look {
     folder: String,
     shots: Vec<Shot>,
+    /// What the AI search model says of these frames (empty: nothing, or [`MergePrefs::clip`] off).
+    clips: Clips,
 }
 
 impl Look {
@@ -870,17 +939,23 @@ const MAX_RUN: usize = 60;
 /// Step 1: read the photos `ids` (and the groups already found: their frames are never suggested
 /// again) into runs fired close together, as a [`Plan`].
 pub fn plan(cat: &Catalog, ids: &[PhotoId]) -> Plan {
-    plan_except(cat, ids, &[], false)
+    plan_except(cat, ids, &[], false, &Clips::default())
 }
 
 /// [`plan`] that also looks for `sequence.` groups.
 pub fn plan_with_sequences(cat: &Catalog, ids: &[PhotoId]) -> Plan {
-    plan_except(cat, ids, &[], true)
+    plan_except(cat, ids, &[], true, &Clips::default())
+}
+
+/// [`plan`] with what the AI search model says of the frames (`clips`: [`Session::merge_clips`]; empty is [`plan`]).
+pub fn plan_with_clips(cat: &Catalog, ids: &[PhotoId], sequences: bool, clips: &Clips) -> Plan {
+    plan_except(cat, ids, &[], sequences, clips)
 }
 
 /// [`plan`], the groups `replacing` (ids) left out of those whose frames are skipped; `sequences`:
-/// also look for `sequence.` groups.
-fn plan_except(cat: &Catalog, ids: &[PhotoId], replacing: &[String], sequences: bool) -> Plan {
+/// also look for `sequence.` groups. With `clips`, runs whose neighbouring frames look alike (CLIP) join across a
+/// longer pause ([`CLIP_GAP`]) to be looked at together: what metadata alone is sure of keeps the time it had.
+fn plan_except(cat: &Catalog, ids: &[PhotoId], replacing: &[String], sequences: bool, clips: &Clips) -> Plan {
     let taken: HashSet<PhotoId> =
         groups(cat).iter().filter(|g| !replacing.contains(&g.id)).flat_map(|g| g.all_frames().iter().copied().chain(g.result)).collect();
     let mut shots: Vec<Shot> = ids.iter().filter(|id| !taken.contains(id)).filter_map(|id| cat.photo(*id)).filter_map(|p| shot(p)).collect();
@@ -894,67 +969,98 @@ fn plan_except(cat: &Catalog, ids: &[PhotoId], replacing: &[String], sequences: 
     });
     shots.dedup_by_key(|s| s.id);
     let mut out = Plan { sequences, ..Plan::default() };
+    // the runs fired back to back (a lone frame too: with the clips it may join the next run)
+    let mut runs: Vec<&[Shot]> = Vec::new();
     let mut start = 0;
     for i in 1..=shots.len() {
         let breaks = match (shots.get(i - 1), shots.get(i)) {
-            (Some(a), Some(b)) => {
-                let gap = RUN_GAP + a.shutter.unwrap_or(0.0).min(60.0);
-                !a.same_rig(b) || b.t - a.t > gap || b.t < a.t || i - start >= MAX_RUN
-            }
+            (Some(a), Some(b)) => !a.same_rig(b) || b.t - a.t > a.pause() || b.t < a.t || i - start >= MAX_RUN,
             _ => true,
         };
         if breaks {
-            if let Some(run) = shots.get(start..i)
-                && run.len() >= 2
-            {
-                plan_run(run, &mut out);
+            if let Some(run) = shots.get(start..i) {
+                runs.push(run);
             }
             start = i;
         }
     }
+    // metadata first: what a run is sure of by itself is taken as it was; the rest is looked at, joined (with the
+    // clips) to the next run when its first frame looks like this one's last, taken a little later (a handheld
+    // panorama's slow frame)
+    let mut open: Vec<Shot> = Vec::new();
+    for run in &runs {
+        if run.len() >= 2
+            && let Some(c) = sure_run(run)
+        {
+            flush_open(&mut open, clips, &mut out);
+            out.sure.push(c);
+            continue;
+        }
+        let bridges = match (open.last(), run.first()) {
+            (Some(a), Some(b)) => {
+                b.t >= a.t && b.t - a.t <= CLIP_GAP && a.same_rig(b) && clips.alike(a.id, b.id) && open.len() + run.len() <= MAX_RUN
+            }
+            _ => false,
+        };
+        if !bridges {
+            flush_open(&mut open, clips, &mut out);
+        }
+        open.extend(run.iter().cloned());
+    }
+    flush_open(&mut open, clips, &mut out);
     out
 }
 
-fn plan_run(run: &[Shot], out: &mut Plan) {
-    let folder = run.first().map(|s| s.folder.clone()).unwrap_or_default();
-    let ids: Vec<PhotoId> = run.iter().map(|s| s.id).collect();
-    if let Some(first) = run.first() {
-        // a lone bracket the camera stepped (exposure compensation): nothing else to look at
-        let biases: Vec<f64> = run.iter().filter_map(|s| s.bias).map(f64::from).collect();
-        let distinct = |v: &[f64], step: f64| v.iter().enumerate().all(|(i, a)| v.iter().skip(i + 1).all(|b| (a - b).abs() >= step));
-        let levels: Vec<f64> = run.iter().map(Shot::level).collect();
-        if run.len() <= MAX_BRACKET
-            && run.iter().all(|s| s.same_base(first))
-            && biases.len() == run.len()
-            && distinct(&biases, 0.25)
-            && distinct(&levels, 0.25)
-            && spread(&biases) >= MIN_SPREAD
-            // a bracket is fired back to back (two shots seconds apart are two photos)
-            && run.windows(2).all(|w| w[1].t - w[0].t <= BRACKET_GAP + w[0].shutter.unwrap_or(0.0).min(30.0))
-        {
-            out.sure.push(Candidate {
-                kind: MergeType::Hdr,
-                photos: ids,
-                folder,
-                confidence: Confidence::Sure,
-                reasons: vec![span_text(run), exposures_text(run), "the camera stepped the exposure (bracketing)".into()],
-            });
-            return;
-        }
-        // one exposure, focused at three distances or more the camera recorded
-        let dists: Vec<f32> = run.iter().filter_map(|s| s.dist).collect();
-        if run.len() >= 3 && dists.len() == run.len() && run.iter().all(|s| s.same_exposure(first)) && distinct_dists(&dists) >= 3 {
-            out.sure.push(Candidate {
-                kind: MergeType::Stack,
-                photos: ids,
-                folder,
-                confidence: Confidence::Sure,
-                reasons: vec![span_text(run), focus_text(&dists), "one exposure".into()],
-            });
-            return;
-        }
+/// The run `open` (frames fired back to back, or joined across a pause by the clips) as a [`Look`], when it holds two
+/// frames or more.
+fn flush_open(open: &mut Vec<Shot>, clips: &Clips, out: &mut Plan) {
+    if open.len() >= 2 {
+        let folder = open.first().map(|s| s.folder.clone()).unwrap_or_default();
+        let ids: Vec<PhotoId> = open.iter().map(|s| s.id).collect();
+        out.looks.push(Look { folder, shots: std::mem::take(open), clips: clips.of_all(&ids) });
     }
-    out.looks.push(Look { folder, shots: run.to_vec() });
+    open.clear();
+}
+
+/// What the metadata of a run fired back to back says for sure (no pixels): a bracket the camera stepped, or one
+/// exposure focused at three distances or more.
+fn sure_run(run: &[Shot]) -> Option<Candidate> {
+    let first = run.first()?;
+    let folder = first.folder.clone();
+    let ids: Vec<PhotoId> = run.iter().map(|s| s.id).collect();
+    // a lone bracket the camera stepped (exposure compensation): nothing else to look at
+    let biases: Vec<f64> = run.iter().filter_map(|s| s.bias).map(f64::from).collect();
+    let distinct = |v: &[f64], step: f64| v.iter().enumerate().all(|(i, a)| v.iter().skip(i + 1).all(|b| (a - b).abs() >= step));
+    let levels: Vec<f64> = run.iter().map(Shot::level).collect();
+    if run.len() <= MAX_BRACKET
+        && run.iter().all(|s| s.same_base(first))
+        && biases.len() == run.len()
+        && distinct(&biases, 0.25)
+        && distinct(&levels, 0.25)
+        && spread(&biases) >= MIN_SPREAD
+        // a bracket is fired back to back (two shots seconds apart are two photos)
+        && run.windows(2).all(|w| w[1].t - w[0].t <= BRACKET_GAP + w[0].shutter.unwrap_or(0.0).min(30.0))
+    {
+        return Some(Candidate {
+            kind: MergeType::Hdr,
+            photos: ids,
+            folder,
+            confidence: Confidence::Sure,
+            reasons: vec![span_text(run), exposures_text(run), "the camera stepped the exposure (bracketing)".into()],
+        });
+    }
+    // one exposure, focused at three distances or more the camera recorded
+    let dists: Vec<f32> = run.iter().filter_map(|s| s.dist).collect();
+    if run.len() >= 3 && dists.len() == run.len() && run.iter().all(|s| s.same_exposure(first)) && distinct_dists(&dists) >= 3 {
+        return Some(Candidate {
+            kind: MergeType::Stack,
+            photos: ids,
+            folder,
+            confidence: Confidence::Sure,
+            reasons: vec![span_text(run), focus_text(&dists), "one exposure".into()],
+        });
+    }
+    None
 }
 
 fn distinct_dists(d: &[f32]) -> usize {
@@ -1620,7 +1726,14 @@ pub fn decide_with(look: &Look, thumbs: &HashMap<PhotoId, Thumb>, with_sequences
     // followed a subject reads "different" as a link but is one scene all the same)
     let seen_of = |a: usize, b: usize| -> Option<(Link, bool)> {
         match (s.get(a).and_then(|x| thumbs.get(&x.id)), s.get(b).and_then(|x| thumbs.get(&x.id))) {
-            (Some(x), Some(y)) => Some(seen_pair(x, y)),
+            (Some(x), Some(y)) => {
+                let (l, one_scene) = seen_pair(x, y);
+                // the AI search model: a shifted pairing whose frames look like different scenes (the features matched
+                // on something they share, a wall, a crowd) is no panorama link: the frame next to it starts another
+                let apart = l.rel == Relation::Shifted
+                    && matches!((s.get(a), s.get(b)), (Some(p), Some(q)) if look.clips.cos(p.id, q.id).is_some_and(|c| c < CLIP_APART));
+                Some(if apart { (Link::NONE, false) } else { (l, one_scene) })
+            }
             _ => None,
         }
     };
@@ -1698,8 +1811,15 @@ pub fn decide_with(look: &Look, thumbs: &HashMap<PhotoId, Thumb>, with_sequences
             // not when the scene was shot again around it (a sequence): the frames next to the chain
             // (two frames alone: the ones next to them in the chain too) are one scene as well
             if !links_ab.iter().all(|l| l.clean) {
-                let before = pos.get(a).and_then(|p| p.frames.first()).and_then(|f| f.checked_sub(1)).and_then(|k| links.get(k).copied().flatten());
-                let after = pos.get(b).and_then(|p| p.frames.last()).and_then(|k| links.get(*k).copied().flatten());
+                // (a frame only the AI search joined across a pause is not "shot again around it")
+                let near = |k: usize| matches!((s.get(k), s.get(k + 1)), (Some(x), Some(y)) if y.t - x.t <= x.pause());
+                let before = pos
+                    .get(a)
+                    .and_then(|p| p.frames.first())
+                    .and_then(|f| f.checked_sub(1))
+                    .filter(|k| near(*k))
+                    .and_then(|k| links.get(k).copied().flatten());
+                let after = pos.get(b).and_then(|p| p.frames.last()).filter(|k| near(**k)).and_then(|k| links.get(*k).copied().flatten());
                 let edge = |l: Option<Link>, at_end: bool| l.filter(|_| b == a + 1 || at_end);
                 if edge(before, a == i).into_iter().chain(edge(after, b == j)).any(|l| l.rel != Relation::Different) {
                     continue;
@@ -1722,6 +1842,17 @@ pub fn decide_with(look: &Look, thumbs: &HashMap<PhotoId, Thumb>, with_sequences
             }
         }
         i = j + 1;
+    }
+    // the AI search model says how alike the frames of each group look
+    if !look.clips.is_empty() {
+        for c in &mut out {
+            if let Some(lo) = look.clips.lowest(&c.photos) {
+                c.reasons.push(format!(
+                    "the AI search sees one scene: neighbouring frames look {} % alike or more",
+                    (lo * 100.0).floor().clamp(0.0, 100.0) as i64
+                ));
+            }
+        }
     }
     if with_sequences {
         let taken: HashSet<PhotoId> = out.iter().flat_map(|c| c.photos.iter().copied()).collect();
@@ -1749,7 +1880,9 @@ fn sequences(look: &Look, links: &[Option<Link>], related: &[bool], taken: &Hash
             continue;
         }
         let mut j = i;
-        while j + 1 < s.len() && free(j + 1) && related.get(j).copied().unwrap_or(false) {
+        // (fired back to back: a pause the AI search bridged for a panorama is not one)
+        let back_to_back = |k: usize| matches!((s.get(k), s.get(k + 1)), (Some(a), Some(b)) if b.t - a.t <= a.pause());
+        while j + 1 < s.len() && free(j + 1) && related.get(j).copied().unwrap_or(false) && back_to_back(j) {
             j += 1;
         }
         if j + 1 - i >= MIN_SEQUENCE {
@@ -1835,7 +1968,8 @@ fn joins(s: &[Shot], frames: &[usize], f: usize, link: Option<&Link>) -> bool {
     };
     let flat = frames.iter().filter_map(|i| s.get(*i)).all(|x| x.same_exposure(first));
     if link.is_some() && flat && new.same_exposure(first) {
-        return true;
+        // (a burst or focus stack is fired back to back, not across a pause the AI search bridged for a panorama)
+        return new.t - last.t <= last.pause();
     }
     if frames.len() >= MAX_BRACKET || !new.same_base(first) || (frames.len() >= 2 && flat) {
         return false;
@@ -2075,7 +2209,8 @@ impl Session {
     /// What the finder finds among `ids`, to the end (no groups stored): [`plan`], then each
     /// run's frames looked at ([`look_all`]).
     pub fn merge_find_candidates(&mut self, ids: &[PhotoId]) -> Vec<Candidate> {
-        let mut plan = plan_except(&self.catalog, ids, &[], self.merge_prefs.sequence.find);
+        let clips = self.merge_clips(ids);
+        let mut plan = plan_except(&self.catalog, ids, &[], self.merge_prefs.sequence.find, &clips);
         plan.sequences = self.merge_prefs.sequence.find;
         look_all(&plan, |id| self.source_now(id, crate::media::SourceLevel::Thumb).ok().and_then(|img| Thumb::of(&img)), || false)
             .map(|(f, _)| f)
@@ -2083,7 +2218,8 @@ impl Session {
     }
 
     fn merge_find_ids(&mut self, ids: &[PhotoId], background: bool, scanned: BTreeMap<String, u64>, replacing: Vec<String>) -> Result<Value> {
-        let plan = plan_except(&self.catalog, ids, &replacing, self.merge_prefs.sequence.find);
+        let clips = self.merge_clips(ids);
+        let plan = plan_except(&self.catalog, ids, &replacing, self.merge_prefs.sequence.find, &clips);
         let load = plan.to_load();
         if !background || load.is_empty() {
             let (found, looked) =
@@ -2120,6 +2256,27 @@ impl Session {
         let generation = self.library_generation();
         self.merge_find_job = Some(FindJob { rx, cancel, generation, scanned, replacing, total });
         Ok(json!({"queued": total, "background": true}))
+    }
+
+    /// What the AI search model says of the frames of `ids`: their embeddings from the library's search index
+    /// ([`MergePrefs::clip`]; empty when it is off, the index isn't built, or a photo isn't in it yet — those
+    /// frames are judged as before).
+    pub fn merge_clips(&mut self, ids: &[PhotoId]) -> Clips {
+        let mut out = Clips::default();
+        if !self.merge_prefs.clip || !self.vision_dir().join("search.lcidx").exists() {
+            return out;
+        }
+        let Ok(index) = self.search_index() else { return out };
+        let idx = index.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if idx.is_empty() {
+            return out;
+        }
+        for id in ids {
+            if let Some(e) = self.catalog.photo(*id).and_then(|p| idx.get(&crate::media::content_key(p))) {
+                out.insert(*id, &e.0);
+            }
+        }
+        out
     }
 
     /// A finder run is looking.
@@ -2790,7 +2947,7 @@ mod tests {
                 orientation: lightcraft_geom::Orientation::Normal,
             })
             .collect();
-        Look { folder: "/s".into(), shots }
+        Look { folder: "/s".into(), shots, clips: Clips::default() }
     }
 
     /// The scene `ev` stops brighter.
@@ -3190,6 +3347,148 @@ mod tests {
         assert!(!Pair { inliers: 26, matches: 43, ..p }.verified());
         assert!(!Pair { cover: 0.33, ..p }.verified());
         assert!(!Pair { ncc: 0.05, ..p }.verified());
+    }
+
+    /// Embeddings for the tests: `(photo, vector)`; vectors along one direction look alike (cosine 1), at right angles
+    /// nothing alike (0).
+    fn clips_of(ids: &[(u64, &[f32])]) -> Clips {
+        let mut c = Clips::default();
+        for (id, v) in ids {
+            c.insert(PhotoId(*id), v);
+        }
+        c
+    }
+
+    /// The AI search model (CLIP) as evidence (Bryan 2026-12-07): frames that look alike stay one run across a longer
+    /// pause, one that looks like another scene stays out, and with no embeddings (the index isn't built, or doesn't
+    /// reach a frame) the finder is exactly what it was.
+    #[test]
+    fn clip_bridges_a_pause_between_frames_that_look_alike_and_never_changes_the_rest() {
+        let mut cat = Catalog::new();
+        let a = photo(&mut cat, "a.dng", "2026-11-01T10:00:00", "1/250", None);
+        let b = photo(&mut cat, "b.dng", "2026-11-01T10:00:02", "1/250", None);
+        // 9 s later (a handheld panorama's slow third frame; RUN_GAP alone cuts here)
+        let c = photo(&mut cat, "c.dng", "2026-11-01T10:00:11", "1/250", None);
+        // 40 s later: another picture, whatever it looks like
+        let d = photo(&mut cat, "d.dng", "2026-11-01T10:00:51", "1/250", None);
+        let ids = [a, b, c, d];
+        let none = plan_with_clips(&cat, &ids, false, &Clips::default());
+        assert_eq!(none, plan(&cat, &ids), "no embeddings: the plan is what it was");
+        let runs = |p: &Plan| p.looks.iter().map(|l| l.photos()).collect::<Vec<_>>();
+        assert_eq!(runs(&none), vec![vec![a, b]], "{none:?}");
+        // all four look alike: c joins the run (9 s <= CLIP_GAP), d is too far
+        let alike = clips_of(&[(a.0, &[1.0, 0.0]), (b.0, &[1.0, 0.1]), (c.0, &[1.0, 0.2]), (d.0, &[1.0, 0.0])]);
+        let with = plan_with_clips(&cat, &ids, false, &alike);
+        assert_eq!(runs(&with), vec![vec![a, b, c]], "{with:?}");
+        // c looks like another scene: it stays out
+        let other = clips_of(&[(a.0, &[1.0, 0.0]), (b.0, &[1.0, 0.1]), (c.0, &[0.0, 1.0])]);
+        assert_eq!(runs(&plan_with_clips(&cat, &ids, false, &other)), vec![vec![a, b]]);
+        // a frame the index hasn't reached: the run is judged as it was, with no embeddings at all (c, with none,
+        // cannot join: nothing says it looks like b)
+        let partial = clips_of(&[(a.0, &[1.0, 0.0])]);
+        assert_eq!(plan_with_clips(&cat, &ids, false, &partial), none);
+        assert_eq!(runs(&plan_with_clips(&cat, &ids, false, &clips_of(&[(a.0, &[1.0, 0.0]), (b.0, &[1.0, 0.1])]))), runs(&none));
+        // every frame of the run has one: they go with the look
+        let both = plan_with_clips(&cat, &ids, false, &clips_of(&[(a.0, &[1.0, 0.0]), (b.0, &[1.0, 0.1]), (c.0, &[0.0, 1.0])]));
+        assert_eq!(both.looks[0].clips.len(), 2);
+    }
+
+    /// A bracket the camera stepped, and a focus stack its recorded distances show, are sure of their own accord:
+    /// a pause the embeddings bridged never feeds them (they rest on shots fired back to back).
+    #[test]
+    fn clip_never_bridges_a_pause_into_what_metadata_alone_is_sure_of() {
+        let mut cat = Catalog::new();
+        let a = photo(&mut cat, "a.dng", "2026-11-01T10:00:00", "1/125", Some(0.0));
+        let b = photo(&mut cat, "b.dng", "2026-11-01T10:00:01", "1/500", Some(-2.0));
+        // another exposure, 12 s later: not a third frame of the bracket
+        let c = photo(&mut cat, "c.dng", "2026-11-01T10:00:13", "1/30", Some(2.0));
+        let ids = [a, b, c];
+        let alike = clips_of(&[(a.0, &[1.0, 0.0]), (b.0, &[1.0, 0.0]), (c.0, &[1.0, 0.0])]);
+        let p = plan_with_clips(&cat, &ids, false, &alike);
+        let plain = plan(&cat, &ids);
+        assert_eq!(p.sure, plain.sure, "the bracket the camera stepped stays what it was: {:?}", p.sure);
+        assert_eq!(p.sure.len(), 1);
+        assert_eq!(p.sure[0].photos, vec![a, b]);
+        assert!(p.looks.is_empty(), "c, alone, has nothing to join: {:?}", p.looks);
+    }
+
+    /// A shifted pairing the features confirmed between frames that look like different scenes is no panorama link.
+    #[test]
+    fn clip_cuts_a_panorama_link_between_frames_of_different_scenes() {
+        let t = |img: &Rgb32f| Thumb::of(img).unwrap();
+        let mut thumbs = HashMap::new();
+        for (k, id) in [11u64, 12, 13].iter().enumerate() {
+            thumbs.insert(PhotoId(*id), t(&scene(480, 320, 150.0 * k as f32, false, false)));
+        }
+        let mut pano = run_of(&[(11, 0.0, "1/250", None), (12, 2.0, "1/250", None), (13, 4.0, "1/250", None)]);
+        let all = (MergeType::Pano, pano.photos());
+        // no embeddings: found, as before, with no word of the AI search
+        let plain = decide(&pano, &thumbs);
+        assert_eq!(kinds(&plain), vec![all.clone()]);
+        assert!(plain[0].reasons.iter().all(|r| !r.contains("AI search")), "{:?}", plain[0].reasons);
+        // every frame looks like the others: found, and it says so
+        pano.clips = clips_of(&[(11, &[1.0, 0.0]), (12, &[1.0, 0.3]), (13, &[1.0, 0.6])]);
+        let alike = decide(&pano, &thumbs);
+        assert_eq!(kinds(&alike), vec![all.clone()]);
+        assert!(alike[0].reasons.iter().any(|r| r.starts_with("the AI search sees one scene")), "{:?}", alike[0].reasons);
+        // the third frame looks like another scene though the features matched: it is not part of the panorama
+        pano.clips = clips_of(&[(11, &[1.0, 0.0]), (12, &[1.0, 0.3]), (13, &[0.0, 1.0])]);
+        let cut = kinds(&decide(&pano, &thumbs));
+        assert!(cut.iter().all(|(_, ps)| !ps.contains(&PhotoId(13))), "the other scene stays out: {cut:?}");
+        // a frame without an embedding: that pairing is judged as before
+        pano.clips = clips_of(&[(11, &[1.0, 0.0]), (12, &[1.0, 0.3])]);
+        assert_eq!(kinds(&decide(&pano, &thumbs)), vec![all]);
+    }
+
+    #[test]
+    fn clips_are_unit_length_and_say_nothing_without_both_frames() {
+        let c = clips_of(&[(1, &[3.0, 4.0]), (2, &[4.0, 3.0]), (3, &[]), (4, &[f32::NAN, 1.0])]);
+        assert_eq!(c.len(), 2, "an empty or non-finite embedding is not kept");
+        let v = c.cos(PhotoId(1), PhotoId(2)).unwrap();
+        assert!((v - 0.96).abs() < 1e-5, "{v}");
+        assert!(c.alike(PhotoId(1), PhotoId(2)));
+        assert_eq!(c.cos(PhotoId(1), PhotoId(9)), None);
+        assert!(!c.alike(PhotoId(1), PhotoId(9)));
+        assert_eq!(c.lowest(&[PhotoId(1), PhotoId(2)]), c.cos(PhotoId(1), PhotoId(2)));
+        assert_eq!(c.lowest(&[PhotoId(1), PhotoId(2), PhotoId(9)]), None, "a frame without one: no say");
+        assert_eq!(c.lowest(&[PhotoId(1)]), None);
+        // two embeddings of different lengths never compare
+        let d = clips_of(&[(1, &[1.0, 0.0]), (2, &[1.0, 0.0, 0.0])]);
+        assert_eq!(d.cos(PhotoId(1), PhotoId(2)), None);
+    }
+
+    /// The session reads the frames' embeddings from the library's search index, only when Settings ▸ merge. ▸ ai.look.
+    /// is on and the index exists; a photo it hasn't reached has none (and the finder then judges it as before).
+    #[test]
+    fn merge_clips_come_from_the_search_index_only_when_asked() {
+        use lightcraft_vision::index::{Embedding, Store};
+        let dir = std::env::temp_dir().join(format!("lc-mergeclip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::new();
+        s.vision.dir = Some(dir.clone());
+        let a = photo(&mut s.catalog, "a.dng", "2026-11-01T10:00:00", "1/250", None);
+        let b = photo(&mut s.catalog, "b.dng", "2026-11-01T10:00:02", "1/250", None);
+        let ids = [a, b];
+        // no index yet: nothing, and none is made
+        s.merge_prefs.clip = true;
+        assert!(s.merge_clips(&ids).is_empty());
+        assert!(!dir.join("search.lcidx").exists(), "asking for embeddings never creates the index");
+        {
+            let mut store: Store<Embedding> = Store::open(&dir.join("search.lcidx"), crate::vision::SEARCH_TAG).unwrap();
+            store.put(&crate::media::content_key(s.catalog.photo(a).unwrap()), Embedding(vec![3.0, 4.0])).unwrap();
+            store.sync().unwrap();
+        }
+        // off: nothing, though the index holds one
+        s.merge_prefs.clip = false;
+        assert!(s.merge_clips(&ids).is_empty());
+        // on: the photo the index reached, unit length; the other has none
+        s.merge_prefs.clip = true;
+        let c = s.merge_clips(&ids);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c.cos(a, a), Some(1.0));
+        assert_eq!(c.cos(a, b), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

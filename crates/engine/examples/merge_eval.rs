@@ -185,7 +185,8 @@ impl Frames {
     }
     /// The finder on `ids` (with these cached frames).
     fn find(&mut self, s: &mut Session, ids: &[PhotoId]) -> Vec<Candidate> {
-        let plan = merge_find::plan(&s.catalog, ids);
+        let clips = s.merge_clips(ids);
+        let plan = merge_find::plan_with_clips(&s.catalog, ids, false, &clips);
         merge_find::look_all(&plan, |id| self.thumb(s, id), || false).map(|(f, _)| f).unwrap_or_default()
     }
 }
@@ -194,7 +195,9 @@ fn pairs(f: &mut Frames, s: &mut Session, ids: &[PhotoId]) {
     let mut ids = ids.to_vec();
     ids.sort_by(|a, b| secs(&s.catalog, *a).unwrap_or(0.0).total_cmp(&secs(&s.catalog, *b).unwrap_or(0.0)));
     let thumbs: BTreeMap<u64, Option<Thumb>> = ids.iter().map(|id| (id.0, f.thumb(s, *id))).collect();
+    let clips = s.merge_clips(&ids);
     for w in ids.windows(2) {
+        let cos = clips.cos(w[0], w[1]).map_or(String::new(), |c| format!(" | clip {c:.2}"));
         let (Some(Some(a)), Some(Some(b))) = (thumbs.get(&w[0].0), thumbs.get(&w[1].0)) else {
             println!("    {} → {}: no thumbnail", w[0].0, w[1].0);
             continue;
@@ -203,7 +206,7 @@ fn pairs(f: &mut Frames, s: &mut Session, ids: &[PhotoId]) {
         let dt = secs(&s.catalog, w[1]).unwrap_or(0.0) - secs(&s.catalog, w[0]).unwrap_or(0.0);
         match merge_find::verify(a, b) {
             Some(p) => println!(
-                "    {} → {} ({dt:.1} s, {}×{} feat {}/{}): matches {:3} inliers {:3} shift ({:+.3}, {:+.3}) overlap {:.2} scale {:.3} turn {:+.1}° ncc {:.2} cover {:.2} fixed {} agree {:.2} → {:?} | old {:?} {:.2}",
+                "    {} → {} ({dt:.1} s, {}×{} feat {}/{}): matches {:3} inliers {:3} shift ({:+.3}, {:+.3}) overlap {:.2} scale {:.3} turn {:+.1}° ncc {:.2} cover {:.2} fixed {} agree {:.2} → {:?} | old {:?} {:.2}{}",
                 w[0].0,
                 w[1].0,
                 a.work.width,
@@ -223,10 +226,11 @@ fn pairs(f: &mut Frames, s: &mut Session, ids: &[PhotoId]) {
                 p.agree,
                 merge_find::relation(a, b),
                 old.rel,
-                old.score
+                old.score,
+                cos
             ),
             None => println!(
-                "    {} → {} ({dt:.1} s): no fit ({}×{} vs {}×{}, feat {}/{}) | old {:?}",
+                "    {} → {} ({dt:.1} s): no fit ({}×{} vs {}×{}, feat {}/{}) | old {:?}{}",
                 w[0].0,
                 w[1].0,
                 a.work.width,
@@ -235,7 +239,8 @@ fn pairs(f: &mut Frames, s: &mut Session, ids: &[PhotoId]) {
                 b.work.height,
                 a.feat.len(),
                 b.feat.len(),
-                old.rel
+                old.rel,
+                cos
             ),
         }
     }
@@ -354,6 +359,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("usage: merge_eval <catalog.snap copy> [truth.json] [--make-truth OUT] [--lr|--lr-panos|--lr-hdr] [--quiet]".into());
     };
     let (cat, groups) = load_catalog(snap)?;
+    if flag("--folders") {
+        // every folder: photos, and the groups the catalog holds for it (open / merged / sent back)
+        let mut by: BTreeMap<String, [usize; 4]> = BTreeMap::new();
+        for p in cat.photos().filter(|p| p.in_library()) {
+            if let Some(f) = lightcraft_catalog::folder_of(p) {
+                by.entry(f).or_default()[0] += 1;
+            }
+        }
+        for g in &groups {
+            let e = by.entry(g.folder.clone()).or_default();
+            e[match g.state {
+                merge_find::GroupState::Open => 1,
+                merge_find::GroupState::Merged => 2,
+                merge_find::GroupState::Dismissed => 3,
+            }] += 1;
+        }
+        let mut v: Vec<_> = by.into_iter().collect();
+        v.sort_by(|a, b| b.1[0].cmp(&a.1[0]));
+        for (f, [n, o, m, d]) in v {
+            println!("{n:6} photos  open {o:3} merged {m:3} sentback {d:3}  {f}");
+        }
+        return Ok(());
+    }
     if let Some(pat) = value("--names") {
         let pat = pat.to_ascii_lowercase();
         for p in cat.photos().filter(|p| p.file_name.to_ascii_lowercase().contains(&pat)) {
@@ -409,6 +437,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let made_here: Vec<PhotoId> = groups.iter().filter_map(|g| g.result).collect();
     let mut s = Session::new().with_fs();
     s.catalog = cat;
+    // MERGE_EVAL_CLIP=<a library's vision folder (search.lcidx)>: the finder also asks the AI search model
+    if let Some(d) = std::env::var_os("MERGE_EVAL_CLIP") {
+        s.vision.dir = Some(d.into());
+        s.merge_prefs.clip = true;
+    }
     let mut f = Frames {
         cache: std::env::var("MERGE_EVAL_CACHE").ok().inspect(|d| {
             let _ = std::fs::create_dir_all(d);
@@ -419,6 +452,80 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         missing: Default::default(),
         mem: HashMap::new(),
     };
+    // --folder PAT [--json OUT]: the finder over every photo of the folders whose path holds PAT (what merge.find does
+    // on them); the groups it finds, printed and written as JSON (with MERGE_EVAL_CLIP: with the AI search model too)
+    if let Some(pat) = value("--folder") {
+        let pat = pat.to_ascii_lowercase();
+        let ids: Vec<PhotoId> = s
+            .catalog
+            .photos()
+            .filter(|p| p.in_library() && lightcraft_catalog::folder_of(p).is_some_and(|f| f.to_ascii_lowercase().contains(&pat)))
+            .map(|p| p.id)
+            .collect();
+        if let Some(o) = value("--ids-out") {
+            std::fs::write(o, serde_json::to_string(&ids.iter().map(|i| i.0).collect::<Vec<_>>())?)?;
+            return Ok(());
+        }
+        let clips = s.merge_clips(&ids);
+        let mut plan = merge_find::plan_with_clips(&s.catalog, &ids, flag("--sequences"), &clips);
+        plan.sequences = flag("--sequences");
+        // --show ID: the run holding that photo, and what the finder makes of it alone
+        if let Some(id) = value("--show").and_then(|v| v.parse::<u64>().ok()) {
+            for l in plan.looks.iter().filter(|l| l.photos().contains(&PhotoId(id))) {
+                let ps = l.photos();
+                let ts: Vec<String> = ps.iter().map(|p| format!("{}@{:.0}", p.0, secs(&s.catalog, *p).unwrap_or(0.0) % 10000.0)).collect();
+                println!("run {}", ts.join(" "));
+                let one = merge_find::Plan { looks: vec![l.clone()], ..Default::default() };
+                let (c, _) = merge_find::look_all(&one, |id| f.thumb(&mut s, id), || false).unwrap_or_default();
+                for c in c {
+                    println!(
+                        "  -> {} {} {:?} {}",
+                        c.kind.id(),
+                        c.confidence.id(),
+                        c.photos.iter().map(|p| p.0).collect::<Vec<_>>(),
+                        c.reasons.join("; ")
+                    );
+                }
+                for w in ps.windows(2) {
+                    if let (Some(a), Some(b)) = (f.thumb(&mut s, w[0]), f.thumb(&mut s, w[1])) {
+                        println!("  {} -> {} cos {:?} {:?}", w[0].0, w[1].0, clips.cos(w[0], w[1]), merge_find::seen(&a, &b));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        let (found, _) = merge_find::look_all(&plan, |id| f.thumb(&mut s, id), || false).unwrap_or_default();
+        println!(
+            "{} photos, {} with a search embedding, {} runs looked at, {} sure by metadata: {} groups in {:.0} s",
+            ids.len(),
+            clips.len(),
+            plan.looks.len(),
+            plan.sure.len(),
+            found.len(),
+            t0.elapsed().as_secs_f64()
+        );
+        let mut out = Vec::new();
+        for c in &found {
+            let ps: Vec<u64> = c.photos.iter().map(|p| p.0).collect();
+            let low = clips.lowest(&c.photos);
+            println!(
+                "{:8} {:6} {:?} {} | {}",
+                c.kind.id(),
+                c.confidence.id(),
+                ps,
+                low.map_or(String::new(), |v| format!("clip≥{v:.2}")),
+                c.reasons.join("; ")
+            );
+            out.push(
+                json!({"kind": c.kind.id(), "confidence": c.confidence.id(), "photos": ps, "folder": c.folder, "clipLow": low, "reasons": c.reasons}),
+            );
+        }
+        if let Some(o) = value("--json") {
+            std::fs::write(o, serde_json::to_string_pretty(&out)?)?;
+        }
+        return Ok(());
+    }
     let mut rows: Vec<Value> = match &truth_path {
         Some(p) => serde_json::from_str(&std::fs::read_to_string(p)?)?,
         None => Vec::new(),
