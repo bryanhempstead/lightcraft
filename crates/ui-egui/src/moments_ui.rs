@@ -1,5 +1,5 @@
 //! `moments.` in the library (Bryan, 2026-12-07): the grid keeps time order but the photos of one thing that was
-//! happening — from every camera — sit together under a `rings. 2:02 pm` header ([`crate::clock`] draws the time in
+//! happening — from every camera — sit together under a `getting ready. 2:02 pm` header ([`crate::clock`] draws the time in
 //! the user's clock).
 //!
 //! - **moments.** ([`checkbox`]): the box at the left of the grid header (`view.moments`); turning it on also sorts by
@@ -114,8 +114,10 @@ pub fn bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         } else {
             let colour = if cam.found || cam.pinned { t.text } else { t.text_dim };
             // no offset is claimed without evidence: the clock is taken as right and the bar says so
-            let text = if cam.pinned || cam.found {
+            let text = if cam.pinned || (cam.found && cam.offset != 0) {
                 crate::clock::offset(cam.offset)
+            } else if cam.found {
+                crate::i18n::tr("in sync.").to_string()
             } else if cam.synced {
                 crate::i18n::tr("synced.").to_string()
             } else {
@@ -127,15 +129,19 @@ pub fn bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 crate::i18n::tr("Set by hand: this camera's clock is this far ahead of the main camera").to_string()
             } else if cam.found {
                 format!(
-                    "{} ({} of its {} bursts of shooting line up)",
-                    crate::i18n::tr("Found by matching what both cameras shot: this camera's clock is this far ahead of the main camera"),
+                    "{} ({} stretches of its shooting have a look-alike photo of the main camera at this lag, the next best lag has {})",
+                    if cam.offset == 0 {
+                        crate::i18n::tr("Found by matching look-alike photos: this camera's clock agrees with the main camera's (within half a minute)")
+                    } else {
+                        crate::i18n::tr("Found by matching look-alike photos: this camera's clock is this far ahead of the main camera")
+                    },
                     cam.matched,
-                    cam.bursts
+                    cam.rival
                 )
             } else if cam.synced {
                 crate::i18n::tr("This camera's times were synced in the catalog: its clock is taken as right").to_string()
             } else {
-                crate::i18n::tr("Not enough evidence of a different clock (the two cameras don't shoot the same events at the same seconds): taken as right. Nudge it by hand if it is not")
+                crate::i18n::tr("Not sure of this camera's clock (too few look-alike photos of the same moment in the main camera, or no one lag stands out): taken as right. Nudge it by hand if it is not")
                     .to_string()
             });
             if crate::widgets::text_button(&mut child, &format!("momentsMinus{i}"), "−", false).clicked() {
