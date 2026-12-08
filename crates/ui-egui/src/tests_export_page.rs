@@ -800,13 +800,15 @@ fn export_page_options_in_classic_and_glass_looks() {
     // wedding would have (put where the tree reads them)
     let names = ["girls-getting-ready-0912", "details-1014", "ceremony-1402", "family-1451", "reception-1633"];
     let fake = |h: &mut Headless| {
-        use std::hash::{Hash, Hasher};
         let ids = h.app.export_page.checked_ids();
-        let mut st = std::collections::hash_map::DefaultHasher::new();
-        ids.hash(&mut st);
-        let list: Vec<(String, usize)> = names.iter().enumerate().map(|(i, n)| (format!("{:02}-{n}", i + 1), 4)).collect();
+        let sig = crate::export_page::tree_sig(&ids, &h.app.export_page.opts.opts.moments);
+        let list: Vec<lightcraft_engine::moments::MomentFolder> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| lightcraft_engine::moments::MomentFolder { key: format!("m{i}"), name: format!("{:02}-{n}", i + 1), count: 4 })
+            .collect();
         let key = egui::Id::new("export-moment-tree");
-        h.view.ctx.data_mut(|d| d.insert_temp(key, (st.finish(), f64::MAX, std::sync::Arc::new(list))));
+        h.view.ctx.data_mut(|d| d.insert_temp(key, (sig, f64::MAX, std::sync::Arc::new(list))));
     };
     for (look_kind, name) in [(Look::Classic, "classic"), (Look::Glass, "glass")] {
         // (classic. is the default and the only look in the pane; glass. is Settings ▸ general ▸ look:)
@@ -820,7 +822,8 @@ fn export_page_options_in_classic_and_glass_looks() {
         crate::tests_spacing_export_page::audit_cards(&mut h, &format!("{name} collapsed"));
         // by.moments.: the folder tree from the real moments (here `moment 1` …)
         click(&mut h, "button:exportMomentFolders-1");
-        let real = h.app.session.moment_folder_list(&h.app.export_page.checked_ids());
+        let (ids, mx) = (h.app.export_page.checked_ids(), h.app.export_page.opts.opts.moments.clone());
+        let real = h.app.session.moment_folder_list(&ids, &mx);
         assert_eq!(real.len(), 5, "{real:?}");
         look(&mut h, &format!("exportui/{name}-2-by-moments-real-names.png"));
         crate::tests_spacing_export_page::audit(&mut h, &format!("{name} by moments"));

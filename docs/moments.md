@@ -67,13 +67,16 @@ model) there is no naming and no phase: the photos are cut at time gaps over 5 m
 - Export (dialog and export. page), Moments section: `order by moments.` and `folders:` `one.folder.` / `per.moment.` /
   `both.`. Files are numbered `001-name`; each file's capture time (EXIF DateTimeOriginal and the XMP date) is on the
   main camera's clock and moved on where groups overlap (guys/girls) so a time sort shows group order; the camera's own
-  time goes to DateTimeDigitized. Folders are `03-ceremony-1402`.
+  time goes to DateTimeDigitized. Folders are the guess alone (`ceremony`; two of one name: `details`, `details-2`); the
+  chips `num.` (`03-`), `time.` (`-1402`) and `count.` (`-105`) add to it, all off by default. On the export. page the
+  folders. card draws the tree: `more.` / `less.` show every folder (it scrolls inside a fixed height), a folder's arrow
+  lists the file names it gets, and a double-click on a name (or its pencil) renames it: that name is what is written.
 
 ## Commands
 
 `view.moments {on?}`, `moments.compute {source?: view|all|selection, ids?, withIds?}` (cameras carry `offset`, `found`,
 `synced`, `candidate`, `matched`, `rival`, `events`, `spread`), `moments.setOffset {camera, seconds | delta | seconds:
-null}`, and the `moments: {order?, folders?: none|only|also}` export option (`app.export`, MCP, CLI).
+null}`, and the `moments: {order?, folders?: none|only|also, num?, time?, count?, names?: {<moment key>: name}}` export option (`app.export`, MCP, CLI).
 
 ## Measured
 

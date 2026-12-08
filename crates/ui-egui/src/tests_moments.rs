@@ -143,7 +143,7 @@ fn the_export_page_has_a_moments_section() {
     click(&mut h, "button:exportMomentFolders-2");
     assert_eq!(h.app.export_page.opts.opts.moments.folders, lightcraft_engine::export::MomentFolders::Also);
     let p = crate::export_dialog::params_of(&h.app.export_page.opts.opts, true, &Default::default(), 0);
-    assert_eq!(p["moments"], json!({"order": true, "folders": "also"}));
+    assert_eq!(p["moments"], json!({"order": true, "folders": "also", "num": false, "time": false, "count": false}));
     shot(&mut h, "export-moments.png");
 }
 
@@ -167,7 +167,10 @@ fn by_moments_exports_into_numbered_moment_folders_and_the_tree_shows_them_first
     // the folders the export will make: the same moments the grid shows, in time order, numbered
     let all: Vec<PhotoId> = h.app.export_page.checked_ids().to_vec();
     assert_eq!(all.len(), ids.len(), "every photo is checked");
-    let folders = h.app.session.moment_folder_list(&all);
+    // (num. is on for this one: the folders are numbered in time order)
+    h.app.export_page.opts.opts.moments.num = true;
+    let mx = h.app.export_page.opts.opts.moments.clone();
+    let folders: Vec<(String, usize)> = h.app.session.moment_folder_list(&all, &mx).into_iter().map(|f| (f.name, f.count)).collect();
     assert!(folders.len() >= 3, "{folders:?}");
     assert!(folders.iter().enumerate().all(|(i, (n, _))| n.starts_with(&format!("{:02}-", i + 1))), "numbered in time order: {folders:?}");
     assert_eq!(folders.iter().map(|(_, c)| c).sum::<usize>(), all.len(), "every photo is in one");
@@ -197,6 +200,157 @@ fn by_moments_exports_into_numbered_moment_folders_and_the_tree_shows_them_first
     assert_eq!(top.iter().filter(|n| n.ends_with(".jpg") || n.ends_with(".JPG")).count(), all.len(), "{top:?}");
     assert!(folders.iter().all(|(n, _)| top.contains(n)), "{top:?}");
     shot(&mut h, "export-both-tree.png");
+}
+
+/// The demo library as many short moments (one photo each, 40 minutes apart): more folders than the tree names at first.
+fn many_moments() -> (Headless, Vec<PhotoId>) {
+    let mut s = lightcraft_engine::Session::with_demo();
+    let mut ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).collect();
+    ids.sort();
+    let base = lightcraft_catalog::dates::iso_seconds("2030-06-13T08:00:00").expect("a time");
+    for (i, id) in ids.iter().enumerate() {
+        let t = lightcraft_catalog::dates::civil(base + i as i64 * 2400);
+        s.commit("t", Op::SetCaptured { id: *id, captured: Some(t) }).unwrap();
+    }
+    let mut h = headless(s);
+    h.size = egui::vec2(1600.0, 1000.0);
+    h.app.run("view.export", json!({})).unwrap();
+    settle(&mut h);
+    (h, ids)
+}
+
+/// Two clicks on a widget, one after the other.
+fn double_click(h: &mut Headless, id: &str) {
+    // (the frame clock is made up: clicks a few frames apart would count as a triple click)
+    h.advance_time(1.0);
+    h.step();
+    let c = widget(h, id).expect("the widget").center();
+    request(h, "ui.click", json!({"x": c.x, "y": c.y, "count": 2}));
+    settle(h);
+}
+
+/// How many of `prefix…` widgets are on screen.
+fn count_widgets(h: &Headless, prefix: &str) -> usize {
+    h.app.widgets.iter().filter(|(w, _)| w.starts_with(prefix)).count()
+}
+
+/// The export page's folder tree (Bryan, 2026-12-08): more. shows every folder (scrolling inside a fixed height) and
+/// less. folds them again; an arrow lists the files a folder gets; a double-click renames a folder, and that is what the
+/// export writes; the num. time. count. chips change the names, in the tree and in the export.
+#[test]
+fn the_folder_tree_shows_every_folder_lists_files_renames_in_place_and_the_chips_change_the_names() {
+    let (mut h, ids) = many_moments();
+    click(&mut h, "button:exportMomentFolders-1");
+    let all = h.app.export_page.checked_ids().to_vec();
+    assert_eq!(all.len(), ids.len());
+    let mx = h.app.export_page.opts.opts.moments.clone();
+    let folders = h.app.session.moment_folder_list(&all, &mx);
+    assert!(folders.len() > 12, "more folders than the tree shows: {}", folders.len());
+    // the chips are there, all off, and the names are the plain guesses (no number, no time)
+    for id in ["exportFolderNum", "exportFolderTime", "exportFolderCount"] {
+        assert!(widget(&h, &format!("button:{id}")).is_some(), "{id}");
+    }
+    assert!(!mx.num && !mx.time && !mx.count);
+    assert!(folders.iter().all(|f| !f.name.starts_with("01-") && !f.name.ends_with("-0800")), "{folders:?}");
+
+    // the first few folders and a more. line
+    assert_eq!(count_widgets(&h, "button:exportFolderOpen-"), 8);
+    assert!(widget(&h, "button:exportTreeMore").is_some());
+    // more.: every folder (a fixed height: twelve lines are in view, the rest scroll)
+    click(&mut h, "button:exportTreeMore");
+    assert_eq!(count_widgets(&h, "button:exportFolderOpen-"), 12, "the tree stops at twelve lines and scrolls");
+    let tree = widget(&h, "label:exportMomentTree").unwrap();
+    // scroll to the end: the last folder and less.
+    request(&mut h, "ui.hoverWidget", json!({"id": "button:exportFolderOpen-3"}));
+    h.step();
+    for _ in 0..6 {
+        request(&mut h, "ui.scroll", json!({"dx": 0, "dy": -400}));
+        settle(&mut h);
+    }
+    assert!(widget(&h, &format!("button:exportFolderOpen-{}", folders.len() - 1)).is_some(), "the last folder is reached by scrolling");
+    assert_eq!(widget(&h, "label:exportMomentTree").unwrap().size(), tree.size(), "the tree keeps its size");
+    shot(&mut h, "export-tree-all.png");
+    // less. (the last line) folds it, and the pane scrolls back to the top
+    click(&mut h, "button:exportTreeMore");
+    assert_eq!(count_widgets(&h, "button:exportFolderOpen-"), 8);
+    for _ in 0..8 {
+        request(&mut h, "ui.scroll", json!({"dx": 0, "dy": 600}));
+        settle(&mut h);
+    }
+
+    // a folder's arrow lists its files, the names the export writes
+    h.app.export_page.opts.opts.naming = "wed-{name}".into();
+    h.app.export_page.opts.opts.start_number = 1;
+    click(&mut h, "button:exportFolderOpen-1");
+    let preview = lightcraft_engine::export::moment_file_preview(&mut h.app.session, &all, &h.app.export_page.opts.opts);
+    let first = preview.iter().find(|(f, _)| *f == folders[1].name).expect("the folder's files");
+    assert_eq!(first.1.len(), 1);
+    assert!(first.1[0].starts_with("002-wed-"), "{:?}", first.1);
+    let rows: Vec<&String> = h.app.widgets.iter().map(|(w, _)| w).filter(|w| w.starts_with("label:exportFolderFile-1-")).collect();
+    assert_eq!(rows.len(), 1, "its file is listed");
+    let texts = h.view.texts();
+    assert!(texts.iter().any(|(t, ..)| *t == first.1[0]), "{} is drawn", first.1[0]);
+    shot(&mut h, "export-tree-open.png");
+    click(&mut h, "button:exportFolderOpen-1");
+    assert_eq!(count_widgets(&h, "label:exportFolderFile-"), 0);
+
+    // a double-click on a name: a text box; type, enter: the folder is renamed in the export's options
+    double_click(&mut h, "label:exportFolderLabel-2");
+    settle(&mut h);
+    assert!(widget(&h, "field:exportFolderName-2").is_some(), "the name box");
+    request(&mut h, "ui.key", json!({"key": "a", "cmd": true}));
+    request(&mut h, "ui.text", json!({"text": "first dance/..:"}));
+    request(&mut h, "ui.key", json!({"key": "enter"}));
+    settle(&mut h);
+    assert!(widget(&h, "field:exportFolderName-2").is_none(), "enter closes the box");
+    assert_eq!(h.app.export_page.opts.opts.moments.names.get(&folders[2].key).map(String::as_str), Some("first dance-..-"));
+    let mx = h.app.export_page.opts.opts.moments.clone();
+    let renamed = h.app.session.moment_folder_list(&all, &mx);
+    assert_eq!(renamed[2].name, "first dance-..-");
+    assert_eq!(renamed[1].name, folders[1].name, "the others are as they were");
+    let plan = h.app.session.moment_export_plan(&all, &mx);
+    assert_eq!(plan.slots[&ids[2]].folder, "first dance-..-", "the export writes the new name");
+
+    // esc cancels
+    click(&mut h, "button:exportFolderRename-3");
+    assert!(widget(&h, "field:exportFolderName-3").is_some(), "the pencil opens the box too");
+    request(&mut h, "ui.text", json!({"text": "zzz"}));
+    request(&mut h, "ui.key", json!({"key": "esc"}));
+    settle(&mut h);
+    assert!(widget(&h, "field:exportFolderName-3").is_none());
+    assert!(!h.app.export_page.opts.opts.moments.names.contains_key(&folders[3].key));
+    // an empty name goes back to the guess
+    double_click(&mut h, "label:exportFolderLabel-2");
+    settle(&mut h);
+    request(&mut h, "ui.key", json!({"key": "a", "cmd": true}));
+    request(&mut h, "ui.key", json!({"key": "backspace"}));
+    request(&mut h, "ui.key", json!({"key": "enter"}));
+    settle(&mut h);
+    assert!(h.app.export_page.opts.opts.moments.names.is_empty());
+
+    // the chips: the names in the tree and in the export
+    click(&mut h, "button:exportFolderNum");
+    click(&mut h, "button:exportFolderTime");
+    click(&mut h, "button:exportFolderCount");
+    let mx = h.app.export_page.opts.opts.moments.clone();
+    assert!(mx.num && mx.time && mx.count);
+    let named = h.app.session.moment_folder_list(&all, &mx);
+    assert_eq!(named[0].name.len(), "01-".len() + folders[0].name.len() + "-0800-1".len(), "{named:?}");
+    assert!(named[0].name.starts_with("01-") && named[0].name.ends_with("-0800-1"), "{named:?}");
+    let texts = h.view.texts();
+    assert!(texts.iter().any(|(t, ..)| *t == format!("{}/", named[0].name)), "the tree shows {}", named[0].name);
+    assert_eq!(h.app.session.moment_export_plan(&all, &mx).slots[&ids[0]].folder, named[0].name);
+    click(&mut h, "button:exportFolderNum");
+    assert!(!h.app.export_page.opts.opts.moments.num);
+
+    // the page as it looks with every folder shown and one open
+    h.app.export_page.opts.opts.moments.time = false;
+    h.app.export_page.opts.opts.moments.count = false;
+    click(&mut h, "button:exportTreeMore");
+    click(&mut h, "button:exportFolderOpen-0");
+    assert!(count_widgets(&h, "label:exportFolderFile-") > 0, "the open folder's files");
+    shot(&mut h, "folder-tree.png");
+    crate::tests_spacing_export_page::audit(&mut h, "tree open");
 }
 
 /// Settings ▸ General ▸ clock.: the 24 hr. button changes the headers, 12 hr. changes them back, and it is kept with the

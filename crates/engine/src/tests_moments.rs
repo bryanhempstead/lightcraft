@@ -756,7 +756,7 @@ fn an_export_in_moment_order_is_numbered_retimed_and_can_have_folders() {
     assert!(digitized(cake_first).is_some());
 
     // a folder per moment as well: each file twice, the copy in `NN-label-HHMM`
-    let also = run(&mut s, &o(json!({"moments": {"order": true, "folders": "also"}})), &plain_ids);
+    let also = run(&mut s, &o(json!({"moments": {"order": true, "folders": "also", "num": true}})), &plain_ids);
     assert_eq!(also.len(), 72);
     let copies: Vec<&String> = also.iter().map(|(p, _)| p).filter(|p| p.matches('/').count() > 2).collect();
     assert_eq!(copies.len(), 36);
@@ -779,4 +779,173 @@ fn bad_moments_options_are_refused() {
     let o = crate::export::ExportOptions::from_params(&p).unwrap();
     assert!(o.moments.on());
     assert_eq!(o.to_json()["moments"]["folders"], "also");
+}
+
+/// Moments for the name tests: `(label, photos, start as HH:MM:SS)`, on one day.
+fn named_set(moments: &[(&str, usize, &str)]) -> crate::moments::MomentSet {
+    let mut set = crate::moments::MomentSet::default();
+    let mut next = 1u64;
+    for (label, n, at) in moments {
+        let start = lightcraft_catalog::dates::iso_seconds(&format!("2026-06-01T{at}")).expect("a time");
+        let ids: Vec<PhotoId> = (0..*n)
+            .map(|_| {
+                next += 1;
+                PhotoId(next)
+            })
+            .collect();
+        set.moments.push(crate::moments::Moment {
+            key: format!("m{}", ids[0].0),
+            start,
+            end: start + 60,
+            ids,
+            cams: Vec::new(),
+            label: label.to_string(),
+        });
+    }
+    set
+}
+
+fn names_of(set: &crate::moments::MomentSet, total: usize, o: &crate::export::MomentsExport) -> Vec<String> {
+    crate::moments::folder_list(set, total, o).into_iter().map(|f| f.name).collect()
+}
+
+#[test]
+fn folder_names_follow_the_num_time_and_count_chips_and_default_to_the_plain_label() {
+    use crate::export::MomentsExport as M;
+    let set = named_set(&[("girls getting ready", 3, "09:08:00"), ("first look", 105, "14:02:30"), ("reception", 2, "18:30:00")]);
+    let on = |num: bool, time: bool, count: bool| M { num, time, count, ..M::default() };
+    // all off (the default): just the label
+    assert_eq!(names_of(&set, 115, &on(false, false, false)), ["girls-getting-ready", "first-look", "reception", "no-time"]);
+    // one at a time
+    assert_eq!(names_of(&set, 115, &on(true, false, false)), ["01-girls-getting-ready", "02-first-look", "03-reception", "no-time"]);
+    assert_eq!(names_of(&set, 115, &on(false, true, false)), ["girls-getting-ready-0908", "first-look-1402", "reception-1830", "no-time"]);
+    assert_eq!(names_of(&set, 115, &on(false, false, true)), ["girls-getting-ready-3", "first-look-105", "reception-2", "no-time-5"]);
+    // all three, in the order number, label, time, count
+    assert_eq!(
+        names_of(&set, 115, &on(true, true, true)),
+        ["01-girls-getting-ready-0908-3", "02-first-look-1402-105", "03-reception-1830-2", "no-time-5"]
+    );
+    // no photos without a time: no `no-time` folder
+    assert_eq!(names_of(&set, 110, &on(false, false, false)), ["girls-getting-ready", "first-look", "reception"]);
+    // the counts are the photos in each
+    let counts: Vec<usize> = crate::moments::folder_list(&set, 115, &M::default()).iter().map(|f| f.count).collect();
+    assert_eq!(counts, [3, 105, 2, 5]);
+}
+
+#[test]
+fn folders_with_one_name_get_a_number_in_moment_order() {
+    use crate::export::MomentsExport as M;
+    let set = named_set(&[("details", 2, "09:00:00"), ("ceremony", 2, "10:00:00"), ("details", 2, "11:00:00"), ("details", 3, "12:00:00")]);
+    assert_eq!(names_of(&set, 9, &M::default()), ["details", "ceremony", "details-2", "details-3"]);
+    // a real `details-2` is not given to a second one
+    let mut o = M::default();
+    o.names.insert("m4".into(), "details-2".into());
+    assert_eq!(names_of(&set, 9, &o), ["details", "details-2", "details-3", "details-4"]);
+    // with the time on they differ and stay as they are; with only the count, equal counts still collide
+    let timed = M { time: true, ..M::default() };
+    assert_eq!(names_of(&set, 9, &timed), ["details-0900", "ceremony-1000", "details-1100", "details-1200"]);
+    let counted = M { count: true, ..M::default() };
+    assert_eq!(names_of(&set, 9, &counted), ["details-2", "ceremony-2", "details-2-2", "details-3"]);
+    // case does not tell two folders apart on a Mac
+    let set = named_set(&[("Details", 1, "09:00:00"), ("details", 1, "10:00:00")]);
+    assert_eq!(names_of(&set, 2, &M::default()), ["Details", "details-2"]);
+}
+
+#[test]
+fn a_rename_is_the_whole_name_cleaned_and_empty_goes_back_to_the_default() {
+    use crate::export::MomentsExport as M;
+    let set = named_set(&[("first look", 4, "14:00:00"), ("reception", 2, "18:00:00")]);
+    let mut o = M { num: true, time: true, ..M::default() };
+    o.names.insert("m2".into(), "  the big moment ".into());
+    assert_eq!(names_of(&set, 6, &o), ["the big moment", "02-reception-1800"], "a rename is written as it is");
+    // no path in a name
+    o.names.insert("m2".into(), "../a/b\\c:d".into());
+    assert_eq!(names_of(&set, 6, &o), ["-a-b-c-d", "02-reception-1800"]);
+    o.names.insert("m2".into(), "..".into());
+    assert_eq!(names_of(&set, 6, &o)[0], "01-first-look-1400", "nothing left: the default");
+    o.names.insert("m2".into(), "   ".into());
+    assert_eq!(names_of(&set, 6, &o)[0], "01-first-look-1400");
+    assert_eq!(M::clean_name("a/b"), "a-b");
+    assert_eq!(M::clean_name(&"x".repeat(300)).chars().count(), 100);
+    // the untimed folder is renamed under `no-time`
+    o.names.insert("m2".into(), "x".into());
+    o.names.insert("no-time".into(), "loose".into());
+    assert_eq!(names_of(&set, 8, &o), ["x", "02-reception-1800", "loose"]);
+}
+
+#[test]
+fn a_folder_rename_reaches_the_export_plan_and_the_file_preview_lists_what_is_written() {
+    let mut s = Session::new();
+    wedding(&mut s);
+    ascending(&mut s);
+    s.execute("moments.setOffset", &json!({"camera": "ilce-7m4#222", "seconds": 20})).unwrap();
+    let ids = s.visible_cloned();
+    let opts = |extra: serde_json::Value| {
+        let mut p = json!({"format": "jpg", "longEdge": 64, "naming": "wed-{name}", "startNumber": 5});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        crate::export::ExportOptions::from_params(&p).unwrap()
+    };
+    let plain = opts(json!({"moments": {"folders": "only"}}));
+    let list = s.moment_folder_list(&ids, &plain.moments);
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert!(list.iter().all(|f| f.key.starts_with('m')), "{list:?}");
+    // the same names in the plan as in the tree, whatever the chips say
+    let chips = opts(json!({"moments": {"folders": "only", "num": true, "time": true, "count": true}}));
+    let plan = s.moment_export_plan(&ids, &chips.moments);
+    let listed = s.moment_folder_list(&ids, &chips.moments);
+    assert!(listed[0].name.starts_with("01-") && listed[0].name.ends_with("-20"), "{listed:?}");
+    assert_eq!(plan.slots[&ids[0]].folder, listed[0].name);
+    assert_eq!(plan.slots[&ids[35]].folder, listed[1].name);
+    // a rename is what the export writes
+    let key = list[0].key.clone();
+    let named = opts(json!({"moments": {"folders": "only", "names": {key: "the rings"}}}));
+    let plan = s.moment_export_plan(&ids, &named.moments);
+    assert_eq!(plan.slots[&ids[0]].folder, "the rings");
+    assert_ne!(plan.slots[&ids[35]].folder, "the rings");
+    // the preview lists exactly the files an export writes, by folder
+    let preview = crate::export::moment_file_preview(&mut s, &ids, &named);
+    assert_eq!(preview.len(), 2);
+    assert_eq!(preview[0].0, "the rings");
+    assert_eq!(preview[0].1.len(), 20);
+    assert!(preview[0].1[0].starts_with("005-wed-") && preview[0].1[0].ends_with(".jpg"), "{:?}", preview[0].1[0]);
+    let out = std::cell::RefCell::new(Vec::new());
+    let to = crate::export::Destination { dir: "/out".into(), exact: None };
+    crate::export::export_batch(
+        &mut s,
+        &ids,
+        &named,
+        &to,
+        &mut |p, _| {
+            out.borrow_mut().push(p.to_string());
+            Ok(())
+        },
+        &|_| false,
+    )
+    .unwrap();
+    let written = out.into_inner();
+    let from_preview: Vec<String> = preview.iter().flat_map(|(f, files)| files.iter().map(move |n| format!("/out/{f}/{n}"))).collect();
+    assert_eq!(written, from_preview, "the preview is the export");
+    // off: nothing to list
+    assert!(crate::export::moment_file_preview(&mut s, &ids, &opts(json!({}))).is_empty());
+}
+
+#[test]
+fn the_new_moments_keys_are_checked_and_old_saved_options_still_load() {
+    let ok = |m: serde_json::Value| crate::export::ExportOptions::from_params(&json!({"format": "jpg", "moments": m})).is_ok();
+    assert!(ok(json!({"folders": "only", "num": true, "time": false, "count": true, "names": {"m12": "details", "no-time": "loose"}})));
+    assert!(!ok(json!({"num": "yes"})));
+    assert!(!ok(json!({"count": 1})));
+    assert!(!ok(json!({"names": ["a"]})));
+    assert!(!ok(json!({"names": {"m1": 4}})));
+    assert!(!ok(json!({"colour": true})));
+    // saved options from before the chips: still read, chips off
+    let old: crate::export::MomentsExport = serde_json::from_value(json!({"order": true, "folders": "also"})).unwrap();
+    assert!(!old.num && !old.time && !old.count && old.names.is_empty());
+    // round trip
+    let mut o =
+        crate::export::ExportOptions::from_params(&json!({"format": "jpg", "moments": {"folders": "only", "num": true, "names": {"m3": "x"}}}))
+            .unwrap();
+    assert_eq!(o.to_json()["moments"]["names"]["m3"], "x");
+    o.moments.names.clear();
+    assert!(o.to_json()["moments"].get("names").is_none());
 }

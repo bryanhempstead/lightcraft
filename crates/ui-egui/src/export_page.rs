@@ -28,6 +28,7 @@ use egui::{Align, Align2, Color32, CornerRadius, Layout, Pos2, Rect, Sense, Stro
 use lightcraft_catalog::{Filter, PhotoId};
 use lightcraft_engine::LibrarySource;
 use lightcraft_engine::export::{ExportOptions, ExportService, ExportTo, Resize};
+use lightcraft_engine::moments::MomentFolder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -63,6 +64,10 @@ pub const GO_H: f32 = 52.0;
 const LAYOUT_TILE_H: f32 = 104.0;
 /// The folders the tree preview names before it says how many more.
 const TREE_ROWS: usize = 8;
+/// The lines the tree shows at most (more scroll inside it).
+const TREE_MAX_ROWS: usize = 12;
+/// The file names listed under an opened folder before `+ N more files.`.
+const TREE_FILES: usize = 50;
 /// The most photos a recent export remembers (more are exported again from the source).
 const RECENT_IDS: usize = 3000;
 const DEFAULT_PHOTOS: f32 = 0.42;
@@ -2311,22 +2316,50 @@ fn go_card(app: &mut LightcraftApp, ui: &mut egui::Ui, sk: &Skin, st: &mut OptSt
     });
 }
 
-/// The moments of the checked photos as the folders an export makes of them, kept for a moment while nothing changes.
-fn moment_tree(app: &mut LightcraftApp, ctx: &egui::Context) -> Arc<Vec<(String, usize)>> {
+/// What the checked photos and the folder options come to, as a cache key.
+pub(crate) fn tree_sig(ids: &[PhotoId], mx: &lightcraft_engine::export::MomentsExport) -> u64 {
     use std::hash::{Hash, Hasher};
-    let ids = app.export_page.checked_ids();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     ids.hash(&mut h);
-    let sig = h.finish();
+    mx.hash(&mut h);
+    h.finish()
+}
+
+/// The moments of the checked photos as the folders an export makes of them, kept for a moment while nothing changes.
+fn moment_tree(app: &mut LightcraftApp, ctx: &egui::Context, mx: &lightcraft_engine::export::MomentsExport) -> Arc<Vec<MomentFolder>> {
+    let ids = app.export_page.checked_ids();
+    let sig = tree_sig(&ids, mx);
     let key = egui::Id::new("export-moment-tree");
     let now = ctx.input(|i| i.time);
-    if let Some((s, at, list)) = ctx.data(|d| d.get_temp::<(u64, f64, Arc<Vec<(String, usize)>>)>(key))
+    if let Some((s, at, list)) = ctx.data(|d| d.get_temp::<(u64, f64, Arc<Vec<MomentFolder>>)>(key))
         && s == sig
         && now - at < 2.0
     {
         return list;
     }
-    let list = Arc::new(app.session.moment_folder_list(&ids));
+    let list = Arc::new(app.session.moment_folder_list(&ids, mx));
+    ctx.data_mut(|d| d.insert_temp(key, (sig, now, list.clone())));
+    list
+}
+
+/// The files each folder gets (what an opened folder lists), kept for a moment while nothing that names them changes.
+fn moment_files(app: &mut LightcraftApp, ctx: &egui::Context, opts: &ExportOptions) -> Arc<Vec<(String, Vec<String>)>> {
+    use std::hash::{Hash, Hasher};
+    let ids = app.export_page.checked_ids();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ids.hash(&mut h);
+    // everything a file's name comes from
+    format!("{:?}", (&opts.naming, opts.start_number, &opts.custom_text, opts.ext_case, opts.format, opts.video, &opts.moments)).hash(&mut h);
+    let sig = h.finish();
+    let key = egui::Id::new("export-moment-files");
+    let now = ctx.input(|i| i.time);
+    if let Some((s, at, list)) = ctx.data(|d| d.get_temp::<(u64, f64, Arc<Vec<(String, Vec<String>)>>)>(key))
+        && s == sig
+        && now - at < 2.0
+    {
+        return list;
+    }
+    let list = Arc::new(lightcraft_engine::export::moment_file_preview(&mut app.session, &ids, opts));
     ctx.data_mut(|d| d.insert_temp(key, (sig, now, list.clone())));
     list
 }
@@ -2344,7 +2377,7 @@ fn folder_layout(app: &mut LightcraftApp, ui: &mut egui::Ui, sk: &Skin, s: &mut 
         let (head, _) = ui.allocate_exact_size(vec2(iw, 20.0), Sense::hover());
         ui.painter().text(head.left_center(), Align2::LEFT_CENTER, crate::i18n::tr("folders."), t.semibold(13.0), t.text);
         // by moments: how many folders the moments make
-        let list = (s.opts.moments.folders != M::None).then(|| moment_tree(app, &ctx));
+        let list = (s.opts.moments.folders != M::None).then(|| moment_tree(app, &ctx, &s.opts.moments));
         if let Some(l) = list.as_ref().filter(|l| !l.is_empty()) {
             let text = format!("{} folder{}", l.len(), if l.len() == 1 { "" } else { "s" });
             ui.painter().text(head.right_center(), Align2::RIGHT_CENTER, text, t.font(12.0), t.text_dim);
@@ -2391,11 +2424,27 @@ fn folder_layout(app: &mut LightcraftApp, ui: &mut egui::Ui, sk: &Skin, s: &mut 
                 ui.label(egui::RichText::new(crate::i18n::tr("001, 002 … times moved to match")).font(t.font(12.0)).color(t.text_dim));
             });
         } else if let Some(list) = list {
+            // num. time. count.: what goes into a folder's name besides the guess
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let mx = &mut s.opts.moments;
+                for (id, label, tip, on) in [
+                    ("exportFolderNum", "num.", "01- in front of each folder's name", &mut mx.num),
+                    ("exportFolderTime", "time.", "-0908, when its first photo was taken, after the name", &mut mx.time),
+                    ("exportFolderCount", "count.", "the number of photos after the name", &mut mx.count),
+                ] {
+                    if text_button(ui, id, label, *on).on_hover_text(crate::i18n::tr(tip)).clicked() {
+                        *on = !*on;
+                    }
+                }
+            });
             let root = match destination(s.opts, s.dir) {
                 Some(d) => std::path::Path::new(&d).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(d),
                 None => "next to the originals".into(),
             };
-            paint_tree(ui, sk, &root, s.opts.moments.folders, &list, app.export_page.checked_ids().len());
+            let opened = ctx.data(|d| d.get_temp::<TreeState>(egui::Id::new("export-tree-state"))).is_some_and(|st| !st.open.is_empty());
+            let files = if opened { moment_files(app, &ctx, s.opts) } else { Arc::default() };
+            paint_tree(ui, sk, &root, &mut s.opts.moments, &list, &files, app.export_page.checked_ids().len());
         }
         if s.opts.moments.on() && !s.opts.metadata.is_full() {
             ui.label(
@@ -2405,56 +2454,250 @@ fn folder_layout(app: &mut LightcraftApp, ui: &mut egui::Ui, sk: &Skin, s: &mut 
     });
 }
 
+/// What the folder tree keeps while the page is open.
+#[derive(Clone, Default)]
+struct TreeState {
+    /// more.: every folder, not the first few.
+    all: bool,
+    /// Folders opened to list their files, by key.
+    open: HashSet<String>,
+    /// The folder being renamed (key) and what has been typed.
+    rename: Option<(String, String)>,
+    /// The name box takes the keyboard on its first frame.
+    fresh: bool,
+}
+
+/// A line of the tree under the main folder.
+enum TreeRow {
+    Folder(usize),
+    /// File `k` of the files of folder `i`.
+    File(usize, usize),
+    /// `+ N more files.`
+    FilesMore(usize),
+    /// Nothing in the folder.
+    Empty,
+    /// `+ N more.`
+    More(usize),
+    Less,
+}
+
 /// The folder tree an export by moments makes: the main folder and a folder per moment inside it, with the photo counts.
-fn paint_tree(ui: &mut egui::Ui, sk: &Skin, root: &str, mode: lightcraft_engine::export::MomentFolders, list: &[(String, usize)], n: usize) {
+/// A folder's arrow lists its files; its name is renamed with a double-click (or the pencil); `more.` shows every folder
+/// (the tree then scrolls inside a fixed height).
+fn paint_tree(
+    ui: &mut egui::Ui,
+    sk: &Skin,
+    root: &str,
+    mx: &mut lightcraft_engine::export::MomentsExport,
+    list: &[MomentFolder],
+    files: &[(String, Vec<String>)],
+    n: usize,
+) {
     let t = sk.t;
+    let ctx = ui.ctx().clone();
+    let sid = egui::Id::new("export-tree-state");
+    let mut st: TreeState = ctx.data(|d| d.get_temp(sid)).unwrap_or_default();
     let pitch = 24.0;
-    let shown = list.len().min(TREE_ROWS);
-    let more = list.len().saturating_sub(shown);
-    let rows = 1 + shown.max(1) + usize::from(more > 0);
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0 + rows as f32 * pitch), Sense::hover());
+    // the lines: the folders (the first few, or all), each followed by its files when it is open
+    let cut = list.len() > TREE_ROWS;
+    let shown = if st.all || !cut { list.len() } else { TREE_ROWS };
+    let no_files: Vec<String> = Vec::new();
+    let opened = st.open.clone();
+    let files_of = |i: usize| -> &[String] {
+        let open = list.get(i).filter(|f| opened.contains(&f.key));
+        open.and_then(|f| files.iter().find(|(d, _)| *d == f.name)).map_or(no_files.as_slice(), |(_, v)| v.as_slice())
+    };
+    let mut rows: Vec<TreeRow> = Vec::new();
+    for (i, f) in list.iter().enumerate().take(shown) {
+        rows.push(TreeRow::Folder(i));
+        if st.open.contains(&f.key) {
+            let names = files_of(i);
+            rows.extend((0..names.len().min(TREE_FILES)).map(|k| TreeRow::File(i, k)));
+            if names.is_empty() {
+                rows.push(TreeRow::Empty);
+            } else if names.len() > TREE_FILES {
+                rows.push(TreeRow::FilesMore(names.len() - TREE_FILES));
+            }
+        }
+    }
+    if cut {
+        rows.push(if st.all { TreeRow::Less } else { TreeRow::More(list.len() - shown) });
+    }
+    let body_h = rows.len().clamp(1, TREE_MAX_ROWS) as f32 * pitch;
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0 + pitch + body_h), Sense::hover());
     register(ui.ctx(), "label:exportMomentTree", r);
-    let p = ui.painter();
+    let p = ui.painter().clone();
     let cr = CornerRadius::same(if sk.is_glass() { 12 } else { 6 });
     p.rect_filled(r, cr, if sk.is_glass() { Color32::from_rgba_unmultiplied(12, 8, 24, 70) } else { t.field });
     p.rect_stroke(r, cr, Stroke::new(1.0, if sk.is_glass() { crate::theme::glass::white(26) } else { t.field_border }), StrokeKind::Inside);
-    let y0 = r.top() + 10.0;
-    let cy = |i: usize| y0 + pitch * i as f32 + pitch / 2.0;
-    let icon = |at: Pos2, tint: Color32| crate::icons::paint(p, Rect::from_center_size(at, vec2(16.0, 16.0)), Icon::Folder, tint);
+    let cy0 = r.top() + 10.0 + pitch / 2.0;
+    let icon = |p: &egui::Painter, at: Pos2, tint: Color32| crate::icons::paint(p, Rect::from_center_size(at, vec2(16.0, 16.0)), Icon::Folder, tint);
     let accent = t.tools_accent.unwrap_or(t.accent);
-    icon(pos2(r.left() + 22.0, cy(0)), accent);
-    let note = match mode {
+    icon(&p, pos2(r.left() + 22.0, cy0), accent);
+    let note = match mx.folders {
         lightcraft_engine::export::MomentFolders::Also => format!("all {n}, and a copy in each folder"),
         _ => format!("{n} photo{}", if n == 1 { "" } else { "s" }),
     };
     let ng = p.layout_no_wrap(note, t.font(11.5), t.text_dim);
     let nx = r.right() - 14.0 - ng.size().x;
-    let name = crate::export_look::fit_end(p, &format!("{root}/"), t.semibold(12.5), t.text, (nx - 12.0 - (r.left() + 38.0)).max(40.0));
-    p.galley(pos2(r.left() + 38.0, cy(0) - name.size().y / 2.0), name, t.text);
-    p.galley(pos2(nx, cy(0) - ng.size().y / 2.0), ng, t.text_dim);
+    let name = crate::export_look::fit_end(&p, &format!("{root}/"), t.semibold(12.5), t.text, (nx - 12.0 - (r.left() + 38.0)).max(40.0));
+    p.galley(pos2(r.left() + 38.0, cy0 - name.size().y / 2.0), name, t.text);
+    p.galley(pos2(nx, cy0 - ng.size().y / 2.0), ng, t.text_dim);
     let x = r.left() + 30.0;
+    let body = Rect::from_min_max(pos2(r.left() + 1.0, r.top() + 10.0 + pitch), pos2(r.right() - 1.0, r.top() + 10.0 + pitch + body_h));
     if list.is_empty() {
-        p.text(pos2(x + 24.0, cy(1)), Align2::LEFT_CENTER, crate::i18n::tr("no photos checked"), t.font(12.0), t.text_dim);
+        p.text(pos2(x + 24.0, body.top() + pitch / 2.0), Align2::LEFT_CENTER, crate::i18n::tr("no photos checked"), t.font(12.0), t.text_dim);
         return;
     }
     let line = Stroke::new(1.0, t.text_dim.gamma_multiply(0.55));
-    let last = shown + usize::from(more > 0);
-    p.line_segment([pos2(x, cy(0) + 10.0), pos2(x, cy(last))], line);
-    for (i, (folder, count)) in list.iter().take(shown).enumerate() {
-        let y = cy(i + 1);
-        p.line_segment([pos2(x, y), pos2(x + 12.0, y)], line);
-        icon(pos2(x + 22.0, y), t.text_label);
-        let cg = p.layout_no_wrap(format!("{count}"), t.font(11.5), t.text_dim);
-        let cx = r.right() - 14.0 - cg.size().x;
-        let g = crate::export_look::fit_end(p, &format!("{folder}/"), t.font(12.0), t.text, (cx - 12.0 - (x + 36.0)).max(40.0));
-        p.galley(pos2(x + 36.0, y - g.size().y / 2.0), g, t.text);
-        p.galley(pos2(cx, y - cg.size().y / 2.0), cg, t.text_dim);
-    }
-    if more > 0 {
-        let y = cy(last);
-        p.line_segment([pos2(x, y), pos2(x + 12.0, y)], line);
-        p.text(pos2(x + 36.0, y), Align2::LEFT_CENTER, format!("+ {more} more."), t.font(12.0), t.text_dim);
-    }
+    p.line_segment([pos2(x, cy0 + 10.0), pos2(x, body.top())], line);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(Layout::top_down(Align::Min)));
+    child.spacing_mut().item_spacing = vec2(0.0, 0.0);
+    let last = rows.len().saturating_sub(1);
+    egui::ScrollArea::vertical().id_salt("export-tree-scroll").max_height(body_h).auto_shrink([false, false]).show(&mut child, |ui| {
+        let p = ui.painter().clone();
+        for (ri, row) in rows.iter().enumerate() {
+            let (rr, _) = ui.allocate_exact_size(vec2(ui.available_width(), pitch), Sense::hover());
+            if !ui.is_rect_visible(rr) {
+                continue;
+            }
+            let cy = rr.center().y;
+            // (a line cut by the edge of the view is not a target)
+            let whole = body.expand(0.5).contains_rect(rr);
+            let reg = |c: &egui::Context, id: String, r: Rect| {
+                if whole {
+                    register(c, id, r);
+                }
+            };
+            // the main line down the left, ending at the last row
+            p.line_segment([pos2(x, rr.top()), pos2(x, if ri == last { cy } else { rr.bottom() })], line);
+            let right = rr.right() - 14.0;
+            match row {
+                TreeRow::Folder(i) => {
+                    let Some(f) = list.get(*i) else { continue };
+                    let open = st.open.contains(&f.key);
+                    let renaming = st.rename.as_ref().is_some_and(|(k, _)| *k == f.key);
+                    let hot = ui.rect_contains_pointer(rr) || renaming;
+                    if hot {
+                        p.rect_filled(rr.shrink2(vec2(6.0, 1.0)), CornerRadius::same(4), t.hover.gamma_multiply(0.5));
+                    }
+                    p.line_segment([pos2(x, cy), pos2(x + 10.0, cy)], line);
+                    // the arrow: opens the files
+                    let ar = Rect::from_center_size(pos2(x + 20.0, cy), vec2(20.0, 22.0));
+                    let ab = ui.interact(ar, egui::Id::new(("export-folder-open", *i)), Sense::click());
+                    reg(ui.ctx(), format!("button:exportFolderOpen-{i}"), ar);
+                    ab.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, open, "open"));
+                    let chev = if open { Icon::ChevronDown } else { Icon::ChevronRight };
+                    crate::icons::paint(
+                        &p,
+                        Rect::from_center_size(ar.center(), vec2(14.0, 14.0)),
+                        chev,
+                        if ab.hovered() { t.text } else { t.text_dim },
+                    );
+                    if ab.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !st.open.remove(&f.key) {
+                        st.open.insert(f.key.clone());
+                    }
+                    icon(&p, pos2(x + 38.0, cy), t.text_label);
+                    // the count, and the pencil before it
+                    let cg = p.layout_no_wrap(format!("{}", f.count), t.font(11.5), t.text_dim);
+                    let cx = right - cg.size().x;
+                    p.galley(pos2(cx, cy - cg.size().y / 2.0), cg, t.text_dim);
+                    let pr = Rect::from_center_size(pos2(cx - 24.0, cy), vec2(22.0, 22.0));
+                    let pb = ui.interact(pr, egui::Id::new(("export-folder-pencil", *i)), Sense::click());
+                    reg(ui.ctx(), format!("button:exportFolderRename-{i}"), pr);
+                    pb.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "ren."));
+                    if hot && !renaming {
+                        let tint = if pb.hovered() { t.text } else { t.text_dim };
+                        crate::icons::paint(&p, Rect::from_center_size(pr.center(), vec2(14.0, 14.0)), Icon::Pencil, tint);
+                    }
+                    let name_rect = Rect::from_min_max(pos2(x + 52.0, cy - 11.0), pos2((pr.left() - 8.0).max(x + 100.0), cy + 11.0));
+                    let mut start = pb.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+                    if renaming {
+                        let (key, mut buf) = st.rename.take().unwrap_or_default();
+                        let edit = egui::TextEdit::singleline(&mut buf).font(t.font(12.0)).desired_width(name_rect.width()).margin(vec2(4.0, 2.0));
+                        let resp = ui.put(name_rect, edit);
+                        reg(ui.ctx(), format!("field:exportFolderName-{i}"), resp.rect);
+                        if st.fresh {
+                            resp.request_focus();
+                            st.fresh = false;
+                        }
+                        let esc = ui.input(|inp| inp.key_pressed(egui::Key::Escape));
+                        if esc {
+                            // dropped
+                        } else if resp.lost_focus() {
+                            let clean = lightcraft_engine::export::MomentsExport::clean_name(&buf);
+                            if clean.is_empty() {
+                                mx.names.remove(&key);
+                            } else if clean != f.name {
+                                mx.names.insert(key, clean);
+                            }
+                        } else {
+                            st.rename = Some((key, buf));
+                        }
+                    } else {
+                        let g = crate::export_look::fit_end(&p, &format!("{}/", f.name), t.font(12.0), t.text, name_rect.width());
+                        p.galley(pos2(name_rect.left(), cy - g.size().y / 2.0), g, t.text);
+                        let nb = ui.interact(name_rect, egui::Id::new(("export-folder-name", *i)), Sense::click());
+                        reg(ui.ctx(), format!("label:exportFolderLabel-{i}"), name_rect);
+                        start |= nb.double_clicked();
+                    }
+                    if start && st.rename.is_none() {
+                        st.rename = Some((f.key.clone(), f.name.clone()));
+                        st.fresh = true;
+                    }
+                    if open && ri != last {
+                        // the files hang from the folder's icon
+                        p.line_segment([pos2(x + 38.0, cy + 10.0), pos2(x + 38.0, rr.bottom())], line);
+                    }
+                }
+                TreeRow::File(i, k) => {
+                    let Some(name) = files_of(*i).get(*k) else { continue };
+                    let sub = x + 38.0;
+                    let end = ri + 1 >= rows.len() || !matches!(rows.get(ri + 1), Some(TreeRow::File(..) | TreeRow::FilesMore(_)));
+                    p.line_segment([pos2(sub, rr.top()), pos2(sub, if end { cy } else { rr.bottom() })], line);
+                    p.line_segment([pos2(sub, cy), pos2(sub + 12.0, cy)], line);
+                    let g = crate::export_look::fit_end(&p, name, t.font(11.5), t.text_label, (right - (sub + 20.0)).max(40.0));
+                    p.galley(pos2(sub + 20.0, cy - g.size().y / 2.0), g, t.text_label);
+                    register(
+                        ui.ctx(),
+                        format!("label:exportFolderFile-{i}-{k}"),
+                        Rect::from_min_max(pos2(sub + 20.0, rr.top()), pos2(right, rr.bottom())),
+                    );
+                }
+                TreeRow::FilesMore(m) => {
+                    let sub = x + 38.0;
+                    p.line_segment([pos2(sub, rr.top()), pos2(sub, cy)], line);
+                    p.line_segment([pos2(sub, cy), pos2(sub + 12.0, cy)], line);
+                    p.text(pos2(sub + 20.0, cy), Align2::LEFT_CENTER, format!("+ {m} more files."), t.font(11.5), t.text_dim);
+                }
+                TreeRow::Empty => {
+                    let sub = x + 38.0;
+                    p.line_segment([pos2(sub, rr.top()), pos2(sub, cy)], line);
+                    p.line_segment([pos2(sub, cy), pos2(sub + 12.0, cy)], line);
+                    p.text(pos2(sub + 20.0, cy), Align2::LEFT_CENTER, crate::i18n::tr("no files."), t.font(11.5), t.text_dim);
+                }
+                TreeRow::More(_) | TreeRow::Less => {
+                    p.line_segment([pos2(x, cy), pos2(x + 10.0, cy)], line);
+                    let text = match row {
+                        TreeRow::More(m) => format!("+ {m} more."),
+                        _ => "less.".to_string(),
+                    };
+                    let g = p.layout_no_wrap(text, t.font(12.0), t.text_label);
+                    let br = Rect::from_min_size(pos2(x + 20.0, cy - 11.0), vec2(g.size().x + 32.0, 22.0));
+                    let b = ui.interact(br, egui::Id::new("export-tree-more"), Sense::click());
+                    reg(ui.ctx(), "button:exportTreeMore".into(), br);
+                    b.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, if st.all { "less." } else { "more." }));
+                    let color = if b.hovered() { t.text } else { t.text_label };
+                    let pos = pos2(br.left() + 16.0, cy - g.size().y / 2.0);
+                    p.galley(pos, g, color);
+                    if b.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        st.all = !st.all;
+                    }
+                }
+            }
+        }
+    });
+    ctx.data_mut(|d| d.insert_temp(sid, st));
 }
 
 /// What a row of the where. section says: where the files go (the folder itself is in the card above), and what happens

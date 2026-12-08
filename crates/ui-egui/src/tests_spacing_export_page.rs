@@ -3,7 +3,8 @@
 //! `tests_spacing_galleries` (no overlaps, 8 px between neighbours in a row, 10 px between stacked
 //! controls, 8 px off the pane's edges, one height per row). What a pane scrolls is judged on what
 //! is fully in view. The tiles' check boxes sit on their photo on purpose, the sources list's rows
-//! are list rows, and the dialog's section bars are full-bleed: those are exempt.
+//! are list rows (so are the folder tree's: arrow, name, pencil, files, more.), and the dialog's section bars are full-bleed:
+//! those are exempt.
 
 use egui::Rect;
 
@@ -28,9 +29,25 @@ const PINNED: [&str; 6] =
 
 fn exempt(id: &str) -> bool {
     // (combo:exportIccProfile is the colour space combo's second name)
-    ["check:exportPhoto-", "source:", "pane:", "divider:", "page:", "scroll:", "section:", "fold:", "combo:exportIccProfile"]
-        .iter()
-        .any(|p| id.starts_with(p))
+    [
+        "check:exportPhoto-",
+        "button:exportFolderOpen-",
+        "button:exportFolderRename-",
+        "button:exportTreeMore",
+        "label:exportFolderLabel-",
+        "label:exportFolderFile-",
+        "field:exportFolderName-",
+        "source:",
+        "pane:",
+        "divider:",
+        "page:",
+        "scroll:",
+        "section:",
+        "fold:",
+        "combo:exportIccProfile",
+    ]
+    .iter()
+    .any(|p| id.starts_with(p))
 }
 
 /// Audit the visible panes; fails with every violation found.

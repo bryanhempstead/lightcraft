@@ -783,7 +783,7 @@ impl MetadataPolicy {
 }
 
 /// Whether an export also writes a folder per moment ([`MomentsExport`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MomentFolders {
     /// Everything in the one folder.
@@ -795,15 +795,29 @@ pub enum MomentFolders {
     Also,
 }
 
+/// The longest folder name a rename may have.
+const MAX_FOLDER_NAME: usize = 100;
+/// The most renamed folders an export remembers.
+const MAX_FOLDER_RENAMES: usize = 5000;
+
 /// `moments.` (Bryan, 2026-12-07): export in moment order ([`crate::moments`]): the files are numbered in moment
 /// order (`{seq}` is put in front of a name that has none), each file's capture time is moved so that a time sort
 /// shows the same order (its own time goes to `DateTimeDigitized`), and the moments may get folders of their own.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct MomentsExport {
     /// Order, number and re-time the files by moment.
     pub order: bool,
     pub folders: MomentFolders,
+    /// `num.` (Bryan, 2026-12-08): `01-` in front of a folder's name.
+    pub num: bool,
+    /// `time.`: `-0908` (its first photo's time) after the name.
+    pub time: bool,
+    /// `count.`: the number of photos after the name (`first-look-105`).
+    pub count: bool,
+    /// Folders renamed in the tree: the moment's key (`m<photo id>`, or `no-time`) → the name the export writes.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub names: std::collections::BTreeMap<String, String>,
 }
 
 impl MomentsExport {
@@ -816,18 +830,39 @@ impl MomentsExport {
         !self.on()
     }
 
-    /// `v` as written in a request: `{order?: bool, folders?: none|only|also}`.
+    /// `name` as a folder name: no `/ \ :` or control characters, no dots in front (`..` is not a folder), trimmed
+    /// and not longer than a file system likes; empty if nothing is left (the default name is used then).
+    pub fn clean_name(name: &str) -> String {
+        let s: String = name.chars().map(|c| if matches!(c, '/' | '\\' | ':') || c.is_control() { '-' } else { c }).collect();
+        let s = s.trim().trim_start_matches('.').trim();
+        s.chars().take(MAX_FOLDER_NAME).collect::<String>().trim().to_string()
+    }
+
+    /// `v` as written in a request: `{order?: bool, folders?: none|only|also, num?, time?, count?: bool, names?: {key: name}}`.
     pub fn validate(cmd: &str, v: &serde_json::Value) -> crate::Result<()> {
+        const KEYS: [&str; 6] = ["order", "folders", "num", "time", "count", "names"];
         let bad = |m: String| crate::cmd::bad(cmd, m);
-        let Some(o) = v.as_object() else { return Err(bad("`moments` must be an object {order?, folders?: none|only|also}".into())) };
-        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "order" | "folders")) {
-            return Err(bad(unknown_key("moments key", k, &["order", "folders"])));
+        let Some(o) = v.as_object() else {
+            return Err(bad("`moments` must be an object {order?, folders?: none|only|also, num?, time?, count?, names?}".into()));
+        };
+        if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) {
+            return Err(bad(unknown_key("moments key", k, &KEYS)));
         }
-        if o.get("order").is_some_and(|x| !x.is_boolean()) {
-            return Err(bad("`moments.order` must be true or false".into()));
+        for k in ["order", "num", "time", "count"] {
+            if o.get(k).is_some_and(|x| !x.is_boolean()) {
+                return Err(bad(format!("`moments.{k}` must be true or false")));
+            }
         }
         if o.get("folders").is_some_and(|x| !matches!(x.as_str(), Some("none" | "only" | "also"))) {
             return Err(bad("`moments.folders` must be none, only or also".into()));
+        }
+        if let Some(n) = o.get("names") {
+            let ok = n
+                .as_object()
+                .is_some_and(|m| m.len() <= MAX_FOLDER_RENAMES && m.values().all(|x| x.as_str().is_some_and(|s| s.chars().count() <= 255)));
+            if !ok {
+                return Err(bad("`moments.names` must be an object of folder key (`m<photo id>`, `no-time`) → name (text)".into()));
+            }
         }
         Ok(())
     }
@@ -2767,7 +2802,7 @@ fn moment_plan(
     if !o.moments.on() {
         return (ids, Default::default());
     }
-    let plan = session.moment_export_plan(&ids);
+    let plan = session.moment_export_plan(&ids, &o.moments);
     (plan.order.clone(), plan)
 }
 
@@ -2803,6 +2838,61 @@ pub fn prepare_each(
         .collect()
 }
 
+/// The options a moment export names its files with: `{seq}-` in front of a template that has no `{seq`, so each name
+/// carries its place in moment order (`None`: the name is as it is, outside moments or with its own `{seq}`).
+fn moment_numbered(o: &ExportOptions, in_moments: bool) -> Option<ExportOptions> {
+    if !in_moments || o.naming.contains("{seq") {
+        return None;
+    }
+    let base = if o.naming.trim().is_empty() { "{name}" } else { o.naming.as_str() };
+    Some(ExportOptions { naming: format!("{{seq}}-{base}"), ..o.clone() })
+}
+
+/// A video's file name as written: the name with the extension of its output format.
+fn video_file_name(file_name: &str, path: &str, format: crate::video::VideoFormat) -> String {
+    match format {
+        crate::video::VideoFormat::H264 => crate::video::export_name(file_name, format),
+        // Original keeps the file's own extension
+        crate::video::VideoFormat::Original => {
+            let ext = std::path::Path::new(path).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "mov".into());
+            format!(
+                "{}.{ext}",
+                std::path::Path::new(file_name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "video".into())
+            )
+        }
+    }
+}
+
+/// The files each folder of an export by moments gets, in order: (folder, the exact file names the export writes into
+/// it: the `{seq}-` number, the naming template, the extension, the start number). What the export page lists when a
+/// folder in its tree is opened. Photos with no capture time are in `no-time`; a folder with nothing (its photos are
+/// videos left out) has none.
+pub fn moment_file_preview(session: &mut crate::Session, ids: &[lightcraft_catalog::PhotoId], o: &ExportOptions) -> Vec<(String, Vec<String>)> {
+    if !o.moments.on() {
+        return Vec::new();
+    }
+    let ids = batch_ids(session, ids, o);
+    let (order, plan) = moment_plan(session, ids, o);
+    let total = order.len();
+    let numbered = moment_numbered(o, true);
+    let o = numbered.as_ref().unwrap_or(o);
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for (i, id) in order.iter().enumerate() {
+        let (Some(p), Some(slot)) = (session.catalog.photo(*id), plan.slots.get(id)) else { continue };
+        let mut name = o.file_name_in(p, i + 1, total);
+        if p.kind == lightcraft_catalog::MediaKind::Video
+            && let lightcraft_catalog::Source::File { path } = &p.source
+        {
+            name = video_file_name(&name, path, o.video.format);
+        }
+        match out.last_mut().filter(|(f, _)| *f == slot.folder) {
+            Some((_, files)) => files.push(name),
+            None => out.push((slot.folder.clone(), vec![name])),
+        }
+    }
+    out
+}
+
 fn prepare_guarded(
     session: &mut crate::Session,
     id: lightcraft_catalog::PhotoId,
@@ -2815,12 +2905,12 @@ fn prepare_guarded(
     let p = session.catalog.photo(id).ok_or("no such photo")?;
     // moments: numbered in moment order, so the name carries its number (a name with `{seq}` keeps its own)
     let numbered;
-    let o = if slot.is_some() && !o.naming.contains("{seq") {
-        let base = if o.naming.trim().is_empty() { "{name}" } else { o.naming.as_str() };
-        numbered = ExportOptions { naming: format!("{{seq}}-{base}"), ..o.clone() };
-        &numbered
-    } else {
-        o
+    let o = match moment_numbered(o, slot.is_some()) {
+        Some(n) => {
+            numbered = n;
+            &numbered
+        }
+        None => o,
     };
     let moment_dir = slot.filter(|_| o.moments.folders != MomentFolders::None).map(|s| s.folder.clone());
     let file_name = o.file_name_in(p, seq, total);
@@ -2842,18 +2932,7 @@ fn prepare_guarded(
         }
         let lightcraft_catalog::Source::File { path } = &p.source else { return Err(format!("{}: no video file", p.file_name)) };
         let range = p.video.unwrap_or_default().range(p.duration);
-        let name = crate::video::export_name(&file_name, o.video.format);
-        let file_name = match o.video.format {
-            crate::video::VideoFormat::H264 => name,
-            // Original keeps the file's own extension
-            crate::video::VideoFormat::Original => {
-                let ext = std::path::Path::new(path).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "mov".into());
-                format!(
-                    "{}.{ext}",
-                    std::path::Path::new(&file_name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "video".into())
-                )
-            }
-        };
+        let file_name = video_file_name(&file_name, path, o.video.format);
         let work = Work::Video(Box::new(VideoWork { path: path.clone(), range, opts: o.video, develop: p.develop.clone() }));
         return Ok(PreparedExport { photo: id, file_name, work, guard, source_dir, conflict: None, no_sidecars: false, moment_dir });
     } else if o.format.is_rendered() {

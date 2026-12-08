@@ -49,6 +49,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::export::MomentsExport;
 
 // ---------------------------------------------------------------- tunables
 
@@ -1218,11 +1219,63 @@ pub struct ExportPlan {
     pub slots: HashMap<PhotoId, ExportSlot>,
 }
 
-/// A folder name for moment `n` (0-based): `03-ceremony-1402`.
-fn folder_name(set: &MomentSet, n: usize) -> String {
-    let Some(m) = set.moments.get(n) else { return "no-time".into() };
+/// The key the `no-time` folder is renamed under ([`MomentsExport::names`]).
+const NO_TIME: &str = "no-time";
+
+/// A folder an export by moments makes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MomentFolder {
+    /// What a rename is kept under ([`MomentsExport::names`]): the moment's key (`m<photo id>`), or `no-time`.
+    pub key: String,
+    /// The name the export writes: renamed, or the moment's guess (`first-look`) with the number, time and count the
+    /// export asks for (`03-first-look-1402-105`); made different from the others (`details`, `details-2`).
+    pub name: String,
+    /// Photos in it.
+    pub count: usize,
+}
+
+/// A moment's default folder name (the guess with the asked-for number, time and count): `03-ceremony-1402-105`.
+fn default_folder_name(m: &Moment, n: usize, o: &MomentsExport) -> String {
     let label = if m.label.is_empty() { "moment".to_string() } else { m.label.replace(' ', "-") };
-    format!("{:02}-{label}-{}", n + 1, m.clock().replace(':', ""))
+    let mut name = String::new();
+    if o.num {
+        name.push_str(&format!("{:02}-", n + 1));
+    }
+    name.push_str(&label);
+    if o.time {
+        name.push_str(&format!("-{}", m.clock().replace(':', "")));
+    }
+    if o.count {
+        name.push_str(&format!("-{}", m.ids.len()));
+    }
+    MomentsExport::clean_name(&name)
+}
+
+/// The folders of `total` photos in `set`, moment order, `no-time` last: names from the options (a rename wins), made
+/// different from each other (`details`, `details-2`, case aside) in that order. The one place a folder is named, for
+/// both the tree and the export.
+pub(crate) fn folder_list(set: &MomentSet, total: usize, o: &MomentsExport) -> Vec<MomentFolder> {
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out: Vec<MomentFolder> = Vec::new();
+    let mut add = |key: String, default: String, count: usize| {
+        let named = o.names.get(&key).map(|n| MomentsExport::clean_name(n)).filter(|n| !n.is_empty()).unwrap_or(default);
+        let mut name = named.clone();
+        let mut k = 2;
+        while !used.insert(name.to_lowercase()) {
+            name = format!("{named}-{k}");
+            k += 1;
+        }
+        out.push(MomentFolder { key, name, count });
+    };
+    for (n, m) in set.moments.iter().enumerate() {
+        add(m.key.clone(), default_folder_name(m, n, o), m.ids.len());
+    }
+    let seen: usize = set.moments.iter().map(|m| m.ids.len()).sum();
+    let rest = total.saturating_sub(seen);
+    if rest > 0 {
+        add(NO_TIME.into(), if o.count { format!("{NO_TIME}-{rest}") } else { NO_TIME.into() }, rest);
+    }
+    out
 }
 
 impl Session {
@@ -1566,30 +1619,26 @@ impl Session {
         runs
     }
 
-    /// The folders an export of `ids` makes with a folder per moment, in order: (`03-ceremony-1402`, photos in it).
+    /// The folders an export of `ids` makes with a folder per moment, in order, named as `o` says ([`MomentFolder`]).
     /// Photos with no capture time are in `no-time`, last. What the export page draws as the tree before exporting.
-    pub fn moment_folder_list(&mut self, ids: &[PhotoId]) -> Vec<(String, usize)> {
+    pub fn moment_folder_list(&mut self, ids: &[PhotoId], o: &MomentsExport) -> Vec<MomentFolder> {
         let set = self.moment_set(ids);
-        let mut out: Vec<(String, usize)> = set.moments.iter().enumerate().map(|(n, m)| (folder_name(&set, n), m.ids.len())).collect();
-        let seen: usize = out.iter().map(|(_, c)| *c).sum();
-        let rest = ids.len().saturating_sub(seen);
-        if rest > 0 {
-            out.push(("no-time".into(), rest));
-        }
-        out
+        folder_list(&set, ids.len(), o)
     }
 
     /// An export of `ids` in moment order: numbered in order, each photo's capture time on the main camera's clock and
     /// moved on, if moments overlap in time, so that sorting by time gives moment order.
-    pub fn moment_export_plan(&mut self, ids: &[PhotoId]) -> ExportPlan {
+    pub fn moment_export_plan(&mut self, ids: &[PhotoId], o: &MomentsExport) -> ExportPlan {
         let set = self.moment_set(ids);
+        let folders = folder_list(&set, ids.len(), o);
+        let no_time = folders.iter().find(|f| f.key == NO_TIME).map_or_else(|| NO_TIME.to_string(), |f| f.name.clone());
         let mut plan = ExportPlan::default();
         let mut floor: Option<i64> = None;
         let mut seq = 0usize;
         for (n, m) in set.moments.iter().enumerate() {
             // a moment keeps its own spacing and starts after the one before it ended
             let shift = floor.map_or(0, |f| (f + 1 - m.start).max(0));
-            let folder = folder_name(&set, n);
+            let folder = folders.get(n).map_or_else(|| NO_TIME.to_string(), |f| f.name.clone());
             for id in &m.ids {
                 seq += 1;
                 // strictly later than the photo before, so a time sort has no ties to break the wrong way
@@ -1603,14 +1652,14 @@ impl Session {
         for id in &set.untimed {
             seq += 1;
             let original = self.catalog.photo(*id).and_then(|p| p.captured.clone());
-            plan.slots.insert(*id, ExportSlot { seq, moment: 0, folder: "no-time".into(), shifted: None, original });
+            plan.slots.insert(*id, ExportSlot { seq, moment: 0, folder: no_time.clone(), shifted: None, original });
             plan.order.push(*id);
         }
         // anything the set didn't see keeps its place at the end
         for id in ids {
             if !plan.slots.contains_key(id) {
                 seq += 1;
-                plan.slots.insert(*id, ExportSlot { seq, moment: 0, folder: "no-time".into(), shifted: None, original: None });
+                plan.slots.insert(*id, ExportSlot { seq, moment: 0, folder: no_time.clone(), shifted: None, original: None });
                 plan.order.push(*id);
             }
         }
