@@ -1,5 +1,12 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-07 19:01 — side session: merge finder uses the AI search model (ai.look., on) — LIVE (restarted, his "install it when they're done")
+- 16bb98f70: CLIP joins runs across a pause ≤ 20 s when frames look alike (≥ 0.80), cuts shifted links < 0.60. Measured on his
+  catalog: LR panoramas 21 → 22 of 43, four shoots 119 → 120 groups, nothing lost. Small gain, never worse → on by default
+  (Settings ▸ merge. ▸ ai.look: off = old finder). Tool: `merge_eval` with MERGE_EVAL_CLIP=<vision dir>.
+- In progress: moments rework (his 18:xx ask: clock correction first, by matching similar photos across cameras; broad
+  time-led groups, a few dozen not 170; broad labels; no blending across big time gaps). Engineer in a worktree, not merged.
+
 ## 12-07 17:13 — side session: moments fixed on his real wedding + AI search installed — LIVE (restarted, his "install it when they're done")
 - **AI search model installed** (CLIP ViT-B/32 LAION-2B, 607 MB, Models/Vision/search) via vision.model.download in the app;
   search.index scope=all ran: indexed ≈ 11k, 102 failed (likely offline drives).
