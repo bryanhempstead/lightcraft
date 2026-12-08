@@ -96,6 +96,8 @@ mod tests_clock;
 #[cfg(test)]
 mod tests_collection_parts;
 #[cfg(test)]
+mod tests_collections_edit;
+#[cfg(test)]
 mod tests_crop_drag;
 #[cfg(test)]
 mod tests_crop_flash;

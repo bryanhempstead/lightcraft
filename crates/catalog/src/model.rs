@@ -759,6 +759,11 @@ pub struct Album {
     /// Marked as a favourite (L24): favourites list first and the favourites filter keeps them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub favorite: bool,
+    /// Place among its siblings in the Collections list (smaller = higher), set by dragging or
+    /// reordering (`Op::SetAlbumOrder`, `album.reorder`). Unset albums list after the ordered
+    /// ones, in the old order (sets, then kind, then name). Format version 16.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<u32>,
 }
 
 impl Album {
@@ -775,11 +780,19 @@ impl Album {
             quick: false,
             label: None,
             favorite: false,
+            order: None,
         }
     }
     pub fn is_smart(&self) -> bool {
         self.smart.is_some()
     }
+}
+
+/// Sort albums that share a parent the way the Collections list shows them: favourites first,
+/// then the dragged order ([`Album::order`]; unordered ones after it), then sets before the rest,
+/// then (with `by_kind`) smart collections before collections, then by name.
+pub fn album_sort(kids: &mut [&Album], by_kind: bool) {
+    kids.sort_by_key(|a| (!a.favorite, a.order.is_none(), a.order, !a.folder, by_kind && !a.is_smart(), a.name.to_lowercase(), a.id));
 }
 
 #[cfg(test)]

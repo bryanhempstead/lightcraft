@@ -74,6 +74,12 @@ struct RowExtra {
     fill: Option<egui::Color32>,
     /// Marked done (`folder.markDone`): a full-strength accent `done.` chip before the count.
     done: bool,
+    /// The row can be dragged (a collection moving to another place in the list).
+    drag: bool,
+    /// Picked in the Collections list (click, ⌘-click, ⇧-click): the selected fill with an accent outline.
+    picked: bool,
+    /// The name and count are not drawn: the caller puts a text field there (inline rename).
+    hide_label: bool,
 }
 
 /// The `done.` chip's size: a check and the word, 16 px tall like the other row badges.
@@ -98,7 +104,7 @@ fn row_ex(
         label
     };
     let t = Tokens::get(ui.ctx());
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 29.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 29.0), if extra.drag { Sense::click_and_drag() } else { Sense::click() });
     register(ui.ctx(), format!("source:{id}"), r);
     let said = spoken.unwrap_or(label);
     let name = match count {
@@ -122,11 +128,15 @@ fn row_ex(
             ui.painter().rect_stroke(inner, 4.0, egui::Stroke::new(1.5, t.text), egui::StrokeKind::Inside);
             register(ui.ctx(), format!("highlight:{id}"), inner);
         }
-    } else if selected {
+    } else if selected || extra.picked {
         ui.painter().rect_filled(inner, 4.0, t.canvas);
         register(ui.ctx(), format!("highlight:{id}"), inner);
     } else if resp.hovered() {
         ui.painter().rect_filled(inner, 4.0, t.hover.gamma_multiply(0.6));
+    }
+    if extra.picked {
+        ui.painter().rect_stroke(inner, 4.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+        register(ui.ctx(), format!("picked:{id}"), inner);
     }
     paint(
         ui.painter(),
@@ -152,7 +162,9 @@ fn row_ex(
     };
     let count_galley = match &extra.badge {
         Some(b) => Some(ui.painter().layout_no_wrap(b.clone(), t.font(12.0), t.text_dim)),
-        None => count.filter(|_| app.ui.show_counts).map(|n| ui.painter().layout_no_wrap(n.to_string(), t.font(12.5), t.text_dim)),
+        None => {
+            count.filter(|_| app.ui.show_counts && !extra.hide_label).map(|n| ui.painter().layout_no_wrap(n.to_string(), t.font(12.5), t.text_dim))
+        }
     };
     let label_left = r.left() + 42.0 + indent;
     let edge = edge - extra.reserve;
@@ -186,7 +198,11 @@ fn row_ex(
     let measure = |s: &str| ui.painter().layout_no_wrap(s.to_string(), font.clone(), color).size().x;
     let full_w = measure(label);
     let shown = if full_w <= room { label.to_string() } else { crate::widgets::elide_head(label, room.max(0.0), measure) };
-    let label_rect = ui.painter().text(pos2(label_left, r.center().y), Align2::LEFT_CENTER, &shown, font.clone(), color);
+    let label_rect = if extra.hide_label {
+        Rect::from_min_size(pos2(label_left, r.center().y), vec2(0.0, 0.0))
+    } else {
+        ui.painter().text(pos2(label_left, r.center().y), Align2::LEFT_CENTER, &shown, font.clone(), color)
+    };
     register(ui.ctx(), format!("label:{id}"), label_rect);
     let resp = if shown != label { resp.on_hover_text(label) } else { resp };
     // a row asks for room for its name up to a share of a panel, so one very long name does not
@@ -761,21 +777,28 @@ fn albums_tree_view(app: &mut LightcraftApp, ui: &mut egui::Ui, all: &[Album], p
         return;
     }
     let mut kids: Vec<&Album> = all.iter().filter(|a| a.parent == parent).collect();
-    // favourites first; then sets, then (by kind) smart collections before collections; then names
-    kids.sort_by_key(|a| (!a.favorite, !a.folder, view.by_kind && !a.is_smart(), a.name.to_lowercase()));
+    // favourites first; then the order they were dragged into; then sets, then (by kind) smart
+    // collections before collections; then names
+    lightcraft_catalog::album_sort(&mut kids, view.by_kind);
     for a in kids {
         let shown = if a.favorite { format!("★ {}", a.name) } else { a.name.clone() };
         let dot = a.label.map(crate::theme::label_color);
+        let renaming = view.edit && app.ui.coll_rename.as_ref().is_some_and(|(id, _, _)| *id == a.id.0);
+        let picked = view.edit && app.ui.coll_picked.contains(&a.id.0);
         if a.folder {
             // remembered (crate::folds): a set folded shut stays shut after quitting
             let fold_id = format!("collections.set:{}", a.id.0);
             let open = crate::folds::is_open(ui.ctx(), &fold_id);
-            let extra = RowExtra { dot, ..Default::default() };
+            let extra = RowExtra { dot, drag: view.edit, picked, hide_label: renaming, ..Default::default() };
             let resp = row_ex(app, ui, &format!("folder:{}", a.id.0), Icon::CollectionSet, &shown, Some(&a.name), None, false, indent, &extra);
+            if view.edit {
+                collection_row(app, ui, &resp, a, indent, view);
+            }
             // a set opens and closes from its triangle (as Folders' rows do) or anywhere on it
             let tri = disclosure(ui, &resp, indent, open, egui::Id::new(("album-set-tri", a.id.0)), &format!("albumSetToggle:{}", a.id.0));
             register(ui.ctx(), format!("fold:{fold_id}"), resp.rect);
-            if resp.clicked() || tri.clicked() {
+            let plain = if resp.clicked() && view.edit { pick_collection(app, ui, a.id.0, view) } else { resp.clicked() };
+            if plain || tri.clicked() {
                 crate::folds::set(ui.ctx(), &fold_id, !open);
             }
             folder_menu(app, &tri, a);
@@ -793,10 +816,13 @@ fn albums_tree_view(app: &mut LightcraftApp, ui: &mut egui::Ui, all: &[Album], p
             let target =
                 app.session.target_album.filter(|t| app.session.catalog.album(*t).is_some()).or_else(|| app.session.catalog.quick_collection());
             let label = if target == Some(a.id) { format!("{shown} +") } else { shown.clone() };
-            let extra = RowExtra { dot, ..Default::default() };
+            let extra = RowExtra { dot, drag: view.edit, picked, hide_label: renaming, ..Default::default() };
             // narrowed to some of its folders or cameras: those rows are the chosen ones
             let sel = sel && app.session.active_album_part().is_none();
             let mut resp = row_ex(app, ui, &format!("album:{}", a.id.0), icon, &label, Some(&a.name), Some(n), sel, indent, &extra);
+            if view.edit {
+                collection_row(app, ui, &resp, a, indent, view);
+            }
             if !a.is_smart() {
                 drop_target(app, ui, &resp, a);
             }
@@ -816,7 +842,11 @@ fn albums_tree_view(app: &mut LightcraftApp, ui: &mut egui::Ui, all: &[Album], p
                 resp = resp.on_hover_text(crate::i18n::tr_format!("Smart album: {}", rules.describe()));
             }
             if resp.clicked() && !toggled {
-                let _ = app.run("library.source", json!({"kind": "album", "id": a.id.0}));
+                // ⌘-click and ⇧-click only pick; a plain click picks this one and shows it
+                let plain = if view.edit { pick_collection(app, ui, a.id.0, view) } else { true };
+                if plain {
+                    let _ = app.run("library.source", json!({"kind": "album", "id": a.id.0}));
+                }
             }
             folder_menu(app, &resp, a);
             if toggled {
@@ -832,6 +862,385 @@ fn albums_tree_view(app: &mut LightcraftApp, ui: &mut egui::Ui, all: &[Album], p
             }
         }
     }
+}
+
+/// What the Collections list does with a click: just this row picked; with ⌘ it is added or
+/// taken off; with ⇧ the run from the row clicked last (in the order shown; added to the others
+/// with ⌘ too). `true` for a plain click: the caller shows the collection or folds the set.
+fn pick_collection(app: &mut LightcraftApp, ui: &egui::Ui, id: u64, view: &AlbumView) -> bool {
+    let mods = ui.input(|i| i.modifiers);
+    let from = app.ui.coll_anchor.and_then(|a| view.flat.iter().position(|x| *x == a));
+    let at = view.flat.iter().position(|x| *x == id);
+    match (from, at) {
+        (Some(f), Some(i)) if mods.shift => {
+            let (lo, hi) = if f <= i { (f, i) } else { (i, f) };
+            let mut run: Vec<u64> = view.flat.get(lo..=hi).unwrap_or(&[]).to_vec();
+            if mods.command {
+                let keep: Vec<u64> = app.ui.coll_picked.iter().copied().filter(|p| !run.contains(p)).collect();
+                run.extend(keep);
+            }
+            app.ui.coll_picked = run;
+            false
+        }
+        _ if mods.command || mods.shift => {
+            if let Some(k) = app.ui.coll_picked.iter().position(|p| *p == id) {
+                app.ui.coll_picked.remove(k);
+            } else {
+                app.ui.coll_picked.push(id);
+            }
+            app.ui.coll_anchor = Some(id);
+            false
+        }
+        _ => {
+            app.ui.coll_picked = vec![id];
+            app.ui.coll_anchor = Some(id);
+            true
+        }
+    }
+}
+
+/// A Collections row's editing: where it is (for dropping rows on it), a drag starting from it,
+/// and a double-click renaming it in place (the field itself is drawn here, over the row).
+fn collection_row(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, a: &Album, indent: f32, view: &AlbumView) {
+    ui.data_mut(|d| {
+        d.get_temp_mut_or_default::<Vec<CollRow>>(egui::Id::new("coll-rows")).push(CollRow {
+            id: a.id.0,
+            rect: resp.rect,
+            folder: a.folder,
+            parent: a.parent.map(|p| p.0),
+            indent,
+        })
+    });
+    if app.ui.coll_rename.is_none() && resp.drag_started() {
+        // dragging a picked row moves every picked row (in the order shown); an unpicked one moves alone
+        let ids: Vec<u64> = if app.ui.coll_picked.contains(&a.id.0) {
+            view.flat.iter().copied().filter(|i| app.ui.coll_picked.contains(i)).collect()
+        } else {
+            vec![a.id.0]
+        };
+        app.ui.coll_drag = Some((ids, resp.id));
+    }
+    if app.ui.coll_rename.is_none() && resp.double_clicked() {
+        app.ui.coll_rename = Some((a.id.0, a.name.clone(), 0));
+    }
+    let Some((id, text, frames)) = app.ui.coll_rename.clone().filter(|(id, _, _)| *id == a.id.0) else { return };
+    // the field sits over the name (and count), inside the row's own margins
+    let visible_right: f32 = ui.data(|d| d.get_temp(egui::Id::new("left-visible-right"))).unwrap_or(f32::MAX);
+    let r = resp.rect;
+    let field = Rect::from_min_max(
+        pos2(r.left() + 38.0 + indent, r.top() + 3.0),
+        pos2((r.right() - 10.0).min(visible_right - 10.0).max(r.left() + 100.0), r.bottom() - 3.0),
+    );
+    let field_id = egui::Id::new(("collection-rename", id));
+    let mut text = text;
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    let te = child.add(
+        egui::TextEdit::singleline(&mut text)
+            .id(field_id)
+            .desired_width(field.width())
+            .min_size(vec2(field.width(), field.height()))
+            .vertical_align(egui::Align::Center),
+    );
+    register(ui.ctx(), "field:collectionRename", te.rect);
+    if frames < 2 {
+        te.request_focus();
+        // the old name is selected, so typing replaces it (set again once the field has the focus)
+        let mut state = egui::text_edit::TextEditState::load(ui.ctx(), field_id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()))));
+        state.store(ui.ctx(), field_id);
+    }
+    // Esc cancels; Enter or clicking away renames (an empty name or the same one changes nothing)
+    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    if escape {
+        app.ui.coll_rename = None;
+    } else if frames >= 2 && te.lost_focus() {
+        app.ui.coll_rename = None;
+        let name = text.trim().to_string();
+        if !name.is_empty()
+            && name != a.name
+            && let Err(e) = app.run("album.rename", json!({"id": id, "name": name}))
+        {
+            app.toast(ui.ctx(), e);
+        }
+    } else {
+        app.ui.coll_rename = Some((id, text, frames.saturating_add(1)));
+    }
+}
+
+/// A Collections row as drawn this frame: where rows can be dropped.
+#[derive(Clone)]
+struct CollRow {
+    id: u64,
+    rect: Rect,
+    folder: bool,
+    parent: Option<u64>,
+    indent: f32,
+}
+
+/// Where dragged rows would land.
+enum CollDrop {
+    /// Before sibling `before` (`None`: at the end) inside `parent` (`None`: top level).
+    At { parent: Option<u64>, before: Option<u64>, line: Rect },
+    /// Into set `.0` (at its end).
+    Into(u64),
+}
+
+/// While Collections rows are dragged: the drop line (or the set lit up), the moving label, and
+/// on release the move (`album.reorder`). After the list is drawn; `list_end` is where it ends.
+fn finish_collection_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, view: &AlbumView) {
+    let Some((ids, widget)) = app.ui.coll_drag.clone() else { return };
+    let rows: Vec<CollRow> = ui.data(|d| d.get_temp(egui::Id::new("coll-rows"))).unwrap_or_default();
+    let ctx = ui.ctx().clone();
+    let (pointer, escape) = ui.input(|i| (i.pointer.interact_pos().or(i.pointer.hover_pos()), i.key_pressed(egui::Key::Escape)));
+    let released = ctx.drag_stopped_id() == Some(widget);
+    let on = ctx.is_being_dragged(widget);
+    if escape || rows.is_empty() || !(on || released) {
+        app.ui.coll_drag = None;
+        if on {
+            ctx.stop_dragging();
+        }
+        return;
+    }
+    let Some(pointer) = pointer else { return };
+    // the strip under the list: a drop there lands at the end of the top level
+    let list_end = ui.cursor().top();
+    let strip = Rect::from_min_max(pos2(ui.max_rect().left() + 8.0, list_end), pos2(ui.max_rect().right() - 8.0, list_end + 26.0));
+    let t = Tokens::get(&ctx);
+    let within = |id: u64, anc: u64| {
+        let (mut cur, mut guard) = (Some(id), 0);
+        while let Some(c) = cur {
+            if c == anc {
+                return true;
+            }
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+            cur = app.session.catalog.album(AlbumId(c)).and_then(|a| a.parent.map(|p| p.0));
+        }
+        false
+    };
+    let moved_into = |p: Option<u64>| p.is_some_and(|p| ids.iter().any(|m| within(p, *m)));
+    let drop = match rows
+        .iter()
+        .find(|r| pointer.y >= r.rect.top() && pointer.y < r.rect.bottom() && pointer.x >= r.rect.left() && pointer.x <= r.rect.right())
+    {
+        Some(r) => {
+            let f = (pointer.y - r.rect.top()) / r.rect.height().max(1.0);
+            let into = r.folder && (0.25..=0.75).contains(&f);
+            if ids.contains(&r.id) {
+                None
+            } else if into {
+                // not into a set that is moving or lies inside one that is
+                (!moved_into(Some(r.id))).then_some(CollDrop::Into(r.id))
+            } else if moved_into(r.parent) {
+                None
+            } else {
+                let after = if r.folder { f > 0.75 } else { f > 0.5 };
+                let before = if after {
+                    // before the next sibling that isn't moving (none: the end)
+                    let sibs = app.session.catalog.album_children(r.parent.map(AlbumId), view.by_kind);
+                    let at = sibs.iter().position(|s| s.id.0 == r.id).map_or(sibs.len(), |i| i + 1);
+                    sibs.get(at..).unwrap_or(&[]).iter().map(|s| s.id.0).find(|i| !ids.contains(i))
+                } else {
+                    Some(r.id)
+                };
+                let (x0, x1) = (r.rect.left() + 8.0 + r.indent, r.rect.right() - 8.0);
+                let y = if after { r.rect.bottom() } else { r.rect.top() };
+                Some(CollDrop::At { parent: r.parent, before, line: Rect::from_min_max(pos2(x0, y), pos2(x1.max(x0), y)) })
+            }
+        }
+        None if pointer.y >= list_end && pointer.y < list_end + 26.0 && pointer.x >= strip.left() - 8.0 && pointer.x <= strip.right() + 8.0 => {
+            Some(CollDrop::At {
+                parent: None,
+                before: None,
+                line: Rect::from_min_max(pos2(strip.left(), strip.top()), pos2(strip.right(), strip.top())),
+            })
+        }
+        None => None,
+    };
+    if released {
+        app.ui.coll_drag = None;
+        let Some(drop) = drop else { return };
+        let (parent, before) = match drop {
+            CollDrop::At { parent, before, .. } => (parent, before),
+            CollDrop::Into(set) => {
+                crate::folds::set(&ctx, &format!("collections.set:{set}"), true);
+                (Some(set), None)
+            }
+        };
+        let r = app.run("album.reorder", json!({"ids": ids, "parent": parent, "before": before, "byKind": view.by_kind}));
+        if let Err(e) = r {
+            app.toast(&ctx, e);
+        }
+        return;
+    }
+    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    // the strip appears under the list while rows are dragged (and says what a drop there does)
+    ui.allocate_rect(strip, Sense::hover());
+    register(&ctx, "collectionsDropEnd", strip);
+    let end_hot = matches!(&drop, Some(CollDrop::At { parent: None, before: None, line }) if (line.top() - strip.top()).abs() < 0.5);
+    ui.painter().text(
+        strip.center(),
+        Align2::CENTER_CENTER,
+        crate::i18n::tr("top level."),
+        t.font(11.5),
+        if end_hot { t.accent } else { t.text_dim },
+    );
+    match &drop {
+        Some(CollDrop::At { line, .. }) => {
+            let (a, b) = (line.min, line.max);
+            ui.painter().line_segment([a, b], egui::Stroke::new(2.0, t.accent));
+            ui.painter().circle_filled(a, 3.0, t.accent);
+            register(&ctx, "collectionsDropLine", Rect::from_min_max(a - vec2(0.0, 1.0), b + vec2(0.0, 1.0)));
+        }
+        Some(CollDrop::Into(set)) => {
+            if let Some(r) = rows.iter().find(|r| r.id == *set) {
+                let rect = r.rect.shrink2(vec2(8.0, 1.0));
+                ui.painter().rect_filled(rect, 4.0, t.accent.gamma_multiply(0.18));
+                ui.painter().rect_stroke(rect, 4.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+                register(&ctx, "collectionsDropInto", rect);
+            }
+        }
+        None => {}
+    }
+    // what moves, by the pointer
+    let title = match ids.as_slice() {
+        [one] => app.session.catalog.album(AlbumId(*one)).map(|a| a.name.clone()).unwrap_or_default(),
+        many => format!("{} collections", many.len()),
+    };
+    let right_half = pointer.x > ctx.content_rect().center().x;
+    let (pivot, at) =
+        if right_half { (egui::Align2::RIGHT_TOP, pointer + vec2(-14.0, 8.0)) } else { (egui::Align2::LEFT_TOP, pointer + vec2(14.0, 8.0)) };
+    egui::Area::new(egui::Id::new("collection-drag-label")).order(egui::Order::Tooltip).interactable(false).pivot(pivot).fixed_pos(at).show(
+        &ctx,
+        |ui| {
+            egui::Frame::NONE.fill(t.accent).corner_radius(4.0).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(&title).font(t.semibold(12.0)).color(crate::theme::text_on(t.accent))).extend());
+            });
+        },
+    );
+    ctx.request_repaint();
+}
+
+/// The ids of the rows the Collections list shows, top to bottom (a folded set hides its rows).
+fn flat_collections(ctx: &egui::Context, all: &[Album], parent: Option<AlbumId>, view: &AlbumView, depth: usize) -> Vec<u64> {
+    let mut out = Vec::new();
+    if depth > 32 {
+        return out;
+    }
+    let mut kids: Vec<&Album> = all.iter().filter(|a| a.parent == parent).collect();
+    lightcraft_catalog::album_sort(&mut kids, view.by_kind);
+    for a in kids {
+        out.push(a.id.0);
+        if a.folder && (crate::folds::is_open(ctx, &format!("collections.set:{}", a.id.0)) || !view.needle.is_empty()) {
+            out.extend(flat_collections(ctx, all, Some(a.id), view, depth + 1));
+        }
+    }
+    out
+}
+
+/// A new collection (or set) named for typing: made inside `parent` (a set; `None` = top level),
+/// picked, with its name open for editing in place.
+fn new_collection(app: &mut LightcraftApp, ctx: &egui::Context, folder: bool, parent: Option<u64>) {
+    let name = if folder { "Untitled Set" } else { "Untitled Collection" };
+    match app.run("album.create", json!({"name": name, "parent": parent, "folder": folder})) {
+        Ok(r) => {
+            let Some(id) = r["id"].as_u64() else { return };
+            if let Some(p) = parent {
+                crate::folds::set(ctx, &format!("collections.set:{p}"), true);
+            }
+            app.ui.coll_picked = vec![id];
+            app.ui.coll_anchor = Some(id);
+            app.ui.coll_rename = Some((id, name.to_string(), 0));
+        }
+        Err(e) => app.toast(ctx, e),
+    }
+}
+
+/// A text button like [`crate::widgets::text_button`] with less padding and 22 px tall: the six
+/// Collections buttons then fit one line of a sidebar (each extra line pushes the sections below
+/// further down the panel).
+fn chip(ui: &mut egui::Ui, id: &str, label: &str, active: bool) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    let galley = ui.painter().layout_no_wrap(label.to_string(), t.semibold(11.5), t.text);
+    let (r, resp) = ui.allocate_exact_size(vec2(galley.size().x + 9.0, 22.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, label));
+    register(ui.ctx(), format!("button:{id}"), r);
+    let fill = if active {
+        t.tools_accent.unwrap_or(t.pressed)
+    } else if resp.hovered() {
+        t.hover
+    } else {
+        t.button
+    };
+    ui.painter().rect(r, 4.0, fill, egui::Stroke::new(1.0, t.button_border), egui::StrokeKind::Inside);
+    ui.painter().galley(r.center() - galley.size() / 2.0, galley, t.text);
+    resp
+}
+
+/// `add.` `fldr.` `ren.` `del.` `all.` `none.` under the Collections header: edit the list here.
+/// All full strength: with nothing picked `ren.` and `del.` do nothing.
+fn collection_buttons(app: &mut LightcraftApp, ui: &mut egui::Ui, albums: &[Album]) {
+    // picks that are gone (deleted, or undone away) drop out
+    app.ui.coll_picked.retain(|id| albums.iter().any(|a| a.id.0 == *id));
+    // the rows as drawn last frame, top to bottom
+    let rows: Vec<CollRow> = ui.data(|d| d.get_temp(egui::Id::new("coll-rows"))).unwrap_or_default();
+    let ctx = ui.ctx().clone();
+    // inside the picked set when one set is picked, else at the top level
+    let into = match app.ui.coll_picked.as_slice() {
+        [one] if albums.iter().any(|a| a.id.0 == *one && a.folder) => Some(*one),
+        _ => None,
+    };
+    egui::Frame::NONE.inner_margin(egui::Margin { left: 18, right: 12, top: 0, bottom: 10 }).show(ui, |ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        // one line at the sidebar's usual width (the Local section below has to stay in reach); a
+        // narrow panel wraps it, the picking buttons together on the second line
+        ui.horizontal_wrapped(|ui| {
+            if chip(ui, "collectionsAdd", "add.", false)
+                .on_hover_text(crate::i18n::tr("New collection (inside the picked set), named right here"))
+                .clicked()
+            {
+                new_collection(app, &ctx, false, into);
+            }
+            if chip(ui, "collectionsNewSet", "fldr.", false)
+                .on_hover_text(crate::i18n::tr("New set to hold collections (inside the picked set), named right here"))
+                .clicked()
+            {
+                new_collection(app, &ctx, true, into);
+            }
+            if chip(ui, "collectionsRename", "ren.", false)
+                .on_hover_text(crate::i18n::tr("Rename the picked collection right on its row (or double-click it)"))
+                .clicked()
+                && let Some(a) = rows.iter().find(|r| app.ui.coll_picked.contains(&r.id)).and_then(|r| albums.iter().find(|a| a.id.0 == r.id))
+            {
+                app.ui.coll_rename = Some((a.id.0, a.name.clone(), 0));
+            }
+            if chip(ui, "collectionsDelete", "del.", false)
+                .on_hover_text(crate::i18n::tr("Delete the picked collections and sets (their photos stay in the library); undo brings them back"))
+                .clicked()
+                && !app.ui.coll_picked.is_empty()
+            {
+                let ids = app.ui.coll_picked.clone();
+                match app.run("album.delete", json!({"ids": ids})) {
+                    Ok(r) => {
+                        app.ui.coll_picked.clear();
+                        app.ui.coll_anchor = None;
+                        let n = r["removed"].as_u64().unwrap_or(0);
+                        crate::menus::delete_toast(app, &r, format!("Deleted {n} collection{}", if n == 1 { "" } else { "s" }));
+                    }
+                    Err(e) => app.toast(&ctx, e),
+                }
+            }
+            if chip(ui, "collectionsPickAll", "all.", false).on_hover_text(crate::i18n::tr("Pick every collection shown")).clicked() {
+                app.ui.coll_picked = rows.iter().map(|r| r.id).collect();
+            }
+            if chip(ui, "collectionsPickNone", "none.", false).on_hover_text(crate::i18n::tr("Pick none")).clicked() {
+                app.ui.coll_picked.clear();
+                app.ui.coll_anchor = None;
+            }
+        });
+    });
 }
 
 /// A disclosure triangle left of a row's icon (as on Folders rows): returns its response, which
@@ -1431,7 +1840,7 @@ pub(crate) fn develop_collections(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         return;
     }
     ui.add_space(4.0);
-    albums_tree_view(app, ui, &albums, None, 0.0, &AlbumView { needle: String::new(), by_kind: false, fav_only: false });
+    albums_tree_view(app, ui, &albums, None, 0.0, &AlbumView::default());
     ui.add_space(4.0);
 }
 
@@ -1475,13 +1884,17 @@ fn collections_section(app: &mut LightcraftApp, ui: &mut egui::Ui, viewport: Rec
     });
     if open {
         let albums: Vec<Album> = app.session.catalog.albums().filter(|a| !a.quick).cloned().collect();
+        // add. / fldr. / ren. / del. / all. / none.: edit the list right here
+        collection_buttons(app, ui, &albums);
         // L24: filter the collections by name, sort by name or kind, favourites only
         let fid = egui::Id::new("collections-filter");
         let (mut needle, mut by_kind, mut fav_only): (String, bool, bool) = ui.data(|d| d.get_temp(fid)).unwrap_or_default();
         egui::Frame::NONE.inner_margin(egui::Margin { left: 18, right: 12, top: 2, bottom: 6 }).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let w = (ui.available_width() - 120.0).max(60.0);
+            // the two chips take ~130 px with their gaps; anything left over wraps instead of
+            // running past the panel's edge
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+                let w = (ui.available_width() - 140.0).max(60.0);
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut needle)
                         .hint_text(crate::i18n::tr("Filter Collections"))
@@ -1505,12 +1918,16 @@ fn collections_section(app: &mut LightcraftApp, ui: &mut egui::Ui, viewport: Rec
             });
         });
         ui.data_mut(|d| d.insert_temp(fid, (needle.clone(), by_kind, fav_only)));
-        let view = AlbumView { needle: needle.trim().to_lowercase(), by_kind, fav_only };
+        let mut view = AlbumView { needle: needle.trim().to_lowercase(), by_kind, fav_only, edit: true, flat: Vec::new() };
         let shown: Vec<Album> = albums.iter().filter(|a| album_visible(&albums, a, &view, 0)).cloned().collect();
         if shown.is_empty() && (!view.needle.is_empty() || fav_only) {
             ui.label(egui::RichText::new(crate::i18n::tr("No collections match")).size(11.0).color(Tokens::get(ui.ctx()).text_dim));
         }
+        let flat = flat_collections(ui.ctx(), &shown, None, &view, 0);
+        view.flat = flat;
+        ui.data_mut(|d| d.insert_temp(egui::Id::new("coll-rows"), Vec::<CollRow>::new()));
         albums_tree_view(app, ui, &shown, None, 0.0, &view);
+        finish_collection_drag(app, ui, &view);
     }
 }
 
@@ -1819,6 +2236,10 @@ struct AlbumView {
     needle: String,
     by_kind: bool,
     fav_only: bool,
+    /// The Library's Collections list: rows can be picked, dragged and renamed in place.
+    edit: bool,
+    /// The rows shown, top to bottom (⇧-click picks a run of them).
+    flat: Vec<u64>,
 }
 
 /// An album passes the filter itself, or (a set) holds one that does.
@@ -2061,6 +2482,7 @@ fn shoots_section(app: &mut LightcraftApp, ui: &mut egui::Ui, viewport: Rect) {
             reserve: 0.0,
             fill,
             done: marked_done(app, &s.path),
+            ..Default::default()
         };
         let resp = row_ex(app, ui, &format!("shoot:{}", s.path), Icon::GridPhoto, &s.name, Some(&s.name), Some(count), sel, 0.0, &extra);
         let disk = disk_label(ui, &s.disk, &s.disk_name);
@@ -2323,7 +2745,16 @@ fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, tree: &[FolderNode], 
             (
                 Icon::Disk,
                 name,
-                RowExtra { dim: gone, badge, dot: Some(disk_color(tree, &n.path)), accent: false, reserve: 0.0, fill: None, done: false },
+                RowExtra {
+                    dim: gone,
+                    badge,
+                    dot: Some(disk_color(tree, &n.path)),
+                    accent: false,
+                    reserve: 0.0,
+                    fill: None,
+                    done: false,
+                    ..Default::default()
+                },
                 Some(n.count),
             )
         } else {

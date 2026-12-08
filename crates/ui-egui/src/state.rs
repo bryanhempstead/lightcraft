@@ -1175,6 +1175,20 @@ pub struct UiState {
     /// Photos being dragged from the grid (dropped on an album to add them).
     #[serde(skip)]
     pub dragging_photos: Option<Vec<u64>>,
+    /// Collections list editing (left panel): the picked collections and sets (click, ⌘-click,
+    /// ⇧-click, all. / none.) …
+    #[serde(skip)]
+    pub coll_picked: Vec<u64>,
+    /// … the row clicked last (⇧-click picks the run from it) …
+    #[serde(skip)]
+    pub coll_anchor: Option<u64>,
+    /// … the row being renamed in place: (album id, the text so far, frames shown) …
+    #[serde(skip)]
+    pub coll_rename: Option<(u64, String, u8)>,
+    /// … and the rows being dragged to a new place (their ids in shown order) with the widget
+    /// that is being dragged.
+    #[serde(skip)]
+    pub coll_drag: Option<(Vec<u64>, egui::Id)>,
     /// sync.time.: the reference photo while the next click picks the photo from the other
     /// camera, and what the last sync did (the banner's next.cam. / done.).
     #[serde(skip)]
@@ -1774,6 +1788,10 @@ impl Default for UiState {
             renaming_component: None,
             quit: false,
             dragging_photos: None,
+            coll_picked: Vec::new(),
+            coll_anchor: None,
+            coll_rename: None,
+            coll_drag: None,
             time_sync: None,
             last_time_sync: None,
             curve_channel: "parametric".into(),

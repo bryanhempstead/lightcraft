@@ -1223,7 +1223,9 @@ pub fn specs() -> Vec<CommandSpec> {
             let cover = photos.first().copied();
             s.commit(
                 if folder { "New Folder" } else { "New Album" },
-                Op::AddAlbum { album: Album { id, name, parent, folder, photos, cover, smart: None, quick: false, label: None, favorite: false } },
+                Op::AddAlbum {
+                    album: Album { id, name, parent, folder, photos, cover, smart: None, quick: false, label: None, favorite: false, order: None },
+                },
             )?;
             Ok(json!({"id": id.0}))
         }),
@@ -1280,6 +1282,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             quick: false,
                             label: None,
                             favorite: false,
+                            order: None,
                         },
                     },
                 )?;
@@ -1316,6 +1319,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         quick: false,
                         label: None,
                         favorite: false,
+                        order: None,
                     },
                 }];
                 if bool_or(p, "clear", true) {
@@ -1422,20 +1426,150 @@ pub fn specs() -> Vec<CommandSpec> {
             s.commit("Rename Album", Op::RenameAlbum { id, name })?;
             ok()
         }),
-        cmd!("album.delete", "Delete Album", [], None, "{id}", always, |s, p| {
-            let id = album_param(p, "id", "album.delete")?;
-            s.commit("Delete Album", Op::RemoveAlbum { id })?;
-            if s.source == LibrarySource::Album(id) {
-                s.source = LibrarySource::All;
+        cmd!(
+            "album.delete",
+            "Delete Album",
+            [],
+            None,
+            "{id} or {ids: [id…]} — removes the collections / sets / smart collections, never their photos; several are one undo step, and a set goes only when everything in it goes too → {removed}",
+            always,
+            |s, p| {
+                const C: &str = "album.delete";
+                let ids: Vec<AlbumId> = match p.get("ids").and_then(Value::as_array) {
+                    Some(a) => a.iter().filter_map(Value::as_u64).map(AlbumId).collect(),
+                    None => vec![album_param(p, "id", C)?],
+                };
+                let gone: std::collections::BTreeSet<AlbumId> = ids.iter().copied().collect();
+                if gone.is_empty() {
+                    return Err(bad(C, "no collections to delete"));
+                }
+                // inside before outside: a set can only be removed once it is empty
+                let depth = |s: &Session, id: AlbumId| {
+                    let (mut d, mut cur) = (0usize, s.catalog.album(id).and_then(|a| a.parent));
+                    while let Some(c) = cur {
+                        d += 1;
+                        if d > 64 {
+                            break;
+                        }
+                        cur = s.catalog.album(c).and_then(|a| a.parent);
+                    }
+                    d
+                };
+                let mut order: Vec<AlbumId> = gone.iter().copied().collect();
+                order.sort_by_key(|id| std::cmp::Reverse(depth(s, *id)));
+                for id in &order {
+                    let a = s.catalog.album(*id).ok_or_else(|| bad(C, "no such album"))?;
+                    if s.catalog.albums().any(|k| k.parent == Some(a.id) && !gone.contains(&k.id)) {
+                        return Err(bad(C, format!("“{}” isn't empty: take what is in it out first", a.name)));
+                    }
+                }
+                let label = if order.len() == 1 { "Delete Album" } else { "Delete Albums" };
+                s.commit(label, Op::Batch { ops: order.iter().map(|id| Op::RemoveAlbum { id: *id }).collect() })?;
+                if matches!(s.source, LibrarySource::Album(a) if gone.contains(&a)) {
+                    s.source = LibrarySource::All;
+                }
+                Ok(json!({"removed": order.len()}))
             }
-            ok()
-        }),
+        ),
         cmd!("album.move", "Move Album", [], None, "{id, parent?: folderId|null}", always, |s, p| {
             let id = album_param(p, "id", "album.move")?;
             let parent = p.get("parent").and_then(Value::as_u64).map(AlbumId);
             s.commit("Move Album", Op::MoveAlbum { id, parent })?;
             ok()
         }),
+        cmd!(
+            "album.reorder",
+            "Reorder Albums",
+            [],
+            None,
+            "{id or ids: [id…], parent?: folderId|null, before?: id|null, byKind?: bool} — puts the collections / sets / smart collections inside `parent` (top level when null; the parent of `before` when left out), ahead of sibling `before` (null = at the end), in the order given; moving into another set is part of it. One undo step → {moved}",
+            always,
+            |s, p| {
+                const C: &str = "album.reorder";
+                let mut moving: Vec<AlbumId> = Vec::new();
+                match p.get("ids").and_then(Value::as_array) {
+                    Some(a) => a.iter().filter_map(Value::as_u64).map(AlbumId).for_each(|i| {
+                        if !moving.contains(&i) {
+                            moving.push(i)
+                        }
+                    }),
+                    None => moving.push(album_param(p, "id", C)?),
+                }
+                if moving.is_empty() {
+                    return Err(bad(C, "no collections to move"));
+                }
+                for id in &moving {
+                    let a = s.catalog.album(*id).ok_or_else(|| bad(C, "no such album"))?;
+                    if a.quick {
+                        return Err(bad(C, "the Quick Collection can't be moved"));
+                    }
+                }
+                let before = p.get("before").and_then(Value::as_u64).map(AlbumId);
+                if let Some(b) = before {
+                    if s.catalog.album(b).is_none() {
+                        return Err(bad(C, "no such album to put them before"));
+                    }
+                    if moving.contains(&b) {
+                        return Err(bad(C, "can't put a collection before itself"));
+                    }
+                }
+                let parent = match p.get("parent") {
+                    Some(v) => v.as_u64().map(AlbumId),
+                    None => before.and_then(|b| s.catalog.album(b)).and_then(|b| b.parent),
+                };
+                if let Some(par) = parent {
+                    // only a set holds anything; nothing goes into itself or something inside it
+                    if !s.catalog.album(par).is_some_and(|a| a.folder) {
+                        return Err(bad(C, "collections can only go inside a set"));
+                    }
+                    let mut cur = Some(par);
+                    let mut guard = 0;
+                    while let Some(c) = cur {
+                        if moving.contains(&c) {
+                            return Err(bad(C, "a set can't go inside itself"));
+                        }
+                        guard += 1;
+                        if guard > 64 {
+                            return Err(bad(C, "sets are nested too deeply"));
+                        }
+                        cur = s.catalog.album(c).and_then(|a| a.parent);
+                    }
+                }
+                let by_kind = bool_or(p, "byKind", false);
+                let mut list: Vec<AlbumId> =
+                    s.catalog.album_children(parent, by_kind).iter().map(|a| a.id).filter(|id| !moving.contains(id)).collect();
+                let at = match before {
+                    Some(b) => list.iter().position(|id| *id == b).ok_or_else(|| bad(C, "`before` isn't inside that parent"))?,
+                    None => list.len(),
+                };
+                for (k, id) in moving.iter().enumerate() {
+                    list.insert((at + k).min(list.len()), *id);
+                }
+                let mut ops: Vec<Op> = Vec::new();
+                let mut changed = 0usize;
+                for id in &moving {
+                    if s.catalog.album(*id).is_some_and(|a| a.parent != parent) {
+                        ops.push(Op::MoveAlbum { id: *id, parent });
+                        changed += 1;
+                    }
+                }
+                let orders: Vec<(AlbumId, Option<u32>)> = list
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| (*id, u32::try_from(i).ok()))
+                    .filter(|(id, o)| s.catalog.album(*id).is_some_and(|a| a.order != *o))
+                    .collect();
+                if !orders.is_empty() {
+                    changed = changed.max(moving.len());
+                    ops.push(Op::SetAlbumOrder { orders });
+                }
+                if ops.is_empty() {
+                    return Ok(json!({"moved": 0}));
+                }
+                s.commit("Reorder Albums", Op::Batch { ops })?;
+                Ok(json!({"moved": changed}))
+            }
+        ),
         cmd!("album.addPhotos", "Add to Album", ["Photo"], None, "{id: albumId, ids?: [photoIds]} (default: selection)", has_selection, |s, p| {
             let id = album_param(p, "id", "album.addPhotos")?;
             let targets = ids_param(p).unwrap_or_else(|| s.targets(&Value::Null));

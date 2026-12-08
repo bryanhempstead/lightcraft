@@ -69,6 +69,7 @@ fn albums_and_folders() {
             quick: false,
             label: None,
             favorite: false,
+            order: None,
         },
     })
     .unwrap();
@@ -85,6 +86,7 @@ fn albums_and_folders() {
             quick: false,
             label: None,
             favorite: false,
+            order: None,
         },
     })
     .unwrap();

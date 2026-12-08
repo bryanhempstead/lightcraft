@@ -61,6 +61,7 @@ fn op_for(c: &mut Catalog, kind: u8, a: u8, b: u8) -> Op {
                     quick: false,
                     label: None,
                     favorite: false,
+                    order: None,
                 },
             }
         }
@@ -274,6 +275,52 @@ fn fs_store_roundtrip() {
     let (_, c3, r) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
     assert_eq!((r.snapshot_seq, r.replayed), (2, 0));
     assert_eq!(c3.to_snapshot(), c.to_snapshot());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Collections edited in place: adding, renaming, ordering and removing albums survive a reopen
+/// from the log alone and again from a snapshot (the order is part of both).
+#[test]
+fn fs_store_roundtrip_albums_rename_order_remove() {
+    let dir = std::env::temp_dir().join(format!("lc-journal-albums-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut j, mut c, _) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
+    let mut ops = Vec::new();
+    let mut ids = Vec::new();
+    for name in ["Alps", "Beach", "City"] {
+        let id = c.alloc_album_id();
+        ids.push(id);
+        ops.push(Op::AddAlbum { album: Album::new(id, name) });
+    }
+    ops.push(Op::RenameAlbum { id: ids[1], name: "Coast".into() });
+    ops.push(Op::SetAlbumOrder { orders: vec![(ids[2], Some(0)), (ids[0], Some(1)), (ids[1], Some(2))] });
+    ops.push(Op::RemoveAlbum { id: ids[0] });
+    for op in &ops {
+        c.apply(op.clone()).unwrap();
+    }
+    j.append(&ops).unwrap();
+    drop(j);
+    let shown = |c: &Catalog| c.album_children(None, false).iter().map(|a| (a.name.clone(), a.order)).collect::<Vec<_>>();
+    assert_eq!(shown(&c), [("City".to_string(), Some(0)), ("Coast".to_string(), Some(2))]);
+    // from the log
+    let (mut j, c2, r) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
+    assert_eq!(r.replayed, ops.len());
+    assert_eq!(c2.to_snapshot(), c.to_snapshot());
+    assert_eq!(shown(&c2), shown(&c));
+    // from a snapshot
+    j.snapshot(&c2).unwrap();
+    drop(j);
+    let (_, c3, r) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
+    assert_eq!((r.replayed, r.upgraded_from), (0, None));
+    assert_eq!(shown(&c3), shown(&c));
+    // an op naming an album that isn't there fails and changes nothing; an album saved before
+    // format 16 (no `order`) reads as unordered
+    let mut c4 = c3.clone();
+    let snap = c4.to_snapshot();
+    assert!(c4.apply(Op::SetAlbumOrder { orders: vec![(ids[2], Some(5)), (AlbumId(999), Some(1))] }).is_err());
+    assert_eq!(c4.to_snapshot(), snap);
+    let old: Album = serde_json::from_str(r#"{"id":7,"name":"Old"}"#).unwrap();
+    assert_eq!(old.order, None);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

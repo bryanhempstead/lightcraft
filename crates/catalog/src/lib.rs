@@ -152,6 +152,12 @@ pub enum Op {
         id: AlbumId,
         parent: Option<AlbumId>,
     },
+    /// Set the place of albums among their siblings in the Collections list (`None` = unset: after
+    /// the ordered ones, by the old key). One entry per album; the inverse is the same op with the
+    /// previous places. Format version 16.
+    SetAlbumOrder {
+        orders: Vec<(AlbumId, Option<u32>)>,
+    },
     SetAlbumPhotos {
         id: AlbumId,
         photos: Vec<PhotoId>,
@@ -384,6 +390,15 @@ impl Catalog {
     }
     pub fn albums(&self) -> impl Iterator<Item = &Album> {
         self.albums.values()
+    }
+    /// The albums directly inside `parent` (`None` = top level) in the order the Collections list
+    /// shows them: favourites first, then the dragged order ([`Album::order`]; albums without
+    /// one after those), then sets before the rest, then (with `by_kind`) smart collections
+    /// before collections, then by name. The Quick Collection isn't listed.
+    pub fn album_children(&self, parent: Option<AlbumId>, by_kind: bool) -> Vec<&Album> {
+        let mut kids: Vec<&Album> = self.albums.values().filter(|a| a.parent == parent && !a.quick).collect();
+        album_sort(&mut kids, by_kind);
+        kids
     }
     /// The Quick Collection, once something was added to it.
     pub fn quick_collection(&self) -> Option<AlbumId> {
@@ -629,6 +644,19 @@ impl Catalog {
                 }
                 let a = self.album_mut(id)?;
                 Op::MoveAlbum { id, parent: std::mem::replace(&mut a.parent, parent) }
+            }
+            Op::SetAlbumOrder { orders } => {
+                if let Some((id, _)) = orders.iter().find(|(id, _)| !self.albums.contains_key(id)) {
+                    return Err(CatalogError::NoAlbum(*id));
+                }
+                let mut old = Vec::with_capacity(orders.len());
+                for (id, order) in orders {
+                    let a = self.album_mut(id)?;
+                    old.push((id, std::mem::replace(&mut a.order, order)));
+                }
+                // undo in reverse, so an album listed twice returns to its first value
+                old.reverse();
+                Op::SetAlbumOrder { orders: old }
             }
             Op::SetAlbumPhotos { id, photos } => {
                 let a = self.album_mut(id)?;

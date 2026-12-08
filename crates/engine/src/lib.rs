@@ -1654,6 +1654,8 @@ mod tests_multi_exposure;
 #[cfg(test)]
 mod tests_naming;
 #[cfg(test)]
+mod tests_album_reorder;
+#[cfg(test)]
 mod tests_organize;
 #[cfg(test)]
 mod tests_people;
