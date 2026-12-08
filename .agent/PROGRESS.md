@@ -1,5 +1,14 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-08 — side session: export folder tree — on main, pushed, NOT yet live (needs a restart by the main session)
+- e0b84e225: folders. tree shows every folder (more./less., fixed height, scrolls), double-click/pencil renames a folder
+  (MomentsExport.names keyed m<first photo id>, the export writes it), num./time./count. chips (all off by default:
+  default names are now plain `first-look`; dupes → details-2), arrow on a folder lists the exact file names
+  (export::moment_file_preview). MomentsExport lost Copy; moment_folder_list/moment_export_plan take &MomentsExport.
+- CI: fmt fails on old unformatted files (not ours); red not ours: thumb_key_golden, tests_identity plate;
+  tests_keys::crop_zoom_turn_survives_pauses flaky under load (passes alone).
+- Unsure: with videos left out, the export's moments come from non-videos while the tree uses all checked photos.
+
 ## 12-07 22:55 — side session: export panel square cards + keyword packs — LIVE
 - 57a602acc: Bryan rejected glass. ("make it look like it fits with the app", "square buttons with info and drop
   downs"): classic only in the pane, options are square cards (line icon, name, current choice) that open a panel under
