@@ -539,13 +539,16 @@ fn refresh(app: &mut LightcraftApp) {
     rebuild_all(app);
 }
 
-/// The photos the page lists: the source's, then the ones added.
+/// The photos the page lists: the source's, then the ones added. A photo whose file was deleted
+/// (its disk is there, the file isn't) is left out without a word: Bryan deletes on purpose.
 fn rebuild_all(app: &mut LightcraftApp) {
     let cat = &app.session.catalog;
+    let avail = &app.session.media.availability;
     let rt = &mut app.export_page;
     let mut all: Vec<PhotoId> = rt.src.as_ref().map(|s| s.ids.to_vec()).unwrap_or_default();
+    all.retain(|id| !file_deleted(cat, avail, *id));
     let mut seen: HashSet<u64> = all.iter().map(|p| p.0).collect();
-    rt.added.retain(|id| cat.photo(PhotoId(*id)).is_some_and(|p| !p.deleted));
+    rt.added.retain(|id| cat.photo(PhotoId(*id)).is_some_and(|p| !p.deleted) && !file_deleted(cat, avail, PhotoId(*id)));
     for id in &rt.added {
         if seen.insert(*id) {
             all.push(PhotoId(*id));
@@ -788,11 +791,24 @@ fn photos_of_source(app: &LightcraftApp, key: &str) -> Result<Vec<u64>, String> 
     Ok(app.session.catalog.query(&filter_of(app, &kind), &app.session.sort).into_iter().map(|p| p.0).collect())
 }
 
+fn file_deleted(cat: &lightcraft_catalog::Catalog, avail: &lightcraft_engine::availability::Availability, id: PhotoId) -> bool {
+    lightcraft_engine::cmd::missing::photo_gone(cat, avail, id) == Some(lightcraft_engine::cmd::missing::Gone::Deleted)
+}
+
+fn drive_off(app: &LightcraftApp, id: PhotoId) -> bool {
+    lightcraft_engine::cmd::missing::photo_gone(&app.session.catalog, &app.session.media.availability, id)
+        == Some(lightcraft_engine::cmd::missing::Gone::DriveOff)
+}
+
 /// Totals for the title line, kept until something changes.
 fn update_stats(app: &mut LightcraftApp) {
     let key = (app.session.catalog.revision, app.export_page.version, app.session.media.availability.generation());
     if app.export_page.stats.0 == key && app.export_page.checked.0 == app.export_page.version {
         return;
+    }
+    // the disk check answers late: a file it now knows was deleted leaves the list
+    if app.export_page.all.iter().any(|id| file_deleted(&app.session.catalog, &app.session.media.availability, *id)) {
+        rebuild_all(app);
     }
     let all = app.export_page.all.clone();
     let checked: Vec<PhotoId> = all.iter().copied().filter(|p| !app.export_page.unchecked.contains(&p.0)).collect();
@@ -801,10 +817,7 @@ fn update_stats(app: &mut LightcraftApp) {
         let Some(p) = app.session.catalog.photo(*id) else { continue };
         bytes = bytes.saturating_add(p.file_size);
         // (a check of the disk per photo: the first few thousand are enough to warn)
-        if i < 3000
-            && let lightcraft_catalog::Source::File { path } = &p.source
-            && app.session.media.availability.is_offline(path)
-        {
+        if i < 3000 && drive_off(app, *id) {
             offline += 1;
         }
     }
@@ -1444,9 +1457,9 @@ fn photos_body(app: &mut LightcraftApp, ui: &mut egui::Ui, body: Rect) {
     }
     if s.offline > 0 {
         let msg = format!(
-            "⚠ {} checked photo{} can't be found on disk (offline drive?): {} skipped.",
+            "⚠ {} checked photo{} on a drive that isn't connected: {} skipped.",
             s.offline,
-            if s.offline == 1 { "" } else { "s" },
+            if s.offline == 1 { " is" } else { "s are" },
             if s.offline == 1 { "it will be" } else { "they will be" }
         );
         ui.add(egui::Label::new(egui::RichText::new(msg).font(t.font(12.0)).color(t.caution)).wrap());
@@ -1642,11 +1655,8 @@ fn tile_ui(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, id: PhotoId, 
     } else {
         p.rect_stroke(r, 3.0, Stroke::new(2.0, t.accent), StrokeKind::Inside);
     }
-    // not found on disk
-    if let Some(photo) = app.session.catalog.photo(id)
-        && let lightcraft_catalog::Source::File { path } = &photo.source
-        && app.session.media.availability.is_offline(path)
-    {
+    // on a drive that isn't connected
+    if drive_off(app, id) {
         p.text(r.right_top() + vec2(-10.0, 12.0), Align2::CENTER_CENTER, "!", t.semibold(14.0), t.caution);
     }
     if resp.hovered()

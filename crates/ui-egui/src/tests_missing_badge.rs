@@ -122,3 +122,26 @@ fn the_missing_view_removes_the_missing_photos_with_a_question_first() {
     assert!(h.app.session.catalog.photo(a).is_none_or(|p| !p.in_library()));
     assert!(h.app.session.catalog.photo(b).is_some_and(|p| p.in_library()), "the unpicked missing photo stays");
 }
+
+/// Bryan deletes on purpose: on the export. tab a photo whose file was deleted (its disk is there)
+/// is left out without a warning; the warning is only for a drive that isn't connected.
+#[test]
+fn export_page_leaves_out_deleted_files_without_a_warning() {
+    let (dir, s) = library("export", 5);
+    let gone = id_of(&s, "IMG_001.png");
+    let mut h = headless(s);
+    h.app.run("view.export", json!({})).unwrap();
+    settle(&mut h);
+    assert_eq!(h.app.export_page.stats().total, 5);
+    std::fs::remove_file(dir.0.join("IMG_001.png")).unwrap();
+    h.app.session.sweep_missing(std::time::Duration::ZERO);
+    assert!(
+        h.step_until(std::time::Duration::from_secs(30), |h| h.app.session.media.availability.exists(&dir.0.join("IMG_001.png").to_string_lossy())
+            == Some(false))
+    );
+    settle(&mut h);
+    settle(&mut h);
+    assert!(!h.app.export_page.all_ids().contains(&gone), "the deleted file's photo is not listed");
+    let st = h.app.export_page.stats();
+    assert_eq!((st.total, st.checked, st.offline), (4, 4, 0), "no warning for a deleted file");
+}
