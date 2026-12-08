@@ -40,8 +40,8 @@ pub const CROP: Color32 = Color32::from_rgb(170, 204, 0);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Look {
-    Classic,
     #[default]
+    Classic,
     Glass,
 }
 

@@ -487,8 +487,10 @@ pub struct AppSettings {
     /// clock.: times in the app's own text (the moment headers, a camera's clock offset) as 24 hour (`14:02`) or 12 hour
     /// (`2:02 pm`, the default; Bryan, 2026-12-07). See [`crate::clock`].
     pub clock_24h: bool,
-    /// look.: how the export. page's options pane looks — `classic.` (the app's colours) or `glass.` (frosted cards,
-    /// a warm accent; Bryan, 2026-12-07). The pane's own header has the same two buttons.
+    /// look.: how the export. page's options pane looks — `classic.` (the app's colours, the default and what is shown) or
+    /// `glass.` (frosted cards; only here in Settings). Saved as `exportLookV2`: the first version of this setting
+    /// defaulted to glass, and Bryan's saved one comes back as classic (2026-12-07).
+    #[serde(rename = "exportLookV2")]
     pub export_look: crate::theme::Look,
     pub grid_tint: bool,
     pub grid_rotate: bool,

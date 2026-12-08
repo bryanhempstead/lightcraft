@@ -4,10 +4,15 @@
 //! every set can be edited (add / remove keywords, rename) and Bryan makes his own. Several sets
 //! are ticked at once; their keywords, de-duplicated, become `ExportOptions::extra_keywords`.
 //!
+//! Beside those come the ready-made packs (`wedding.`, `seniors.`, `couples.`, `my.style.`) and the suggested packs for
+//! the kinds of shoots the photos show ([`kinds`]); both are his everywhere: an edit to one is kept for every source and
+//! `reset.` brings back the shipped keywords.
+//!
 //! Persisted in [`crate::export_page::PagePrefs`]: his own sets (kept for every source), the edits
-//! made to a premade set (per source), and which sets are ticked (per source).
+//! made to a premade set (per source; packs: everywhere), which sets are ticked (per source), and the sets ticked at the
+//! last export (a source he has not ticked anything in starts with those).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use lightcraft_catalog::{Catalog, PhotoId};
 use serde::{Deserialize, Serialize};
@@ -37,8 +42,10 @@ pub struct SetsPrefs {
     pub user: Vec<KeywordSet>,
     /// Premade sets he changed: source key → set id → the set as he left it.
     pub edits: BTreeMap<String, BTreeMap<String, KeywordSet>>,
-    /// Ticked sets: source key → set ids.
+    /// Ticked sets: source key → set ids (an empty list is his choice too: none).
     pub ticked: BTreeMap<String, Vec<String>>,
+    /// The sets ticked at the last export: a source he has not ticked anything in starts with these.
+    pub last: Vec<String>,
 }
 
 /// A set as the page shows it.
@@ -49,6 +56,12 @@ pub struct SetView {
     /// A premade set he changed.
     pub edited: bool,
     pub ticked: bool,
+}
+
+/// Where a set's edit is kept: the packs and the suggested packs are his everywhere (`*`), the sets made from one
+/// source's photos are that source's.
+fn edit_key<'a>(source: &'a str, id: &str) -> &'a str {
+    if id.starts_with("pack:") || id.starts_with("kind:") { "*" } else { source }
 }
 
 /// A keyword as stored: trimmed, one line, not too long; `None` when nothing is left.
@@ -72,12 +85,12 @@ impl SetsPrefs {
     /// The sets for `source`: the premade ones (with his edits over them) and his own, each with
     /// its tick.
     pub fn resolve(&self, source: &str, premade: &[KeywordSet]) -> Vec<SetView> {
-        let ticked = self.ticked.get(source).map(Vec::as_slice).unwrap_or_default();
+        let ticked = self.ticks(source);
         let edits = self.edits.get(source);
         let mut out: Vec<SetView> = premade
             .iter()
             .map(|p| {
-                let edit = edits.and_then(|e| e.get(&p.id));
+                let edit = self.edits.get(edit_key(source, &p.id)).and_then(|e| e.get(&p.id));
                 SetView { set: edit.cloned().unwrap_or_else(|| p.clone()), premade: true, edited: edit.is_some(), ticked: ticked.contains(&p.id) }
             })
             .collect();
@@ -89,6 +102,17 @@ impl SetsPrefs {
         }
         out.extend(self.user.iter().map(|u| SetView { set: u.clone(), premade: false, edited: false, ticked: ticked.contains(&u.id) }));
         out
+    }
+
+    /// The ticked set ids of `source`: what he ticked there, else what was ticked at the last export.
+    pub fn ticks(&self, source: &str) -> &[String] {
+        self.ticked.get(source).unwrap_or(&self.last).as_slice()
+    }
+
+    /// Remember the sets ticked for an export that is starting (the next source starts with them).
+    pub fn remember_last(&mut self, source: &str) {
+        self.last = self.ticks(source).to_vec();
+        self.last.truncate(MAX_SETS * 2);
     }
 
     /// The ticked sets' keywords, once each (any case), in the order of the sets.
@@ -103,14 +127,12 @@ impl SetsPrefs {
     }
 
     pub fn tick(&mut self, source: &str, id: &str, on: bool) {
-        let list = self.ticked.entry(source.to_string()).or_default();
+        let mut list = self.ticks(source).to_vec();
         list.retain(|x| x != id);
         if on {
             list.push(id.to_string());
         }
-        if list.is_empty() {
-            self.ticked.remove(source);
-        }
+        self.ticked.insert(source.to_string(), list);
     }
 
     /// Change a set: premade ones keep the change as an edit for this source, his own are changed
@@ -121,9 +143,10 @@ impl SetsPrefs {
             u.keywords.truncate(MAX_KEYWORDS);
             return Ok(u.clone());
         }
+        let ek = edit_key(source, id);
         let now = self
             .edits
-            .get(source)
+            .get(ek)
             .and_then(|e| e.get(id))
             .cloned()
             .or_else(|| premade.iter().find(|p| p.id == id).cloned())
@@ -133,24 +156,20 @@ impl SetsPrefs {
         set.keywords.truncate(MAX_KEYWORDS);
         // back to what the photos give: not an edit at all
         if premade.contains(&set) {
-            if let Some(e) = self.edits.get_mut(source) {
-                e.remove(id);
-                if e.is_empty() {
-                    self.edits.remove(source);
-                }
-            }
+            self.reset(source, id);
         } else {
-            self.edits.entry(source.to_string()).or_default().insert(id.to_string(), set.clone());
+            self.edits.entry(ek.to_string()).or_default().insert(id.to_string(), set.clone());
         }
         Ok(set)
     }
 
     /// A premade set back to what the photos give.
     pub fn reset(&mut self, source: &str, id: &str) {
-        if let Some(e) = self.edits.get_mut(source) {
+        let ek = edit_key(source, id);
+        if let Some(e) = self.edits.get_mut(ek) {
             e.remove(id);
             if e.is_empty() {
-                self.edits.remove(source);
+                self.edits.remove(ek);
             }
         }
     }
@@ -178,7 +197,7 @@ impl SetsPrefs {
         for list in self.ticked.values_mut() {
             list.retain(|x| x != id);
         }
-        self.ticked.retain(|_, l| !l.is_empty());
+        self.last.retain(|x| x != id);
         self.user.len() != before
     }
 
@@ -213,6 +232,7 @@ impl SetsPrefs {
         for l in self.ticked.values_mut() {
             l.truncate(MAX_SETS * 2);
         }
+        self.last.truncate(MAX_SETS * 2);
         self
     }
 }
@@ -226,12 +246,13 @@ pub fn premade(cat: &Catalog, ids: &[PhotoId], source_name: &str) -> Vec<Keyword
     const LOOK_AT: usize = 5000;
     let photos: Vec<&lightcraft_catalog::Photo> = ids.iter().take(LOOK_AT).filter_map(|i| cat.photo(*i).map(|p| p.as_ref())).collect();
     let mut out: Vec<KeywordSet> = Vec::new();
-    let mut push = |id: &str, name: &str, kw: Vec<String>| {
+    // (`always`: the set shows even with nothing in it, a quiet 0)
+    let mut put = |id: &str, name: &str, kw: Vec<String>, always: bool| {
         let mut keywords = Vec::new();
         for k in kw {
             add_keyword(&mut keywords, &k);
         }
-        if !keywords.is_empty() {
+        if always || !keywords.is_empty() {
             out.push(KeywordSet { id: id.into(), name: name.into(), keywords });
         }
     };
@@ -249,27 +270,28 @@ pub fn premade(cat: &Catalog, ids: &[PhotoId], source_name: &str) -> Vec<Keyword
         names.push(shoot);
     }
     let title = clean(source_name).or_else(|| names.get(1).cloned()).unwrap_or_else(|| "this export".into());
-    push("name", &title, names);
+    put("name", &title, names, false);
 
     // capture dates: years, months (when there are few), the day when it is one day
     let mut days: BTreeMap<String, usize> = BTreeMap::new();
     for d in photos.iter().filter_map(|p| p.captured.as_deref()).filter_map(|c| c.get(..10)) {
         *days.entry(d.to_string()).or_default() += 1;
     }
-    push("when", "dates.", date_keywords(&days));
+    put("when", "dates.", date_keywords(&days), false);
 
     // cameras, lenses
-    push("camera", "cameras.", top(photos.iter().map(|p| p.meta.camera.as_str()), 6));
-    push("lens", "lenses.", top(photos.iter().map(|p| p.meta.lens.as_str()), 6));
+    put("camera", "cameras.", top(photos.iter().map(|p| p.meta.camera.as_str()), 6), false);
+    put("lens", "lenses.", top(photos.iter().map(|p| p.meta.lens.as_str()), 6), false);
 
-    // places: the places the photos were taken, most photographed first
-    let places = photos.iter().flat_map(|p| [p.meta.location.as_str(), p.meta.city.as_str(), p.meta.state.as_str(), p.meta.country.as_str()]);
-    push("place", "places.", top(places, 8));
+    // location: the venue, city, state and country the photos name (what the engine's place suggestions use), most
+    // photographed first; with none it still shows, a quiet 0 (no lookup leaves the machine for this)
+    let places: Vec<String> = photos.iter().filter_map(|p| lightcraft_engine::places::Place::of_meta(&p.meta)).flat_map(|pl| pl.keywords()).collect();
+    put("place", "location.", top(places.iter().map(String::as_str), 8), true);
 
     // people named on faces
     let people =
         photos.iter().flat_map(|p| p.meta.regions.iter().filter(|r| r.kind == lightcraft_meta::RegionKind::Face).filter_map(|r| r.name.as_deref()));
-    push("people", "people.", top(people, 12));
+    put("people", "people.", top(people, 12), false);
 
     // the keywords the photos already share (at least two photos, or all of one)
     let n = photos.len();
@@ -282,7 +304,188 @@ pub fn premade(cat: &Catalog, ids: &[PhotoId], source_name: &str) -> Vec<Keyword
     }
     let mut common: Vec<(String, usize)> = counts.into_iter().filter(|(_, c)| *c >= need).collect();
     common.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    push("common", "common.", common.into_iter().take(12).map(|(k, _)| k).collect());
+    put("common", "common.", common.into_iter().take(12).map(|(k, _)| k).collect(), false);
+    // the ready-made packs (his, whatever the source)
+    let year = class_year(&days);
+    for (id, name, kw) in PACKS {
+        let mut keywords: Vec<String> = kw.iter().map(|k| k.to_string()).collect();
+        if id == "pack:seniors"
+            && let Some(y) = &year
+        {
+            keywords.insert(1.min(keywords.len()), format!("class of {y}"));
+        }
+        put(id, name, keywords, true);
+    }
+    out
+}
+
+/// The ready-made packs: (id, name, keywords). `class of <year>` joins the seniors pack from the photos' dates.
+pub const PACKS: [(&str, &str, &[&str]); 4] = [
+    (
+        "pack:wedding",
+        "wedding.",
+        &["wedding", "bride", "groom", "wedding day", "ceremony", "reception", "first dance", "bridal party", "wedding photography"],
+    ),
+    ("pack:seniors", "seniors.", &["senior portraits", "senior photos", "senior session", "high school senior", "graduation"]),
+    ("pack:couples", "couples.", &["couples session", "couple", "engagement", "love", "romance", "couples portraits"]),
+    ("pack:style", "my.style.", &["candid", "documentary", "film look", "natural light", "moody", "editorial", "timeless"]),
+];
+
+/// The graduating class the photos were taken for: a shoot from July on is for next year's class. The class most
+/// photos name wins (the later one on a tie).
+pub fn class_year(days: &BTreeMap<String, usize>) -> Option<String> {
+    let mut by_class: BTreeMap<u32, usize> = BTreeMap::new();
+    for (d, n) in days {
+        let (Some(y), Some(m)) = (d.get(..4).and_then(|y| y.parse::<u32>().ok()), d.get(5..7).and_then(|m| m.parse::<u32>().ok())) else { continue };
+        if (1990..=2200).contains(&y) && (1..=12).contains(&m) {
+            *by_class.entry(if m >= 7 { y + 1 } else { y }).or_default() += n;
+        }
+    }
+    by_class.into_iter().max_by_key(|(y, n)| (*n, *y)).map(|(y, _)| y.to_string())
+}
+
+// ------------------------------------------------------------------------------- kinds of shoots
+
+/// A kind of shoot the photos may be: its pack's id and name, what shows a photo is of that kind (a folder or album
+/// name that says so, a keyword it has, what the AI search sees) and the keywords of its pack.
+pub struct Kind {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub signs: &'static [&'static str],
+    pub keywords: &'static [&'static str],
+}
+
+pub const KINDS: &[Kind] = &[
+    Kind {
+        id: "kind:portraits",
+        name: "portraits.",
+        signs: &["portrait", "portraits", "headshot", "headshots", "fashion", "boudoir"],
+        keywords: &["portrait session", "portraits", "portrait photography"],
+    },
+    Kind {
+        id: "kind:family",
+        name: "family.",
+        signs: &["family", "kids", "group photo", "reunion", "children"],
+        keywords: &["family session", "family portraits", "family photography"],
+    },
+    Kind { id: "kind:newborn", name: "newborn.", signs: &["newborn", "baby", "infant"], keywords: &["newborn session", "newborn", "baby", "family"] },
+    Kind { id: "kind:maternity", name: "maternity.", signs: &["maternity", "expecting"], keywords: &["maternity session", "maternity", "expecting"] },
+    Kind {
+        id: "kind:events",
+        name: "events.",
+        signs: &["event", "party", "birthday", "festival", "anniversary", "conference", "prom", "dance"],
+        keywords: &["event photography", "event", "party"],
+    },
+    Kind {
+        id: "kind:concerts",
+        name: "concerts.",
+        signs: &["concert", "band", "music"],
+        keywords: &["concert photography", "live music", "concert"],
+    },
+    Kind {
+        id: "kind:sports",
+        name: "sports.",
+        signs: &["sports", "skateboarding", "surfing", "skiing"],
+        keywords: &["sports photography", "action", "sports"],
+    },
+    Kind { id: "kind:products", name: "products.", signs: &["product", "products"], keywords: &["product photography", "product", "commercial"] },
+    Kind {
+        id: "kind:real.estate",
+        name: "real.estate.",
+        signs: &["interior", "architecture", "real estate", "listing"],
+        keywords: &["real estate", "real estate photography", "interior", "architecture"],
+    },
+    Kind {
+        id: "kind:landscape",
+        name: "landscape.",
+        signs: &[
+            "landscape",
+            "mountains",
+            "ocean",
+            "lake",
+            "waterfall",
+            "forest",
+            "desert",
+            "snow",
+            "sunset",
+            "beach",
+            "hiking",
+            "camping",
+            "travel",
+            "aerial",
+        ],
+        keywords: &["landscape", "nature", "outdoors", "travel"],
+    },
+    Kind { id: "kind:pets", name: "pets.", signs: &["dog", "cat", "horse", "pet", "pets"], keywords: &["pets", "pet photography", "animals"] },
+    Kind { id: "kind:food", name: "food.", signs: &["food", "drinks", "restaurant"], keywords: &["food photography", "food", "restaurant"] },
+    Kind { id: "kind:street", name: "street.", signs: &["street photography", "city", "street"], keywords: &["street photography", "urban", "city"] },
+    Kind { id: "kind:wildlife", name: "wildlife.", signs: &["wildlife", "birds"], keywords: &["wildlife", "nature", "animals"] },
+    Kind {
+        id: "kind:cars",
+        name: "cars.",
+        signs: &["car", "cars", "motorcycle", "automotive"],
+        keywords: &["cars", "automotive", "automotive photography"],
+    },
+];
+
+/// The fewest photos that make a kind worth a pack (and 1.5% of the source).
+const KIND_MIN: usize = 3;
+/// How many photos are looked at: a source of more is sampled evenly (a library of 100k photos gives the same packs
+/// from 5k of them).
+const KIND_SAMPLE: usize = 5000;
+
+/// The photos the suggested packs look at: `ids` themselves, or an even sample of them when there are many.
+pub fn kind_sample(ids: &[PhotoId]) -> Vec<PhotoId> {
+    let step = ids.len().div_ceil(KIND_SAMPLE).max(1);
+    ids.iter().step_by(step).copied().collect()
+}
+
+/// The kinds of shoot among the photos `ids`, most photos first, each with its pack and how many photos are of that
+/// kind: from the folder and album names (`name_keywords`), the keywords the photos have, and `content` (what the AI
+/// search saw in each photo, when it has). Three photos and 1.5% of the photos make a kind; the counts are for the whole of
+/// `ids` (scaled up from the sample when it was sampled).
+pub fn kinds(cat: &Catalog, ids: &[PhotoId], content: &HashMap<PhotoId, Vec<String>>) -> Vec<(KeywordSet, usize)> {
+    let picked = kind_sample(ids);
+    let n = picked.len();
+    let mut dir_words: HashMap<String, Vec<String>> = HashMap::new();
+    let mut album_words: HashMap<lightcraft_catalog::AlbumId, Vec<String>> = HashMap::new();
+    let mut counts = vec![0usize; KINDS.len()];
+    for id in &picked {
+        let Some(p) = cat.photo(*id) else { continue };
+        let mut tags: HashSet<String> = HashSet::new();
+        if let lightcraft_catalog::Source::File { path } = &p.source {
+            // the folders the file is in, two levels up
+            for d in path.rsplit(['/', '\\']).skip(1).take(2) {
+                let words = dir_words.entry(d.to_string()).or_insert_with(|| lightcraft_engine::places::name_keywords(d));
+                tags.extend(words.iter().cloned());
+            }
+        }
+        for a in cat.albums_of(*id) {
+            let words =
+                album_words.entry(a).or_insert_with(|| cat.album(a).map(|al| lightcraft_engine::places::name_keywords(&al.name)).unwrap_or_default());
+            tags.extend(words.iter().cloned());
+        }
+        tags.extend(p.meta.keywords.iter().map(|k| k.trim().to_lowercase()));
+        if let Some(c) = content.get(id) {
+            tags.extend(c.iter().map(|k| k.to_lowercase()));
+        }
+        for (i, k) in KINDS.iter().enumerate() {
+            if k.signs.iter().any(|s| tags.contains(*s)) {
+                counts[i] += 1;
+            }
+        }
+    }
+    let mut out: Vec<(KeywordSet, usize)> = KINDS
+        .iter()
+        .zip(counts)
+        .filter(|(_, c)| *c >= KIND_MIN && *c * 200 >= n * 3)
+        .map(|(k, c)| {
+            let all = (c as f64 * ids.len() as f64 / n.max(1) as f64).round() as usize;
+            (KeywordSet { id: k.id.into(), name: k.name.into(), keywords: k.keywords.iter().map(|s| s.to_string()).collect() }, all)
+        })
+        .collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+    out.truncate(8);
     out
 }
 

@@ -343,6 +343,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A phrase's CLIP text embedding, from a function that may run on any thread.
+pub(crate) type TextEmbedder = Box<dyn FnMut(&str) -> Option<Vec<f32>> + Send>;
+
 impl Vision {
     pub fn installed(&self, p: Package) -> bool {
         models::installed(&self.root, p)
@@ -880,6 +883,38 @@ impl Session {
         let r = Arc::new(scored.into_iter().map(|(id, v)| (id, (v * 1000.0).round() / 1000.0)).collect::<Vec<_>>());
         self.vision.search_cache = Some((q, self.vision.generation, r.clone()));
         Ok(r)
+    }
+
+    /// The CLIP text embedding as a function that can run on another thread (the model is loaded there when this session
+    /// hasn't loaded it yet, and not kept). `None`: the search model isn't installed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn text_embedder(&self) -> Option<TextEmbedder> {
+        if !self.vision.installed(Package::Search) {
+            return None;
+        }
+        let mut clip = self.vision.clip.clone();
+        let dir = models::dir(&self.vision.root, Package::Search);
+        Some(Box::new(move |q: &str| {
+            if clip.is_none() {
+                let device = device();
+                clip = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lightcraft_vision::clip::Clip::load(&dir, &device)))
+                    .ok()?
+                    .ok()
+                    .map(Arc::new);
+            }
+            let c = clip.as_ref()?;
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _gpu = gpu_lock(c.device());
+                c.embed_text(q)
+            }))
+            .ok()?
+            .ok()
+        }))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn text_embedder(&self) -> Option<TextEmbedder> {
+        None
     }
 
     /// The CLIP embedding of a phrase (the model is loaded once and kept).

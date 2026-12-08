@@ -79,7 +79,7 @@ pub(crate) fn audit_cards(h: &mut Headless, state: &str) -> (f32, f32) {
     let all = collect(h);
     let mut cards: Vec<(String, Rect)> = all.iter().filter(|(i, _)| i.starts_with("section:exportCard-")).cloned().collect();
     cards.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
-    assert!(cards.len() >= 4, "{state}: where, go, folders and the two lists: {cards:?}");
+    assert!(cards.len() >= 3, "{state}: where, go and folders: {cards:?}");
     let mut gap = f32::MAX;
     // (the where and go cards stay put; the cards under them scroll beneath, so each group is measured on its own)
     let pinned_card = |id: &str| id.ends_with("where") || id.ends_with("go");

@@ -37,6 +37,8 @@ pub fn reveal_in_scroll(ui: &Ui) {
         // a soft request (Tab stepping to the next slider) leaves what is already in view alone
         let soft = ctx.data(|d| d.get_temp::<bool>(egui::Id::new(REVEAL_SOFT))).unwrap_or(false);
         if !(soft && ui.clip_rect().contains_rect(r)) {
+            // (only the height: centring a card sideways would slide the whole column left)
+            let r = egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), r.y_range());
             ui.scroll_to_rect_animation(r, Some(egui::Align::Center), egui::style::ScrollAnimation::none());
         }
         ctx.data_mut(|d| {
