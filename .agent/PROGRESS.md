@@ -1,5 +1,16 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-07 21:10 — side session: Collections edited on the page + export missing-file test — committed, NOT yet live (sync session ships it)
+- **Collections** (3aaa85a06): Library ▸ Collections: double-click = rename in place, ⌘/⇧-click picking, drag to reorder or onto a
+  set (picked rows move together), chips add. fldr. ren. del. all. none.; engine album.reorder, album.delete {ids}. **Catalog
+  format 15 → 16** (Album.order, Op::SetAlbumOrder): install must rebuild target/release/lightcraft-cli. Only Library's list is
+  editable (Develop/Map lists unchanged); context-menu Rename… still uses the dialog; no edge auto-scroll while dragging.
+- Export page (8c2954e34): test that an unplugged drive still warns while a deleted file leaves quietly (fix itself: ac7fb2e00).
+- Asked Bryan (needs.you answer.): should the library grid also drop deleted files (it still shows the "!" he asked for 12-01)?
+- Red, not ours: tests_identity plate test fails on clean HEAD; tests_publish background test flaky under load; thumb_key_golden.
+- Gotcha: headless left-panel tests click rows near the bottom of a ~1208 px list — adding height above Local (e.g. a 2nd chip row)
+  pushes `source:local:` rows under the Import bar and kept_local_root_stays… fails.
+
 ## 12-07 19:34 — side session: moments rework — LIVE (restarted, his "install it when they're done")
 - d39366513: clock first — each camera's offset searched ±12 h by CLIP look-alike pairs vs the main camera (bursts count
   once, needs agreeing events over separate stretches + margin over the next lag; whole/half hours lower bar), else
