@@ -22,7 +22,7 @@
 //! checked photos; the ticked sets' keywords go in `extraKeywords`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lightcraft_catalog::{Filter, PhotoId};
@@ -33,10 +33,10 @@ use serde_json::{Value, json};
 
 use crate::LightcraftApp;
 use crate::export_dialog::{self, ROW_H};
-use crate::export_look::{CARD_GAP, Skin, acc_body, acc_row};
+use crate::export_look::{CARD_GAP, CARD_H, Skin, grid_card, grid_columns, rise_to, toggle_open};
 use crate::export_sets::{KeywordSet, SetView, SetsPrefs};
 use crate::icons::Icon;
-use crate::theme::{Look, Tokens};
+use crate::theme::Tokens;
 use crate::widgets::{register, text_button, text_button_min};
 
 /// Narrowest each pane gets before something collapses.
@@ -337,7 +337,24 @@ struct SourceData {
     /// `YYYY-MM-DD` → photos (a photo without a capture date counts under `""`).
     days: Vec<(String, usize)>,
     name: String,
+    /// The sets the photos give, then the packs, then the suggested packs (from `base_len` on).
     premade: Vec<KeywordSet>,
+    base_len: usize,
+    /// Suggested pack id → how many photos are of that kind.
+    kind_counts: HashMap<String, usize>,
+    /// The AI search's reading of the photos for the suggested packs (see `kinds_tick`).
+    content: KindsRead,
+}
+
+/// What a worker read from the photos: each one's subjects, and the content labels it had to make.
+type ContentRead = (HashMap<PhotoId, Vec<String>>, Option<lightcraft_engine::places::LabelVectors>);
+
+/// Whether the suggested packs have what the AI search sees in the photos yet.
+enum KindsRead {
+    Todo,
+    /// Being scored on a worker thread: the answer lands in the slot.
+    Running(Arc<Mutex<Option<ContentRead>>>),
+    Done,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -409,6 +426,10 @@ impl Runtime {
     /// The sets of the source on show, with the ticks.
     pub fn sets(&self, prefs: &PagePrefs) -> Vec<SetView> {
         prefs.sets.resolve(&self.source, self.src.as_ref().map(|s| s.premade.as_slice()).unwrap_or_default())
+    }
+    /// Photos of a suggested pack's kind (None: not a suggested pack).
+    pub fn kind_count(&self, id: &str) -> Option<usize> {
+        self.src.as_ref().and_then(|s| s.kind_counts.get(id).copied())
     }
     /// The ticked sets' keywords, once each.
     pub fn ticked_keywords(&self, prefs: &PagePrefs) -> Vec<String> {
@@ -537,8 +558,23 @@ fn refresh(app: &mut LightcraftApp) {
         *days.entry(d).or_default() += 1;
     }
     let name = name_of(app, &kind);
-    let premade = crate::export_sets::premade(&app.session.catalog, &ids, if kind == Kind::All { "" } else { &name });
-    app.export_page.src = Some(SourceData { key, rev, ids: Arc::new(ids), days: days.into_iter().collect(), name, premade });
+    let mut premade = crate::export_sets::premade(&app.session.catalog, &ids, if kind == Kind::All { "" } else { &name });
+    let base_len = premade.len();
+    // the suggested packs, from the names and keywords first; what the AI search sees joins in when the keywords. row is open
+    let found = crate::export_sets::kinds(&app.session.catalog, &ids, &HashMap::new());
+    let kind_counts = found.iter().map(|(s, c)| (s.id.clone(), *c)).collect();
+    premade.extend(found.into_iter().map(|(s, _)| s));
+    app.export_page.src = Some(SourceData {
+        key,
+        rev,
+        ids: Arc::new(ids),
+        days: days.into_iter().collect(),
+        name,
+        premade,
+        base_len,
+        kind_counts,
+        content: KindsRead::Todo,
+    });
     rebuild_all(app);
 }
 
@@ -1134,6 +1170,9 @@ fn do_export(app: &mut LightcraftApp) -> Result<Value, String> {
         return Err("Check at least one photo to export.".into());
     }
     let keywords = app.export_page.ticked_keywords(&app.ui.export_page);
+    // the next source starts with the sets ticked now
+    let key = app.export_page.source.clone();
+    app.ui.export_page.sets.remember_last(&key);
     let (mut p, dir, checked_presets, album, mut o) = {
         let st = &app.export_page.opts;
         let mut o = st.opts.clone();
@@ -1414,17 +1453,6 @@ fn draw_pane(app: &mut LightcraftApp, ui: &mut egui::Ui, pane: Pane, rect: Rect,
         .clicked()
     {
         app.ui.export_page.full = if full { None } else { Some(pane) };
-    }
-    if options {
-        // classic. / glass.: the look of this pane (also Settings ▸ General ▸ look:)
-        for (i, (l, name)) in Look::ALL.iter().enumerate().rev() {
-            if text_button(&mut head_ui, &format!("exportLook-{i}"), name, look == *l)
-                .on_hover_text(crate::i18n::tr(if *l == Look::Glass { "Frosted glass cards on a warm backdrop" } else { "The app's own colours" }))
-                .clicked()
-            {
-                app.ui.settings.export_look = *l;
-            }
-        }
     }
     let body = Rect::from_min_max(pos2(rect.left() + PAD, head.bottom() + PAD), pos2(rect.right() - PAD, rect.bottom() - PAD));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(Layout::top_down(Align::Min)));
@@ -2051,7 +2079,10 @@ fn options_body(app: &mut LightcraftApp, ui: &mut egui::Ui, body: Rect) {
             let current = st.value();
             let mut s = st.state();
             folder_layout(app, ui, &sk, &mut s);
+            // (related fields side by side in the opened rows)
+            export_dialog::set_compact(ui.ctx(), true);
             option_rows(app, ui, &sk, &mut s);
+            export_dialog::set_compact(ui.ctx(), false);
             remember_row(app, ui, &current);
         });
         // automation: a control scrolled out of sight is brought in before it is clicked
@@ -2438,7 +2469,8 @@ fn where_summary(o: &ExportOptions) -> String {
     s
 }
 
-/// Everything else, as rows that open when clicked (one at a time).
+/// Everything else, as a grid of square cards (an icon, the name, what is chosen now); a click opens that card's
+/// settings in a panel under its row of cards, one at a time.
 fn option_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, sk: &Skin, s: &mut export_dialog::State<'_>) {
     use export_dialog as d;
     use lightcraft_engine::export::ExportFormat as F;
@@ -2446,88 +2478,96 @@ fn option_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, sk: &Skin, s: &mut ex
     let videos =
         d::targets(app).iter().filter(|id| app.session.catalog.photo(**id).is_some_and(|p| p.kind == lightcraft_catalog::MediaKind::Video)).count();
     let example = d::example_name(app, s.opts);
-    // the files: what they are called, what they are, how big, what is done to them
-    sk.list(ui, "files", |ui| {
-        let mut n = 0;
-        if acc_row(ui, sk, &mut n, "naming", Icon::Naming, 0, "naming.", &example) {
-            acc_body(ui, |ui| d::naming(app, ui, s, &example));
-        }
-        let kind = d::file_settings_summary(s.opts);
-        if acc_row(ui, sk, &mut n, "file", Icon::Photos, 1, "file.", &kind) {
-            acc_body(ui, |ui| d::file_settings(app, ui, s));
-        }
-        // (a lossy DNG takes the Image Sizing size)
-        if rendered || (s.opts.format == F::Dng && s.opts.dng_lossy) {
-            let summary = if rendered {
-                d::sizing_summary(s.opts, *s.full_size, s.resize)
-            } else {
-                d::sizing_summary(&ExportOptions { format: F::Jpeg, ..s.opts.clone() }, *s.full_size, s.resize)
-            };
-            if acc_row(ui, sk, &mut n, "sizing", Icon::Resize, 2, "size.", &summary) {
-                acc_body(ui, |ui| d::sizing(app, ui, s));
-            }
-        }
-        if rendered && acc_row(ui, sk, &mut n, "sharpening", Icon::Gem, 3, "sharpen.", &d::sharpening_summary(s.opts)) {
-            acc_body(ui, |ui| d::sharpening(ui, s.opts));
-        }
-        if (rendered || s.opts.format == F::Original)
-            && acc_row(ui, sk, &mut n, "metadata", Icon::Copyright, 4, "metadata.", &d::metadata_summary(s.opts))
-        {
-            acc_body(ui, |ui| d::metadata(ui, s.opts));
-        }
-        if rendered {
-            let wm = d::watermark_summary(app, s.opts);
-            if acc_row(ui, sk, &mut n, "watermark", Icon::Drop, 5, "watermark.", &wm) {
-                acc_body(ui, |ui| d::watermarking(app, ui, s.opts));
-            }
-        }
-        // (only when there are videos in the selection)
-        if videos > 0 && acc_row(ui, sk, &mut n, "video", Icon::Video, 6, "video.", &d::video_summary(s.opts, videos)) {
-            acc_body(ui, |ui| d::video(ui, s.opts, videos));
-        }
-    });
-    // the rest: keywords, where and what if it's there, the package, what happens after, presets, the preview, recent exports
-    sk.list(ui, "more", |ui| {
-        let mut n = 0;
-        let (sets_text, meta_full) = (sets_summary(app), s.opts.metadata.is_full());
-        if acc_row(ui, sk, &mut n, "sets", Icon::Tag, 9, "keywords.", &sets_text) {
-            acc_body(ui, |ui| {
-                if sets_body(app, ui, meta_full) {
-                    s.opts.metadata = lightcraft_engine::export::MetadataPolicy::All;
-                }
-            });
-        }
-        if acc_row(ui, sk, &mut n, "location", Icon::Folder, 7, "where.", &where_summary(s.opts)) {
-            acc_body(ui, |ui| {
-                d::service_row(ui, s.opts);
-                d::location_to(app, ui, s, false);
-                d::location_rest(ui, s);
-            });
-        }
-        if matches!(s.opts.service, lightcraft_engine::export::ExportService::HardDrive | lightcraft_engine::export::ExportService::Disc)
-            && acc_row(ui, sk, &mut n, "package", Icon::CollectionSet, 8, "package.", &d::package_summary(s.opts))
-        {
-            acc_body(ui, |ui| d::package(app, ui, s));
-        }
-        if acc_row(ui, sk, &mut n, "after", Icon::Bolt, 10, "after.", &d::after_summary(s.opts)) {
-            acc_body(ui, |ui| d::post_processing(app, ui, s.opts));
-        }
-        let preset = s.selected.clone().unwrap_or_else(|| "none".into());
-        if acc_row(ui, sk, &mut n, "presets", Icon::Presets, 11, "presets.", &preset) {
-            acc_body(ui, |ui| d::presets_pane(app, ui, s, 260.0));
-        }
-        let pv = match d::estimate(app, ui.ctx(), s) {
-            Some(p) => format!("{} × {} px", p.size.0, p.size.1),
-            None => "as it will export".into(),
+    // the cards: (id, icon, tint, name, what is chosen), the files first, then keywords, where and what follows
+    let mut cards: Vec<(&'static str, Icon, usize, &'static str, String)> = Vec::new();
+    cards.push(("naming", Icon::Naming, 0, "naming.", example.clone()));
+    cards.push(("file", Icon::Photos, 1, "file.", d::file_settings_summary(s.opts)));
+    // (a lossy DNG takes the Image Sizing size)
+    if rendered || (s.opts.format == F::Dng && s.opts.dng_lossy) {
+        let summary = if rendered {
+            d::sizing_summary(s.opts, *s.full_size, s.resize)
+        } else {
+            d::sizing_summary(&ExportOptions { format: F::Jpeg, ..s.opts.clone() }, *s.full_size, s.resize)
         };
-        if acc_row(ui, sk, &mut n, "preview", Icon::Eye, 12, "preview.", &pv) {
-            acc_body(ui, |ui| d::preview(app, ui, s));
+        cards.push(("sizing", Icon::Resize, 2, "size.", summary));
+    }
+    if rendered {
+        cards.push(("sharpening", Icon::Sharpen, 3, "sharpen.", d::sharpening_summary(s.opts)));
+    }
+    if rendered || s.opts.format == F::Original {
+        cards.push(("metadata", Icon::Details, 4, "metadata.", d::metadata_summary(s.opts)));
+    }
+    if rendered {
+        cards.push(("watermark", Icon::Watermark, 5, "watermark.", d::watermark_summary(app, s.opts)));
+    }
+    // (only when there are videos in the selection)
+    if videos > 0 {
+        cards.push(("video", Icon::Video, 6, "video.", d::video_summary(s.opts, videos)));
+    }
+    let (sets_text, meta_full) = (sets_summary(app), s.opts.metadata.is_full());
+    cards.push(("sets", Icon::Tag, 9, "keywords.", sets_text));
+    cards.push(("location", Icon::Folder, 7, "where.", where_summary(s.opts)));
+    if matches!(s.opts.service, lightcraft_engine::export::ExportService::HardDrive | lightcraft_engine::export::ExportService::Disc) {
+        cards.push(("package", Icon::CollectionSet, 8, "package.", d::package_summary(s.opts)));
+    }
+    cards.push(("after", Icon::After, 10, "after.", d::after_summary(s.opts)));
+    cards.push(("presets", Icon::Presets, 11, "presets.", s.selected.clone().unwrap_or_else(|| "none".into())));
+    let pv = match d::estimate(app, ui.ctx(), s) {
+        Some(p) => format!("{} × {} px", p.size.0, p.size.1),
+        None => "as it will export".into(),
+    };
+    cards.push(("preview", Icon::Eye, 12, "preview.", pv));
+    cards.push((
+        "recent",
+        Icon::Clock,
+        13,
+        "recent.",
+        app.ui.export_page.recent.first().map(|r| r.label.clone()).unwrap_or_else(|| "nothing yet".into()),
+    ));
+
+    let width = ui.available_width();
+    let gap = 8.0;
+    let cols = grid_columns(width);
+    let w = ((width - gap * (cols - 1) as f32) / cols as f32).floor();
+    let open = crate::export_look::open_row(ui.ctx());
+    for line in cards.chunks(cols) {
+        let (row, _) = ui.allocate_exact_size(vec2(width, CARD_H), Sense::hover());
+        for (i, (id, icon, tint, title, info)) in line.iter().enumerate() {
+            let r = Rect::from_min_size(pos2(row.left() + i as f32 * (w + gap), row.top()), vec2(w, CARD_H));
+            if grid_card(ui, sk, r, id, *icon, *tint, title, info, open == *id) {
+                toggle_open(ui.ctx(), id);
+            }
         }
-        let recent = app.ui.export_page.recent.first().map(|r| r.label.clone()).unwrap_or_else(|| "nothing yet".into());
-        if acc_row(ui, sk, &mut n, "recent", Icon::Clock, 13, "recent.", &recent) {
-            acc_body(ui, |ui| recent_body(app, ui));
+        // the open card's settings, full width under its row
+        if let Some((id, ..)) = line.iter().find(|c| c.0 == open) {
+            rise_to(ui, id, row);
+            sk.card(ui, &format!("panel-{id}"), |ui| match *id {
+                "naming" => d::naming(app, ui, s, &example),
+                "file" => d::file_settings(app, ui, s),
+                "sizing" => d::sizing(app, ui, s),
+                "sharpening" => d::sharpening(ui, s.opts),
+                "metadata" => d::metadata(ui, s.opts),
+                "watermark" => d::watermarking(app, ui, s.opts),
+                "video" => d::video(ui, s.opts, videos),
+                "sets" => {
+                    if sets_body(app, ui, meta_full) {
+                        s.opts.metadata = lightcraft_engine::export::MetadataPolicy::All;
+                    }
+                }
+                "location" => {
+                    d::service_row(ui, s.opts);
+                    d::location_to(app, ui, s, false);
+                    d::location_rest(ui, s);
+                }
+                "package" => d::package(app, ui, s),
+                "after" => d::post_processing(app, ui, s.opts),
+                "presets" => d::presets_pane(app, ui, s, 260.0),
+                "preview" => d::preview(app, ui, s),
+                "recent" => recent_body(app, ui),
+                _ => {}
+            });
         }
-    });
+    }
 }
 
 /// online gallery.: the export also makes (or updates) a gallery of these photos, named after the
@@ -2695,6 +2735,55 @@ fn kw_chip(ui: &mut egui::Ui, id: &str, text: &str) -> egui::Response {
     resp.on_hover_text(crate::i18n::tr("Click to take this keyword out of the set"))
 }
 
+/// Keep the suggested packs up to date with what the AI search sees in the photos: read on a worker thread (the
+/// scoring of every photo), picked up here when it is done, so the panel never waits for it. Nothing happens without the
+/// AI search index (the packs then rest on the folder, album and keyword names).
+fn kinds_tick(app: &mut LightcraftApp, ctx: &egui::Context) {
+    let Some(src) = app.export_page.src.as_mut() else { return };
+    match &src.content {
+        KindsRead::Done => {}
+        KindsRead::Running(slot) => {
+            let got = slot.lock().ok().and_then(|mut g| g.take());
+            if let Some((content, labels)) = got {
+                if let Some(l) = labels {
+                    app.session.keep_content_labels(l);
+                }
+                let found = crate::export_sets::kinds(&app.session.catalog, &src.ids, &content);
+                src.premade.truncate(src.base_len);
+                src.kind_counts = found.iter().map(|(s, c)| (s.id.clone(), *c)).collect();
+                src.premade.extend(found.into_iter().map(|(s, _)| s));
+                src.content = KindsRead::Done;
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
+        KindsRead::Todo => {
+            let ids = crate::export_sets::kind_sample(&src.ids);
+            src.content = KindsRead::Done;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Ok(job) = app.session.content_job(&ids) {
+                let slot: Arc<Mutex<Option<ContentRead>>> = Arc::new(Mutex::new(None));
+                let out = slot.clone();
+                let spawned = std::thread::Builder::new().name("export-kinds".into()).spawn(move || {
+                    let read = job.run();
+                    if let Ok(mut g) = out.lock() {
+                        *g = Some(read);
+                    }
+                });
+                if spawned.is_ok()
+                    && let Some(src) = app.export_page.src.as_mut()
+                {
+                    src.content = KindsRead::Running(slot);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = ids;
+        }
+    }
+}
+
 /// The keywords row's summary: `2 sets · 14 keywords`.
 fn sets_summary(app: &LightcraftApp) -> String {
     let sets = app.export_page.sets(&app.ui.export_page);
@@ -2720,8 +2809,31 @@ fn sets_body(app: &mut LightcraftApp, ui: &mut egui::Ui, meta_full: bool) -> boo
             .color(t.text_dim),
     );
     let mut cmds: Vec<(&'static str, Value)> = Vec::new();
-    for v in &sets {
-        set_card(app, ui, v, &mut cmds);
+    let ctx = ui.ctx().clone();
+    kinds_tick(app, &ctx);
+    let group = |v: &SetView| match v.set.id.as_str() {
+        i if i.starts_with("pack:") => 1,
+        i if i.starts_with("kind:") => 2,
+        _ if v.premade => 0,
+        _ => 3,
+    };
+    for (gi, (title, hint)) in
+        [("this.shoot.", "from these photos"), ("packs.", "ready to use"), ("suggested.", "kinds of shoots in your photos"), ("mine.", "your own")]
+            .iter()
+            .enumerate()
+    {
+        let items: Vec<&SetView> = sets.iter().filter(|v| group(v) == gi).collect();
+        if items.is_empty() {
+            continue;
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(egui::RichText::new(*title).font(t.semibold(12.5)).color(t.text));
+            ui.label(egui::RichText::new(crate::i18n::tr(hint)).font(t.font(12.0)).color(t.text_dim));
+        });
+        for v in items {
+            set_card(app, ui, v, &mut cmds);
+        }
     }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -2758,6 +2870,10 @@ fn sets_body(app: &mut LightcraftApp, ui: &mut egui::Ui, meta_full: bool) -> boo
 fn set_card(app: &mut LightcraftApp, ui: &mut egui::Ui, v: &SetView, cmds: &mut Vec<(&'static str, Value)>) {
     let t = Tokens::get(ui.ctx());
     let id = v.set.id.clone();
+    // a set is one line (its name and what is in it) until edit. opens it; a ready-made pack goes back to the shipped list
+    let shipped = id.starts_with("pack:") || id.starts_with("kind:");
+    let open_key = egui::Id::new(("export-set-open", id.as_str()));
+    let open = app.export_page.renaming.as_deref() == Some(id.as_str()) || ui.data(|d| d.get_temp::<bool>(open_key)).unwrap_or(false);
     egui::Frame::NONE.fill(t.inset).corner_radius(6.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
@@ -2791,13 +2907,23 @@ fn set_card(app: &mut LightcraftApp, ui: &mut egui::Ui, v: &SetView, cmds: &mut 
                 }
                 g.on_hover_text(crate::i18n::tr("Click to rename"));
             }
-            ui.label(egui::RichText::new(format!("{}", v.set.keywords.len())).font(t.font(12.0)).color(t.text_dim));
+            let count = match app.export_page.kind_count(&id) {
+                Some(c) => format!("{c} photo{}", if c == 1 { "" } else { "s" }),
+                None => format!("{}", v.set.keywords.len()),
+            };
+            ui.label(egui::RichText::new(count).font(t.font(12.0)).color(t.text_dim));
+            if text_button(ui, &format!("exportSetEdit-{id}"), if open { "done." } else { "edit." }, false)
+                .on_hover_text(crate::i18n::tr("Show or hide this set's keywords"))
+                .clicked()
+            {
+                ui.data_mut(|d| d.insert_temp(open_key, !open));
+            }
             if v.premade {
                 if text_button(ui, &format!("exportSetReset-{id}"), "reset.", false)
-                    .on_hover_text(crate::i18n::tr(if v.edited {
-                        "Back to what the photos give"
-                    } else {
-                        "Premade from the photos (edit it to change it)"
+                    .on_hover_text(crate::i18n::tr(match (shipped, v.edited) {
+                        (true, _) => "Back to the shipped keywords",
+                        (false, true) => "Back to what the photos give",
+                        (false, false) => "Premade from the photos (edit it to change it)",
                     }))
                     .clicked()
                 {
@@ -2807,6 +2933,13 @@ fn set_card(app: &mut LightcraftApp, ui: &mut egui::Ui, v: &SetView, cmds: &mut 
                 cmds.push(("exportPage.setDelete", json!({"id": id})));
             }
         });
+        if !open {
+            // one line of what is in it
+            let preview = v.set.keywords.join(", ");
+            let l = ui.add(egui::Label::new(egui::RichText::new(preview).font(t.font(12.0)).color(t.text_dim)).truncate());
+            register(ui.ctx(), format!("label:exportSetKw-{id}"), l.rect);
+            return;
+        }
         // the keywords: chips, wrapping
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
@@ -2816,7 +2949,8 @@ fn set_card(app: &mut LightcraftApp, ui: &mut egui::Ui, v: &SetView, cmds: &mut 
                 }
             }
             if v.set.keywords.is_empty() {
-                ui.label(egui::RichText::new(crate::i18n::tr("No keywords yet: type one below")).font(t.font(12.0)).color(t.text_dim));
+                let none = if v.premade { "None in these photos: type one below" } else { "No keywords yet: type one below" };
+                ui.label(egui::RichText::new(crate::i18n::tr(none)).font(t.font(12.0)).color(t.text_dim));
             }
         });
         // add a keyword

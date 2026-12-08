@@ -388,7 +388,7 @@ fn export_page_metadata_sets_premade_edited_new_and_written_to_the_files() {
     assert!(when.keywords.iter().any(|k| k == "2026"), "{when:?}");
     let common = get(&sets, "common").expect("the keywords the photos already share");
     assert_eq!(common.keywords, ["Lisbon", "Wedding"], "{common:?}");
-    assert!(sets.iter().all(|s| !s.set.keywords.is_empty()), "no empty premade set");
+    assert!(sets.iter().all(|s| s.set.id == "place" || !s.set.keywords.is_empty()), "no empty premade set but location.");
     assert!(sets.iter().all(|s| !s.ticked), "nothing is ticked until he ticks it");
     // edit the premade set: add and remove keywords, rename it; the edit is the album's
     h.app.run("exportPage.setEdit", json!({"id": "name", "add": "first dance, ring"})).unwrap();
@@ -412,6 +412,7 @@ fn export_page_metadata_sets_premade_edited_new_and_written_to_the_files() {
     assert_eq!(h.app.export_page.ticked_keywords(&h.app.ui.export_page), ["Smith Wedding", "first dance", "Ann", "Bo"]);
     // the sets are on the page, in the keywords. row that opens when clicked: a card, a tick and chips
     click(&mut h, "section:export-sets");
+    click(&mut h, "button:exportSetEdit-name");
     for id in ["check:exportSet-name", "button:exportSetNew", "field:exportSetAdd-name"] {
         assert!(widget(&mut h, id).is_some(), "{id}");
     }
@@ -443,6 +444,111 @@ fn export_page_metadata_sets_premade_edited_new_and_written_to_the_files() {
     assert!(h.app.run("exportPage.setDelete", json!({"id": "name"})).is_err());
     h.app.run("exportPage.setDelete", json!({"id": own})).unwrap();
     assert!(h.app.run("exportPage.setEdit", json!({"id": "nope", "add": "x"})).is_err());
+}
+
+/// The ready-made packs: wedding., seniors., couples., my.style. are in the list unticked, edited for every source
+/// and put back by reset.
+#[test]
+fn export_page_has_ready_packs_that_are_his_everywhere_and_reset_to_the_shipped_list() {
+    let (mut h, _a, _mine, b, _o) = page(4);
+    let sets = h.app.export_page.sets(&h.app.ui.export_page);
+    let pack = |sets: &[crate::export_sets::SetView], id: &str| sets.iter().find(|s| s.set.id == id).cloned().unwrap_or_else(|| panic!("{id}"));
+    let names: Vec<String> = ["pack:wedding", "pack:seniors", "pack:couples", "pack:style"].iter().map(|i| pack(&sets, i).set.name).collect();
+    assert_eq!(names, ["wedding.", "seniors.", "couples.", "my.style."]);
+    let wedding = pack(&sets, "pack:wedding");
+    for k in ["wedding", "bride", "groom", "first dance", "bridal party"] {
+        assert!(wedding.set.keywords.iter().any(|x| x == k), "{k}: {:?}", wedding.set.keywords);
+    }
+    assert!(pack(&sets, "pack:seniors").set.keywords.iter().any(|k| k.starts_with("class of ")), "the class comes from the capture dates");
+    assert!(["pack:wedding", "pack:seniors", "pack:couples", "pack:style"].iter().all(|i| !pack(&sets, i).ticked), "unticked until he ticks them");
+    // an edit to a pack is his everywhere: another source shows it too
+    let shipped = pack(&sets, "pack:style").set.keywords;
+    h.app.run("exportPage.setEdit", json!({"id": "pack:style", "add": "bold"})).unwrap();
+    assert!(pack(&h.app.export_page.sets(&h.app.ui.export_page), "pack:style").edited);
+    h.app.run("exportPage.source", json!({"key": format!("album:{b}")})).unwrap();
+    settle(&mut h);
+    let other = pack(&h.app.export_page.sets(&h.app.ui.export_page), "pack:style");
+    assert!(other.edited && other.set.keywords.iter().any(|k| k == "bold"), "{other:?}");
+    // reset. is the shipped list again, there and here
+    h.app.run("exportPage.setEdit", json!({"id": "pack:style", "reset": true})).unwrap();
+    let back = pack(&h.app.export_page.sets(&h.app.ui.export_page), "pack:style");
+    assert!(!back.edited && back.set.keywords == shipped, "{back:?}");
+    assert!(h.app.ui.export_page.sets.edits.is_empty());
+    // a pack can't be deleted
+    assert!(h.app.run("exportPage.setDelete", json!({"id": "pack:wedding"})).is_err());
+}
+
+/// What was ticked at the last export is ticked on the next source, and still after a restart; what he ticked on a
+/// source stays what he ticked there.
+#[test]
+fn export_page_ticked_sets_come_back_on_the_next_source_and_after_a_restart() {
+    let (mut h, _a, _mine, dir) = keyworded(4, "export-page-last");
+    let b = h.app.session.execute("album.create", &json!({"name": "Other Day"})).unwrap()["id"].as_u64().unwrap();
+    let _keep = dir;
+    h.app.run("exportPage.setTick", json!({"id": "pack:wedding", "on": true})).unwrap();
+    h.app.run("exportPage.setTick", json!({"id": "pack:style", "on": true})).unwrap();
+    click(&mut h, "button:exportPageGo");
+    assert_eq!(h.app.ui.export_page.sets.last, ["pack:wedding", "pack:style"]);
+    let ticked = |h: &Headless| -> Vec<String> {
+        h.app.export_page.sets(&h.app.ui.export_page).iter().filter(|s| s.ticked).map(|s| s.set.id.clone()).collect()
+    };
+    // another source starts with them ticked
+    h.app.run("exportPage.source", json!({"key": "all"})).unwrap();
+    settle(&mut h);
+    assert_eq!(ticked(&h), ["pack:wedding", "pack:style"]);
+    assert!(h.app.export_page.ticked_keywords(&h.app.ui.export_page).iter().any(|k| k == "first dance"));
+    // un-ticking all there is his choice for that source: it stays none, not the last export's
+    for id in ["pack:wedding", "pack:style"] {
+        h.app.run("exportPage.setTick", json!({"id": id, "on": false})).unwrap();
+    }
+    assert!(ticked(&h).is_empty());
+    // a restart: the page's saved state back in a new app, on a source it has never seen
+    let ui: crate::UiState = serde_json::from_str(&serde_json::to_string(&h.app.ui).unwrap()).unwrap();
+    let session = std::mem::replace(&mut h.app.session, lightcraft_engine::Session::with_demo());
+    let mut n = headless(session);
+    n.app.ui = ui.sanitized();
+    n.app.ui.view = ViewMode::Export;
+    n.app.run("exportPage.source", json!({"key": format!("album:{b}")})).unwrap();
+    settle(&mut n);
+    assert_eq!(ticked(&n), ["pack:wedding", "pack:style"], "the last export's, on a source with no ticks of its own");
+    n.app.run("exportPage.source", json!({"key": "all"})).unwrap();
+    settle(&mut n);
+    assert!(ticked(&n).is_empty(), "what he chose for a source stays");
+}
+
+/// location. is made from the photos' place fields; with none it still shows, a quiet 0.
+#[test]
+fn export_page_location_set_comes_from_the_photos_place_fields_and_shows_with_none() {
+    let (mut h, _a, mine, _dir) = keyworded(4, "export-page-location");
+    let place = |h: &Headless| h.app.export_page.sets(&h.app.ui.export_page).into_iter().find(|s| s.set.id == "place").map(|s| s.set);
+    // (the demo photos have places of their own: take them off)
+    h.app.session.execute("photo.setMeta", &json!({"ids": mine, "location": "", "city": "", "state": "", "country": ""})).unwrap();
+    settle(&mut h);
+    let none = place(&h).expect("location. shows even with no place");
+    assert!(none.name == "location." && none.keywords.is_empty(), "{none:?}");
+    h.app.session.execute("photo.setMeta", &json!({"ids": mine, "city": "Lisbon", "country": "Portugal"})).unwrap();
+    h.app.session.execute("photo.setMeta", &json!({"ids": [mine[0]], "location": "Jardim da Estrela"})).unwrap();
+    settle(&mut h);
+    let set = place(&h).expect("location.");
+    assert_eq!(set.keywords, ["Lisbon", "Portugal", "Jardim da Estrela"], "most photographed first: {set:?}");
+}
+
+/// The suggested packs: kinds of shoots from the folder, album and keyword names, with their photo counts.
+#[test]
+fn export_page_suggests_packs_for_the_kinds_of_shoots_in_the_photos() {
+    let (mut h, _a, mine, _dir) = keyworded(6, "export-page-kinds");
+    h.app.session.execute("photo.setMeta", &json!({"ids": mine[..4], "keywords": ["Newborn", "Family session"]})).unwrap();
+    h.app.session.execute("photo.setMeta", &json!({"ids": mine[4..], "keywords": ["Portrait"]})).unwrap();
+    settle(&mut h);
+    let sets = h.app.export_page.sets(&h.app.ui.export_page);
+    let ids: Vec<&str> = sets.iter().filter(|s| s.set.id.starts_with("kind:")).map(|s| s.set.id.as_str()).collect();
+    assert_eq!(ids, ["kind:newborn"], "four newborn photos make a pack; two portraits are too few: {ids:?}");
+    assert_eq!(h.app.export_page.kind_count("kind:newborn"), Some(4));
+    let k = sets.iter().find(|s| s.set.id == "kind:newborn").unwrap();
+    assert!(k.set.name == "newborn." && k.set.keywords.iter().any(|x| x == "newborn session"), "{k:?}");
+    // it works like the others: ticked, its keywords go on the export
+    h.app.run("exportPage.setTick", json!({"id": "kind:newborn", "on": true})).unwrap();
+    assert!(h.app.export_page.ticked_keywords(&h.app.ui.export_page).iter().any(|x| x == "newborn session"));
 }
 
 #[test]
@@ -703,8 +809,9 @@ fn export_page_options_in_classic_and_glass_looks() {
         h.view.ctx.data_mut(|d| d.insert_temp(key, (st.finish(), f64::MAX, std::sync::Arc::new(list))));
     };
     for (look_kind, name) in [(Look::Classic, "classic"), (Look::Glass, "glass")] {
-        click(&mut h, &format!("button:exportLook-{}", if look_kind == Look::Classic { 0 } else { 1 }));
-        assert_eq!(h.app.ui.settings.export_look, look_kind, "the pane's own buttons set the look");
+        // (classic. is the default and the only look in the pane; glass. is Settings ▸ general ▸ look:)
+        h.app.ui.settings.export_look = look_kind;
+        assert!(widget(&mut h, "button:exportLook-0").is_none(), "no look buttons in the pane header");
         crate::export_look::set_open(&h.view.ctx, "");
         h.app.export_page.opts.opts.moments.folders = lightcraft_engine::export::MomentFolders::None;
         settle(&mut h);
@@ -757,7 +864,11 @@ fn export_page_options_in_classic_and_glass_looks() {
     crate::tests_spacing_export_page::audit_cards(&mut n, "glass narrow");
     // kept with the other settings
     let saved = serde_json::to_value(&h.app.ui.settings).unwrap();
-    assert_eq!(saved["exportLook"], "glass");
+    assert_eq!(saved["exportLookV2"], "glass");
+    // the first version of the setting defaulted to glass: what it saved is no longer read, and classic. is the default
+    let old: crate::state::AppSettings = serde_json::from_value(json!({"exportLook": "glass"})).unwrap();
+    assert_eq!(old.export_look, Look::Classic);
+    assert_eq!(crate::state::AppSettings::default().export_look, Look::Classic);
 }
 
 #[test]
@@ -846,4 +957,184 @@ fn export_page_size_estimate_matches_the_export() {
     assert_eq!(names, 8);
     let off = (est as f64 - real as f64).abs() / real as f64;
     assert!(off <= 0.30, "estimate {est} vs real {real}: {:.0}% off", off * 100.0);
+}
+
+/// Real-data check (set `LIGHTCRAFT_KINDS_LIBRARY` to a COPY of a library): which suggested packs come out of it, and
+/// the time they take. Does nothing without it.
+#[test]
+fn export_page_suggested_packs_from_a_real_library_copy() {
+    let Some(dir) = std::env::var_os("LIGHTCRAFT_KINDS_LIBRARY") else { return };
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    s.open_library(&dir, false).unwrap();
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+    let ids = s.visible_cloned();
+    let t0 = std::time::Instant::now();
+    let names_only = crate::export_sets::kinds(&s.catalog, &ids, &std::collections::HashMap::new());
+    eprintln!("KINDS {} photos; from names and keywords alone ({} ms):", ids.len(), t0.elapsed().as_millis());
+    for (k, c) in &names_only {
+        eprintln!("KINDS   {} {c}", k.name);
+    }
+    let t1 = std::time::Instant::now();
+    let looked = crate::export_sets::kind_sample(&ids);
+    match s.content_job(&looked) {
+        Err(e) => eprintln!("KINDS no AI reading: {e}"),
+        Ok(job) => {
+            let prep = t1.elapsed().as_millis();
+            let t2 = std::time::Instant::now();
+            let (read, made) = job.run();
+            eprintln!(
+                "KINDS AI reading of {} sampled photos: {prep} ms on the UI thread (copy the embeddings), {} ms on the worker (labels made: {})",
+                read.len(),
+                t2.elapsed().as_millis(),
+                made.is_some()
+            );
+            let t3 = std::time::Instant::now();
+            let found = crate::export_sets::kinds(&s.catalog, &ids, &read);
+            eprintln!("KINDS suggested packs ({} ms):", t3.elapsed().as_millis());
+            for (k, c) in &found {
+                eprintln!("KINDS   {} {c} photos  {:?}", k.name, k.keywords);
+            }
+            let mut all: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+            for v in read.values() {
+                for k in v {
+                    *all.entry(k.as_str()).or_default() += 1;
+                }
+            }
+            let mut all: Vec<_> = all.into_iter().collect();
+            all.sort_by_key(|a| std::cmp::Reverse(a.1));
+            eprintln!("KINDS what the AI saw (label: photos of {}): {:?}", read.len(), all.iter().take(25).collect::<Vec<_>>());
+        }
+    }
+}
+
+/// The keywords. row open, in both looks: this shoot's sets with location., the ready-made packs (wedding. ticked),
+/// the suggested packs with their photo counts, and his own set. Spacing audited; with `LIGHTCRAFT_TEST_SHOTS=<dir>`
+/// the screenshots are `<dir>/exportui/{classic,glass}-8-keywords-open.png`.
+#[test]
+fn export_page_keywords_open_in_both_looks_with_packs_and_location() {
+    use crate::theme::Look;
+    let mut s = looks_library(20);
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    let mine = &ids[..20];
+    s.execute("photo.setMeta", &json!({"ids": mine[..5], "keywords": ["Wedding", "Newborn"]})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": mine[5..11], "keywords": ["Wedding", "Portrait"]})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": mine, "location": "", "city": "Lisbon", "state": "", "country": "Portugal"})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": mine[..8], "city": "Cascais"})).unwrap();
+    let dir = temp("export-page-keywords");
+    let mut h = headless(s);
+    h.size = egui::vec2(1600.0, 1000.0);
+    h.app.run("view.export", json!({})).unwrap();
+    settle(&mut h);
+    set_out(&mut h, &dir.0.join("Smith Wedding"));
+    h.app.run("exportPage.setNew", json!({"name": "Clients", "keywords": ["Ann", "Bo"], "tick": false})).unwrap();
+    h.app.run("exportPage.setTick", json!({"id": "pack:wedding", "on": true})).unwrap();
+    for (look_kind, name) in [(Look::Classic, "classic"), (Look::Glass, "glass")] {
+        h.app.ui.settings.export_look = look_kind;
+        crate::export_look::set_open(&h.view.ctx, "");
+        settle(&mut h);
+        click(&mut h, "section:export-sets");
+        settle(&mut h);
+        // (the pane's scroll: location., the packs and the suggested packs in one view)
+        let pane = widget(&mut h, "pane:export-options").unwrap();
+        h.request("ui.move", json!({"x": pane[0] + pane[2] / 2.0, "y": pane[1] + pane[3] / 2.0}), T);
+        h.request("ui.scroll", json!({"dy": -480.0}), T);
+        settle(&mut h);
+        for id in ["check:exportSet-pack:wedding", "check:exportSet-pack:style", "check:exportSet-place", "check:exportSet-kind:newborn"] {
+            assert!(widget(&mut h, id).is_some(), "{name}: {id}");
+        }
+        look(&mut h, &format!("exportui/{name}-8-keywords-open.png"));
+        crate::tests_spacing_export_page::audit(&mut h, &format!("{name} keywords open"));
+    }
+}
+
+/// The options pane in the app's own look (Bryan, 2026-12-07: "make it look like it fits with the app", plain icons,
+/// related fields side by side): classic. is the default, no look buttons, the opened rows put related fields two to a
+/// row. `LIGHTCRAFT_TEST_SHOTS=<dir>` writes `<dir>/exportui/v2-*.png`.
+#[test]
+fn export_page_v2_is_classic_with_related_fields_side_by_side() {
+    use lightcraft_engine::export::MomentFolders;
+    let mut s = looks_library(20);
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    let mine = &ids[..20];
+    s.execute("photo.setMeta", &json!({"ids": mine[..5], "keywords": ["Wedding", "Newborn"]})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": mine[5..11], "keywords": ["Wedding", "Portrait"]})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": mine, "location": "", "city": "Lisbon", "state": "", "country": "Portugal"})).unwrap();
+    let dir = temp("export-page-v2");
+    let mut h = headless(s);
+    h.size = egui::vec2(1600.0, 1000.0);
+    h.app.run("view.export", json!({})).unwrap();
+    settle(&mut h);
+    assert_eq!(h.app.ui.settings.export_look, crate::theme::Look::Classic, "classic. is the default");
+    set_out(&mut h, &dir.0.join("Smith Wedding"));
+    h.app.run("exportPage.locationSave", json!({"path": "/Users/me/Pictures/Weddings 2026"})).unwrap();
+    h.app.run("exportPage.setTick", json!({"id": "pack:wedding", "on": true})).unwrap();
+    let names = ["girls-getting-ready-0912", "details-1014", "ceremony-1402", "family-1451", "reception-1633"];
+    let fake = |h: &mut Headless| {
+        use std::hash::{Hash, Hasher};
+        let ids = h.app.export_page.checked_ids();
+        let mut st = std::collections::hash_map::DefaultHasher::new();
+        ids.hash(&mut st);
+        let list: Vec<(String, usize)> = names.iter().enumerate().map(|(i, n)| (format!("{:02}-{n}", i + 1), 4)).collect();
+        h.view.ctx.data_mut(|d| d.insert_temp(egui::Id::new("export-moment-tree"), (st.finish(), f64::MAX, std::sync::Arc::new(list))));
+    };
+    // an opened card's panel has the width of the column and nothing in it pushes past (or slides) its edges
+    let panel_fits = |h: &mut Headless, card: &str| {
+        let r = widget(h, &format!("section:exportCard-panel-{card}")).unwrap_or_else(|| panic!("panel {card}"));
+        let col = widget(h, "scroll:exportSettings").unwrap_or_else(|| panic!("scroll"));
+        assert!((r[0] - (col[0] + 0.0)).abs() < 2.0, "{card} panel starts at the column's left edge: {r:?} {col:?}");
+        assert!(r[0] + r[2] <= col[0] + col[2] - 12.0, "{card} panel stays inside the column: {r:?} {col:?}");
+    };
+    let same_row = |h: &mut Headless, a: &str, b: &str| {
+        let (ra, rb) = (widget(h, a).unwrap_or_else(|| panic!("{a}")), widget(h, b).unwrap_or_else(|| panic!("{b}")));
+        assert!((ra[1] + ra[3] / 2.0 - (rb[1] + rb[3] / 2.0)).abs() < 3.0, "{a} and {b} share a row: {ra:?} {rb:?}");
+    };
+    crate::export_look::set_open(&h.view.ctx, "");
+    settle(&mut h);
+    assert!(widget(&mut h, "button:exportLook-0").is_none() && widget(&mut h, "button:exportLook-1").is_none());
+    look(&mut h, "exportui/v2-1-collapsed.png");
+    crate::tests_spacing_export_page::audit(&mut h, "v2 collapsed");
+    let (gap, room) = crate::tests_spacing_export_page::audit_cards(&mut h, "v2 collapsed");
+    eprintln!("AUDIT v2: cards {gap:.1} px apart, controls {room:.1} px inside their cards");
+    click(&mut h, "button:exportMomentFolders-1");
+    fake(&mut h);
+    settle(&mut h);
+    look(&mut h, "exportui/v2-2-by-moments.png");
+    crate::tests_spacing_export_page::audit(&mut h, "v2 by moments");
+    crate::tests_spacing_export_page::audit_cards(&mut h, "v2 by moments");
+    h.app.export_page.opts.opts.moments.folders = MomentFolders::None;
+    settle(&mut h);
+    click(&mut h, "section:export-naming");
+    panel_fits(&mut h, "naming");
+    look(&mut h, "exportui/v2-3-naming-open.png");
+    crate::tests_spacing_export_page::audit(&mut h, "v2 naming open");
+    click(&mut h, "section:export-file");
+    panel_fits(&mut h, "file");
+    look(&mut h, "exportui/v2-4-file-open.png");
+    same_row(&mut h, "field:exportQuality", "check:exportLimitSize");
+    crate::tests_spacing_export_page::audit(&mut h, "v2 file open");
+    click(&mut h, "section:export-sizing");
+    panel_fits(&mut h, "sizing");
+    look(&mut h, "exportui/v2-5-size-open.png");
+    same_row(&mut h, "field:exportEdge", "field:exportResolution");
+    crate::tests_spacing_export_page::audit(&mut h, "v2 size open");
+    // the watermark editor: size beside opacity, direction beside inset
+    h.app.export_page.opts.opts.watermark = Some(lightcraft_engine::export::simple_copyright_watermark());
+    h.view.ctx.data_mut(|d| d.insert_temp(egui::Id::new("export-watermark-edit"), true));
+    click(&mut h, "section:export-watermark");
+    panel_fits(&mut h, "watermark");
+    look(&mut h, "exportui/v2-6-watermark-open.png");
+    same_row(&mut h, "field:exportWmSize", "field:exportWmOpacity");
+    same_row(&mut h, "combo:exportWmOrientation", "field:exportWmInset");
+    crate::tests_spacing_export_page::audit(&mut h, "v2 watermark open");
+    // the keywords. row with the packs, location. and suggested packs
+    crate::export_look::set_open(&h.view.ctx, "");
+    settle(&mut h);
+    click(&mut h, "section:export-sets");
+    settle(&mut h);
+    let pane = widget(&mut h, "pane:export-options").unwrap();
+    h.request("ui.move", json!({"x": pane[0] + pane[2] / 2.0, "y": pane[1] + pane[3] / 2.0}), T);
+    h.request("ui.scroll", json!({"dy": -480.0}), T);
+    settle(&mut h);
+    look(&mut h, "exportui/v2-7-keywords-open.png");
+    crate::tests_spacing_export_page::audit(&mut h, "v2 keywords open");
 }

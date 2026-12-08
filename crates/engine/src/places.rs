@@ -1131,6 +1131,36 @@ pub fn content_keywords(per_photo: &[Vec<(String, f32)>]) -> Vec<(String, f32)> 
     out
 }
 
+/// The subjects of many photos, to be scored on a worker thread (see [`Session::content_job`]).
+pub struct ContentJob {
+    embs: Vec<(PhotoId, Vec<f32>)>,
+    labels: Option<LabelVectors>,
+    embed: Option<crate::vision::TextEmbedder>,
+}
+
+impl ContentJob {
+    /// Each photo's subjects (keywords, best first), and the content labels' vectors when they had to be made here.
+    pub fn run(mut self) -> (HashMap<PhotoId, Vec<String>>, Option<LabelVectors>) {
+        let mut made = None;
+        let labels = match (self.labels.take(), self.embed.as_mut()) {
+            (Some(l), _) => l,
+            (None, Some(embed)) => {
+                let mut v = Vec::with_capacity(CONTENT_LABELS.len());
+                for (k, phrase) in CONTENT_LABELS {
+                    let Some(e) = embed(phrase) else { return (HashMap::new(), None) };
+                    v.push((k.to_string(), e));
+                }
+                let l = Arc::new(v);
+                made = Some(l.clone());
+                l
+            }
+            (None, None) => return (HashMap::new(), None),
+        };
+        let read = self.embs.iter().map(|(id, e)| (*id, content_scores(e, &labels).into_iter().map(|(k, _)| k).collect())).collect();
+        (read, made)
+    }
+}
+
 /// One suggested keyword.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1158,6 +1188,31 @@ impl Session {
         let l = Arc::new(v);
         self.places.labels = Some(l.clone());
         Ok(l)
+    }
+
+    /// What the suggested packs need to read what `ids` show, ready to run on a worker thread ([`ContentJob::run`]):
+    /// each photo's AI search embedding (the photos the index has), and the content labels' vectors (made on the
+    /// worker when this session has none yet: the model takes seconds to load). `Err`: why not (the model isn't
+    /// installed, nothing is indexed yet).
+    pub fn content_job(&mut self, ids: &[PhotoId]) -> std::result::Result<ContentJob, String> {
+        let index = self.search_index().map_err(|e| e.to_string())?;
+        let embs: Vec<(PhotoId, Vec<f32>)> = {
+            let idx = index.lock().unwrap_or_else(PoisonError::into_inner);
+            ids.iter()
+                .filter_map(|id| Some((*id, self.catalog.photo(*id)?)))
+                .filter_map(|(id, p)| idx.get(&crate::media::content_key(p)).map(|e| (id, e.0.clone())))
+                .collect()
+        };
+        if embs.is_empty() {
+            return Err("not indexed for AI search yet (Library menu: Index for AI Search)".into());
+        }
+        let embed = if self.places.labels.is_some() { None } else { Some(self.text_embedder().ok_or("the AI search model isn't installed")?) };
+        Ok(ContentJob { embs, labels: self.places.labels.clone(), embed })
+    }
+
+    /// Keep the content labels a [`ContentJob`] made, so the next one doesn't.
+    pub fn keep_content_labels(&mut self, labels: LabelVectors) {
+        self.places.labels.get_or_insert(labels);
     }
 
     /// What the photos show, from the AI search index (keyword, share of photos). `Err`: why not

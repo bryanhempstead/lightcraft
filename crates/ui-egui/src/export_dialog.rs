@@ -249,14 +249,25 @@ pub(crate) fn example_name(app: &LightcraftApp, o: &ExportOptions) -> String {
 
 // ------------------------------------------------------------------------------- widgets
 
+/// The export. page's options pane asks for compact rows: a narrower label, and related fields side by side on one row
+/// (the dialog keeps one field to a row).
+pub(crate) fn set_compact(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("export-compact"), on));
+}
+
+pub(crate) fn compact(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::new("export-compact"))).unwrap_or(false)
+}
+
 /// A right-aligned field label then `add` (one row, one control height).
 pub(crate) fn row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let t = Tokens::get(ui.ctx());
+    let label_w = if compact(ui.ctx()) { 92.0 } else { LABEL_W };
     // (a row too long for a narrow export. pane wraps instead of running out of it)
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        ui.allocate_ui_with_layout(vec2(LABEL_W, ROW_H), Layout::right_to_left(Align::Center), |ui| {
-            ui.set_min_width(LABEL_W);
+        ui.allocate_ui_with_layout(vec2(label_w, ROW_H), Layout::right_to_left(Align::Center), |ui| {
+            ui.set_min_width(label_w);
             if !label.is_empty() {
                 ui.label(egui::RichText::new(crate::i18n::tr(label)).color(t.text_label));
             }
@@ -271,7 +282,8 @@ pub(crate) fn combo<V: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, width: f32
     let shown = options.iter().find(|(v, _)| v == value).map_or("", |(_, l)| l);
     let before = *value;
     // never wider than the room (a narrow export. pane)
-    let width = width.min((ui.available_size_before_wrap().x - 4.0).max(80.0));
+    // (the box adds its arrow and padding to the text width: about 14 px)
+    let width = width.min((ui.available_size_before_wrap().x - 18.0).max(80.0));
     let r = egui::ComboBox::from_id_salt(format!("export-{id}")).width(width).selected_text(crate::i18n::tr(shown)).show_ui(ui, |ui| {
         for (i, (v, l)) in options.iter().enumerate() {
             let r = ui.selectable_label(*value == *v, crate::i18n::tr(l));
@@ -1253,12 +1265,17 @@ pub(crate) fn file_settings(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut 
             });
         }
         if !lossless {
+            let side_by_side = compact(ui.ctx()) && o.format == F::Jpeg;
             row(ui, "Quality:", |ui| {
-                ui.spacing_mut().slider_width = 260.0;
+                ui.spacing_mut().slider_width = if side_by_side { 120.0 } else { 260.0 };
                 let mut q = o.quality;
                 let r = ui.add(egui::Slider::new(&mut q, 1..=100));
                 crate::widgets::register(ui.ctx(), "field:exportQuality", r.rect);
                 o.quality = q.clamp(1, 100);
+                // (the page: quality and the size limit are one row)
+                if side_by_side {
+                    limit_file_size(ui, s.limit_kb);
+                }
             });
         }
     }
@@ -1313,21 +1330,8 @@ pub(crate) fn file_settings(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut 
             row(ui, "HDR Curve:", |ui| combo(ui, "exportHdrCurve", 120.0, &[(H::Pq, "PQ"), (H::Hlg, "HLG")], &mut o.hdr_transfer));
         }
     }
-    if o.format == F::Jpeg {
-        let mut limit = *s.limit_kb > 0;
-        row(ui, "", |ui| {
-            if check(ui, "exportLimitSize", &mut limit, "Limit File Size To:") {
-                *s.limit_kb = if limit {
-                    memo_text(ui, "limitKb").and_then(|x| x.parse().ok()).unwrap_or(100)
-                } else {
-                    set_memo_text(ui, "limitKb", s.limit_kb.to_string());
-                    0
-                };
-            }
-            if limit {
-                number(ui, "exportLimitKb", s.limit_kb, 1..=10_000_000, 10.0, " K");
-            }
-        });
+    if o.format == F::Jpeg && !compact(ui.ctx()) {
+        row(ui, "", |ui| limit_file_size(ui, s.limit_kb));
     }
     // the estimate (LightCraft)
     if let Some(p) = estimate(app, ui.ctx(), s).filter(|p| p.estimated_bytes.is_some()) {
@@ -1348,6 +1352,22 @@ pub(crate) fn file_settings(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut 
 
 /// The Color Space popup: sRGB, Display P3, AdobeRGB (1998), ProPhoto RGB, Rec. 2020, then
 /// Other: ColorMatch RGB and the RGB profiles installed on this Mac (E08).
+/// `Limit File Size To:` and its field.
+fn limit_file_size(ui: &mut egui::Ui, limit_kb: &mut u32) {
+    let mut limit = *limit_kb > 0;
+    if check(ui, "exportLimitSize", &mut limit, "Limit File Size To:") {
+        *limit_kb = if limit {
+            memo_text(ui, "limitKb").and_then(|x| x.parse().ok()).unwrap_or(100)
+        } else {
+            set_memo_text(ui, "limitKb", limit_kb.to_string());
+            0
+        };
+    }
+    if limit {
+        number(ui, "exportLimitKb", limit_kb, 1..=10_000_000, 10.0, " K");
+    }
+}
+
 pub(crate) fn color_space(ui: &mut egui::Ui, o: &mut ExportOptions) {
     use lightcraft_engine::export::OutputSpace as C;
     let shown = match o.icc_profile.as_deref() {
@@ -1407,6 +1427,8 @@ pub(crate) fn sizing(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'
     let t = Tokens::get(ui.ctx());
     let r = &mut *s.resize;
     let mut fit = !*s.full_size;
+    // (the page: the size and the resolution share a row, except for the two-number sizes)
+    let side_by_side = compact(ui.ctx()) && !matches!(r.mode, ResizeMode::WidthHeight | ResizeMode::Dimensions);
     row(ui, "", |ui| {
         if check(ui, "exportResizeToFit", &mut fit, "Resize to Fit:") {
             *s.full_size = !fit;
@@ -1444,39 +1466,35 @@ pub(crate) fn sizing(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'
             });
         }
         ResizeMode::Megapixels => {
-            row(ui, "Megapixels:", |ui| number(ui, "exportMegapixels", &mut r.value, 0.01..=500.0, 0.1, " MP"));
+            row(ui, "Megapixels:", |ui| {
+                number(ui, "exportMegapixels", &mut r.value, 0.01..=500.0, 0.1, " MP");
+                if side_by_side {
+                    resolution(ui, s.opts, true);
+                }
+            });
         }
         ResizeMode::Percent => {
-            row(ui, "Percentage:", |ui| number(ui, "exportPercent", &mut r.value, 1.0..=400.0, 1.0, " %"));
+            row(ui, "Percentage:", |ui| {
+                number(ui, "exportPercent", &mut r.value, 1.0..=400.0, 1.0, " %");
+                if side_by_side {
+                    resolution(ui, s.opts, true);
+                }
+            });
         }
         m => {
             row(ui, m.label(), |ui| {
                 number(ui, "exportEdge", &mut r.value, 1.0..=max, speed, "");
                 combo(ui, "exportSizeUnit", 90.0, &SizeUnit::ALL, &mut r.unit);
+                if side_by_side {
+                    resolution(ui, s.opts, true);
+                }
             });
         }
     }
-    // Resolution: shown in pixels per inch or per cm; stored per inch
-    row(ui, "Resolution:", |ui| {
-        let mut shown = match s.opts.resolution_unit {
-            ResolutionUnit::Inch => f64::from(s.opts.ppi),
-            ResolutionUnit::Cm => (f64::from(s.opts.ppi) / 2.54 * 10.0).round() / 10.0,
-        };
-        if number(ui, "exportResolution", &mut shown, 1.0..=10_000.0, 1.0, "") {
-            let ppi = match s.opts.resolution_unit {
-                ResolutionUnit::Inch => shown,
-                ResolutionUnit::Cm => shown * 2.54,
-            };
-            s.opts.ppi = ppi.round().clamp(1.0, f64::from(u16::MAX)) as u16;
-        }
-        combo(
-            ui,
-            "exportResolutionUnit",
-            170.0,
-            &[(ResolutionUnit::Inch, "pixels per inch"), (ResolutionUnit::Cm, "pixels per cm")],
-            &mut s.opts.resolution_unit,
-        );
-    });
+    // Resolution: shown in pixels per inch or per cm; stored per inch (the page puts it beside the size when there is room)
+    if !side_by_side {
+        row(ui, "Resolution:", |ui| resolution(ui, s.opts, false));
+    }
     // what the active photo comes out at (LightCraft)
     let id = targets(app).first().copied();
     if let Some(p) = id.and_then(|i| app.session.catalog.photo(i)) {
@@ -1490,6 +1508,35 @@ pub(crate) fn sizing(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'
             )
         });
     }
+}
+
+/// The Resolution field and its unit (`inline`: on the size's own row, so it names itself).
+fn resolution(ui: &mut egui::Ui, o: &mut ExportOptions, inline: bool) {
+    if inline {
+        ui.label(crate::i18n::tr("Resolution:"));
+    }
+    let mut shown = match o.resolution_unit {
+        ResolutionUnit::Inch => f64::from(o.ppi),
+        ResolutionUnit::Cm => (f64::from(o.ppi) / 2.54 * 10.0).round() / 10.0,
+    };
+    if number(ui, "exportResolution", &mut shown, 1.0..=10_000.0, 1.0, "") {
+        let ppi = match o.resolution_unit {
+            ResolutionUnit::Inch => shown,
+            ResolutionUnit::Cm => shown * 2.54,
+        };
+        o.ppi = ppi.round().clamp(1.0, f64::from(u16::MAX)) as u16;
+    }
+    combo(
+        ui,
+        "exportResolutionUnit",
+        if inline { 84.0 } else { 170.0 },
+        if inline {
+            &[(ResolutionUnit::Inch, "per inch"), (ResolutionUnit::Cm, "per cm")]
+        } else {
+            &[(ResolutionUnit::Inch, "pixels per inch"), (ResolutionUnit::Cm, "pixels per cm")]
+        },
+        &mut o.resolution_unit,
+    );
 }
 
 pub(crate) fn sharpening(ui: &mut egui::Ui, o: &mut ExportOptions) {
@@ -1616,10 +1663,15 @@ pub(crate) fn watermarking(app: &mut LightcraftApp, ui: &mut egui::Ui, o: &mut E
     let Some(wm) = o.watermark.as_mut().filter(|_| editing) else { return };
     // the Watermark Editor, inline: text or graphic, then the effects
     egui::Frame::NONE.fill(t.inset).corner_radius(4.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.spacing_mut().item_spacing.y = 10.0;
+        let wide = compact(ui.ctx());
+        // (the editor's own width: a wrapped row reports more than is left)
+        let inner_w = ui.available_width();
         let mut graphic = !wm.image.is_empty() || ui.data(|d| d.get_temp::<bool>(egui::Id::new("wm-graphic"))).unwrap_or(false);
         let before = graphic;
-        row(ui, "Watermark Style:", |ui| combo(ui, "exportWmStyle", 120.0, &[(false, "Text"), (true, "Graphic")], &mut graphic));
+        row(ui, if wide { "Style:" } else { "Watermark Style:" }, |ui| {
+            combo(ui, "exportWmStyle", 120.0, &[(false, "Text"), (true, "Graphic")], &mut graphic)
+        });
         if graphic != before {
             ui.data_mut(|d| d.insert_temp(egui::Id::new("wm-graphic"), graphic));
             if !graphic {
@@ -1640,46 +1692,70 @@ pub(crate) fn watermarking(app: &mut LightcraftApp, ui: &mut egui::Ui, o: &mut E
             });
             row(ui, "Width:", |ui| {
                 let mut pct = wm.image_width * 100.0;
-                if number(ui, "exportWmImageWidth", &mut pct, 1.0..=100.0, 0.5, " % of photo") {
+                if number(ui, "exportWmImageWidth", &mut pct, 1.0..=100.0, 0.5, if wide { " %" } else { " % of photo" }) {
                     wm.image_width = (pct / 100.0).clamp(0.01, 1.0);
                 }
+                if wide {
+                    ui.label(crate::i18n::tr("Opacity:"));
+                    wm_opacity(ui, wm);
+                }
             });
+            if wide {
+                row(ui, "Inset:", |ui| wm_inset(ui, wm));
+            }
         } else {
             row(ui, "Text:", |ui| {
                 let r = ui.add(
                     egui::TextEdit::multiline(&mut wm.text)
                         .desired_rows(2)
                         .hint_text(crate::i18n::tr("© Your Name  ·  {copyright}  ·  {title}"))
-                        .desired_width(ui.available_width()),
+                        .desired_width(inner_w),
                 );
                 crate::widgets::register(ui.ctx(), "field:exportWmText", r.rect);
             });
-            row(ui, "Direction:", |ui| combo(ui, "exportWmOrientation", 160.0, &[(false, "Horizontal"), (true, "Vertical")], &mut wm.vertical));
-            row(ui, "Size:", |ui| {
-                let mut pct = wm.size * 100.0;
-                if number(ui, "exportWmSize", &mut pct, 0.5..=50.0, 0.1, " % of short edge") {
-                    wm.size = (pct / 100.0).clamp(0.005, 0.5);
-                }
-                ui.add_space(8.0);
+            let colour = |ui: &mut egui::Ui, wm: &mut Watermark| {
                 let mut c = egui::Color32::from_rgb(wm.color[0], wm.color[1], wm.color[2]);
                 let r = egui::widgets::color_picker::color_edit_button_srgba(ui, &mut c, egui::widgets::color_picker::Alpha::Opaque);
                 crate::widgets::register(ui.ctx(), "button:exportWmColor", r.rect);
                 wm.color = [c.r(), c.g(), c.b()];
                 check(ui, "exportWmShadow", &mut wm.shadow, "Shadow");
+            };
+            if wide {
+                // the page: size and opacity share a row; direction, inset and the colour another
+                row(ui, "Size:", |ui| {
+                    let mut pct = wm.size * 100.0;
+                    if number(ui, "exportWmSize", &mut pct, 0.5..=50.0, 0.1, " %") {
+                        wm.size = (pct / 100.0).clamp(0.005, 0.5);
+                    }
+                    ui.label(crate::i18n::tr("Opacity:"));
+                    wm_opacity(ui, wm);
+                });
+                row(ui, "Direction:", |ui| {
+                    combo(ui, "exportWmOrientation", 120.0, &[(false, "Horizontal"), (true, "Vertical")], &mut wm.vertical);
+                    ui.label(crate::i18n::tr("Inset:"));
+                    wm_inset(ui, wm);
+                });
+                row(ui, "Color:", |ui| colour(ui, wm));
+            } else {
+                row(ui, "Direction:", |ui| combo(ui, "exportWmOrientation", 160.0, &[(false, "Horizontal"), (true, "Vertical")], &mut wm.vertical));
+                row(ui, "Size:", |ui| {
+                    let mut pct = wm.size * 100.0;
+                    if number(ui, "exportWmSize", &mut pct, 0.5..=50.0, 0.1, " % of short edge") {
+                        wm.size = (pct / 100.0).clamp(0.005, 0.5);
+                    }
+                    ui.add_space(8.0);
+                    colour(ui, wm);
+                });
+            }
+        }
+        if !wide {
+            row(ui, "Opacity:", |ui| {
+                wm_opacity(ui, wm);
+                ui.add_space(8.0);
+                ui.label(crate::i18n::tr("Inset:"));
+                wm_inset(ui, wm);
             });
         }
-        row(ui, "Opacity:", |ui| {
-            let mut pct = wm.opacity * 100.0;
-            if number(ui, "exportWmOpacity", &mut pct, 0.0..=100.0, 1.0, " %") {
-                wm.opacity = (pct / 100.0).clamp(0.0, 1.0);
-            }
-            ui.add_space(8.0);
-            ui.label(crate::i18n::tr("Inset:"));
-            let mut inset = wm.inset * 100.0;
-            if number(ui, "exportWmInset", &mut inset, 0.0..=40.0, 0.1, " %") {
-                wm.inset = (inset / 100.0).clamp(0.0, 0.4);
-            }
-        });
         // Anchor: Lightroom's nine points
         row(ui, "Anchor:", |ui| {
             egui::Grid::new("export-wm-anchor").spacing([4.0, 4.0]).show(ui, |ui| {
@@ -1723,6 +1799,20 @@ pub(crate) fn watermarking(app: &mut LightcraftApp, ui: &mut egui::Ui, o: &mut E
         });
     });
     let _: &Watermark = &simple;
+}
+
+fn wm_opacity(ui: &mut egui::Ui, wm: &mut Watermark) {
+    let mut pct = wm.opacity * 100.0;
+    if number(ui, "exportWmOpacity", &mut pct, 0.0..=100.0, 1.0, " %") {
+        wm.opacity = (pct / 100.0).clamp(0.0, 1.0);
+    }
+}
+
+fn wm_inset(ui: &mut egui::Ui, wm: &mut Watermark) {
+    let mut inset = wm.inset * 100.0;
+    if number(ui, "exportWmInset", &mut inset, 0.0..=40.0, 0.1, " %") {
+        wm.inset = (inset / 100.0).clamp(0.0, 0.4);
+    }
 }
 
 /// Post-Processing ▸ After Export: Do nothing, Show in Finder, Open in Adobe Photoshop (when

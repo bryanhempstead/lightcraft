@@ -15,7 +15,8 @@ use crate::theme::{Look, Tokens, glass};
 use crate::widgets::register;
 
 /// The height of an accordion row's header.
-pub const ROW_HEAD: f32 = 44.0;
+/// Height of an option card.
+pub const CARD_H: f32 = 84.0;
 /// The icon tile of a row.
 pub const TILE: f32 = 28.0;
 /// Between stacked cards.
@@ -156,23 +157,6 @@ impl Skin {
         (out.inner, rect)
     }
 
-    /// A card that holds accordion rows edge to edge ([`acc_row`]).
-    pub fn list<R>(&self, ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui) -> R) -> (R, Rect) {
-        let width = ui.available_width();
-        let right = ui.cursor().min.x + width;
-        let at = ui.painter().add(Shape::Noop);
-        let out = ui.scope(|ui| {
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            clip_to_right(ui, right);
-            add(ui)
-        });
-        let rect = Rect::from_min_size(out.response.rect.min, vec2(width, out.response.rect.height()));
-        ui.painter().set(at, self.card_shape(rect));
-        register(ui.ctx(), format!("section:exportCard-{id}"), rect);
-        (out.inner, rect)
-    }
-
     /// A small icon on a rounded tile (`tint` picks one of [`glass::TINTS`]); `on` = the row is open.
     pub fn tile(&self, p: &Painter, rect: Rect, icon: Icon, tint: usize, on: bool) {
         let r = (rect.width() * 0.29).round();
@@ -184,9 +168,10 @@ impl Skin {
             p.rect_stroke(rect, cr, Stroke::new(1.0, white(70)), StrokeKind::Inside);
             icons::paint(p, inner, icon, Color32::WHITE);
         } else {
+            // the app's own plain line icon, no box
             let t = self.t;
-            p.rect(rect, cr, if on { t.pressed } else { t.button }, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
-            icons::paint(p, inner, icon, if on { t.tools_accent.unwrap_or(t.accent) } else { t.icon });
+            let _ = (cr, inner);
+            icons::paint(p, Rect::from_center_size(rect.center(), vec2(18.0, 18.0)), icon, if on { t.text } else { t.icon });
         }
     }
 
@@ -305,57 +290,77 @@ pub fn set_open(ctx: &egui::Context, id: &str) {
     ctx.data_mut(|d| d.insert_temp(open_key(), id.to_string()));
 }
 
-/// An accordion row's header: tile, title, a one-line summary, a chevron; a click opens it and closes the one that was
-/// open. `n` counts the rows drawn in this list (a hairline goes between two rows, never first or last). Returns
-/// whether it is open: draw its content with [`acc_body`] then.
-pub fn acc_row(ui: &mut Ui, sk: &Skin, n: &mut usize, id: &str, icon: Icon, tint: usize, title: &str, summary: &str) -> bool {
-    let t = sk.t;
-    let open = open_row(ui.ctx()) == id;
-    let width = ui.available_width();
-    if *n > 0 {
-        // the hairline between rows
-        let (line, _) = ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
-        ui.painter()
-            .line_segment([pos2(line.left() + 14.0, line.center().y), pos2(line.right() - 14.0, line.center().y)], Stroke::new(1.0, t.divider));
+/// How many option cards fit a row of `width`: four, three or two.
+pub fn grid_columns(width: f32) -> usize {
+    if width >= 500.0 {
+        4
+    } else if width >= 360.0 {
+        3
+    } else {
+        2
     }
-    *n += 1;
-    let (r, resp) = ui.allocate_exact_size(vec2(width, ROW_HEAD), Sense::click());
-    register(ui.ctx(), format!("section:export-{id}"), r);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title));
-    let p = ui.painter();
-    if resp.hovered() || open {
-        p.rect_filled(
-            r.shrink(4.0),
-            CornerRadius::same(if sk.is_glass() { 12 } else { 5 }),
-            if open { white(if sk.is_glass() { 14 } else { 0 }) } else { t.hover.gamma_multiply(0.6) },
-        );
-    }
-    let tile = Rect::from_center_size(pos2(r.left() + 14.0 + TILE / 2.0, r.center().y), vec2(TILE, TILE));
-    sk.tile(p, tile, icon, tint, open);
-    let title_g = p.layout_no_wrap(crate::i18n::tr(title).to_string(), t.semibold(13.0), t.text);
-    let title_x = tile.right() + 12.0;
-    let title_w = title_g.size().x;
-    p.galley(pos2(title_x, r.center().y - title_g.size().y / 2.0), title_g, t.text);
-    let chev = Rect::from_center_size(pos2(r.right() - 22.0, r.center().y), vec2(10.0, 10.0));
-    icons::paint(p, chev, if open { Icon::ChevronDown } else { Icon::ChevronRight }, t.text_dim);
-    // the summary, cut to the room between the title and the chevron
-    let room = (chev.left() - 12.0 - (title_x + title_w + 12.0)).max(0.0);
-    if room > 24.0 && !summary.is_empty() {
-        let g = fit_end(p, summary, t.font(12.0), t.text_dim, room);
-        p.galley(pos2(chev.left() - 12.0 - g.size().x, r.center().y - g.size().y / 2.0), g, t.text_dim);
-    }
-    if resp.clicked() {
-        set_open(ui.ctx(), if open { "" } else { id });
-    }
-    open
 }
 
-/// An open row's content, in the room under its header.
-pub fn acc_body(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 14, right: 14, top: 2, bottom: 14 }).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 12.0;
-        add(ui);
-    });
+/// An option card of the grid: a line icon, the name and one line of what is chosen now; a click opens its settings under
+/// its row of cards. `rect` is the card's place, `open` whether its settings are showing. Returns the click.
+pub fn grid_card(ui: &mut Ui, sk: &Skin, rect: Rect, id: &str, icon: Icon, tint: usize, title: &str, info: &str, open: bool) -> bool {
+    let t = sk.t;
+    let resp = ui.interact(rect, egui::Id::new(("export-option-card", id)), Sense::click());
+    register(ui.ctx(), format!("section:export-{id}"), rect);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title));
+    let radius = if sk.is_glass() { 14.0 } else { 6.0 };
+    let cr = CornerRadius::same(radius as u8);
+    let p = ui.painter();
+    if sk.is_glass() {
+        p.add(gradient_fill(rect, radius, white(if open { 58 } else { 36 }), white(if open { 26 } else { 14 })));
+    } else {
+        p.rect_filled(
+            rect,
+            cr,
+            if open {
+                t.pressed
+            } else if resp.hovered() {
+                t.hover
+            } else {
+                t.button
+            },
+        );
+    }
+    let ring = if open { Stroke::new(2.0, t.tools_accent.unwrap_or(t.accent)) } else { Stroke::new(1.0, t.button_border) };
+    p.rect_stroke(rect, cr, ring, StrokeKind::Inside);
+    let tile = Rect::from_min_size(rect.min + vec2(10.0, 10.0), vec2(26.0, 26.0));
+    sk.tile(p, tile, icon, tint, open);
+    // the dropdown mark
+    icons::paint(
+        p,
+        Rect::from_center_size(pos2(rect.right() - 18.0, rect.top() + 23.0), vec2(10.0, 10.0)),
+        if open { Icon::ChevronDown } else { Icon::ChevronRight },
+        t.text_dim,
+    );
+    p.text(pos2(rect.left() + 12.0, rect.top() + 49.0), egui::Align2::LEFT_CENTER, crate::i18n::tr(title), t.semibold(13.0), t.text);
+    let g = fit_end(p, info, t.font(12.0), t.text_dim, rect.width() - 24.0);
+    p.galley(pos2(rect.left() + 12.0, rect.top() + 67.0 - g.size().y / 2.0), g, t.text_dim);
+    resp.clicked()
+}
+
+/// A card's settings were asked for: when `id` has just opened, bring `row` (its row of cards) to the top of the pane.
+pub fn rise_to(ui: &mut Ui, id: &str, row: Rect) {
+    let rise = egui::Id::new("export-row-rise");
+    if open_row(ui.ctx()) == id && ui.data(|d| d.get_temp::<String>(rise)).as_deref() == Some(id) {
+        ui.data_mut(|d| d.remove_temp::<String>(rise));
+        // (a thin slice at the row's left edge: only the height scrolls, never the width)
+        ui.scroll_to_rect(Rect::from_min_size(row.min, vec2(1.0, row.height())), Some(egui::Align::TOP));
+    }
+}
+
+/// Open (or close) the settings of card `id`.
+pub fn toggle_open(ctx: &egui::Context, id: &str) {
+    if open_row(ctx) == id {
+        set_open(ctx, "");
+    } else {
+        set_open(ctx, id);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("export-row-rise"), id.to_string()));
+    }
 }
 
 // ------------------------------------------------------------------------------- folder pictures
