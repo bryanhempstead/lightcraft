@@ -1,5 +1,14 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-07 21:45 — side session: export panel redesign + Collections editing — LIVE (one restart; catalog v16; CLI rebuilt)
+- 9af758041 (merged f3f21d546): export options — destination + export on top, folders. card (one.folder. / by.moments. /
+  both. with a live numbered moment-folder tree), everything else one-line rows that open on click; classic. / glass.
+  looks (AppSettings.export_look, default glass; asked Bryan which default). ac7fb2e00: deleted files leave the export
+  list quietly, warning only for an unplugged drive. Collections editing (3aaa85a06, other session) shipped in the same
+  restart; catalog.snap.v15.bak kept.
+- In progress: keyword packs (wedding./seniors./couples./my.style. + suggested packs from his library, ticked sets
+  remembered, location. set) — engineer in worktree agent-ae5d192fd639899d0, not merged.
+
 ## 12-07 21:10 — side session: Collections edited on the page + export missing-file test — committed, NOT yet live (sync session ships it)
 - **Collections** (3aaa85a06): Library ▸ Collections: double-click = rename in place, ⌘/⇧-click picking, drag to reorder or onto a
   set (picked rows move together), chips add. fldr. ren. del. all. none.; engine album.reorder, album.delete {ids}. **Catalog
