@@ -1,6 +1,6 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
-## 12-08 — side session: export folder tree — on main, pushed, NOT yet live (needs a restart by the main session)
+## 12-08 — side session: export folder tree — LIVE (LC was closed: binary swapped + re-signed, no restart)
 - e0b84e225: folders. tree shows every folder (more./less., fixed height, scrolls), double-click/pencil renames a folder
   (MomentsExport.names keyed m<first photo id>, the export writes it), num./time./count. chips (all off by default:
   default names are now plain `first-look`; dupes → details-2), arrow on a folder lists the exact file names
