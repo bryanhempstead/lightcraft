@@ -258,6 +258,25 @@ shoots is panoramas (handheld, aperture priority), so finding them readily comes
   (Iceland); so HDR recall can only be tested on synthetic brackets.
   Metadata alone settles two cases without pixels: a lone bracket whose camera stepped the
   exposure compensation (fired back to back), and one framing at three or more recorded focus distances.
+- **ai.look.** (Settings ▸ merge. ▸ general ▸ `ai.look:` on / off, `MergePrefs.clip`, on by default; Bryan 2026-12-07:
+  "have this also be used for the merge possibilities page if it's better at recognizing"): the finder also asks the AI
+  search model (CLIP, the library's search index; `Session::merge_clips`) whether frames look alike. Two uses, both
+  only where every frame of the run has an embedding (a frame the index hasn't reached: judged exactly as before),
+  and never for what metadata alone is sure of: (1) runs that end because the next frame came more than ~5 s later
+  join across a pause of up to 20 s when the two frames' cosine is at least 0.80 (a handheld panorama's slow frames;
+  `CLIP_GAP`, `CLIP_ALIKE`); a panorama is the only kind this can find, since bursts, stacks and `sequence.` groups
+  still need frames fired back to back; (2) a shifted pairing the features confirmed between frames whose cosine
+  is under 0.60 (`CLIP_APART`) is not a link. A group it looked at says "the AI search sees one scene: neighbouring
+  frames look N % alike or more". **Measured 12-07** on a copy of his catalog with the real index (`merge_eval`,
+  `MERGE_EVAL_CLIP=<vision folder>`; `--folder PAT --json OUT` runs the finder over a shoot, `--show ID` prints one
+  run): CLIP's cosine is 0.8–0.97 between neighbouring frames of one wedding whether or not they are a panorama
+  (real panoramas 0.70–0.97, frames shot seconds apart of other scenes 0.9+), so it recognises the *scene* but not
+  the *panorama*; the finder's misses are geometry rules (two frames overlapping over half, a chain that turns back,
+  portrait next to landscape), not scene recognition. Result: Lightroom's own panoramas found 21 → 22 of 43 (BHM_8239,
+  frames 7 and 10 s apart), four shoots (Erika & Connor, C&J, Ashley & Zach, Ciara & Logan: 119 groups, the last with
+  71 % of its frames indexed) 119 → 120 (a 28 s handheld panorama of the ceremony's guests, `maybe.`), nothing lost,
+  nothing it dropped (no group had a pairing under 0.60); a 45 s limit found nothing more. So it is strictly additive
+  and small, and never worse: on by default (off restores the old finder exactly).
 - **One pool per shoot**: a shoot folder with camera subfolders (M262, GR3, X-T2 …) is one
   merges. pool (`Scope::Folder {deep: true}`, the shoots of `lightcraft_catalog::shoots`); the
   sidebar's `merges.` row sits on the shoot folder and its subfolders get none. A group never

@@ -1413,6 +1413,17 @@ fn merge_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         });
         hint(ui, t, "Groups less sure than this are not shown (the confidence. filter on the merge. page starts here).");
+        row(ui, t, "ai.look:", |ui| {
+            let mut on = app.ui.settings.merge.clip;
+            if choices(ui, "settingsMergeClip", &[(true, "on."), (false, "off.")], &mut on) {
+                app.ui.settings.merge.clip = on;
+            }
+        });
+        hint(
+            ui,
+            t,
+            "ai.look.: the finder also asks the AI search model whether frames look alike (needs Library ▸ Index for AI Search): panorama frames fired a little further apart still count, and a pairing between frames that look like different scenes is not a link. Frames the index hasn't reached are judged as before.",
+        );
         hint(
             ui,
             t,

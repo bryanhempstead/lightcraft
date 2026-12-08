@@ -74,6 +74,10 @@ pub struct MergePrefs {
     pub play: PlayPrefs,
     /// Groups below this confidence are not shown (`maybe.`: every group, the default).
     pub show_from: Confidence,
+    /// The finder also asks the AI search model (CLIP, the library's search index) whether frames look
+    /// alike: a panorama's frames fired a few seconds further apart still count, and a group whose
+    /// neighbours look like different scenes is dropped. Frames the index hasn't reached are judged as before.
+    pub clip: bool,
 }
 
 impl Default for MergePrefs {
@@ -86,6 +90,7 @@ impl Default for MergePrefs {
             sequence: KindPrefs::default(),
             play: PlayPrefs::default(),
             show_from: Confidence::Maybe,
+            clip: true,
         }
     }
 }
