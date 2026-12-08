@@ -1,5 +1,13 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-07 22:55 — side session: export panel square cards + keyword packs — LIVE
+- 57a602acc: Bryan rejected glass. ("make it look like it fits with the app", "square buttons with info and drop
+  downs"): classic only in the pane, options are square cards (line icon, name, current choice) that open a panel under
+  their row, related fields side by side, new line icons. Keyword packs wedding./seniors./couples./my.style., ticked sets
+  remembered across exports/restarts, location. from place fields, suggested. packs from CLIP labels (landscape, events,
+  food, family, real estate, street, portraits on his library). e0e4a0241: test timing fix (scroll animation).
+- Not done: single-choice cards (file type, colour space) open a panel, not a quick dropdown menu.
+
 ## 12-07 21:45 — side session: export panel redesign + Collections editing — LIVE (one restart; catalog v16; CLI rebuilt)
 - 9af758041 (merged f3f21d546): export options — destination + export on top, folders. card (one.folder. / by.moments. /
   both. with a live numbered moment-folder tree), everything else one-line rows that open on click; classic. / glass.
