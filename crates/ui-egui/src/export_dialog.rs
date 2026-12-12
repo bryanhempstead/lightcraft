@@ -1016,13 +1016,14 @@ fn new_package(app: &LightcraftApp, o: &ExportOptions) -> lightcraft_engine::exp
 
 pub fn moments_summary(o: &ExportOptions) -> String {
     use lightcraft_engine::export::MomentFolders as M;
-    if !o.moments.on() {
+    if !o.moments.on() && !o.moments.subfolders() {
         return "Off".into();
     }
     match o.moments.folders {
         M::None => "in order".into(),
         M::Only => "per moment".into(),
         M::Also => "both".into(),
+        M::Subfolders => "subfolders".into(),
     }
 }
 
@@ -1037,7 +1038,9 @@ pub(crate) fn moments(ui: &mut egui::Ui, o: &mut ExportOptions) {
         ui.label(egui::RichText::new(crate::i18n::tr("001, 002 … times moved to match")).color(t.text_dim));
     });
     row(ui, "Folders:", |ui| {
-        for (i, (v, label)) in [(M::None, "one.folder."), (M::Only, "per.moment."), (M::Also, "both.")].into_iter().enumerate() {
+        for (i, (v, label)) in
+            [(M::None, "one.folder."), (M::Only, "per.moment."), (M::Also, "both."), (M::Subfolders, "subfld.")].into_iter().enumerate()
+        {
             if crate::widgets::text_button(ui, &format!("exportMomentFolders-{i}"), label, o.moments.folders == v).clicked() {
                 o.moments.folders = v;
             }

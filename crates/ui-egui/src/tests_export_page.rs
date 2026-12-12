@@ -169,6 +169,11 @@ fn export_page_opens_on_the_last_album_with_everything_checked() {
 #[test]
 fn export_page_checking_photos() {
     let (mut h, _a, mine, _b, _o) = page(8);
+    // the grid shows the edited photos first and the never-edited ones in a section after them: ⇧-click runs follow
+    // what is on screen
+    let mut mine: Vec<(u64, [f64; 4])> = mine.iter().map(|id| (*id, widget(&mut h, &tile(*id)).expect("tile"))).collect();
+    mine.sort_by(|a, b| (a.1[1], a.1[0]).partial_cmp(&(b.1[1], b.1[0])).unwrap());
+    let mine: Vec<u64> = mine.into_iter().map(|m| m.0).collect();
     click(&mut h, "button:exportNone");
     assert!(checked(&h).is_empty());
     click(&mut h, "button:exportAll");

@@ -121,6 +121,8 @@ mod tests_export_dialog;
 #[cfg(test)]
 mod tests_export_page;
 #[cfg(test)]
+mod tests_export_scope;
+#[cfg(test)]
 mod tests_eyedropper;
 #[cfg(test)]
 mod tests_fav_keep;

@@ -379,7 +379,8 @@ fn mini_page(p: &Painter, at: Rect, ink: Color32) {
 }
 
 /// The picture on a folder layout tile: 0 = one folder (the files in it), 1 = by moments (a main folder with a folder
-/// per moment inside), 2 = both (the files in the main folder and the moment folders as well).
+/// per moment inside), 2 = both (the files in the main folder and the moment folders as well), 3 = subfld. (the
+/// real folders, one inside another).
 pub fn layout_picture(p: &Painter, area: Rect, which: usize, sk: &Skin, on: bool) {
     let t = sk.t;
     let (fill, ink) = if on {
@@ -400,6 +401,23 @@ pub fn layout_picture(p: &Painter, area: Rect, which: usize, sk: &Skin, on: bool
                 mini_page(p, r(x, 3.0 + (i % 2) as f32 * 2.0, 10.0, 16.0), ink);
             }
             mini_folder(p, r(14.0, 14.0, 44.0, 28.0), fill, ink);
+        }
+        3 => {
+            // the real folders: a main folder, its folders, and one of them holding a folder of its own
+            mini_folder(p, r(2.0, 5.0, 20.0, 12.0), fill, ink);
+            line((12.0, 17.0), (12.0, 39.0));
+            for (i, (x, y, w)) in [(18.0f32, 17.0f32, 16.0f32), (18.0, 31.0, 16.0), (28.0, 41.0, 14.0)].into_iter().enumerate() {
+                if i < 2 {
+                    line((12.0, y + 5.0), (x, y + 5.0));
+                } else {
+                    line((24.0, 36.0), (24.0, y + 4.0));
+                    line((24.0, y + 4.0), (x, y + 4.0));
+                }
+                let at = r(x + if i == 2 { 2.0 } else { 0.0 }, y, w, 9.0);
+                mini_folder(p, at, fill, ink);
+                let end = at.right() + (6.0 + (i % 2) as f32 * 6.0) * k;
+                p.line_segment([pos2(at.right() + 4.0 * k, at.center().y), pos2(end, at.center().y)], Stroke::new(1.5, ink.gamma_multiply(0.55)));
+            }
         }
         _ => {
             // a main folder, and a folder per moment inside it

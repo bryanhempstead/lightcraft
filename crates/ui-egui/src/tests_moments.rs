@@ -338,7 +338,9 @@ fn the_folder_tree_shows_every_folder_lists_files_renames_in_place_and_the_chips
     assert_eq!(named[0].name.len(), "01-".len() + folders[0].name.len() + "-0800-1".len(), "{named:?}");
     assert!(named[0].name.starts_with("01-") && named[0].name.ends_with("-0800-1"), "{named:?}");
     let texts = h.view.texts();
-    assert!(texts.iter().any(|(t, ..)| *t == format!("{}/", named[0].name)), "the tree shows {}", named[0].name);
+    assert!(texts.iter().any(|(t, ..)| *t == named[0].name), "the tree shows {}", named[0].name);
+    // (no slash behind the names: Bryan, 2026-12-12, "why are there slashes behind all the scene names?")
+    assert!(!texts.iter().any(|(t, ..)| t.ends_with('/') && named.iter().any(|f| t.starts_with(f.name.as_str()))), "no slash after a folder's name");
     assert_eq!(h.app.session.moment_export_plan(&all, &mx).slots[&ids[0]].folder, named[0].name);
     click(&mut h, "button:exportFolderNum");
     assert!(!h.app.export_page.opts.opts.moments.num);

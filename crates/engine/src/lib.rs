@@ -33,6 +33,7 @@ pub mod dust_shoot;
 pub mod enhance;
 pub mod exposure_match;
 pub mod export;
+pub mod export_layout;
 pub mod export_lrtemplate;
 pub mod export_package;
 pub mod faces;
@@ -1593,6 +1594,8 @@ mod tests_enhance;
 mod tests_export;
 #[cfg(test)]
 mod tests_export_fixes;
+#[cfg(test)]
+mod tests_export_subfolders;
 #[cfg(test)]
 mod tests_export_formats;
 #[cfg(test)]

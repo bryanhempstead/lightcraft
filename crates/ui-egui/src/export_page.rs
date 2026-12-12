@@ -173,6 +173,11 @@ pub struct PagePrefs {
     pub dates_open: bool,
     /// Thumbnail size (points).
     pub tile: f32,
+    /// merge.src.: the photos that were merged into a panorama, HDR or stack are in the export (off: left out of it and
+    /// out of the grid).
+    pub merge_src: bool,
+    /// not.edited.: the photos never edited are in the export (on to start with: they still go, in a section of their own).
+    pub unedited: bool,
 }
 
 impl Default for PagePrefs {
@@ -192,6 +197,8 @@ impl Default for PagePrefs {
             locations: Vec::new(),
             dates_open: true,
             tile: 120.0,
+            merge_src: false,
+            unedited: true,
         }
     }
 }
@@ -368,6 +375,37 @@ pub struct Stats {
     pub total: usize,
     pub bytes: u64,
     pub offline: usize,
+    /// The photos of the source that went into a merge (listed only with merge.src. ticked).
+    pub merge_src: usize,
+    /// The checked photos that were never edited (not the merge sources).
+    pub unedited: usize,
+}
+
+/// The parts the grid is in: the photos merged into another, the edited ones, the ones never edited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    MergeSrc,
+    Edited,
+    Unedited,
+}
+
+impl Section {
+    /// What its header says.
+    pub fn title(self) -> &'static str {
+        match self {
+            Section::MergeSrc => "merge.src.",
+            Section::Edited => "edited.",
+            Section::Unedited => "not.edited.",
+        }
+    }
+}
+
+/// A run of [`Runtime::all`] that belongs to one section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub section: Section,
+    pub start: usize,
+    pub len: usize,
 }
 
 /// How the last export from the page ended.
@@ -402,6 +440,14 @@ pub struct Runtime {
     checked: (u64, Arc<Vec<PhotoId>>),
     stats: ((u64, u64, u64), Stats),
     tree: Option<Tree>,
+    /// The sections of [`Runtime::all`], top to bottom.
+    spans: Vec<Span>,
+    /// The rows picked in the subfld. tree (by command; the tree keeps its own while it is drawn).
+    sub: SubState,
+    /// Every photo of the source by section, shown or not (merge sources, edited, never edited).
+    parts: (Vec<PhotoId>, Vec<PhotoId>, Vec<PhotoId>),
+    /// The merge sources of the catalog at a revision ([`lightcraft_engine::merge_find::source_frames`]).
+    merge_set: Option<(u64, Arc<HashSet<PhotoId>>)>,
     inputs: HashMap<String, String>,
     renaming: Option<String>,
     /// A quick location being renamed, and a chip being dragged.
@@ -424,6 +470,18 @@ impl Runtime {
     }
     pub fn all_ids(&self) -> Arc<Vec<PhotoId>> {
         self.all.clone()
+    }
+    /// The sections of the list, top to bottom.
+    pub fn spans(&self) -> &[Span] {
+        &self.spans
+    }
+    /// Photos of the source in a section, shown or not.
+    pub fn section_ids(&self, s: Section) -> &[PhotoId] {
+        match s {
+            Section::MergeSrc => &self.parts.0,
+            Section::Edited => &self.parts.1,
+            Section::Unedited => &self.parts.2,
+        }
     }
     pub fn is_checked(&self, id: PhotoId) -> bool {
         !self.unchecked.contains(&id.0)
@@ -462,10 +520,36 @@ enum Kind {
     Previous,
     Picks,
     Album(u64),
-    Folder { path: String, deep: bool },
+    Folder {
+        path: String,
+        deep: bool,
+    },
+    /// A folder on disk the Library browses (Local), with or without the folders inside it.
+    Browse {
+        path: String,
+        deep: bool,
+    },
+    /// A collection or shoot narrowed to some of its folders or cameras (the rows under it in the left panel).
+    Part {
+        base: Box<Kind>,
+        by: lightcraft_engine::album_parts::PartBy,
+        keys: Vec<String>,
+    },
 }
 
+/// Between the parts of a narrowed source's key (`album:3`, the rows' kind, the rows).
+const PART_SEP: char = '\u{1f}';
+/// Between the rows of a narrowed source.
+const ROW_SEP: char = '\u{1e}';
+
 fn parse_key(key: &str) -> Option<Kind> {
+    if key.contains(PART_SEP) {
+        let mut it = key.splitn(3, PART_SEP);
+        let base = parse_key(it.next()?)?;
+        let by = lightcraft_engine::album_parts::PartBy::parse(it.next()?)?;
+        let keys: Vec<String> = it.next()?.split(ROW_SEP).map(str::to_string).collect();
+        return matches!(base, Kind::Album(_) | Kind::Folder { .. }).then_some(Kind::Part { base: Box::new(base), by, keys });
+    }
     match key {
         "all" => return Some(Kind::All),
         "recent" => return Some(Kind::Recent),
@@ -475,6 +559,10 @@ fn parse_key(key: &str) -> Option<Kind> {
     }
     if let Some(a) = key.strip_prefix("album:") {
         return a.parse().ok().map(Kind::Album);
+    }
+    if let Some(f) = key.strip_prefix("browse:") {
+        let (deep, path) = f.split_once(':')?;
+        return (!path.is_empty()).then(|| Kind::Browse { path: path.to_string(), deep: deep == "1" });
     }
     let f = key.strip_prefix("folder:")?;
     let (deep, path) = f.split_once(':')?;
@@ -490,11 +578,17 @@ fn key_of(k: &Kind) -> String {
         Kind::Picks => "picks".into(),
         Kind::Album(a) => format!("album:{a}"),
         Kind::Folder { path, deep } => format!("folder:{}:{path}", u8::from(*deep)),
+        Kind::Browse { path, deep } => format!("browse:{}:{path}", u8::from(*deep)),
+        Kind::Part { base, by, keys } => {
+            let by = if *by == lightcraft_engine::album_parts::PartBy::Camera { "camera" } else { "folder" };
+            format!("{}{PART_SEP}{by}{PART_SEP}{}", key_of(base), keys.join(&ROW_SEP.to_string()))
+        }
     }
 }
 
-/// The Library's source as a page source (what is not one — a browsed disk folder, a published
-/// collection, merges — is All Photos).
+/// The Library's source as a page source, exactly as far as the Library has narrowed it: a collection or shoot
+/// down to the folders or cameras picked under it, a folder of Local with or without the folders inside it
+/// (what is not one — a published collection, merges — is All Photos).
 fn library_key(app: &LightcraftApp) -> String {
     let s = &app.session;
     let k = match s.source {
@@ -506,9 +600,49 @@ fn library_key(app: &LightcraftApp) -> String {
             Some(path) => Kind::Folder { path, deep: s.library_folder_subfolders.unwrap_or(s.library_subfolders) },
             None => Kind::All,
         },
+        LibrarySource::Folder => match s.browse.as_ref().filter(|b| !b.path.trim().is_empty()) {
+            Some(b) => Kind::Browse { path: b.path.clone(), deep: b.subfolders },
+            None => Kind::All,
+        },
         _ => Kind::All,
     };
+    // the rows picked under the collection or shoot (`active_album_part` is the part that applies to what is shown)
+    let k = match s.active_album_part() {
+        Some(part) if matches!(k, Kind::Album(_) | Kind::Folder { .. }) => Kind::Part { base: Box::new(k), by: part.by, keys: part.keys.clone() },
+        _ => k,
+    };
     key_of(&k)
+}
+
+/// The master folder of the source on show (a folder of Folders or Local, or a shoot; empty: no one folder).
+fn page_root(app: &LightcraftApp) -> String {
+    fn path_of(k: &Kind) -> String {
+        match k {
+            Kind::Folder { path, .. } | Kind::Browse { path, .. } => lightcraft_catalog::query::folder_key(path),
+            Kind::Part { base, .. } => path_of(base),
+            _ => String::new(),
+        }
+    }
+    parse_key(&app.export_page.source).map(|k| path_of(&k)).unwrap_or_default()
+}
+
+/// subfld.: the layout belongs to the master folder of the source (another source, another set of folders).
+fn sync_root(app: &mut LightcraftApp) {
+    let root = page_root(app);
+    app.export_page.opts.opts.moments.layout.set_root(&root);
+}
+
+/// The photos of a source, in the Library's order.
+fn query_of(app: &LightcraftApp, k: &Kind) -> Vec<PhotoId> {
+    let cat = &app.session.catalog;
+    match k {
+        Kind::Part { base, by, keys } => {
+            let mut ids = query_of(app, base);
+            ids.retain(|id| cat.photo(*id).is_some_and(|p| keys.contains(&lightcraft_engine::album_parts::part_key(p, *by))));
+            ids
+        }
+        _ => cat.query(&filter_of(app, k), &app.session.sort),
+    }
 }
 
 fn filter_of(app: &LightcraftApp, k: &Kind) -> Filter {
@@ -520,6 +654,20 @@ fn filter_of(app: &LightcraftApp, k: &Kind) -> Filter {
         Kind::Picks => LibrarySource::Picks.to_filter(&Filter::default(), cat),
         Kind::Album(a) => Filter { album: Some(lightcraft_catalog::AlbumId(*a)), ..Default::default() },
         Kind::Folder { path, deep } => Filter { library_folder: Some(path.clone()), library_folder_only: !*deep, ..Default::default() },
+        Kind::Browse { path, deep } => Filter { folder: Some(path.clone()), subfolders: *deep, ..Default::default() },
+        Kind::Part { base, .. } => filter_of(app, base),
+    }
+}
+
+/// What the rows picked under a collection or shoot are called: `M262`, `M262 + R6`, `3 folders`.
+fn part_label(by: lightcraft_engine::album_parts::PartBy, keys: &[String]) -> String {
+    let leaf = |k: &str| k.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
+    let names: Vec<String> = keys.iter().map(|k| if by == lightcraft_engine::album_parts::PartBy::Camera { k.clone() } else { leaf(k) }).collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [a, b] => format!("{a} + {b}"),
+        many => format!("{} {}", many.len(), if by == lightcraft_engine::album_parts::PartBy::Camera { "cameras" } else { "folders" }),
     }
 }
 
@@ -530,7 +678,13 @@ fn name_of(app: &LightcraftApp, k: &Kind) -> String {
         Kind::Previous => "Previous Import".into(),
         Kind::Picks => "Picks".into(),
         Kind::Album(a) => app.session.catalog.album(lightcraft_catalog::AlbumId(*a)).map(|a| a.name.trim().to_string()).unwrap_or_default(),
-        Kind::Folder { path, .. } => path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("").to_string(),
+        Kind::Folder { path, .. } | Kind::Browse { path, .. } => {
+            path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("").to_string()
+        }
+        Kind::Part { base, by, keys } => {
+            let (b, p) = (name_of(app, base), part_label(*by, keys));
+            if p.is_empty() { b } else { format!("{b} {p}") }
+        }
     }
 }
 
@@ -543,6 +697,12 @@ fn usable(app: &LightcraftApp, k: &Kind) -> bool {
             .catalog
             .query(&Filter { library_folder: Some(path.clone()), ..Default::default() }, &lightcraft_catalog::Sort::default())
             .is_empty(),
+        Kind::Browse { path, deep } => !app
+            .session
+            .catalog
+            .query(&Filter { folder: Some(path.clone()), subfolders: *deep, ..Default::default() }, &lightcraft_catalog::Sort::default())
+            .is_empty(),
+        Kind::Part { base, .. } => usable(app, base),
         _ => true,
     }
 }
@@ -555,8 +715,7 @@ fn refresh(app: &mut LightcraftApp) {
         return;
     }
     let Some(kind) = parse_key(&key) else { return };
-    let filter = filter_of(app, &kind);
-    let ids = app.session.catalog.query(&filter, &app.session.sort);
+    let ids = query_of(app, &kind);
     let mut days: BTreeMap<String, usize> = BTreeMap::new();
     for id in &ids {
         let d = app.session.catalog.photo(*id).and_then(|p| p.captured.as_deref()).and_then(|c| c.get(..10)).unwrap_or("").to_string();
@@ -584,8 +743,16 @@ fn refresh(app: &mut LightcraftApp) {
 }
 
 /// The photos the page lists: the source's, then the ones added. A photo whose file was deleted
-/// (its disk is there, the file isn't) is left out without a word: Bryan deletes on purpose.
+/// (its disk is there, the file isn't) is left out without a word: Bryan deletes on purpose. The list is in
+/// sections: the photos merged into a panorama, HDR or stack (only with merge.src. ticked), the edited ones, and
+/// the ones never edited (not.edited., unticked: left out).
 fn rebuild_all(app: &mut LightcraftApp) {
+    let rev = app.session.catalog.revision;
+    if app.export_page.merge_set.as_ref().is_none_or(|(r, _)| *r != rev) {
+        let set = lightcraft_engine::merge_find::source_frames(&app.session.catalog);
+        app.export_page.merge_set = Some((rev, Arc::new(set)));
+    }
+    let (with_merge, with_unedited) = (app.ui.export_page.merge_src, app.ui.export_page.unedited);
     let cat = &app.session.catalog;
     let avail = &app.session.media.availability;
     let rt = &mut app.export_page;
@@ -598,13 +765,36 @@ fn rebuild_all(app: &mut LightcraftApp) {
             all.push(PhotoId(*id));
         }
     }
-    rt.all = Arc::new(all);
+    let merged = rt.merge_set.as_ref().map(|(_, s)| s.clone()).unwrap_or_default();
+    let (mut src, mut edited, mut never) = (Vec::new(), Vec::new(), Vec::new());
+    for id in all {
+        if merged.contains(&id) {
+            src.push(id);
+        } else if cat.photo(id).is_some_and(|p| p.kind != lightcraft_catalog::MediaKind::Video && !p.is_edited()) {
+            never.push(id);
+        } else {
+            edited.push(id);
+        }
+    }
+    let mut list: Vec<PhotoId> = Vec::new();
+    let mut spans: Vec<Span> = Vec::new();
+    for (section, shown, ids) in [(Section::MergeSrc, with_merge, &src), (Section::Edited, true, &edited), (Section::Unedited, with_unedited, &never)]
+    {
+        if shown && !ids.is_empty() {
+            spans.push(Span { section, start: list.len(), len: ids.len() });
+            list.extend(ids.iter().copied());
+        }
+    }
+    rt.all = Arc::new(list);
+    rt.spans = spans;
+    rt.parts = (src, edited, never);
     rt.touch();
 }
 
 /// Show `key` (the source's own checks come back unless `fresh`: choosing a source checks all of it).
 fn set_source(app: &mut LightcraftApp, key: &str, fresh: bool) -> Result<(), String> {
-    let kind = parse_key(key).ok_or_else(|| format!("`{key}` is not a source (all, recent, previous, picks, album:<id>, folder:<0|1>:<path>)"))?;
+    let kind = parse_key(key)
+        .ok_or_else(|| format!("`{key}` is not a source (all, recent, previous, picks, album:<id>, folder:<0|1>:<path>, browse:<0|1>:<path>)"))?;
     if !usable(app, &kind) {
         return Err(format!("{key}: no such collection or folder, or nothing in it"));
     }
@@ -632,7 +822,7 @@ fn set_source(app: &mut LightcraftApp, key: &str, fresh: bool) -> Result<(), Str
         app.export_page.opts.apply(&v);
     } else if before != key {
         let name = app.export_page.source_name();
-        if matches!(kind, Kind::Album(_) | Kind::Folder { .. }) && !name.is_empty() {
+        if matches!(kind, Kind::Album(_) | Kind::Folder { .. } | Kind::Browse { .. } | Kind::Part { .. }) && !name.is_empty() {
             let o = &mut app.export_page.opts;
             o.opts.custom_text = name.clone();
             if let Some(p) = o.opts.package.as_mut() {
@@ -640,6 +830,7 @@ fn set_source(app: &mut LightcraftApp, key: &str, fresh: bool) -> Result<(), Str
             }
         }
     }
+    sync_root(app);
     persist(app);
     Ok(())
 }
@@ -832,7 +1023,7 @@ fn photos_of_source(app: &LightcraftApp, key: &str) -> Result<Vec<u64>, String> 
     if !usable(app, &kind) {
         return Err(format!("{key}: no such collection or folder, or nothing in it"));
     }
-    Ok(app.session.catalog.query(&filter_of(app, &kind), &app.session.sort).into_iter().map(|p| p.0).collect())
+    Ok(query_of(app, &kind).into_iter().map(|p| p.0).collect())
 }
 
 fn file_deleted(cat: &lightcraft_catalog::Catalog, avail: &lightcraft_engine::availability::Availability, id: PhotoId) -> bool {
@@ -865,9 +1056,17 @@ fn update_stats(app: &mut LightcraftApp) {
             offline += 1;
         }
     }
-    let stats = Stats { checked: checked.len(), total: all.len(), bytes, offline };
+    let unedited = rt_unedited_checked(app);
+    let stats = Stats { checked: checked.len(), total: all.len(), bytes, offline, merge_src: app.export_page.parts.0.len(), unedited };
     app.export_page.stats = (key, stats);
     app.export_page.checked = (app.export_page.version, Arc::new(checked));
+}
+
+/// How many of the never-edited photos are checked (not the merge sources); with not.edited. unticked they are
+/// not in the list, so they count as checked only if they would be.
+fn rt_unedited_checked(app: &LightcraftApp) -> usize {
+    let rt = &app.export_page;
+    rt.parts.2.iter().filter(|id| !rt.unchecked.contains(&id.0)).count()
 }
 
 // ------------------------------------------------------------------------------- commands
@@ -879,6 +1078,10 @@ fn state_json(app: &LightcraftApp) -> Value {
         "source": rt.source,
         "name": rt.source_name(),
         "total": rt.all.len(),
+        "mergeSrc": s.merge_src,
+        "notEdited": s.unedited,
+        "includeMergeSrc": app.ui.export_page.merge_src,
+        "includeNotEdited": app.ui.export_page.unedited,
         "checked": rt.checked.1.len().max(s.checked.min(rt.all.len().saturating_sub(rt.unchecked.len()))),
         "full": app.ui.export_page.full,
         "photosFrac": app.ui.export_page.photos_frac,
@@ -934,6 +1137,18 @@ pub fn run_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Resul
                     return Err("source: {key} or {album: id} or {folder: path}".into());
                 };
                 set_source(app, &key, true)?;
+            }
+            "exportPage.layout" => return layout_command(app, p),
+            "exportPage.sections" => {
+                // {mergeSrc?: bool, notEdited?: bool}: which of the two extra parts are in the export
+                if let Some(on) = p.get("mergeSrc").and_then(Value::as_bool) {
+                    app.ui.export_page.merge_src = on;
+                }
+                if let Some(on) = p.get("notEdited").and_then(Value::as_bool) {
+                    app.ui.export_page.unedited = on;
+                }
+                rebuild_all(app);
+                persist(app);
             }
             "exportPage.pick" => {
                 let mode = p.get("mode").and_then(Value::as_str).unwrap_or("replace");
@@ -1174,6 +1389,7 @@ fn do_export(app: &mut LightcraftApp) -> Result<Value, String> {
     if ids.is_empty() {
         return Err("Check at least one photo to export.".into());
     }
+    sync_root(app);
     let keywords = app.export_page.ticked_keywords(&app.ui.export_page);
     // the next source starts with the sets ticked now
     let key = app.export_page.source.clone();
@@ -1476,9 +1692,50 @@ fn draw_pane(app: &mut LightcraftApp, ui: &mut egui::Ui, pane: Pane, rect: Rect,
 
 // ------------------------------------------------------------------------------- photos
 
+/// merge.src. and not.edited.: two tick boxes with how many photos each holds (a zero is a quiet number, the box is
+/// as strong as ever). Ticking a box puts those photos in the export and in a section of their own in the grid.
+fn tick_row(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let t = Tokens::get(ui.ctx());
+    let s = app.export_page.stats();
+    let (mut merge, mut unedited) = (app.ui.export_page.merge_src, app.ui.export_page.unedited);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
+        for (id, label, on, n, tip) in [
+            (
+                "exportMergeSrc",
+                "merge.src.",
+                &mut merge,
+                s.merge_src,
+                "The photos that were merged into a panorama, HDR or stack. Left out unless ticked: then they export too, in a section of their own",
+            ),
+            (
+                "exportNotEdited",
+                "not.edited.",
+                &mut unedited,
+                s.unedited,
+                "Photos never edited (a check that none was missed). They export unless unticked; they are in a section of their own",
+            ),
+        ] {
+            // the box and its count stay together
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                export_dialog::check(ui, id, on, label);
+                let r = ui.label(egui::RichText::new(n.to_string()).font(t.font(12.0)).color(if n == 0 { t.text_dim } else { t.text_label }));
+                register(ui.ctx(), format!("label:{id}Count"), Rect::from_center_size(r.rect.center(), vec2(r.rect.width(), ROW_H)));
+                r.on_hover_text(crate::i18n::tr(tip));
+            });
+        }
+    });
+    if (merge, unedited) != (app.ui.export_page.merge_src, app.ui.export_page.unedited) {
+        let _ = app.run("exportPage.sections", json!({"mergeSrc": merge, "notEdited": unedited}));
+    }
+}
+
 fn photos_body(app: &mut LightcraftApp, ui: &mut egui::Ui, body: Rect) {
     let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
+    // row 0: merge.src. and not.edited.
+    tick_row(app, ui);
     // row 1: all. none. dates. add.
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -1533,7 +1790,12 @@ fn photos_body(app: &mut LightcraftApp, ui: &mut egui::Ui, body: Rect) {
         return;
     }
     if app.export_page.all.is_empty() {
-        crate::panels::empty_message(ui, grid, "Nothing to export here", "Pick a collection or folder on the right, or use add.");
+        let left_out = app.export_page.parts.0.len() + app.export_page.parts.2.len();
+        if left_out > 0 {
+            crate::panels::empty_message(ui, grid, "Everything here is left out", "Tick merge.src. or not.edited. above to export those photos.");
+        } else {
+            crate::panels::empty_message(ui, grid, "Nothing to export here", "Pick a collection or folder on the right, or use add.");
+        }
         return;
     }
     let mut grid_ui = ui.new_child(egui::UiBuilder::new().max_rect(grid).layout(Layout::top_down(Align::Min)));
@@ -1656,34 +1918,75 @@ fn day_label(day: &str) -> String {
     }
 }
 
+/// The room a section's header takes (a line, then 8 points before its tiles).
+const SECTION_HEAD: f32 = ROW_H + 12.0;
+/// Between one section's tiles and the next section's header (stacked blocks: 12 points).
+const SECTION_GAP: f32 = 12.0;
+
+/// Where each section of the grid goes: (its span, whether it has a header, the top of its header, the top of its
+/// first row of tiles, rows).
+fn section_blocks(spans: &[Span], cols: usize, row_h: f32) -> (Vec<(Span, bool, f32, f32, usize)>, f32) {
+    // the headers show when there is more than the edited photos to tell apart
+    let headed = spans.iter().any(|s| s.section != Section::Edited);
+    let mut y = 0.0f32;
+    let mut out = Vec::new();
+    for sp in spans {
+        let rows = sp.len.div_ceil(cols);
+        let top = y;
+        let tiles_top = if headed { y + SECTION_HEAD } else { y };
+        y = tiles_top + (rows as f32 * row_h - TILE_ROW_GAP).max(0.0) + SECTION_GAP;
+        out.push((*sp, headed, top, tiles_top, rows));
+    }
+    ((out), (y - SECTION_GAP).max(0.0))
+}
+
 fn tiles(app: &mut LightcraftApp, ui: &mut egui::Ui, grid: Rect, ctx: &egui::Context) {
     let t = Tokens::get(ui.ctx());
     let all = app.export_page.all.clone();
+    let spans = app.export_page.spans.clone();
     let target = app.ui.export_page.tile;
     // the columns follow the width: as many as fit at about the size asked for
     let w = grid.width();
     let cols = (((w + TILE_GAP) / (target + TILE_GAP)).floor() as usize).max(1);
     let tile = ((w - TILE_GAP * (cols - 1) as f32) / cols as f32).floor().max(40.0);
     let row_h = tile + TILE_ROW_GAP;
-    let rows = all.len().div_ceil(cols);
+    let (blocks, height) = section_blocks(&spans, cols, row_h);
     let ppp = ctx.pixels_per_point();
     let mut clicks: Vec<(u64, egui::Modifiers, bool)> = Vec::new();
     egui::ScrollArea::vertical().id_salt("exportPhotosScroll").auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
-        let (area, _) = ui.allocate_exact_size(vec2(w, (rows as f32 * row_h - TILE_ROW_GAP).max(0.0)), Sense::hover());
+        let (area, _) = ui.allocate_exact_size(vec2(w, height), Sense::hover());
         register(ui.ctx(), "scroll:exportPhotos", grid);
-        let first = ((viewport.top() / row_h).floor() as usize).saturating_sub(1);
-        let last = (((viewport.bottom() / row_h).ceil() as usize) + 1).min(rows);
-        for row in first..last {
-            for col in 0..cols {
-                let Some(id) = all.get(row * cols + col).copied() else { break };
-                let r = Rect::from_min_size(area.min + vec2(col as f32 * (tile + TILE_GAP), row as f32 * row_h), vec2(tile, tile));
-                if !ui.clip_rect().intersects(r) {
-                    continue;
-                }
-                let checked = app.export_page.is_checked(id);
-                let (click, on_box) = tile_ui(app, ui, &t, id, r, checked, ppp);
-                if let Some(m) = click {
-                    clicks.push((id.0, m, on_box));
+        for (sp, headed, top, tiles_top, rows) in &blocks {
+            // (a section out of view is not drawn)
+            let bottom = tiles_top + *rows as f32 * row_h;
+            if bottom < viewport.top() - row_h || *top > viewport.bottom() + row_h {
+                continue;
+            }
+            if *headed {
+                let head = Rect::from_min_size(area.min + vec2(0.0, *top), vec2(w, ROW_H));
+                let checked = all.iter().skip(sp.start).take(sp.len).filter(|id| app.export_page.is_checked(**id)).count();
+                let text = format!("{} · {checked} of {}", sp.section.title(), sp.len);
+                ui.painter().text(head.left_center(), Align2::LEFT_CENTER, &text, t.semibold(12.5), t.text);
+                register(ui.ctx(), format!("label:exportSection-{}", sp.section.title()), head);
+            }
+            let first = (((viewport.top() - tiles_top) / row_h).floor().max(0.0) as usize).saturating_sub(1);
+            let last = ((((viewport.bottom() - tiles_top) / row_h).ceil().max(0.0)) as usize + 1).min(*rows);
+            for row in first..last {
+                for col in 0..cols {
+                    let k = row * cols + col;
+                    if k >= sp.len {
+                        break;
+                    }
+                    let Some(id) = all.get(sp.start + k).copied() else { break };
+                    let r = Rect::from_min_size(area.min + vec2(col as f32 * (tile + TILE_GAP), tiles_top + row as f32 * row_h), vec2(tile, tile));
+                    if !ui.clip_rect().intersects(r) {
+                        continue;
+                    }
+                    let checked = app.export_page.is_checked(id);
+                    let (click, on_box) = tile_ui(app, ui, &t, id, r, checked, ppp);
+                    if let Some(m) = click {
+                        clicks.push((id.0, m, on_box));
+                    }
                 }
             }
         }
@@ -2370,21 +2673,34 @@ fn folder_layout(app: &mut LightcraftApp, ui: &mut egui::Ui, sk: &Skin, s: &mut 
     use lightcraft_engine::export::MomentFolders as M;
     let t = sk.t;
     let ctx = ui.ctx().clone();
-    let modes =
-        [(M::None, "one.folder.", "all in one place"), (M::Only, "by.moments.", "a folder per moment"), (M::Also, "both.", "together and by moment")];
+    let modes = [
+        (M::None, "one.folder.", "all in one place"),
+        (M::Only, "by.moments.", "a folder per moment"),
+        (M::Also, "both.", "together and by moment"),
+        (M::Subfolders, "subfld.", "the real folders"),
+    ];
     sk.card(ui, "folders", |ui| {
         let iw = ui.available_width();
         let (head, _) = ui.allocate_exact_size(vec2(iw, 20.0), Sense::hover());
         ui.painter().text(head.left_center(), Align2::LEFT_CENTER, crate::i18n::tr("folders."), t.semibold(13.0), t.text);
         // by moments: how many folders the moments make
-        let list = (s.opts.moments.folders != M::None).then(|| moment_tree(app, &ctx, &s.opts.moments));
+        let list = matches!(s.opts.moments.folders, M::Only | M::Also).then(|| moment_tree(app, &ctx, &s.opts.moments));
+        if s.opts.moments.subfolders() {
+            s.opts.moments.layout.set_root(&page_root(app));
+        }
+        let sub = s.opts.moments.subfolders().then(|| sub_plan(app, &ctx, &s.opts.moments));
         if let Some(l) = list.as_ref().filter(|l| !l.is_empty()) {
             let text = format!("{} folder{}", l.len(), if l.len() == 1 { "" } else { "s" });
             ui.painter().text(head.right_center(), Align2::RIGHT_CENTER, text, t.font(12.0), t.text_dim);
         }
+        if let Some(p) = sub.as_ref() {
+            let n = p.rows.iter().filter(|r| r.total > 0).count();
+            let text = format!("{n} folder{}", if n == 1 { "" } else { "s" });
+            ui.painter().text(head.right_center(), Align2::RIGHT_CENTER, text, t.font(12.0), t.text_dim);
+        }
         let (row, _) = ui.allocate_exact_size(vec2(iw, LAYOUT_TILE_H), Sense::hover());
         let gap = 8.0;
-        let w = ((iw - 2.0 * gap) / 3.0).floor();
+        let w = ((iw - (modes.len() - 1) as f32 * gap) / modes.len() as f32).floor();
         for (i, (mode, label, caption)) in modes.iter().enumerate() {
             let r = Rect::from_min_size(pos2(row.left() + i as f32 * (w + gap), row.top()), vec2(w, LAYOUT_TILE_H));
             let resp = ui.interact(r, egui::Id::new(("export-folder-tile", i)), Sense::click());
@@ -2423,6 +2739,13 @@ fn folder_layout(app: &mut LightcraftApp, ui: &mut egui::Ui, sk: &Skin, s: &mut 
                 export_dialog::check(ui, "exportMoments", &mut s.opts.moments.order, "order by moments.");
                 ui.label(egui::RichText::new(crate::i18n::tr("001, 002 … times moved to match")).font(t.font(12.0)).color(t.text_dim));
             });
+        } else if let Some(plan) = sub {
+            // subfld.: the real folders under the master folder, laid out his way
+            let root = match destination(s.opts, s.dir) {
+                Some(d) => std::path::Path::new(&d).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(d),
+                None => "next to the originals".into(),
+            };
+            subfolder_tree(ui, sk, &root, &mut s.opts.moments, &plan, app.export_page.checked_ids().len());
         } else if let Some(list) = list {
             // num. time. count.: what goes into a folder's name besides the guess
             ui.horizontal(|ui| {
@@ -2453,6 +2776,465 @@ fn folder_layout(app: &mut LightcraftApp, ui: &mut egui::Ui, sk: &Skin, s: &mut 
         }
     });
 }
+
+/// The subfolder rows for the checked photos with his layout, kept while nothing that makes them changes.
+fn sub_plan(
+    app: &LightcraftApp,
+    ctx: &egui::Context,
+    mx: &lightcraft_engine::export::MomentsExport,
+) -> Arc<lightcraft_engine::export_layout::SubPlan> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (app.export_page.version, app.session.catalog.revision, &mx.layout, mx.num).hash(&mut h);
+    let sig = h.finish();
+    let key = egui::Id::new("export-sub-plan");
+    if let Some((s, plan)) = ctx.data(|d| d.get_temp::<(u64, Arc<lightcraft_engine::export_layout::SubPlan>)>(key))
+        && s == sig
+    {
+        return plan;
+    }
+    let ids = app.export_page.checked_ids();
+    let plan = Arc::new(lightcraft_engine::export_layout::plan(&app.session.catalog, &ids, &mx.layout, mx.num));
+    ctx.data_mut(|d| d.insert_temp(key, (sig, plan.clone())));
+    plan
+}
+
+/// `exportPage.layout`: the subfld. rows, by command (what the tree's mouse does).
+/// `{op: rows}` → the rows; `{op: rename, key, name}`; `{op: combine, keys, into}`; `{op: move, keys, parent?, before?}`
+/// (a parent: moved under it; none: out to the top; before: ahead of that row); `{op: split, keys}`; `{op: reset}`;
+/// `{op: pick, keys, mode?: replace|toggle|range|all|none}` (the rows picked in the tree).
+fn layout_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    use lightcraft_engine::export::MomentFolders;
+    let keys: Vec<String> =
+        p.get("keys").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    let text = |k: &str| p.get(k).and_then(Value::as_str);
+    let ids = app.export_page.checked_ids();
+    sync_root(app);
+    let mx = &mut app.export_page.opts.opts.moments;
+    mx.folders = MomentFolders::Subfolders;
+    let rows = lightcraft_engine::export_layout::plan(&app.session.catalog, &ids, &mx.layout, mx.num).rows;
+    let op = text("op").unwrap_or("rows");
+    let n = match op {
+        "rows" => 0,
+        "rename" => {
+            let key = text("key").ok_or("key: the row")?;
+            if !rows.iter().any(|r| r.key == key) {
+                return Err(format!("no folder `{key}` in the rows"));
+            }
+            mx.layout.rename(key, text("name").unwrap_or(""));
+            1
+        }
+        "combine" => mx.layout.combine(&rows, &keys, text("into").ok_or("into: the row they go into")?),
+        "move" => mx.layout.move_to(&rows, &keys, text("parent").filter(|p| !p.is_empty()), text("before")),
+        "split" => mx.layout.split(&keys),
+        "reset" => {
+            mx.layout.reset();
+            1
+        }
+        "pick" => {
+            let all: Vec<String> = rows.iter().map(|r| r.key.clone()).collect();
+            let mut st: SubState = app.export_page.sub.clone();
+            match text("mode").unwrap_or("replace") {
+                "all" => st.picked = all,
+                "none" => st.picked.clear(),
+                "toggle" => sub_toggle(&mut st, &keys),
+                "range" => sub_range(&mut st, &all, keys.first().map(String::as_str).unwrap_or("")),
+                _ => {
+                    st.picked = all.into_iter().filter(|k| keys.contains(k)).collect();
+                    st.anchor = keys.first().cloned();
+                }
+            }
+            app.export_page.sub = st;
+            0
+        }
+        other => return Err(format!("op `{other}`: rows|rename|combine|move|split|reset|pick")),
+    };
+    app.export_page.touch();
+    let mx = &app.export_page.opts.opts.moments;
+    let plan = lightcraft_engine::export_layout::plan(&app.session.catalog, &ids, &mx.layout, mx.num);
+    let rows: Vec<Value> = plan
+        .rows
+        .iter()
+        .map(|r| json!({"key": r.key, "name": r.name, "path": r.path, "depth": r.depth, "parent": r.parent, "own": r.own, "total": r.total, "combined": r.combined}))
+        .collect();
+    Ok(json!({"changed": n, "root": plan.root, "rows": rows, "picked": app.export_page.sub.picked, "layout": mx.layout}))
+}
+
+/// What the subfld. tree keeps while the page is open.
+#[derive(Clone, Default)]
+struct SubState {
+    /// The rows picked (keys, in the order shown) and the one a ⇧-click runs from.
+    picked: Vec<String>,
+    anchor: Option<String>,
+    /// The row being renamed (key) and what has been typed.
+    rename: Option<(String, String)>,
+    /// The name box takes the keyboard on its first frame.
+    fresh: bool,
+}
+
+fn sub_toggle(st: &mut SubState, keys: &[String]) {
+    for k in keys {
+        match st.picked.iter().position(|p| p == k) {
+            Some(i) => {
+                st.picked.remove(i);
+            }
+            None => st.picked.push(k.clone()),
+        }
+    }
+    st.anchor = keys.first().cloned();
+}
+
+/// ⇧: the run of rows from the last click to `to`.
+fn sub_range(st: &mut SubState, all: &[String], to: &str) {
+    let pos = |k: &str| all.iter().position(|x| x == k);
+    let (Some(b), Some(a)) = (pos(to), st.anchor.as_deref().and_then(pos).or_else(|| pos(to))) else { return };
+    st.picked = all.iter().skip(a.min(b)).take(a.max(b) - a.min(b) + 1).cloned().collect();
+}
+
+/// Where a drag would land: onto a row (combine), between rows (before row `i`, `rows.len()`: at the end), or on the
+/// main folder (out to the top).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropAt {
+    Onto(usize),
+    Gap(usize),
+    Main,
+}
+
+/// Rows the subfld. tree shows at once (it scrolls inside, whatever the number of folders).
+const SUB_ROWS: usize = 10;
+/// Indent of one level of folders.
+const SUB_INDENT: f32 = 16.0;
+
+/// subfld.: the real folders of the master folder as rows, each a name and its photos. Click picks (⌘ adds or removes,
+/// ⇧ the run from the last click, all. / none.), a double-click or the pencil renames, a drag moves every picked row
+/// (between rows to put them there, onto a folder to combine them into it, onto the main folder to take them out to the
+/// top). split. gives back what was combined into the picked rows, reset. all of it. With `num.` the names start with
+/// their place. The tree is one height and scrolls inside.
+fn subfolder_tree(
+    ui: &mut egui::Ui,
+    sk: &Skin,
+    root: &str,
+    mx: &mut lightcraft_engine::export::MomentsExport,
+    plan: &lightcraft_engine::export_layout::SubPlan,
+    n: usize,
+) {
+    let t = sk.t;
+    let ctx = ui.ctx().clone();
+    let rows = &plan.rows;
+    let sid = egui::Id::new("export-sub-ui");
+    let did = egui::Id::new("export-sub-drag");
+    let mut st: SubState = ctx.data(|d| d.get_temp(sid)).unwrap_or_default();
+    // rows that went away (another source, a combine) are not picked
+    st.picked.retain(|k| rows.iter().any(|r| r.key == *k));
+    let all_keys: Vec<String> = rows.iter().map(|r| r.key.clone()).collect();
+    // chips: all. none. split. reset. num.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if text_button(ui, "exportSubAll", "all.", false).on_hover_text(crate::i18n::tr("Pick every folder")).clicked() {
+            st.picked = all_keys.clone();
+        }
+        if text_button(ui, "exportSubNone", "none.", false).on_hover_text(crate::i18n::tr("Pick no folder")).clicked() {
+            st.picked.clear();
+        }
+        let combined = rows.iter().any(|r| r.combined > 0 && st.picked.contains(&r.key));
+        if text_button(ui, "exportSubSplit", "split.", false)
+            .on_hover_text(crate::i18n::tr("Give back the folders combined into the picked ones"))
+            .clicked()
+            && combined
+        {
+            mx.layout.split(&st.picked);
+        }
+        if text_button(ui, "exportSubReset", "reset.", false).on_hover_text(crate::i18n::tr("Back to the folders as they are on disk")).clicked() {
+            mx.layout.reset();
+            st.picked.clear();
+        }
+        if text_button(ui, "exportFolderNum", "num.", mx.num)
+            .on_hover_text(crate::i18n::tr("01- in front of each folder's name, in the order shown"))
+            .clicked()
+        {
+            mx.num = !mx.num;
+        }
+    });
+    let pitch = 24.0;
+    let body_h = SUB_ROWS as f32 * pitch;
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0 + pitch + body_h + 10.0), Sense::hover());
+    register(ui.ctx(), "label:exportSubTree", r);
+    let p = ui.painter().clone();
+    let cr = CornerRadius::same(if sk.is_glass() { 12 } else { 6 });
+    p.rect_filled(r, cr, if sk.is_glass() { Color32::from_rgba_unmultiplied(12, 8, 24, 70) } else { t.field });
+    p.rect_stroke(r, cr, Stroke::new(1.0, if sk.is_glass() { crate::theme::glass::white(26) } else { t.field_border }), StrokeKind::Inside);
+    let accent = t.tools_accent.unwrap_or(t.accent);
+    // the main folder
+    let head = Rect::from_min_size(pos2(r.left() + 1.0, r.top() + 10.0), vec2(r.width() - 2.0, pitch));
+    let hot_main = ctx.data(|d| d.get_temp::<(Vec<String>, Option<DropAt>)>(did)).is_some_and(|(_, to)| to == Some(DropAt::Main));
+    if hot_main {
+        p.rect_filled(head.shrink2(vec2(6.0, 1.0)), CornerRadius::same(4), accent.gamma_multiply(0.25));
+    }
+    let cy0 = head.center().y;
+    crate::icons::paint(&p, Rect::from_center_size(pos2(r.left() + 22.0, cy0), vec2(16.0, 16.0)), Icon::Folder, accent);
+    let note = format!("{n} photo{}", if n == 1 { "" } else { "s" });
+    let ng = p.layout_no_wrap(note, t.font(11.5), t.text_dim);
+    let nx = r.right() - 14.0 - ng.size().x;
+    let name = crate::export_look::fit_end(&p, root, t.semibold(12.5), t.text, (nx - 12.0 - (r.left() + 38.0)).max(40.0));
+    p.galley(pos2(r.left() + 38.0, cy0 - name.size().y / 2.0), name, t.text);
+    p.galley(pos2(nx, cy0 - ng.size().y / 2.0), ng, t.text_dim);
+    register(ui.ctx(), "label:exportSubMain", head);
+    let body = Rect::from_min_max(pos2(r.left() + 1.0, head.bottom()), pos2(r.right() - 1.0, head.bottom() + body_h));
+    if rows.is_empty() {
+        p.text(
+            pos2(r.left() + 38.0, body.top() + pitch / 2.0),
+            Align2::LEFT_CENTER,
+            crate::i18n::tr("no folders inside the photos checked"),
+            t.font(12.0),
+            t.text_dim,
+        );
+        ctx.data_mut(|d| d.insert_temp(sid, st));
+        return;
+    }
+    let mut dragging: Option<(Vec<String>, Option<DropAt>)> = ctx.data(|d| d.get_temp(did));
+    let mut clicked: Option<(String, egui::Modifiers)> = None;
+    let mut visible: Vec<(usize, Rect)> = Vec::new();
+    let mut started: Option<String> = None;
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(Layout::top_down(Align::Min)));
+    child.spacing_mut().item_spacing = vec2(0.0, 0.0);
+    let pointer = ui.input(|i| i.pointer.latest_pos());
+    egui::ScrollArea::vertical().id_salt("export-sub-scroll").max_height(body_h).auto_shrink([false, false]).show_rows(
+        &mut child,
+        pitch,
+        rows.len(),
+        |ui, range| {
+            register(ui.ctx(), "scroll:exportSubTree", body);
+            let p = ui.painter().clone();
+            // dragging near the top or bottom edge scrolls
+            if dragging.is_some()
+                && let Some(pt) = pointer
+                && body.contains(pt)
+            {
+                if pt.y < body.top() + 14.0 {
+                    ui.scroll_with_delta(vec2(0.0, 12.0));
+                } else if pt.y > body.bottom() - 14.0 {
+                    ui.scroll_with_delta(vec2(0.0, -12.0));
+                }
+            }
+            for i in range {
+                let Some(row) = rows.get(i) else { continue };
+                let (rr, _) = ui.allocate_exact_size(vec2(ui.available_width(), pitch), Sense::hover());
+                let whole = body.expand(0.5).contains_rect(rr);
+                let cy = rr.center().y;
+                let picked = st.picked.contains(&row.key);
+                let renaming = st.rename.as_ref().is_some_and(|(k, _)| *k == row.key);
+                let resp = ui.interact(rr, egui::Id::new(("export-sub-row", &row.key)), Sense::click_and_drag());
+                if whole {
+                    register(ui.ctx(), format!("button:exportSubRow-{}", row.key), rr);
+                    visible.push((i, rr));
+                }
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, picked, row.name.as_str()));
+                if picked {
+                    if whole {
+                        register(ui.ctx(), format!("highlight:exportSubRow-{}", row.key), rr);
+                    }
+                    p.rect_filled(rr.shrink2(vec2(6.0, 1.0)), CornerRadius::same(4), accent.gamma_multiply(0.28));
+                } else if resp.hovered() || renaming {
+                    p.rect_filled(rr.shrink2(vec2(6.0, 1.0)), CornerRadius::same(4), t.hover.gamma_multiply(0.5));
+                }
+                let x = rr.left() + 18.0 + row.depth as f32 * SUB_INDENT;
+                crate::icons::paint(
+                    &p,
+                    Rect::from_center_size(pos2(x + 8.0, cy), vec2(16.0, 16.0)),
+                    Icon::Folder,
+                    if picked { accent } else { t.text_label },
+                );
+                // the count (a folder with folders in it counts them too), and the pencil before it
+                let cg =
+                    p.layout_no_wrap(row.total.to_string(), t.font(11.5), if row.total == 0 { t.text_dim.gamma_multiply(0.7) } else { t.text_dim });
+                let cx = rr.right() - 14.0 - cg.size().x;
+                p.galley(pos2(cx, cy - cg.size().y / 2.0), cg, t.text_dim);
+                let pr = Rect::from_center_size(pos2(cx - 24.0, cy), vec2(22.0, 22.0));
+                let pb = ui.interact(pr, egui::Id::new(("export-sub-pencil", &row.key)), Sense::click());
+                if whole {
+                    register(ui.ctx(), format!("button:exportSubRename-{}", row.key), pr);
+                }
+                if (resp.hovered() || pb.hovered()) && !renaming {
+                    crate::icons::paint(
+                        &p,
+                        Rect::from_center_size(pr.center(), vec2(14.0, 14.0)),
+                        Icon::Pencil,
+                        if pb.hovered() { t.text } else { t.text_dim },
+                    );
+                }
+                // what was combined into it
+                let mut right = pr.left() - 8.0;
+                if row.combined > 0 {
+                    let tag = p.layout_no_wrap(format!("+{}", row.combined), t.font(11.0), accent);
+                    right -= tag.size().x;
+                    p.galley(pos2(right, cy - tag.size().y / 2.0), tag, accent);
+                    right -= 8.0;
+                }
+                let name_rect = Rect::from_min_max(pos2(x + 24.0, cy - 11.0), pos2(right.max(x + 80.0), cy + 11.0));
+                let pencil_hot = pb.hovered();
+                let mut start = pb.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+                if renaming {
+                    let (key, mut buf) = st.rename.take().unwrap_or_default();
+                    let edit = egui::TextEdit::singleline(&mut buf).font(t.font(12.0)).desired_width(name_rect.width()).margin(vec2(4.0, 2.0));
+                    let tr = ui.put(name_rect, edit);
+                    if whole {
+                        register(ui.ctx(), format!("field:exportSubName-{}", row.key), tr.rect);
+                    }
+                    if st.fresh {
+                        tr.request_focus();
+                        st.fresh = false;
+                    }
+                    let esc = ui.input(|inp| inp.key_pressed(egui::Key::Escape));
+                    if esc {
+                        // dropped
+                    } else if tr.lost_focus() {
+                        mx.layout.rename(&key, &buf);
+                    } else {
+                        st.rename = Some((key, buf));
+                    }
+                } else {
+                    let g = crate::export_look::fit_end(&p, &row.name, t.font(12.0), t.text, name_rect.width());
+                    p.galley(pos2(name_rect.left(), cy - g.size().y / 2.0), g, t.text);
+                    if whole {
+                        register(ui.ctx(), format!("label:exportSubName-{}", row.key), name_rect);
+                    }
+                    start |= resp.double_clicked();
+                    if resp.clicked() && !resp.double_clicked() && !pencil_hot {
+                        clicked = Some((row.key.clone(), ui.input(|inp| inp.modifiers)));
+                    }
+                    if resp.drag_started() {
+                        started = Some(row.key.clone());
+                    }
+                }
+                if start && st.rename.is_none() {
+                    st.rename = Some((row.key.clone(), row.name.clone()));
+                    st.fresh = true;
+                }
+            }
+            // where a drag would land, and a mark for it
+            if let (Some((_, to)), Some(pt)) = (dragging.as_mut(), pointer) {
+                *to = None;
+                if head.contains(pt) {
+                    *to = Some(DropAt::Main);
+                }
+                for (i, rr) in &visible {
+                    if !rr.contains(pt) || !body.contains(pt) {
+                        continue;
+                    }
+                    let f = (pt.y - rr.top()) / rr.height();
+                    *to = Some(if f < 0.25 {
+                        DropAt::Gap(*i)
+                    } else if f > 0.75 {
+                        DropAt::Gap(*i + 1)
+                    } else {
+                        DropAt::Onto(*i)
+                    });
+                }
+                let line_at = |i: usize| -> Option<(f32, f32)> {
+                    let depth = rows.get(i).map_or(0, |r| r.depth);
+                    let y = visible
+                        .iter()
+                        .find(|(k, _)| *k == i)
+                        .map(|(_, rr)| rr.top())
+                        .or_else(|| i.checked_sub(1).and_then(|k| visible.iter().find(|(j, _)| *j == k)).map(|(_, rr)| rr.bottom()))?;
+                    Some((y, body.left() + 18.0 + depth as f32 * SUB_INDENT))
+                };
+                match *to {
+                    Some(DropAt::Onto(i)) => {
+                        if let Some((_, rr)) = visible.iter().find(|(k, _)| *k == i) {
+                            p.rect_stroke(rr.shrink2(vec2(6.0, 1.0)), CornerRadius::same(4), Stroke::new(2.0, accent), StrokeKind::Inside);
+                        }
+                    }
+                    Some(DropAt::Gap(i)) => {
+                        if let Some((y, x0)) = line_at(i) {
+                            p.line_segment([pos2(x0, y), pos2(body.right() - 12.0, y)], Stroke::new(2.0, accent));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        },
+    );
+    // a drag starts (the row under the pointer is picked if it was not: a drag of an unpicked row is that row alone)
+    if let Some(key) = started {
+        if !st.picked.contains(&key) {
+            st.picked = vec![key.clone()];
+            st.anchor = Some(key.clone());
+        }
+        dragging = Some((st.picked.clone(), None));
+    }
+    // a click picks
+    if let Some((key, m)) = clicked {
+        if m.command {
+            sub_toggle(&mut st, std::slice::from_ref(&key));
+        } else if m.shift {
+            sub_range(&mut st, &all_keys, &key);
+        } else {
+            st.picked = vec![key.clone()];
+            st.anchor = Some(key);
+        }
+    }
+    // the drag ends: where it lands
+    if let Some((keys, to)) = dragging.clone() {
+        let down = ui.input(|i| i.pointer.primary_down());
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            dragging = None;
+        } else if !down {
+            let moved: HashSet<&str> = keys.iter().map(String::as_str).collect();
+            match to {
+                Some(DropAt::Onto(i)) => {
+                    if let Some(target) = rows.get(i).filter(|r| !moved.contains(r.key.as_str())) {
+                        mx.layout.combine(rows, &keys, &target.key);
+                    }
+                }
+                Some(DropAt::Gap(i)) => match rows.get(i) {
+                    Some(before) if moved.contains(before.key.as_str()) => {}
+                    Some(before) => {
+                        mx.layout.move_to(rows, &keys, before.parent.as_deref(), Some(&before.key));
+                    }
+                    None => {
+                        mx.layout.move_to(rows, &keys, None, None);
+                    }
+                },
+                Some(DropAt::Main) => {
+                    mx.layout.move_to(rows, &keys, None, None);
+                }
+                None => {}
+            }
+            dragging = None;
+        } else {
+            // a note by the pointer: what is being carried
+            if let Some(pt) = pointer {
+                let text = if keys.len() == 1 {
+                    rows.iter().find(|r| r.key == keys[0]).map(|r| r.name.clone()).unwrap_or_default()
+                } else {
+                    format!("{} folders", keys.len())
+                };
+                let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("export-sub-ghost"));
+                let lp = ctx.layer_painter(layer);
+                let g = lp.layout_no_wrap(text, t.font(12.0), t.text);
+                let box_r = Rect::from_min_size(pt + vec2(14.0, 10.0), g.size() + vec2(16.0, 8.0));
+                lp.rect(box_r, CornerRadius::same(4), t.pressed, Stroke::new(1.0, accent), StrokeKind::Inside);
+                lp.galley(box_r.min + vec2(8.0, 4.0), g, t.text);
+                ctx.request_repaint();
+            }
+        }
+    }
+    ctx.data_mut(|d| {
+        d.insert_temp(sid, st);
+        match dragging {
+            Some(v) => {
+                d.insert_temp(did, v);
+            }
+            None => {
+                d.remove::<(Vec<String>, Option<DropAt>)>(did);
+            }
+        }
+    });
+}
+
+/// Where a folder's icon sits in the tree, from the main line: the arrow (16 wide) and the icon are 8 points apart.
+const ICON_X: f32 = 42.0;
 
 /// What the folder tree keeps while the page is open.
 #[derive(Clone, Default)]
@@ -2540,7 +3322,7 @@ fn paint_tree(
     };
     let ng = p.layout_no_wrap(note, t.font(11.5), t.text_dim);
     let nx = r.right() - 14.0 - ng.size().x;
-    let name = crate::export_look::fit_end(&p, &format!("{root}/"), t.semibold(12.5), t.text, (nx - 12.0 - (r.left() + 38.0)).max(40.0));
+    let name = crate::export_look::fit_end(&p, root, t.semibold(12.5), t.text, (nx - 12.0 - (r.left() + 38.0)).max(40.0));
     p.galley(pos2(r.left() + 38.0, cy0 - name.size().y / 2.0), name, t.text);
     p.galley(pos2(nx, cy0 - ng.size().y / 2.0), ng, t.text_dim);
     let x = r.left() + 30.0;
@@ -2583,7 +3365,7 @@ fn paint_tree(
                     }
                     p.line_segment([pos2(x, cy), pos2(x + 10.0, cy)], line);
                     // the arrow: opens the files
-                    let ar = Rect::from_center_size(pos2(x + 20.0, cy), vec2(20.0, 22.0));
+                    let ar = Rect::from_center_size(pos2(x + 18.0, cy), vec2(16.0, 22.0));
                     let ab = ui.interact(ar, egui::Id::new(("export-folder-open", *i)), Sense::click());
                     reg(ui.ctx(), format!("button:exportFolderOpen-{i}"), ar);
                     ab.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, open, "open"));
@@ -2597,7 +3379,7 @@ fn paint_tree(
                     if ab.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !st.open.remove(&f.key) {
                         st.open.insert(f.key.clone());
                     }
-                    icon(&p, pos2(x + 38.0, cy), t.text_label);
+                    icon(&p, pos2(x + ICON_X, cy), t.text_label);
                     // the count, and the pencil before it
                     let cg = p.layout_no_wrap(format!("{}", f.count), t.font(11.5), t.text_dim);
                     let cx = right - cg.size().x;
@@ -2610,7 +3392,7 @@ fn paint_tree(
                         let tint = if pb.hovered() { t.text } else { t.text_dim };
                         crate::icons::paint(&p, Rect::from_center_size(pr.center(), vec2(14.0, 14.0)), Icon::Pencil, tint);
                     }
-                    let name_rect = Rect::from_min_max(pos2(x + 52.0, cy - 11.0), pos2((pr.left() - 8.0).max(x + 100.0), cy + 11.0));
+                    let name_rect = Rect::from_min_max(pos2(x + ICON_X + 16.0, cy - 11.0), pos2((pr.left() - 8.0).max(x + 100.0), cy + 11.0));
                     let mut start = pb.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
                     if renaming {
                         let (key, mut buf) = st.rename.take().unwrap_or_default();
@@ -2635,7 +3417,7 @@ fn paint_tree(
                             st.rename = Some((key, buf));
                         }
                     } else {
-                        let g = crate::export_look::fit_end(&p, &format!("{}/", f.name), t.font(12.0), t.text, name_rect.width());
+                        let g = crate::export_look::fit_end(&p, &f.name, t.font(12.0), t.text, name_rect.width());
                         p.galley(pos2(name_rect.left(), cy - g.size().y / 2.0), g, t.text);
                         let nb = ui.interact(name_rect, egui::Id::new(("export-folder-name", *i)), Sense::click());
                         reg(ui.ctx(), format!("label:exportFolderLabel-{i}"), name_rect);
@@ -2647,12 +3429,12 @@ fn paint_tree(
                     }
                     if open && ri != last {
                         // the files hang from the folder's icon
-                        p.line_segment([pos2(x + 38.0, cy + 10.0), pos2(x + 38.0, rr.bottom())], line);
+                        p.line_segment([pos2(x + ICON_X, cy + 10.0), pos2(x + ICON_X, rr.bottom())], line);
                     }
                 }
                 TreeRow::File(i, k) => {
                     let Some(name) = files_of(*i).get(*k) else { continue };
-                    let sub = x + 38.0;
+                    let sub = x + ICON_X;
                     let end = ri + 1 >= rows.len() || !matches!(rows.get(ri + 1), Some(TreeRow::File(..) | TreeRow::FilesMore(_)));
                     p.line_segment([pos2(sub, rr.top()), pos2(sub, if end { cy } else { rr.bottom() })], line);
                     p.line_segment([pos2(sub, cy), pos2(sub + 12.0, cy)], line);
@@ -2665,13 +3447,13 @@ fn paint_tree(
                     );
                 }
                 TreeRow::FilesMore(m) => {
-                    let sub = x + 38.0;
+                    let sub = x + ICON_X;
                     p.line_segment([pos2(sub, rr.top()), pos2(sub, cy)], line);
                     p.line_segment([pos2(sub, cy), pos2(sub + 12.0, cy)], line);
                     p.text(pos2(sub + 20.0, cy), Align2::LEFT_CENTER, format!("+ {m} more files."), t.font(11.5), t.text_dim);
                 }
                 TreeRow::Empty => {
-                    let sub = x + 38.0;
+                    let sub = x + ICON_X;
                     p.line_segment([pos2(sub, rr.top()), pos2(sub, cy)], line);
                     p.line_segment([pos2(sub, cy), pos2(sub + 12.0, cy)], line);
                     p.text(pos2(sub + 20.0, cy), Align2::LEFT_CENTER, crate::i18n::tr("no files."), t.font(11.5), t.text_dim);

@@ -367,6 +367,60 @@ pub fn groups(cat: &Catalog) -> Vec<MergeGroup> {
     cat.records_with_prefix(GROUP_PREFIX).filter_map(|(_, v)| serde_json::from_value::<MergeGroup>(v.clone()).ok()).collect()
 }
 
+/// The name a merged photo was made from: `IMG_0001-Pano.dng` → `img_0001` (lower case, no extension, no merge
+/// suffix); `None` for a file whose name says nothing of a merge ([`lightcraft_catalog::query::merged_kind`]).
+fn merged_base(file_name: &str) -> Option<String> {
+    lightcraft_catalog::query::merged_kind(file_name)?;
+    let stem = file_name.rsplit_once('.').map_or(file_name, |(s, _)| s).to_ascii_lowercase();
+    let stem = stem.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-' || c == ' ');
+    for suffix in ["-hdr-pano", "-hdr", "-pano", "-focus", "-multi"] {
+        if let Some(base) = stem.strip_suffix(suffix) {
+            return Some(base.to_string());
+        }
+    }
+    None
+}
+
+/// A file's name without its extension, lower case (what a merged photo's name is matched with).
+fn lower_stem(file_name: &str) -> String {
+    file_name.rsplit_once('.').map_or(file_name, |(s, _)| s).to_ascii_lowercase()
+}
+
+/// The photos that went into a merged photo (export page: left out of the main grid, `merge.src.`): a frame folded
+/// into a merge (`Photo.merge.into`), a frame of a group that was merged (its photo exists), and a frame of a group
+/// the finder found (open or skipped) that has a merged photo in its folder named after one of its frames — the
+/// `IMG_0001-Pano.dng` Lightroom or this app made from `IMG_0001` and the frames after it. A group nobody has merged,
+/// and a `sequence.`, are never sources.
+pub fn source_frames(cat: &Catalog) -> HashSet<PhotoId> {
+    let mut out: HashSet<PhotoId> = cat.photos().filter(|p| p.merge.is_some_and(|m| m.into.is_some())).map(|p| p.id).collect();
+    // merged photos that exist (not deleted), by folder and the name they were made from
+    let mut made: HashSet<(String, String)> = HashSet::new();
+    for p in cat.photos() {
+        if p.deleted || p.local {
+            continue;
+        }
+        if let (Some(base), Some(folder)) = (merged_base(&p.file_name), lightcraft_catalog::local::folder_of(p)) {
+            made.insert((folder, base));
+        }
+    }
+    for g in groups(cat) {
+        if !g.kind.is_merge() {
+            continue;
+        }
+        let merged = g.state == GroupState::Merged && g.live_result(cat).is_some();
+        let named = !merged
+            && !made.is_empty()
+            && g.all_frames().iter().any(|id| {
+                cat.photo(*id)
+                    .is_some_and(|p| lightcraft_catalog::local::folder_of(p).is_some_and(|folder| made.contains(&(folder, lower_stem(&p.file_name)))))
+            });
+        if merged || named {
+            out.extend(g.photos.iter().copied());
+        }
+    }
+    out
+}
+
 /// One group by id.
 pub fn group(cat: &Catalog, id: &str) -> Option<MergeGroup> {
     cat.record(&format!("{GROUP_PREFIX}{}", id.trim())).and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -3501,6 +3555,61 @@ mod tests {
             Thumb { w: 10, h: 10, px: vec![0.0; 3], sharp: [0.0; 16], work: Plane::new(10, 10), detail: Plane::new(3, 3), feat: Features::default() };
         assert!(verify(&bad, &bad).is_none());
         assert_eq!(relation(&bad, &bad), Relation::Different);
+    }
+
+    fn group_of(cat: &mut Catalog, kind: MergeType, state: GroupState, frames: &[PhotoId], result: Option<PhotoId>) {
+        let g = MergeGroup {
+            id: group_id(frames),
+            kind,
+            photos: frames.to_vec(),
+            state,
+            result,
+            folder: "/shoot".into(),
+            found: "2026-11-01T00:00:00".into(),
+            found_frames: Vec::new(),
+            confidence: None,
+            reasons: Vec::new(),
+            finder: FINDER,
+            kept: false,
+            stacked: false,
+        };
+        cat.apply(g.op()).unwrap();
+    }
+
+    /// export. page: the photos that went into a merge — folded in here, or in a group whose merged photo exists
+    /// (made here, or by Lightroom as `IMG_0001-Pano.dng`) — and not a sequence, a group nobody merged, or a skipped one.
+    #[test]
+    fn source_frames_are_the_photos_that_went_into_a_merge() {
+        let mut cat = Catalog::default();
+        let mut mk = |name: &str, n: u32| photo(&mut cat, name, &format!("2026-11-01T10:00:{n:02}"), "1/250", None);
+        let (a1, a2, a3) = (mk("IMG_0001.dng", 0), mk("IMG_0002.dng", 1), mk("IMG_0003.dng", 2));
+        let lr_pano = mk("IMG_0001-Pano.dng", 3);
+        let (b1, b2, bm) = (mk("IMG_0101.dng", 10), mk("IMG_0102.dng", 11), mk("merged-stack.dng", 12));
+        let (c1, c2) = (mk("IMG_0201.dng", 20), mk("IMG_0202.dng", 21));
+        let (d1, d2) = (mk("IMG_0301.dng", 30), mk("IMG_0302.dng", 31));
+        let (e1, e2) = (mk("IMG_0401.dng", 40), mk("IMG_0402.dng", 41));
+        let folded = mk("IMG_0501.dng", 50);
+        let into = Op::SetMerge { id: folded, merge: Some(MergeMark { into: Some(lr_pano), ..Default::default() }) };
+        cat.apply(into).unwrap();
+        // found as a panorama; Lightroom made IMG_0001-Pano.dng from IMG_0001 on: its frames are sources
+        group_of(&mut cat, MergeType::Pano, GroupState::Open, &[a1, a2, a3], None);
+        // merged here: the result exists
+        group_of(&mut cat, MergeType::Stack, GroupState::Merged, &[b1, b2], Some(bm));
+        // found, nobody merged it, nothing is named after its frames: not sources
+        group_of(&mut cat, MergeType::Pano, GroupState::Open, &[c1, c2], None);
+        // a sequence is never merged
+        group_of(&mut cat, MergeType::Sequence, GroupState::Open, &[d1, d2], None);
+        // merged, but its photo was deleted again: its frames show (and stay in the export)
+        group_of(&mut cat, MergeType::Hdr, GroupState::Merged, &[e1, e2], Some(PhotoId(9999)));
+        let src = source_frames(&cat);
+        let mut got: Vec<u64> = src.iter().map(|p| p.0).collect();
+        got.sort_unstable();
+        let mut want: Vec<u64> = [a1, a2, a3, b1, b2, folded].iter().map(|p| p.0).collect();
+        want.sort_unstable();
+        assert_eq!(got, want);
+        assert!(!src.contains(&lr_pano) && !src.contains(&bm), "the merged photos themselves are photos");
+        assert_eq!(merged_base("IMG_0001-HDR-Pano.dng").as_deref(), Some("img_0001"));
+        assert_eq!(merged_base("IMG_0001.dng"), None);
     }
 
     #[test]

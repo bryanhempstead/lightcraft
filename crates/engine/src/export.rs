@@ -793,6 +793,9 @@ pub enum MomentFolders {
     Only,
     /// The main folder with everything in it, and a copy of each photo in its moment's folder.
     Also,
+    /// `subfld.`: a folder per real subfolder of the master folder the photos are in, laid out, named and combined as
+    /// [`MomentsExport::layout`] says ([`crate::export_layout`]). No moments: the files keep their order and times.
+    Subfolders,
 }
 
 /// The longest folder name a rename may have.
@@ -818,16 +821,24 @@ pub struct MomentsExport {
     /// Folders renamed in the tree: the moment's key (`m<photo id>`, or `no-time`) → the name the export writes.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub names: std::collections::BTreeMap<String, String>,
+    /// `subfld.` (Bryan, 2026-12-12): how the real subfolders are laid out (names, order, combined, moved).
+    #[serde(skip_serializing_if = "crate::export_layout::SubLayout::is_default")]
+    pub layout: crate::export_layout::SubLayout,
 }
 
 impl MomentsExport {
     /// Moment order applies (a folder per moment needs it).
     pub fn on(&self) -> bool {
-        self.order || self.folders != MomentFolders::None
+        self.order || matches!(self.folders, MomentFolders::Only | MomentFolders::Also)
+    }
+
+    /// The folders are the real subfolders of the master folder ([`MomentFolders::Subfolders`]).
+    pub fn subfolders(&self) -> bool {
+        self.folders == MomentFolders::Subfolders
     }
 
     fn is_off(&self) -> bool {
-        !self.on()
+        !self.on() && !self.subfolders()
     }
 
     /// `name` as a folder name: no `/ \ :` or control characters, no dots in front (`..` is not a folder), trimmed
@@ -838,12 +849,15 @@ impl MomentsExport {
         s.chars().take(MAX_FOLDER_NAME).collect::<String>().trim().to_string()
     }
 
-    /// `v` as written in a request: `{order?: bool, folders?: none|only|also, num?, time?, count?: bool, names?: {key: name}}`.
+    /// `v` as written in a request: `{order?: bool, folders?: none|only|also|subfolders, num?, time?, count?: bool, names?: {key: name},
+    /// layout?: {root?, names?, parents?, into?, order?}}`.
     pub fn validate(cmd: &str, v: &serde_json::Value) -> crate::Result<()> {
-        const KEYS: [&str; 6] = ["order", "folders", "num", "time", "count", "names"];
+        const KEYS: [&str; 7] = ["order", "folders", "num", "time", "count", "names", "layout"];
         let bad = |m: String| crate::cmd::bad(cmd, m);
         let Some(o) = v.as_object() else {
-            return Err(bad("`moments` must be an object {order?, folders?: none|only|also, num?, time?, count?, names?}".into()));
+            return Err(
+                bad("`moments` must be an object {order?, folders?: none|only|also|subfolders, num?, time?, count?, names?, layout?}".into()),
+            );
         };
         if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) {
             return Err(bad(unknown_key("moments key", k, &KEYS)));
@@ -853,8 +867,11 @@ impl MomentsExport {
                 return Err(bad(format!("`moments.{k}` must be true or false")));
             }
         }
-        if o.get("folders").is_some_and(|x| !matches!(x.as_str(), Some("none" | "only" | "also"))) {
-            return Err(bad("`moments.folders` must be none, only or also".into()));
+        if o.get("folders").is_some_and(|x| !matches!(x.as_str(), Some("none" | "only" | "also" | "subfolders"))) {
+            return Err(bad("`moments.folders` must be none, only, also or subfolders".into()));
+        }
+        if let Some(l) = o.get("layout") {
+            crate::export_layout::SubLayout::validate(cmd, l)?;
         }
         if let Some(n) = o.get("names") {
             let ok = n
@@ -2662,7 +2679,7 @@ pub struct PreparedExport {
 impl PreparedExport {
     /// The folder this photo's main file goes in: the batch's, its moment's inside it with a folder per moment only.
     fn main_dir(&self, o: &ExportOptions, to: &Destination) -> String {
-        let moment = if o.moments.folders == MomentFolders::Only { self.moment_dir.as_deref() } else { None };
+        let moment = if matches!(o.moments.folders, MomentFolders::Only | MomentFolders::Subfolders) { self.moment_dir.as_deref() } else { None };
         target_dir(self.source_dir.as_deref(), o, to, moment)
     }
 
@@ -2799,6 +2816,17 @@ fn moment_plan(
     ids: Vec<lightcraft_catalog::PhotoId>,
     o: &ExportOptions,
 ) -> (Vec<lightcraft_catalog::PhotoId>, crate::moments::ExportPlan) {
+    if o.moments.subfolders() {
+        // the real subfolders: the order and the times stay as they are, each photo only gets its folder
+        let dirs = crate::export_layout::plan(&session.catalog, &ids, &o.moments.layout, o.moments.num).dir;
+        let mut plan = crate::moments::ExportPlan { order: ids.clone(), ..Default::default() };
+        for (i, id) in ids.iter().enumerate() {
+            if let Some(folder) = dirs.get(id) {
+                plan.slots.insert(*id, crate::moments::ExportSlot { seq: i + 1, moment: 0, folder: folder.clone(), shifted: None, original: None });
+            }
+        }
+        return (ids, plan);
+    }
     if !o.moments.on() {
         return (ids, Default::default());
     }
@@ -2868,13 +2896,13 @@ fn video_file_name(file_name: &str, path: &str, format: crate::video::VideoForma
 /// folder in its tree is opened. Photos with no capture time are in `no-time`; a folder with nothing (its photos are
 /// videos left out) has none.
 pub fn moment_file_preview(session: &mut crate::Session, ids: &[lightcraft_catalog::PhotoId], o: &ExportOptions) -> Vec<(String, Vec<String>)> {
-    if !o.moments.on() {
+    if !o.moments.on() && !o.moments.subfolders() {
         return Vec::new();
     }
     let ids = batch_ids(session, ids, o);
     let (order, plan) = moment_plan(session, ids, o);
     let total = order.len();
-    let numbered = moment_numbered(o, true);
+    let numbered = moment_numbered(o, o.moments.on());
     let o = numbered.as_ref().unwrap_or(o);
     let mut out: Vec<(String, Vec<String>)> = Vec::new();
     for (i, id) in order.iter().enumerate() {
@@ -2905,7 +2933,7 @@ fn prepare_guarded(
     let p = session.catalog.photo(id).ok_or("no such photo")?;
     // moments: numbered in moment order, so the name carries its number (a name with `{seq}` keeps its own)
     let numbered;
-    let o = match moment_numbered(o, slot.is_some()) {
+    let o = match moment_numbered(o, slot.is_some() && o.moments.on()) {
         Some(n) => {
             numbered = n;
             &numbered
