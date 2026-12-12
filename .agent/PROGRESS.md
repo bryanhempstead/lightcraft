@@ -1,5 +1,15 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-12 15:20 — side session: no-SDK guard + match exposure by picture — LIVE (installed with tools/install-app.sh)
+- a9f600fc3: macOS release builds REFUSE without DNG SDK/LibRaw (override LIGHTCRAFT_ALLOW_NO_SDK=1; CI unaffected);
+  in-app notice if a no-SDK binary starts; tools/install-app.sh = the only install path (main checkout only, nm check
+  before + after, quit, back up to bin/lightcraft.prev, sign, open). AGENTS.md says so. Script doesn't call agent-hold.
+- 245d513cc: match exposure (develop.matchExposure / matchBrightness / sync matchExposure) solves each target's Exposure
+  from its 512 px render (median + middle-80% mean log-L), camera settings only seed. One undo step; worker thread,
+  "match. n of m" bar; running app returns {started,total} unless "wait": true. Replaces 2a67a06c5's "same settings
+  keep the slider" rule. Not yet tried by Bryan on his own photos.
+- Checked: engine lib 1135 green, ui sync/match/notice/ahead 59 green, clippy clean; live app renders, notices empty.
+
 ## 12-12 14:10 — side session: raw colour back (Adobe SDK build), 865 guessed Leica lenses cleared, logo/panel toggle swapped — LIVE (restarted)
 - CAUSE of "colours off / editing like JPEGs": the 12:02 install was built in worktree lc-export-scope with no vendor/ →
   no DNG SDK (nm lc_dng=0) → fallback raw colour (ΔE vs CR 3.8–3.95 Sony/Leica vs 0.8–0.95 with SDK). Source unchanged
