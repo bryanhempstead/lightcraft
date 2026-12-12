@@ -9,6 +9,9 @@ use crate::icons::{Icon, paint};
 use crate::theme::Tokens;
 use crate::widgets::{icon_button, register};
 
+/// The logo's spot in the top bar, right of the traffic lights (30 px control height, a little wider for a text plate).
+const LOGO_W: f32 = 40.0;
+
 /// What the search field says in AI mode: what's missing, the indexing, or what to type.
 fn ai_placeholder(app: &LightcraftApp) -> String {
     use lightcraft_engine::vision::models::{self, Package};
@@ -96,12 +99,16 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             // centred on the window, or (a narrow window) moved left of the picker
             let search_cx = full.center().x.min(picker_left - sw / 2.0);
             let search_left = search_cx - sw / 2.0;
-            let left_items = ui.horizontal_centered(|ui| {
+            // the identity plate (logo) sits right after the traffic lights: its spot is reserved here, the plate is fitted
+            // into it (see identity::paint)
+            let show_logo = crate::identity::shown_here(app) && app.ui.settings.identity_plate.place == crate::identity::Place::Bar;
+            let mut logo_x = full.left();
+            ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if icon_button(ui, "sidebar", Icon::Sidebar, vec2(30.0, 30.0), app.ui.left_panel, true, "Show/hide My Photos panel").clicked() {
-                    let _ = app.run("view.leftPanel", json!({}));
+                logo_x = ui.cursor().left();
+                if show_logo {
+                    ui.add_space(LOGO_W + 8.0);
                 }
-                ui.add_space(8.0);
                 if icon_button(ui, "back", Icon::Back, vec2(30.0, 30.0), false, true, "Back").clicked() {
                     // right after Sync Settings: back to the photo after the sync reference
                     let cmd = if app.session.back_after_sync.is_some() { "library.previous" } else { "view.back" };
@@ -120,6 +127,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 // notes about what isn't working, sent to Claude with fix. (LC-UI-FIXNOTES)
                 ui.add_space(4.0);
                 crate::fixnotes::top_button(app, ui);
+                // the panel hider, after notes. (it used to sit right after the traffic lights)
+                ui.add_space(8.0);
+                if icon_button(ui, "sidebar", Icon::Sidebar, vec2(30.0, 30.0), app.ui.left_panel, true, "Show/hide My Photos panel").clicked() {
+                    let _ = app.run("view.leftPanel", json!({}));
+                }
                 if !app.native_menu {
                     // no native menu bar (web, Windows, Linux): menus in the top bar
                     ui.add_space(10.0);
@@ -127,10 +139,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     crate::menubar::show_in_window(app, ui, room);
                 }
             });
-            // the free space between the left buttons and the search field: the identity plate's
-            // spot (Lightroom Classic shows its plate at the top left)
-            let slot =
-                Rect::from_min_max(pos2(left_items.response.rect.right() + 16.0, full.top() + 5.0), pos2(search_left - 16.0, full.bottom() - 5.0));
+            // the identity plate's spot: right after the traffic lights (Lightroom Classic shows its plate at the top left)
+            let slot = Rect::from_min_max(
+                pos2(logo_x, full.top() + 5.0),
+                pos2(logo_x + if show_logo { LOGO_W } else { 0.0 }, full.bottom() - 5.0),
+            );
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(crate::identity::BAR_SLOT), slot));
             // search field (centred on the window)
             let sr = Rect::from_center_size(pos2(search_cx, full.center().y), vec2(sw, 28.0));
