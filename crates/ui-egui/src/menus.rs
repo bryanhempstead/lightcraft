@@ -1846,6 +1846,10 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
             Ok(Value::Null)
         }
         "develop.syncLast" => sync_last(app),
+        // Match Exposure on a worker with the bar in the top bar (`"wait": true` runs it at once, answering in full)
+        "develop.matchExposure" | "develop.matchBrightness" if !p.get("wait").and_then(Value::as_bool).unwrap_or(false) => {
+            crate::sync_run::start_match(app, p)
+        }
         "dialog.syncSettings" => {
             app.ui.sync_opened = app.ui.sync_opened.wrapping_add(1);
             app.ui.sync_confirm_at = None;

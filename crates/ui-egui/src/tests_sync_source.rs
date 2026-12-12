@@ -235,6 +235,8 @@ fn sync_box(h: &mut Headless, groups: &[&str], match_exposure: bool, ok: bool) {
     let r = h.request(if ok { "ui.dialog.confirm" } else { "ui.dialog.cancel" }, json!({}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
+    // (a match renders on a worker, a render at a time: the sync lands over a few frames)
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "the sync never ended");
 }
 
 /// Reference `a` edited (Exposure +1.25, Contrast +20), then `picks` ⌘-clicked after it.
