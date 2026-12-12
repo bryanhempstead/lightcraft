@@ -8,9 +8,11 @@
 //! to the photo after the reference. Photos are worked out until the frame's time is used up (at least
 //! one), so a small sync is done before the first frame is drawn and shows no bar at all.
 
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use lightcraft_engine::SyncJob;
+use lightcraft_engine::media::RenderResult;
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
@@ -24,6 +26,8 @@ const ERROR_SECS: u64 = 4;
 /// A sync in progress (or, in red, one that just failed).
 pub struct SyncRun {
     job: Option<SyncJob>,
+    /// The render a worker thread is doing for the job.
+    flight: Option<Receiver<RenderResult>>,
     /// The toast's ending: "last choices" / "defaults" (Sync Settings last choices), else none.
     what: Option<String>,
     failed: Option<(String, Instant)>,
@@ -55,6 +59,13 @@ pub fn look(app: &LightcraftApp) -> Option<Look> {
     if job.aligning() {
         return Some(Look { label: crate::i18n::tr("sync. aligning.").to_string(), fraction: None, failed: false });
     }
+    if job.match_only() {
+        return Some(Look {
+            label: crate::i18n::tr_format!("match. {d} of {n}", d = done, n = total),
+            fraction: Some(done as f32 / total.max(1) as f32),
+            failed: false,
+        });
+    }
     Some(Look {
         label: crate::i18n::tr_format!("sync. {d} of {n}", d = done, n = total),
         fraction: Some(done as f32 / total.max(1) as f32),
@@ -69,40 +80,92 @@ pub fn start(app: &mut LightcraftApp, params: &Value, what: Option<&str>) -> Res
         return Err("a sync is already running".into());
     }
     let job = SyncJob::begin(&mut app.session, params).map_err(|e| e.to_string())?;
+    launch(app, job, what)
+}
+
+/// Start Match Exposure (`develop.matchExposure` / `develop.matchBrightness`) with `params` the same way:
+/// the active photo is the reference, `ids` (default: the selection) the photos matched to it.
+pub fn start_match(app: &mut LightcraftApp, params: &Value) -> Result<Value, String> {
+    if app.sync_run.as_ref().is_some_and(|r| r.failed.is_none()) {
+        return Err("a sync is already running".into());
+    }
+    let job = SyncJob::begin_match(&mut app.session, params).map_err(|e| e.to_string())?;
+    launch(app, job, None)
+}
+
+fn launch(app: &mut LightcraftApp, job: SyncJob, what: Option<&str>) -> Result<Value, String> {
     let total = job.total();
-    app.sync_run = Some(SyncRun { job: Some(job), what: what.map(str::to_string), failed: None });
+    app.sync_run = Some(SyncRun { job: Some(job), flight: None, what: what.map(str::to_string), failed: None });
     match advance(app) {
         Some(r) => r,
         None => Ok(json!({"started": true, "total": total})),
     }
 }
 
+/// A worker thread running `job` (a render the sync waits for).
+fn spawn(job: lightcraft_engine::RenderJob) -> Receiver<RenderResult> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(lightcraft_engine::memory::in_background(|| job.run()));
+    });
+    rx
+}
+
 /// Work on the sync for this frame; `Some(answer)` when it has ended.
 fn advance(app: &mut LightcraftApp) -> Option<Result<Value, String>> {
     let run = app.sync_run.as_mut()?;
     let job = run.job.as_mut()?;
-    // (tests: a fixed number of photos a frame)
-    let (max, budget) = if app.sync_per_frame > 0 { (app.sync_per_frame, None) } else { (usize::MAX, Some(FRAME_BUDGET)) };
-    job.step(&mut app.session, max, budget);
+    if app.sync_per_frame > 0 {
+        // (tests: a fixed number of photos a frame, on this thread)
+        job.step(&mut app.session, app.sync_per_frame, None);
+    } else {
+        // the render the worker finished
+        if let Some(rx) = &run.flight {
+            match rx.try_recv() {
+                Ok(r) => {
+                    run.flight = None;
+                    job.accept_render(&mut app.session, Some(r));
+                }
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    run.flight = None;
+                    job.accept_render(&mut app.session, None);
+                }
+            }
+        }
+        // photos that need no render are worked out now (until the frame's time is used up); the next
+        // render goes to the worker
+        let t0 = Instant::now();
+        while !job.staged() {
+            if let Some(render) = job.next_render(&mut app.session) {
+                run.flight = Some(spawn(render));
+                break;
+            }
+            if t0.elapsed() >= FRAME_BUDGET {
+                break;
+            }
+        }
+    }
     if !job.staged() {
         return None;
     }
     // everything is worked out: the one undo step
     let run = app.sync_run.take()?;
     let job = run.job?;
+    let verb = if job.match_only() { "matched" } else { "synced" };
     let r = job.finish(&mut app.session).map_err(|e| e.to_string());
     match &r {
         Ok(v) => {
             let n = v["changed"].as_u64().unwrap_or(0);
-            // "· exposure by camera settings": how Match Exposure got each photo's Exposure
+            // "· exposure by rendered brightness": how Match Exposure got each photo's Exposure
             let by = v["exposureBy"].as_str().map(|b| format!(" · {b}")).unwrap_or_default();
             let ending = run.what.map(|w| format!(" · {w}{by}.")).unwrap_or_else(|| format!("{by}."));
-            app.toast_soon(format!("synced {n} photo{}{ending}", if n == 1 { "" } else { "s" }), 4.0);
+            app.toast_soon(format!("{verb} {n} photo{}{ending}", if n == 1 { "" } else { "s" }), 4.0);
         }
         Err(e) => {
             app.ui.status = e.clone();
             app.toast_soon(format!("sync. failed: {e}"), 6.0);
-            app.sync_run = Some(SyncRun { job: None, what: None, failed: Some((e.clone(), Instant::now())) });
+            app.sync_run = Some(SyncRun { job: None, flight: None, what: None, failed: Some((e.clone(), Instant::now())) });
         }
     }
     Some(r)
@@ -130,5 +193,5 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
 /// A failed sync, to look at its bar (tests).
 #[cfg(test)]
 pub fn failed_for_test(why: &str) -> SyncRun {
-    SyncRun { job: None, what: None, failed: Some((why.to_string(), Instant::now())) }
+    SyncRun { job: None, flight: None, what: None, failed: Some((why.to_string(), Instant::now())) }
 }

@@ -186,10 +186,10 @@ fn a_failed_sync_shows_a_red_bar() {
     shot(&mut h, "sync-bar-failed.png");
 }
 
-/// Photos shot at the same camera settings: Match Exposure leaves the reference's slider and the toast says
-/// it went by the camera settings, not the picture.
+/// Match Exposure judges the pictures: the toast says it went by the rendered brightness, and the photos'
+/// finished renders agree (the work runs on a worker thread, a render at a time, with the bar up).
 #[test]
-fn match_exposure_by_camera_settings_says_so_in_the_toast() {
+fn match_exposure_by_rendered_brightness_says_so_in_the_toast() {
     let mut h = demo();
     let (a, others) = setup(&mut h);
     for id in std::iter::once(a).chain(others.iter().copied()) {
@@ -203,6 +203,39 @@ fn match_exposure_by_camera_settings_says_so_in_the_toast() {
     exec(&mut h, "develop.syncLast", json!({}));
     assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "the sync never ended");
     h.step();
-    assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("exposure by camera settings")), "{:?}", h.app.ui.toast);
-    assert_eq!(h.app.session.develop_of(others[0]).unwrap().light.exposure, 1.25, "the reference's slider, whatever the photo shows");
+    assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("exposure by rendered brightness")), "{:?}", h.app.ui.toast);
+    let ev = |h: &mut Headless, id: PhotoId| {
+        let d = (*h.app.session.develop_of(id).unwrap()).clone();
+        lightcraft_engine::exposure_match::rendered_stats(&mut h.app.session, id, &d).unwrap().ev
+    };
+    let target = ev(&mut h, a);
+    for x in [others[0], others[1]] {
+        assert!((ev(&mut h, x) - target).abs() < 0.06, "photo {x:?} does not look as bright as the reference");
+    }
+}
+
+/// The match. button / Photo ▸ Match Total Exposures: one undo step, the bar says match., the toast says matched.
+#[test]
+fn the_match_button_runs_on_a_worker_with_its_own_bar_and_toast() {
+    let mut h = demo();
+    let (a, others) = setup(&mut h);
+    let before = all_settings(&h, &others);
+    let r = exec(&mut h, "develop.matchBrightness", json!({}));
+    assert_eq!(r["started"], true, "{r}");
+    let look = crate::sync_run::look(&h.app).expect("the bar is up");
+    assert!(look.label.starts_with("match. "), "{}", look.label);
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "the match never ended");
+    h.step();
+    assert!(
+        h.app.ui.toast.as_ref().is_some_and(|t| t.0.starts_with("matched ") && t.0.contains("exposure by rendered brightness")),
+        "{:?}",
+        h.app.ui.toast
+    );
+    assert_ne!(all_settings(&h, &others), before);
+    assert_eq!(h.app.session.develop_of(a).unwrap().light.exposure, 1.25, "the reference stays");
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(all_settings(&h, &others), before, "one undo step");
+    // a script that wants the whole answer asks to wait
+    let r = exec(&mut h, "develop.matchExposure", json!({"wait": true}));
+    assert!(r["changed"].as_u64().is_some() && r["exposure"].is_array(), "{r}");
 }

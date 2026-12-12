@@ -990,12 +990,21 @@ fn leaving_an_edited_photo_keeps_an_auto_version() {
     assert_eq!(autos, crate::AUTO_VERSIONS);
 }
 
+/// How bright photo `id` looks to Match Exposure (stops), and its median luminance.
+fn looks(s: &mut crate::Session, id: u64) -> (f64, f64) {
+    let d = (*s.develop_of(lightcraft_catalog::PhotoId(id)).unwrap()).clone();
+    let st = crate::exposure_match::rendered_stats(s, lightcraft_catalog::PhotoId(id), &d).unwrap();
+    (st.ev, st.median)
+}
+
+/// Match Total Exposures judges the PICTURES: photos whose camera settings say nothing (or something
+/// else) still land on the active photo's rendered brightness; the active photo is not touched.
 #[test]
 fn match_total_exposures() {
     use lightcraft_catalog::PhotoId;
     let mut s = demo();
     let ids: Vec<u64> = s.catalog.photos().take(3).map(|p| p.id.0).collect();
-    // reference 1/100 f/4 ISO 100, slider +0.5; other 1/50 f/4 ISO 100 (one stop more light)
+    // reference 1/100 f/4 ISO 100, slider +0.5; another a stop more light; one with no shutter at all
     for (i, (sh, ap, iso)) in [("1/100", 4.0f32, 100u32), ("1/50", 4.0, 100), ("", 4.0, 100)].iter().enumerate() {
         let mut m = s.catalog.photo(PhotoId(ids[i])).unwrap().meta.clone();
         m.shutter = sh.to_string();
@@ -1007,9 +1016,19 @@ fn match_total_exposures() {
     s.selection.active = Some(PhotoId(ids[0]));
     s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5, "ids": [ids[0]]})).unwrap();
     let r = s.execute("develop.matchExposure", &json!({})).unwrap();
-    assert_eq!((r["changed"].as_u64(), r["skipped"].clone()), (Some(1), json!([ids[2]])));
-    let e = s.develop_of(PhotoId(ids[1])).unwrap().light.exposure;
-    assert!((e - (-0.5)).abs() < 1e-9, "one stop more light → one stop less exposure: {e}");
+    assert_eq!(
+        (r["changed"].as_u64(), r["skipped"].clone(), r["exposureBy"].as_str()),
+        (Some(2), json!([]), Some("exposure by rendered brightness")),
+        "{r}"
+    );
+    assert_eq!(s.develop_of(PhotoId(ids[0])).unwrap().light.exposure, 0.5, "the reference stays");
+    let target = looks(&mut s, ids[0]).0;
+    for &id in &ids[1..] {
+        let (ev, _) = looks(&mut s, id);
+        assert!((ev - target).abs() < 0.05, "photo {id}: {ev} vs {target}");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.develop_of(PhotoId(ids[1])).unwrap().light.exposure, 0.0, "one undo step");
 }
 
 #[test]
@@ -1024,14 +1043,10 @@ fn match_brightness_lands_every_photo_on_the_reference() {
     s.selection.active = Some(PhotoId(ids[0]));
     let r = s.execute("develop.matchBrightness", &json!({})).unwrap();
     assert_eq!(r["changed"].as_u64(), Some(2), "{r}");
-    let bright = |s: &mut crate::Session, id: u64| {
-        let d = (*s.develop_of(PhotoId(id)).unwrap()).clone();
-        crate::cmd::develop::rendered_brightness(s, PhotoId(id), &d).unwrap()
-    };
-    let target = bright(&mut s, ids[0]);
+    let target = looks(&mut s, ids[0]).0;
     for &id in &ids[1..] {
-        let b = bright(&mut s, id);
-        assert!((b / target).log2().abs() < 0.1, "photo {id}: {b} vs {target}");
+        let b = looks(&mut s, id).0;
+        assert!((b - target).abs() < 0.05, "photo {id}: {b} vs {target}");
     }
     // one undo step puts both back
     s.execute("edit.undo", &json!({})).unwrap();
@@ -1068,11 +1083,11 @@ fn set_exif(s: &mut Session, id: u64, camera: &str, lens: &str, shutter: &str, a
     s.commit("t", lightcraft_catalog::Op::SetMeta { id: PhotoId(id), meta: Box::new(m) }).unwrap();
 }
 
-/// Bryan: photos shot at the exact same exposure, synced with Match Exposure, came out darker. Two
-/// different scenes with identical shutter / aperture / ISO (same camera and lens) must get exactly the
-/// reference's Exposure slider: the scene's content must not move it.
+/// Sync with Match exposure: photos of different scenes at the same camera settings are matched on what
+/// they look like (Bryan 12-12: it is the histogram that has to match, not the dial). The camera settings
+/// are only where the search starts (see `exposure_match`).
 #[test]
-fn sync_match_exposure_same_camera_settings_keeps_the_reference_slider() {
+fn sync_match_exposure_judges_the_pictures_not_the_camera_settings() {
     use lightcraft_catalog::PhotoId;
     let mut s = demo();
     let ids: Vec<u64> = s.catalog.photos().take(4).map(|p| p.id.0).collect();
@@ -1082,13 +1097,14 @@ fn sync_match_exposure_same_camera_settings_keeps_the_reference_slider() {
     s.execute("library.select", &json!({"ids": ids})).unwrap();
     s.selection.active = Some(PhotoId(ids[0]));
     s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5, "ids": [ids[0]]})).unwrap();
-    // the other scenes are really different (the old render match pulled them away from +0.5)
     s.execute("develop.set", &json!({"control": "light.exposure", "value": -1.5, "ids": [ids[2]]})).unwrap();
     let r = s.execute("develop.sync", &json!({"matchExposure": true})).unwrap();
     assert_eq!(r["changed"].as_u64(), Some(3), "{r}");
+    assert_eq!(s.develop_of(PhotoId(ids[0])).unwrap().light.exposure, 0.5);
+    let target = looks(&mut s, ids[0]).0;
     for &id in &ids[1..] {
-        let e = s.develop_of(PhotoId(id)).unwrap().light.exposure;
-        assert_eq!(e, 0.5, "photo {id}: the same camera exposure gets the reference's slider, not a render match");
+        let ev = looks(&mut s, id).0;
+        assert!((ev - target).abs() < 0.05, "photo {id}: {ev} vs the reference's {target}");
     }
 }
 
