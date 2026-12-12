@@ -140,10 +140,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 }
             });
             // the identity plate's spot: right after the traffic lights (Lightroom Classic shows its plate at the top left)
-            let slot = Rect::from_min_max(
-                pos2(logo_x, full.top() + 5.0),
-                pos2(logo_x + if show_logo { LOGO_W } else { 0.0 }, full.bottom() - 5.0),
-            );
+            let slot = Rect::from_min_max(pos2(logo_x, full.top() + 5.0), pos2(logo_x + if show_logo { LOGO_W } else { 0.0 }, full.bottom() - 5.0));
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(crate::identity::BAR_SLOT), slot));
             // search field (centred on the window)
             let sr = Rect::from_center_size(pos2(search_cx, full.center().y), vec2(sw, 28.0));
