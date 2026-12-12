@@ -1110,6 +1110,12 @@ mod tests {
         // ⌘Z takes the lens and the profile back in one step
         s.execute("edit.undo", &serde_json::json!({})).unwrap();
         assert_eq!(name(&s).as_deref(), Some("Adobe (Leica SUMMICRON-M 50 mm f2)"));
+        // a guessed lens comes off with its focal length (focal: 0 clears), one undo step back
+        s.execute("photo.setLens", &serde_json::json!({"lens": "", "focal": 0})).unwrap();
+        let meta = |s: &crate::Session| s.catalog.photo(id).unwrap().meta.clone();
+        assert_eq!((meta(&s).lens.as_str(), meta(&s).focal_mm), ("", None));
+        s.execute("edit.undo", &serde_json::json!({})).unwrap();
+        assert_eq!(meta(&s).focal_mm, Some(50.0));
         // the pickers
         let makes = s.execute("lens.profiles", &serde_json::json!({})).unwrap();
         assert_eq!(makes["makes"], serde_json::json!(["Leica", "Voigtlander"]));

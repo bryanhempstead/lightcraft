@@ -819,10 +819,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Lens",
             ["Metadata"],
             None,
-            "{lens: name ('' clears; Leica style \"Summicron-M 1:2/50\" gives the fastest aperture), focal?: mm, ids?} — one undo step",
+            "{lens: name ('' clears; Leica style \"Summicron-M 1:2/50\" gives the fastest aperture), focal?: mm (0 or null clears), ids?} — one undo step",
             has_selection,
             |s, p| {
                 let lens = str_param(p, "lens").ok_or_else(|| bad("photo.setLens", "missing `lens`"))?.trim().to_string();
+                // focal: 0 (or null) clears the focal length — a guessed lens's mm goes with its name
+                let clear_focal = p.get("focal").is_some_and(|v| v.is_null() || v.as_f64() == Some(0.0));
                 let focal = p.get("focal").and_then(Value::as_f64).filter(|f| f.is_finite() && *f > 0.0 && *f < 5000.0);
                 let mut ops = Vec::new();
                 for id in s.targets(p) {
@@ -831,6 +833,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     m.lens = lens.clone();
                     if let Some(f) = focal {
                         m.focal_mm = Some(f as f32);
+                    } else if clear_focal {
+                        m.focal_mm = None;
                     }
                     m.aperture = lightcraft_catalog::trusted_aperture(&m.camera, &m.lens, m.aperture);
                     if m == ph.meta {
