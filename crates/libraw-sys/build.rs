@@ -7,7 +7,26 @@
 //! Options: zlib (deflate DNGs; ships with macOS and every Linux) on; libjpeg (lossy DNGs, which
 //! LightCraft decodes itself), RawSpeed, the DNG SDK glue, X3F tools and OpenMP off.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// `vendor/<name>` of this checkout; in a git worktree (whose `vendor/` is empty: it is gitignored) the main
+/// checkout's. A binary built without the SDK renders raws on the fallback colour (up to ΔE 4-8 off Lightroom), so
+/// the worktree must not silently build without it. (Same helper in `crates/dng-sdk-sys/build.rs`.)
+fn vendor_dir(manifest: &Path, name: &str) -> PathBuf {
+    let here = manifest.join("../../vendor").join(name);
+    if here.is_dir() {
+        return here;
+    }
+    // a worktree's `.git` is a file: `gitdir: <main>/.git/worktrees/<name>`
+    if let Ok(t) = std::fs::read_to_string(manifest.join("../../.git"))
+        && let Some(g) = t.trim().strip_prefix("gitdir:")
+        && let Some(main) = Path::new(g.trim()).ancestors().nth(3)
+        && main.join("vendor").join(name).is_dir()
+    {
+        return main.join("vendor").join(name);
+    }
+    here
+}
 
 /// LibRaw's own source list (`Makefile.am` → `lib_libraw_a_SOURCES`).
 const FILES: &[&str] = &[
@@ -98,7 +117,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LIGHTCRAFT_NO_LIBRAW");
     println!("cargo:rerun-if-changed=shim");
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
-    let root = std::env::var_os("LIGHTCRAFT_LIBRAW").map(PathBuf::from).unwrap_or_else(|| manifest.join("../../vendor/LibRaw-0.22.3"));
+    let root = std::env::var_os("LIGHTCRAFT_LIBRAW").map(PathBuf::from).unwrap_or_else(|| vendor_dir(&manifest, "LibRaw-0.22.3"));
     let target = std::env::var("TARGET").unwrap_or_default();
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let src = root.join("src");

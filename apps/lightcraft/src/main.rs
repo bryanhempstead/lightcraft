@@ -592,6 +592,13 @@ fn main() -> eframe::Result {
             None => logger.no_file(),
         }
     }
+    // a binary compiled where `vendor/` (gitignored: a git worktree has none) was missing renders raws on the fallback
+    // colour, several ΔE off Lightroom: say so in the log where the next "colours are off" report will look
+    if !lightcraft_engine::dng_sdk_available() {
+        log::warn!(
+            "built WITHOUT Adobe's DNG SDK: raw colour is the fallback, not Lightroom's. Rebuild with vendor/ present (tools/fetch-dng-sdk.sh, or LIGHTCRAFT_DNG_SDK=<main checkout>/vendor/dng_sdk_1_7_1)"
+        );
+    }
     let (prefs, prefs_warning, keep_prefs_file) = load_prefs(in_memory);
     // --library, else the library last opened from Settings, else the default location
     let library_dir = library_dir.or_else(|| {

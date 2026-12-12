@@ -377,6 +377,47 @@ fn a_photo_with_its_standard_preview_shows_it_as_the_final_picture_and_never_swa
     assert_eq!(h.app.loupe_shown.map(|s| s.0), Some(a));
 }
 
+/// The loupe's picture: its key, and its mean brightness (0..255, over the channels).
+fn main_picture(h: &Headless) -> (u64, f64) {
+    let t = h.app.renderer.textures.get(&Slot::Main).expect("the loupe's texture");
+    let px = t.pixels.as_ref().expect("its pixels");
+    let sum: u64 = px.pixels.iter().map(|c| u64::from(c.r()) + u64::from(c.g()) + u64::from(c.b())).sum();
+    (t.key, sum as f64 / (3 * px.pixels.len().max(1)) as f64)
+}
+
+/// A photo shown from its standard preview is the final picture, but an edit made on it still changes what the loupe
+/// shows (Bryan 2026-12-12: "I can't edit"): the preview is of the old look, not a picture that holds on screen.
+#[test]
+fn an_edit_on_a_photo_shown_from_its_standard_preview_changes_the_loupe() {
+    let (mut h, a, edge) = photo_with_its_preview_left_behind();
+    for _ in 0..2 {
+        h.app.run("library.previous", json!({})).expect("library.previous");
+        h.step();
+    }
+    assert_eq!(active(&h), a);
+    assert!(h.step_until(T, |h| h.app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == a && t.quick.is_none())));
+    assert!(h.settle(T), "{}", h.app.renderer.diagnose());
+    let (key0, mean0) = main_picture(&h);
+    assert!(h.app.session.standard_ready(a, true, edge), "it was shown from its standard preview");
+    for ev in [1.5, -1.5] {
+        h.app.run("develop.set", json!({"values": {"light.exposure": ev}})).expect("develop.set");
+        let before = main_picture(&h).0;
+        assert!(
+            h.step_until(T, |h| h.app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == a && t.quick.is_none() && t.key != before)),
+            "the loupe takes the edited render ({ev} EV): {}",
+            h.app.renderer.diagnose()
+        );
+        assert!(h.settle(T), "{}", h.app.renderer.diagnose());
+        let (key, mean) = main_picture(&h);
+        assert_ne!(key, key0);
+        if ev > 0.0 {
+            assert!(mean > mean0 + 10.0, "+1.5 EV is brighter on screen: {mean0:.1} -> {mean:.1}");
+        } else {
+            assert!(mean < mean0 - 10.0, "-1.5 EV is darker on screen: {mean0:.1} -> {mean:.1}");
+        }
+    }
+}
+
 #[test]
 fn an_edit_or_a_resize_makes_the_standard_preview_no_preview_of_the_picture() {
     let (mut h, a, edge) = photo_with_its_preview_left_behind();

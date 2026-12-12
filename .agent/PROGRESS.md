@@ -1,5 +1,19 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-12 14:10 — side session: raw colour back (Adobe SDK build), 865 guessed Leica lenses cleared, logo/panel toggle swapped — LIVE (restarted)
+- CAUSE of "colours off / editing like JPEGs": the 12:02 install was built in worktree lc-export-scope with no vendor/ →
+  no DNG SDK (nm lc_dng=0) → fallback raw colour (ΔE vs CR 3.8–3.95 Sony/Leica vs 0.8–0.95 with SDK). Source unchanged
+  (SDK build of HEAD byte-identical to 12-07). Reinstalled from main (lc_dng=1, LibRaw 539 syms), re-signed A0E1C347
+  (team 2KR9UH9BK9). Guard: build.rs vendor_dir() finds the main checkout's vendor/ from a worktree + startup log warning
+  + AGENTS gotcha (check `nm -U <bin> | grep -c lc_dng` > 0 before installing). Old binary kept in scratchpad.
+- Re-signing makes macOS re-ask removable-volume access: renders hang in open() until Bryan clicks Allow.
+- Lens guesses: the 11-29 lens-groups batch (A=Elmarit 21, B=Heliar 15) was wrong on some shots (L1004325 "21mm").
+  Bryan: clear them ALL. 865 photos (exiftool: every file "not selected") → photo.setLens {lens:"", focal:0} one undo
+  step; backup Backups/2026-12-12 193203. 292 genuinely coded Elmarit-21 frames kept. setLens focal 0/null now clears.
+- Top bar: logo right after traffic lights, panel toggle after notes. (topbar.rs). Pre-existing failure:
+  tests_identity::plate_in_every_spot_shows_and_covers_no_control (Tl corner) — fails on HEAD before the change too.
+- CI: fmt fails on 13 files already unformatted on main (galleries/slideshow etc.), not touched here.
+
 ## 12-12 12:10 — side session: export follows the open folder + merge.src./not.edited. ticks + subfld. layout — LIVE (LC was closed after Mac restart: binary swapped + re-signed)
 - ecd5c8b25 (ff onto main from agent-export-scope): page exports exactly the selected folder (master = all subfolders);
   merge source raws out of grid/export by default (merge_find::source_frames: merge.into, merged-here groups, LR -Pano/-HDR

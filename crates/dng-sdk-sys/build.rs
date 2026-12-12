@@ -3,14 +3,33 @@
 //! or the target isn't a native desktop build, nothing is compiled and the crate's API reports
 //! "unavailable" (`cfg(lc_dng_sdk)` unset), so the rest of LightCraft builds and runs as before.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// `vendor/<name>` of this checkout; in a git worktree (whose `vendor/` is empty: it is gitignored) the main
+/// checkout's. A binary built without the SDK renders raws on the fallback colour (up to ΔE 4-8 off Lightroom), so
+/// the worktree must not silently build without it. (Same helper in `crates/libraw-sys/build.rs`.)
+fn vendor_dir(manifest: &Path, name: &str) -> PathBuf {
+    let here = manifest.join("../../vendor").join(name);
+    if here.is_dir() {
+        return here;
+    }
+    // a worktree's `.git` is a file: `gitdir: <main>/.git/worktrees/<name>`
+    if let Ok(t) = std::fs::read_to_string(manifest.join("../../.git"))
+        && let Some(g) = t.trim().strip_prefix("gitdir:")
+        && let Some(main) = Path::new(g.trim()).ancestors().nth(3)
+        && main.join("vendor").join(name).is_dir()
+    {
+        return main.join("vendor").join(name);
+    }
+    here
+}
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(lc_dng_sdk)");
     println!("cargo:rerun-if-env-changed=LIGHTCRAFT_DNG_SDK");
     println!("cargo:rerun-if-changed=shim");
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
-    let sdk = std::env::var_os("LIGHTCRAFT_DNG_SDK").map(PathBuf::from).unwrap_or_else(|| manifest.join("../../vendor/dng_sdk_1_7_1"));
+    let sdk = std::env::var_os("LIGHTCRAFT_DNG_SDK").map(PathBuf::from).unwrap_or_else(|| vendor_dir(&manifest, "dng_sdk_1_7_1"));
     let target = std::env::var("TARGET").unwrap_or_default();
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let source = sdk.join("dng_sdk/source");
