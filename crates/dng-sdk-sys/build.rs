@@ -24,6 +24,23 @@ fn vendor_dir(manifest: &Path, name: &str) -> PathBuf {
     here
 }
 
+/// A macOS release build without the SDK is what got installed twice (raws on the fallback colour): refuse it,
+/// unless `LIGHTCRAFT_ALLOW_NO_SDK` is set or this is CI. Build scripts may fail the build; runtime code never panics.
+fn refuse_silent_release(os: &str, what: &str, fix: &str) {
+    println!("cargo:rerun-if-env-changed=LIGHTCRAFT_ALLOW_NO_SDK");
+    println!("cargo:rerun-if-env-changed=CI");
+    if os == "macos"
+        && std::env::var("PROFILE").is_ok_and(|p| p == "release")
+        && std::env::var_os("LIGHTCRAFT_ALLOW_NO_SDK").is_none()
+        && std::env::var_os("CI").is_none()
+    {
+        eprintln!(
+            "\nerror: refusing to build a release LightCraft WITHOUT {what}: raws would render on the fallback colour, not Lightroom's.\n  Fix: run {fix}, or build from the main checkout (it has vendor/), or point the env var at an existing copy.\n  Deliberate no-SDK build: set LIGHTCRAFT_ALLOW_NO_SDK=1.\n"
+        );
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(lc_dng_sdk)");
     println!("cargo:rerun-if-env-changed=LIGHTCRAFT_DNG_SDK");
@@ -39,6 +56,7 @@ fn main() {
     }
     if !source.join("dng_color_spec.cpp").is_file() {
         println!("cargo:warning=Adobe DNG SDK not found at {} (run tools/fetch-dng-sdk.sh): building without it", sdk.display());
+        refuse_silent_release(&os, "Adobe's DNG SDK", "tools/fetch-dng-sdk.sh (or set LIGHTCRAFT_DNG_SDK=<dir of dng_sdk_1_7_1>)");
         return;
     }
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap_or_default());

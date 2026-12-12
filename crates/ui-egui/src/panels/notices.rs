@@ -8,6 +8,12 @@ use crate::LightcraftApp;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
+/// The notice shown once per launch when this binary was built without Adobe's DNG SDK (raws then render on
+/// the fallback colour, not Lightroom's). `available` is `lightcraft_engine::dng_sdk_available()`.
+pub fn sdk_notice(available: bool) -> Option<String> {
+    (!available).then(|| "LightCraft was built without Adobe's raw colour (DNG SDK). Raws won't match Lightroom. Rebuild before editing.".to_string())
+}
+
 /// Collect the library's settings-file warnings (each is shown once).
 pub fn logic(app: &mut LightcraftApp) {
     let new = app.session.take_library_warnings();
@@ -158,7 +164,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     if let Some(text) = app.notices.first().cloned() {
         let buttons = [("noticeOk", "OK", Choice::Ok)];
-        if window(ctx, "settings-notice", "Settings file problem", &text, &buttons).is_some() {
+        if window(ctx, "settings-notice", "Notice", &text, &buttons).is_some() {
             app.notices.remove(0);
         }
     }

@@ -126,3 +126,18 @@ fn damaged_settings_file_is_shown() {
     h.step();
     assert!(!has(&h, "button:noticeOk"));
 }
+
+#[test]
+fn build_without_dng_sdk_is_shown() {
+    assert!(crate::panels::notices::sdk_notice(true).is_none());
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Services { png: None, ..Default::default() });
+    app.notices.extend(crate::panels::notices::sdk_notice(false));
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.step();
+    h.step();
+    assert!(h.app.notices[0].contains("built without Adobe's raw colour"), "{:?}", h.app.notices);
+    assert!(has(&h, "button:noticeOk"));
+    click(&mut h, "button:noticeOk");
+    h.step();
+    assert!(h.app.notices.is_empty() && !has(&h, "button:noticeOk"));
+}

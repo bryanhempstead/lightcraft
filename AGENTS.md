@@ -131,11 +131,12 @@ Several Claude sessions work on LightCraft at the same time. So that none undoes
 - **Never revert, stash or reformat someone else's uncommitted changes** on main; commit only your own files.
 - **The installed app always serves 7980:** `~/Applications/LightCraft.app/Contents/Info.plist` has `LSEnvironment
   LIGHTCRAFT_CONTROL_PORT=7980` (added 12-01: Bryan reopens it from the Dock, and without the port the Monogram
-  console and agents' checks can't reach it). Replacing only the binary keeps it; re-sign after editing the plist.
+  console and agents' checks can't reach it). Replacing only the binary keeps it (`tools/install-app.sh` does); re-sign after editing the plist.
 - **Builds:** one cargo build at a time per session; with several sessions the Mac hit load 200 and every check took
   an hour. Delete your target dir when your branch is merged (disk is shared).
 
 ## Running and looking at the app
+- **Install into `~/Applications/LightCraft.app` ONLY with `tools/install-app.sh`** (main checkout only; `--dry-run` builds + checks and stops). It builds release, refuses a binary without the DNG SDK / LibRaw symbols, quits the app, backs up the old binary to `~/Library/Application Support/LightCraft/bin/lightcraft.prev`, copies, re-signs, reopens. Never `cp` a binary in by hand.
 - `cargo run --release -p lightcraft -- --control 7980` opens the desktop app with the JSON-lines control server (see `docs/control-protocol.md`).
 - **Never send OS-level synthetic input** (osascript/System Events keystrokes or clicks, `cliclick`, accessibility
   automation): it goes to whatever window is frontmost — the user's terminal or other apps. Drive LightCraft only
@@ -159,7 +160,7 @@ Several Claude sessions work on LightCraft at the same time. So that none undoes
 - Library backup over the control channel is a command: `engine.execute {"command": "library.backup"}` (there is no
   `library.backup` method). Run it before every restart.
 - Parallel agents: separate git worktrees and `CARGO_TARGET_DIR=target/agent-<name>`; each agent uses its **own control port** (pick one in 18000–19999, never the default 7980) and its own scratch subfolder (`<scratch>/<agent-name>/`) — never `rm -rf` shared paths; delete your target dir when done (disk is shared); keep every `Cargo.toml` valid at all times (the `crates/*` glob means one broken manifest breaks everyone).
-- **A binary built in a worktree used to have no Adobe DNG SDK / LibRaw → raw colour 3–8 ΔE off Lightroom (2026-12-12).** `vendor/` is gitignored, so a worktree has none; `crates/dng-sdk-sys` and `crates/libraw-sys` then built "without it" (a cargo *warning* only) and `adobe::enabled()` was false: Adobe Standard DCPs unused, raws on the fallback colour. The app installed 12-12 12:02 was built from the `lc-export-scope` worktree this way ("colours all off"); the same source built with the SDK is byte-identical to the good 12-07 build. The build scripts now find the main checkout's `vendor/` from a worktree (`vendor_dir`), and the app logs a warning at start when built without the SDK. Check any binary you install: `nm -U <bin> | grep -c lc_dng` must be > 0 (0 = no SDK); never install a build whose cargo output had "Adobe DNG SDK not found".
+- **A build without Adobe's DNG SDK / LibRaw renders raws on the fallback colour (ΔE 3–8 off Lightroom; installed twice, 2026-12-12).** `vendor/` is gitignored; worktree builds find the main checkout's (`vendor_dir` in both `*-sys` build.rs). A macOS *release* build with no SDK now fails at build time (`LIGHTCRAFT_ALLOW_NO_SDK=1` or `CI` set overrides), the app shows a notice on start if built without it, and `tools/install-app.sh` refuses such a binary (`nm -U <bin> | grep -c lc_dng` must be > 0).
 - Disk: `tools/clean-target.sh` runs daily at 5:00 (Bryan's crontab) and deletes target/ files no build has read in 3 days. Dev builds use `debug = "line-tables-only"` (deps: none) — target/debug had reached 100+ GB and filled the disk (2026-11-30). Don't turn full debug info back on in the shared profile; use `--config profile.dev.debug=true` in your own target dir if you need a debugger.
 - **Shortcuts page:** `docs/shortcuts.md` lists every menu and key, generated from `menus.rs`, the engine commands and the keymap defaults. Whenever you add, move or rebind a menu item or shortcut, run `cargo xtask shortcuts` and commit the page with it; the test `shortcuts_page_is_current` (part of `ci`) fails when it is stale.
 - Test corpora: `cargo xtask corpus --download` into `corpus/` (gitignored, CC0 only). Never commit media.

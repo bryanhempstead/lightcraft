@@ -695,6 +695,8 @@ fn main() -> eframe::Result {
             app.prepare(&cc.egui_ctx);
             app.integrated_titlebar = cfg!(target_os = "macos");
             app.notices.extend(prefs_warning);
+            // a build without Adobe's DNG SDK renders raws on the fallback colour: say so on screen, once per launch
+            app.notices.extend(lightcraft_ui_egui::panels::notices::sdk_notice(lightcraft_engine::dng_sdk_available()));
             // what's on disk now: only changes are written
             let writer = PrefsWriter {
                 path: if in_memory { None } else { prefs_path() },
