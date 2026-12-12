@@ -28,6 +28,23 @@ fn vendor_dir(manifest: &Path, name: &str) -> PathBuf {
     here
 }
 
+/// A macOS release build without the SDK is what got installed twice (raws on the fallback colour): refuse it,
+/// unless `LIGHTCRAFT_ALLOW_NO_SDK` is set or this is CI. Build scripts may fail the build; runtime code never panics.
+fn refuse_silent_release(os: &str, what: &str, fix: &str) {
+    println!("cargo:rerun-if-env-changed=LIGHTCRAFT_ALLOW_NO_SDK");
+    println!("cargo:rerun-if-env-changed=CI");
+    if os == "macos"
+        && std::env::var("PROFILE").is_ok_and(|p| p == "release")
+        && std::env::var_os("LIGHTCRAFT_ALLOW_NO_SDK").is_none()
+        && std::env::var_os("CI").is_none()
+    {
+        eprintln!(
+            "\nerror: refusing to build a release LightCraft WITHOUT {what}: raws would render on the fallback colour, not Lightroom's.\n  Fix: run {fix}, or build from the main checkout (it has vendor/), or point the env var at an existing copy.\n  Deliberate no-SDK build: set LIGHTCRAFT_ALLOW_NO_SDK=1.\n"
+        );
+        std::process::exit(1);
+    }
+}
+
 /// LibRaw's own source list (`Makefile.am` → `lib_libraw_a_SOURCES`).
 const FILES: &[&str] = &[
     "libraw_c_api",
@@ -127,6 +144,11 @@ fn main() {
     }
     if !src.join("libraw_c_api.cpp").is_file() {
         println!("cargo:warning=LibRaw not found at {} (run tools/fetch-libraw.sh): building without it", root.display());
+        refuse_silent_release(
+            &os,
+            "LibRaw",
+            "tools/fetch-libraw.sh (or set LIGHTCRAFT_LIBRAW=<LibRaw source dir>, or LIGHTCRAFT_NO_LIBRAW=1 on purpose)",
+        );
         return;
     }
     let mut cpp = cc::Build::new();
