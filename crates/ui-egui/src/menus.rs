@@ -315,6 +315,15 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("exportPage.locationMove", "Export Page: Move Location", None, ""),
     ("exportPage.locationUse", "Export Page: Use Location", None, ""),
     ("exportPage.export", "Export Page: Export Checked Photos", None, ""),
+    // LC-CLIENT-EMAIL: the clients. page (clients, email templates, the composer, the mail account)
+    ("view.clients", "Clients and Email…", None, "Window"),
+    ("clientsPage.close", "Clients: Close", None, ""),
+    ("clientsPage.tab", "Clients: Choose Tab", None, ""),
+    ("clientsPage.pick", "Clients: Pick Clients", None, ""),
+    ("clientsPage.template", "Clients: Choose Email Template", None, ""),
+    ("clientsPage.insertField", "Clients: Insert Merge Field", None, ""),
+    ("clientsPage.send", "Clients: Send Email", None, ""),
+    ("clientsPage.state", "Clients: State", None, ""),
     ("exportPage.again", "Export Page: Repeat a Recent Export", None, ""),
     ("exportPage.openFolder", "Export Page: Open Export Folder", None, ""),
     // LC-GALLERIES: the galleries. tab (LightCraft's own client galleries; engine: gallery.*)
@@ -707,6 +716,9 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         return Some(r);
     }
     if let Some(r) = crate::export_page::run_command(app, id, p) {
+        return Some(r);
+    }
+    if let Some(r) = crate::clients_page::run_command(app, id, p) {
         return Some(r);
     }
     if let Some(r) = crate::panels::order::run_command(app, id, p) {

@@ -416,6 +416,8 @@ pub struct Done {
     /// The online gallery the export made or updated: its name and link.
     pub gallery: Option<String>,
     pub link: Option<String>,
+    /// … and its id (what `email.clients.` composes for).
+    pub gallery_id: Option<String>,
 }
 
 /// What the page holds between frames (not saved; [`PagePrefs`] is).
@@ -1478,6 +1480,7 @@ fn open_folder(app: &mut LightcraftApp) -> Result<Value, String> {
 fn done_from(app: &mut LightcraftApp, dir: String, result: &Value) -> Done {
     let n = result["files"].as_array().map_or(0, |f| f.iter().filter(|f| f.get("path").is_some()).count());
     let g = result["package"]["galleries"].as_array().and_then(|a| a.iter().find(|g| g["part"] == "jpg")).cloned();
+    let gallery_id = g.as_ref().and_then(|g| g["gallery"].as_str()).map(str::to_string);
     let (gallery, link) = match g {
         Some(g) => {
             let link = g["gallery"]
@@ -1488,7 +1491,7 @@ fn done_from(app: &mut LightcraftApp, dir: String, result: &Value) -> Done {
         }
         None => (None, None),
     };
-    Done { dir, count: n, gallery, link }
+    Done { dir, count: n, gallery, link, gallery_id }
 }
 
 /// Each frame: when the export that started here is written, say where (`open.`).
@@ -2614,6 +2617,25 @@ fn go_card(app: &mut LightcraftApp, ui: &mut egui::Ui, sk: &Skin, st: &mut OptSt
                 if text_button(&mut row, "exportGalleryCopy", "copy.", false).on_hover_text(crate::i18n::tr("Copy the gallery's link")).clicked() {
                     ctx.copy_text(l);
                 }
+            }
+            // LC-CLIENT-EMAIL: write to the album's clients, with the gallery link as a card
+            let (r4, _) = ui.allocate_exact_size(vec2(iw, ROW_H), Sense::hover());
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(r4).layout(Layout::left_to_right(Align::Center)));
+            row.spacing_mut().item_spacing.x = 8.0;
+            let done = app.export_page.done.clone().filter(|_| app.export.is_none());
+            if text_button(&mut row, "exportEmailClients", "email.clients.", false)
+                .on_hover_text(crate::i18n::tr("Email this gallery to the album's clients: the template for the shoot, the link and the cover card"))
+                .clicked()
+            {
+                let p = json!({
+                    "tab": "email", "album": name,
+                    "galleryId": done.as_ref().and_then(|d| d.gallery_id.clone()),
+                    "link": done.as_ref().and_then(|d| d.link.clone()),
+                });
+                app.export_page.deferred.push(("view.clients", p));
+            }
+            if text_button(&mut row, "exportClients", "clients.", false).on_hover_text(crate::i18n::tr("The clients book")).clicked() {
+                app.export_page.deferred.push(("view.clients", json!({"tab": "clients"})));
             }
         }
     });

@@ -44,11 +44,19 @@ lightcraft-enhance = { workspace = true }
 # People (faces), AI culling criteria and natural-language search (models run natively only)
 lightcraft-vision = { workspace = true }
 lightcraft-denoise-core = { workspace = true }
+# email templates ({first_names} merge fields, {% if %}) and contacts imported from a vCard file
+minijinja = { version = "2", default-features = false, features = ["builtins", "custom_syntax", "serde", "std_collections"] }
+ical = { version = "0.11", default-features = false, features = ["vcard"] }
 
 # Map tiles over HTTPS (LR-MAP-MODULE; the web build fetches none)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# client email (LC-CLIENT-EMAIL): SMTP + MIME from lettre, the password in the system keychain
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "file-transport", "rustls", "ring", "webpki-roots"] }
 lightcraft-fetch = { workspace = true }
 candle-core = { workspace = true }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native"] }
 
 [features]
 # AI masks with SAM 3 (Object / Describe). Off for the web and CLI builds.

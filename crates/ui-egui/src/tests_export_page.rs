@@ -99,7 +99,7 @@ fn tile(id: u64) -> String {
     format!("exportTile:{id}")
 }
 
-fn set_out(h: &mut Headless, dir: &Path) {
+pub(crate) fn set_out(h: &mut Headless, dir: &Path) {
     let st = &mut h.app.export_page.opts;
     st.dir = dir.to_string_lossy().to_string();
     st.full_size = false;
@@ -369,7 +369,7 @@ fn export_page_spills_into_a_strip_when_the_window_is_narrow() {
     assert_eq!(h.app.ui.export_page.full, Some(crate::export_page::Pane::Sources));
 }
 
-fn keyworded(n: usize, tag: &str) -> (Headless, u64, Vec<u64>, crate::tests_library2::TempDir) {
+pub(crate) fn keyworded(n: usize, tag: &str) -> (Headless, u64, Vec<u64>, crate::tests_library2::TempDir) {
     let (mut s, a, mine, _b, _o) = library(n);
     s.execute("photo.setMeta", &json!({"ids": mine, "keywords": ["Wedding", "Lisbon"]})).unwrap();
     let dir = temp(tag);

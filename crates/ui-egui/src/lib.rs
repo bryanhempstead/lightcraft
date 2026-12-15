@@ -20,6 +20,20 @@ pub mod enhance;
 pub mod export_dialog;
 pub mod export_look;
 pub mod export_page;
+// LC-CLIENT-EMAIL: the clients. page (SMTP and the keychain are native only: the web build has an empty stand-in)
+#[cfg(not(target_arch = "wasm32"))]
+pub mod clients_page;
+#[cfg(target_arch = "wasm32")]
+pub mod clients_page {
+    #[derive(Default)]
+    pub struct ClientsPage {
+        pub open: bool,
+    }
+    pub fn show(_: &mut crate::LightcraftApp, _: &egui::Context) {}
+    pub fn run_command(_: &mut crate::LightcraftApp, _: &str, _: &serde_json::Value) -> Option<Result<serde_json::Value, String>> {
+        None
+    }
+}
 pub mod export_sets;
 pub mod export_task;
 pub mod eyedropper;
@@ -92,6 +106,9 @@ mod tests_cameras;
 mod tests_capture_time;
 #[cfg(test)]
 mod tests_classic;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_clients_page;
 #[cfg(test)]
 mod tests_clock;
 #[cfg(test)]
@@ -389,6 +406,8 @@ pub struct LightcraftApp {
     pub slideshow: panels::slideshow::SlideshowRuntime,
     /// The export. tab (LC-EXPORT-PAGE): the checked photos, the source, the options in hand.
     pub export_page: export_page::Runtime,
+    /// LC-CLIENT-EMAIL: the clients. page (an overlay).
+    pub clients_page: clients_page::ClientsPage,
     /// The Loupe's video playback (LR-VID-PLAY).
     pub video: video_ui::VideoView,
     /// Per-catalog-revision caches of library-wide results the panels show every frame
@@ -641,6 +660,7 @@ impl LightcraftApp {
             galleries: Default::default(),
             slideshow: Default::default(),
             export_page: Default::default(),
+            clients_page: Default::default(),
             video: Default::default(),
             canvas_rect: None,
             image_rect: None,
@@ -1636,6 +1656,7 @@ impl LightcraftApp {
         quick_look::show(self, &ctx);
         panels::notices::show(self, &ctx);
         panels::dialogs::show(self, &ctx);
+        clients_page::show(self, &ctx);
         sequences::show(self, &ctx);
         panels::library_problem::show(self, &ctx);
         fixnotes::show(self, &ctx);

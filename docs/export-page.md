@@ -40,7 +40,7 @@ Several can be ticked; their keywords, once each and without duplicating the pho
 ## Online gallery and locations
 
 `online gallery.` is the Album Package with the jpg part and its gallery ticked, named after the source; when the export ends
-the gallery's name and link show next to `open.` (`copy.` copies the link). A same-named gallery is updated, not made twice.
+the gallery's name and link show next to `open.` (`copy.` copies the link). A same-named gallery is updated, not made twice. Under it, `email.clients.` opens the composer for that gallery (the album's clients, the shoot's template, the link as a cover card; [client-email.md](client-email.md)) and `clients.` opens the book.
 
 The quick locations bar: `save.` keeps the export folder as a chip named after the folder's last part; right-click renames it
 (LightCraft's label only: the folder on disk keeps its name) or removes it; drag to reorder; a click makes it the export folder.
