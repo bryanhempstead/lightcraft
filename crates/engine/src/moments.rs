@@ -54,7 +54,7 @@ use crate::export::MomentsExport;
 // ---------------------------------------------------------------- tunables
 
 /// A gap this long on the union timeline ends a shoot day (offsets are found per day).
-const SESSION_GAP: i64 = 8 * 3600;
+pub(crate) const SESSION_GAP: i64 = 8 * 3600;
 /// The widest clock error looked for (a wrong time zone, a 12 h mix-up).
 const MAX_LAG: i64 = 12 * 3600;
 /// A body needs this many photos in a day to get an offset estimate.
@@ -130,6 +130,13 @@ pub struct State {
     /// The set the grid's list was last ordered by ([`Session::moment_runs`] reads it).
     pub last: Option<Arc<MomentSet>>,
     cache: Option<(u64, Arc<MomentSet>)>,
+    /// The automatic set, the signature of the layouts laid over it and the result ([`Session::moment_set`]).
+    pub(crate) layered: Option<(Arc<MomentSet>, u64, Arc<MomentSet>)>,
+    /// The signature of the hand edits as of an edit sequence number ([`Session::moments_layout_sig`]).
+    pub(crate) layout_seen: Option<(u64, u64)>,
+    /// `moment-presets.json` of the session (tests; else the settings folder) and, with no library on disk, the presets kept in memory.
+    pub presets_file: Option<std::path::PathBuf>,
+    pub(crate) presets_mem: Vec<crate::moments_edit::Preset>,
     vocab: Option<Option<Arc<Vec<(String, Vec<f32>)>>>>,
     /// Cheap look signatures of the photos the search index has no embedding for.
     pub looks: Arc<Looks>,
@@ -242,6 +249,10 @@ pub struct Clusters {
     pub labels: Vec<String>,
     /// Whether looks took part (otherwise time alone found the groups, and no offset was searched).
     pub visual: bool,
+    /// The kind of detail shot ([`DETAIL_KINDS`]) of each input shot, empty for a photo that is not one: a photo is a detail
+    /// shot when its best prompt is a `details:` one or it sits in a `details` group (parallel to the input shots; empty
+    /// when nothing could name them).
+    pub kinds: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -535,10 +546,47 @@ pub fn cluster_labelled(shots: &[Shot<'_>], ncams: usize, pins: &[Option<i64>], 
     out.visual = shots.iter().any(|s| s.emb.is_some());
     match phased_groups(shots, &out.corrected, vocab) {
         Some((groups, labels)) if !groups.is_empty() => {
+            out.kinds = detail_kinds(shots, &groups, &labels, vocab);
             out.moments = groups;
             out.labels = labels;
         }
         _ => out.moments = groups_of(shots, &out.corrected),
+    }
+    out
+}
+
+/// The detail kind of every shot (see [`Clusters::kinds`]): the best `details:` prompt when it beats every other prompt, or
+/// the best one at all when the shot is in a group named `details`.
+fn detail_kinds(shots: &[Shot<'_>], groups: &[Vec<usize>], labels: &[String], vocab: &[(String, Vec<f32>)]) -> Vec<String> {
+    let mut out = vec![String::new(); shots.len()];
+    let Some(dim) = dominant_dim(shots).filter(|d| *d != crate::look::LOOK_DIM) else { return out };
+    let entries: Vec<(&str, &[f32])> = vocab.iter().filter(|(_, v)| v.len() == dim).map(|(n, v)| (n.as_str(), v.as_slice())).collect();
+    if !entries.iter().any(|(n, _)| n.starts_with(DETAILS_PREFIX)) {
+        return out;
+    }
+    let in_details: std::collections::HashSet<usize> =
+        groups.iter().zip(labels).filter(|(_, l)| l.as_str() == "details").flat_map(|(g, _)| g.iter().copied()).collect();
+    for (i, shot) in shots.iter().enumerate() {
+        let Some(e) = shot.emb.filter(|e| e.len() == dim) else { continue };
+        let mut best_any: Option<(f32, &str)> = None;
+        let mut best_detail: Option<(f32, &str)> = None;
+        for (n, v) in &entries {
+            let d = dot(e, v);
+            if best_any.is_none_or(|b| d > b.0) {
+                best_any = Some((d, n));
+            }
+            if n.starts_with(DETAILS_PREFIX) && best_detail.is_none_or(|b| d > b.0) {
+                best_detail = Some((d, n));
+            }
+        }
+        let pick = match (best_any, best_detail) {
+            (Some((_, a)), Some((_, d))) if a.starts_with(DETAILS_PREFIX) => Some(d),
+            (_, Some((_, d))) if in_details.contains(&i) => Some(d),
+            _ => None,
+        };
+        if let (Some(name), Some(slot)) = (pick, out.get_mut(i)) {
+            *slot = name.get(DETAILS_PREFIX.len()..).unwrap_or("").to_string();
+        }
     }
     out
 }
@@ -680,9 +728,12 @@ const PHASE_TAU: f64 = 0.02;
 const SWITCH: f64 = 15.0;
 /// A phase does not run across a gap this long (seconds); inside it, runs of one phase are one group, gaps or not.
 pub const PHASE_GAP: i64 = 3600;
-/// Phases of fewer photos than a 45th of the stretch (at least 8) are absorbed by the neighbour they fit better.
-const SEG_SHARE: usize = 45;
+/// Phases of fewer photos than a 150th of the stretch (at least 8) are absorbed by the neighbour they fit better (a 45th
+/// swallowed the family and wedding-party portraits of a 1400 photo day into the ceremony beside them).
+const SEG_SHARE: usize = 150;
 const SEG_MIN: usize = 8;
+/// What the number of prompts of a phase costs it, per sqrt(2 ln n) (cosine units).
+const PROMPT_BIAS: f64 = 0.01;
 /// The guys / girls switch of one shooter while getting ready (nats).
 const GENDER_SWITCH: f64 = 10.0;
 
@@ -690,6 +741,9 @@ const GENDER_SWITCH: f64 = 10.0;
 fn phase_of(name: &str) -> Option<usize> {
     if name == GUYS || name == GIRLS {
         return Some(0);
+    }
+    if name.starts_with(DETAILS_PREFIX) {
+        return Some(1);
     }
     PHASES.iter().position(|p| *p == name)
 }
@@ -801,36 +855,53 @@ fn join_runs(segs: &mut Vec<(usize, usize, usize)>) {
     }
 }
 
-/// The order of a wedding day on the runs of one day. When the day has a ceremony, a run before it can't be `reception`
-/// (or a second start of the `ceremony`); after the first look or the ceremony nothing is `getting ready`. A run that
-/// breaks the order gets its best phase of the allowed ones (what its photos cost in each), and neighbours that come
-/// out alike are one run.
+/// The order of a wedding day on the runs of one day. The day's ceremony is its biggest `ceremony` run, and a first look its
+/// biggest `first look` run: a smaller run of either label before them (a room of dresses and robes that looks a little like
+/// an aisle) is not where the ceremony starts. Before the ceremony there is no reception; after the first look or the
+/// ceremony nothing is `getting ready`; after the ceremony starts there is no first look. A run that breaks the order gets
+/// its best phase of the allowed ones (what its photos cost in each), and neighbours that come out alike are one run.
 fn keep_day_order(day: &mut [Stretch], scored: &[Scored]) {
     const GETTING_READY: usize = 0;
     const FIRST_LOOK: usize = 2;
     const CEREMONY: usize = 3;
     const RECEPTION: usize = 7;
-    let first_of = |phases: &[usize]| -> Option<usize> {
-        day.iter().flat_map(|s| s.segs.iter().map(move |g| (s.lo + g.1, g.0))).filter(|(_, p)| phases.contains(p)).map(|(a, _)| a).min()
+    // every run of the day: (first position, size, phase)
+    let runs: Vec<(usize, usize, usize)> = day.iter().flat_map(|s| s.segs.iter().map(move |g| (s.lo + g.1, g.2 - g.1, g.0))).collect();
+    let biggest = |phase: usize| -> Option<(usize, usize)> {
+        runs.iter().filter(|r| r.2 == phase).max_by_key(|r| (r.1, std::cmp::Reverse(r.0))).map(|r| (r.0, r.1))
     };
-    let (ceremony, anchor) = (first_of(&[CEREMONY]), first_of(&[FIRST_LOOK, CEREMONY]));
+    let ceremony = biggest(CEREMONY);
+    // a ceremony run before the biggest one that is less than half of it is no start of the ceremony
+    let stray = |start: usize, size: usize| ceremony.is_some_and(|(c, n)| start < c && size * 2 < n);
+    // a first look after the ceremony began is no first look; one before it anchors the day
+    let first_look = biggest(FIRST_LOOK).filter(|(f, _)| ceremony.is_none_or(|(c, _)| *f < c));
+    let anchor = match (first_look.map(|f| f.0), ceremony.map(|c| c.0)) {
+        (Some(f), Some(c)) => Some(f.min(c)),
+        (f, c) => f.or(c),
+    };
     for st in day.iter_mut() {
         let lo = st.lo;
         for seg in st.segs.iter_mut() {
-            let start = lo + seg.1;
+            let (start, size) = (lo + seg.1, seg.2 - seg.1);
             let mut allowed = [true; NP];
-            if ceremony.is_some_and(|c| start < c) {
-                // (nor `ceremony`: the first ceremony run is where the ceremony starts)
-                for ph in [RECEPTION, CEREMONY] {
-                    if let Some(a) = allowed.get_mut(ph) {
-                        *a = false;
+            let mut forbid = |ph: usize| {
+                if let Some(a) = allowed.get_mut(ph) {
+                    *a = false;
+                }
+            };
+            if let Some((c, _)) = ceremony {
+                if start < c {
+                    forbid(RECEPTION);
+                    if stray(start, size) {
+                        forbid(CEREMONY);
                     }
                 }
+                if start > c {
+                    forbid(FIRST_LOOK);
+                }
             }
-            if anchor.is_some_and(|a| start > a)
-                && let Some(a) = allowed.get_mut(GETTING_READY)
-            {
-                *a = false;
+            if anchor.is_some_and(|a| start > a) {
+                forbid(GETTING_READY);
             }
             if allowed.get(seg.0).copied().unwrap_or(true) {
                 continue;
@@ -860,6 +931,15 @@ fn phased_groups(shots: &[Shot<'_>], at: &[i64], vocab: &[(String, Vec<f32>)]) -
     if entries.is_empty() {
         return None;
     }
+    // a phase with many prompts has more chances for one of them to score high: the expected best of n noisy scores grows
+    // with sqrt(2 ln n), taken off so that a phase isn't favoured for being described in more ways
+    let mut prompts = [0usize; NP];
+    for e in &entries {
+        if let Some(n) = prompts.get_mut(e.0) {
+            *n += 1;
+        }
+    }
+    let bias: [f64; NP] = std::array::from_fn(|p| PROMPT_BIAS * (2.0 * (prompts.get(p).copied().unwrap_or(1).max(1) as f64).ln()).sqrt());
     let time = |i: usize| at.get(i).copied().unwrap_or(0);
     let id = |i: usize| shots.get(i).map(|s| s.id).unwrap_or(PhotoId(0));
     let mut order: Vec<usize> = (0..shots.len()).collect();
@@ -884,6 +964,9 @@ fn phased_groups(shots: &[Shot<'_>], at: &[i64], vocab: &[(String, Vec<f32>)]) -
                 if is_girls {
                     girls = girls.max(d);
                 }
+            }
+            for (b, off) in best.iter_mut().zip(&bias) {
+                *b -= off;
             }
             // a phase with no prompt scores like nothing alike
             let floor = best.iter().copied().filter(|b| b.is_finite()).fold(f64::INFINITY, f64::min);
@@ -1014,18 +1097,33 @@ pub const SCENES: &[(&str, &str)] = &[
     ("guys getting ready", "a photo of a groom and groomsmen getting ready in suits"),
     ("guys getting ready", "a photo of a man putting on a tie or buttoning his jacket"),
     ("guys getting ready", "a photo of groomsmen laughing and drinking together before the wedding"),
+    ("guys getting ready", "a photo of a groom adjusting his cufflinks and bow tie"),
     ("girls getting ready", "a photo of a bride getting her hair and makeup done"),
     ("girls getting ready", "a photo of bridesmaids getting ready together in a room"),
     ("girls getting ready", "a photo of a bride putting on her wedding dress"),
     ("girls getting ready", "a photo of women in matching robes"),
-    ("details", "a close-up photo of wedding rings"),
-    ("details", "a close-up photo of wedding shoes, jewelry, perfume or an invitation"),
-    ("details", "a photo of a wedding dress hanging up"),
-    ("details", "a photo of flowers, a bouquet or wedding decor"),
-    ("details", "a photo of a table number, place cards and a welcome sign"),
+    ("girls getting ready", "a photo of a bride looking at herself in a mirror"),
+    // details: each prompt is a kind of detail shot (`details:<kind>`, see [`DETAIL_KINDS`])
+    ("details:rings", "a close-up photo of wedding rings"),
+    ("details:rings", "a macro photo of two wedding bands on a surface"),
+    ("details:dress", "a photo of a wedding dress hanging up"),
+    ("details:shoes", "a close-up photo of bridal shoes"),
+    ("details:accessories", "a close-up photo of jewelry, a veil, perfume or cufflinks"),
+    ("details:flowers", "a photo of a bridal bouquet"),
+    ("details:flowers", "a photo of flowers and greenery arrangements"),
+    ("details:decor", "a photo of flowers, a bouquet or wedding decor"),
+    ("details:decor", "a photo of a table number, place cards and a welcome sign"),
+    ("details:decor", "a photo of an empty wedding venue with decorated tables, centerpieces and flowers"),
+    ("details:decor", "a photo of candles, lights and wedding decor"),
+    ("details:invitation", "a photo of a wedding invitation and stationery"),
+    ("details:food", "a close-up photo of a wedding cake"),
+    ("details:food", "a photo of plated food and desserts at a wedding"),
+    ("details:food", "a photo of cocktails and drinks on a bar"),
     ("first look", "a photo of a groom seeing his bride for the first time"),
     ("first look", "a photo of a couple hugging before the wedding ceremony"),
     ("first look", "a photo of a bride and groom facing each other holding hands before the ceremony"),
+    ("first look", "a photo of a groom turning around to see his bride"),
+    ("first look", "a photo of a bride and groom crying and laughing as they see each other"),
     ("ceremony", "a photo of a wedding ceremony at the altar"),
     ("ceremony", "a photo of a bride walking down the aisle"),
     ("ceremony", "a photo of wedding guests seated waiting for the ceremony"),
@@ -1034,12 +1132,20 @@ pub const SCENES: &[(&str, &str)] = &[
     ("ceremony", "a photo of newlyweds walking back up the aisle as guests cheer"),
     ("family", "a posed family portrait at a wedding"),
     ("family", "a posed photo of the bride and groom with their parents and grandparents"),
+    ("family", "a posed group photo of relatives standing together"),
+    ("family", "a family portrait with children and grandparents outdoors"),
+    ("family", "a posed photo of the groom with his family"),
     ("wedding party", "a posed group photo of a bridal party and groomsmen"),
     ("wedding party", "bridesmaids and groomsmen standing in a line outdoors"),
+    ("wedding party", "a posed photo of the groom with his groomsmen"),
+    ("wedding party", "a posed photo of the bride with her bridesmaids"),
+    ("wedding party", "a group photo of friends posing together at a wedding"),
+    ("wedding party", "a portrait of a single groomsman or bridesmaid"),
     ("couple", "a posed portrait of a bride and groom"),
     ("couple", "a photo of a bride and groom posing together outdoors at sunset"),
     ("couple", "a romantic photo of a couple kissing"),
-    ("details", "a photo of an empty wedding venue with decorated tables, centerpieces and flowers"),
+    ("couple", "a portrait of a bride and groom walking together holding hands"),
+    ("couple", "a bride and groom embracing in a field or park"),
     ("reception", "a photo of wedding guests seated at round tables in a reception hall"),
     ("reception", "a photo of guests eating dinner at a reception"),
     ("reception", "a photo of newlyweds entering a wedding reception"),
@@ -1053,6 +1159,13 @@ pub const SCENES: &[(&str, &str)] = &[
     ("reception", "a photo of a couple leaving a wedding with sparklers"),
     ("reception", "a photo of guests mingling with drinks at a cocktail hour"),
 ];
+
+/// A prompt name `details:<kind>` is a detail shot of that kind; it counts for the `details` phase.
+pub const DETAILS_PREFIX: &str = "details:";
+
+/// The kinds of detail shot a photo can be told apart as (the `<kind>` of the `details:` prompts): the `details.` option
+/// combines them into one moment or splits chosen ones into moments of their own.
+pub const DETAIL_KINDS: &[&str] = &["rings", "dress", "shoes", "accessories", "flowers", "decor", "invitation", "food"];
 
 // ---------------------------------------------------------------- what a session makes of it
 
@@ -1085,7 +1198,7 @@ pub struct Camera {
 }
 
 /// One moment.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Moment {
     /// Stable while its first photo is: `m<id>`.
     pub key: String,
@@ -1095,8 +1208,15 @@ pub struct Moment {
     pub ids: Vec<PhotoId>,
     /// Photos per camera (index into [`MomentSet::cameras`]).
     pub cams: Vec<(usize, usize)>,
-    /// The guess (`getting ready`), empty when there is none.
+    /// The guess (`getting ready`), empty when there is none; a name the user gave once the day is edited.
     pub label: String,
+    /// The shoot day it belongs to (`2026-06-13`, the date of the day's first photo): what its edits are kept under.
+    pub day: String,
+    /// `details` / `details:<kind>` when the moment holds the detail shots (the `details.` option), else empty.
+    pub role: String,
+    /// Where it sits in the day, what the moments are ordered by: its start, until photos are moved into it from other
+    /// times (it keeps its place then).
+    pub at: i64,
 }
 
 impl Moment {
@@ -1106,17 +1226,64 @@ impl Moment {
     }
 }
 
+/// What the automatic grouping made of one photo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Info {
+    /// Index into [`MomentSet::cameras`].
+    pub cam: usize,
+    /// Index into [`PHASE_LABELS`] of the label of the group it was in ([`Info::NONE`]: unnamed).
+    pub phase: u8,
+    /// Index into [`DETAIL_KINDS`] ([`Info::NONE`]: not a detail shot).
+    pub kind: u8,
+}
+
+impl Info {
+    pub const NONE: u8 = u8::MAX;
+
+    /// The phase label (`getting ready`, `guys getting ready`…).
+    pub fn phase_name(&self) -> Option<&'static str> {
+        PHASE_LABELS.get(usize::from(self.phase)).copied()
+    }
+
+    /// The kind of detail shot.
+    pub fn kind_name(&self) -> Option<&'static str> {
+        DETAIL_KINDS.get(usize::from(self.kind)).copied()
+    }
+}
+
+/// The labels the automatic grouping names a group with: [`PHASES`], then the two sides of getting ready.
+pub const PHASE_LABELS: &[&str] = &[
+    "getting ready",
+    "details",
+    "first look",
+    "ceremony",
+    "family",
+    "wedding party",
+    "couple",
+    "reception",
+    "guys getting ready",
+    "girls getting ready",
+];
+
 /// Moments of a set of photos.
 #[derive(Clone, Debug, Default)]
 pub struct MomentSet {
+    /// The moments that hold photos, by start.
     pub moments: Vec<Moment>,
+    /// Moments of an edited day that hold none (added, or emptied by moving photos out), by start.
+    pub empty: Vec<Moment>,
+    /// What the automatic grouping made of each photo (its camera, the phase of its moment, its detail kind): what the
+    /// edits and the saved setups work from.
+    pub info: HashMap<PhotoId, Info>,
+    /// The days (`2026-06-13`) whose moments are edited by hand.
+    pub edited: Vec<String>,
     pub cameras: Vec<Camera>,
     /// Photos without a capture time (in no moment).
     pub untimed: Vec<PhotoId>,
     pub visual: bool,
-    of: HashMap<PhotoId, usize>,
+    pub(crate) of: HashMap<PhotoId, usize>,
     /// Corrected capture time (seconds) of each timed photo.
-    corrected: HashMap<PhotoId, i64>,
+    pub(crate) corrected: HashMap<PhotoId, i64>,
 }
 
 impl MomentSet {
@@ -1425,8 +1592,29 @@ impl Session {
             .collect()
     }
 
-    /// The moments of `ids` (any order), cached while the photos' times, the offsets and the search index stay as they are.
+    /// The moments of `ids` (any order) as the user has them: the automatic grouping ([`Session::moment_set_auto`]) with
+    /// the hand edits of each day ([`crate::moments_edit`]) laid over it. Cached while neither changes.
     pub fn moment_set(&mut self, ids: &[PhotoId]) -> Arc<MomentSet> {
+        let auto = self.moment_set_auto(ids);
+        let layouts = crate::moments_edit::layouts(&self.catalog);
+        if layouts.is_empty() {
+            return auto;
+        }
+        let sig = crate::moments_edit::layouts_sig(&layouts);
+        if let Some((a, s, set)) = &self.moments.layered
+            && *s == sig
+            && Arc::ptr_eq(a, &auto)
+        {
+            return set.clone();
+        }
+        let set = Arc::new(crate::moments_edit::apply(&auto, &layouts));
+        self.moments.layered = Some((auto, sig, set.clone()));
+        set
+    }
+
+    /// The automatic moments of `ids` (any order), cached while the photos' times, the offsets and the search index stay as
+    /// they are.
+    pub fn moment_set_auto(&mut self, ids: &[PhotoId]) -> Arc<MomentSet> {
         use std::hash::{Hash, Hasher};
         // whatever order the list came in, the same photos make the same moments
         let mut sorted: Vec<PhotoId> = ids.to_vec();
@@ -1516,6 +1704,8 @@ impl Session {
                 ids: m.iter().filter_map(|&i| shots.get(i).map(|s| s.id)).collect(),
                 cams: counts.into_iter().collect(),
                 label,
+                at: *tf,
+                ..Default::default()
             });
         }
         // each body's offset in the biggest day it appears in
@@ -1549,7 +1739,20 @@ impl Session {
                 of.insert(*id, n);
             }
         }
-        let set = Arc::new(MomentSet { moments, cameras, untimed, visual: found.visual, of, corrected });
+        // what the automatic grouping made of each photo
+        let mut info: HashMap<PhotoId, Info> = HashMap::new();
+        for (n, m) in found.moments.iter().enumerate() {
+            let label = found.labels.get(n).map_or("", String::as_str);
+            let phase = PHASE_LABELS.iter().position(|p| *p == label).map_or(Info::NONE, |p| p as u8);
+            for &i in m {
+                let Some(s) = shots.get(i) else { continue };
+                let kind = found.kinds.get(i).and_then(|k| DETAIL_KINDS.iter().position(|d| *d == k)).map_or(Info::NONE, |k| k as u8);
+                info.insert(s.id, Info { cam: s.cam, phase, kind });
+            }
+        }
+        let mut set = MomentSet { moments, cameras, untimed, visual: found.visual, of, corrected, info, ..Default::default() };
+        crate::moments_edit::mark_days(&mut set);
+        let set = Arc::new(set);
         self.moments.cache = Some((sig, set.clone()));
         set
     }

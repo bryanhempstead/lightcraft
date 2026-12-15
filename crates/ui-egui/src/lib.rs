@@ -181,6 +181,8 @@ mod tests_missing_badge;
 #[cfg(test)]
 mod tests_moments;
 #[cfg(test)]
+mod tests_moments_edit;
+#[cfg(test)]
 mod tests_monogram;
 #[cfg(test)]
 mod tests_multi_exposure;

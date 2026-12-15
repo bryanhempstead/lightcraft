@@ -25,7 +25,7 @@ fn shot(h: &mut Headless, name: &str) {
 
 /// The demo library as a wedding: six photos to a moment, the odd ones from the second shooter's camera, whose clock is
 /// 47 s ahead (the first moment at 2:00 pm on 13 June 2030, the next every half hour). Returns the ids, oldest first.
-fn wedding() -> (Headless, Vec<PhotoId>) {
+pub(crate) fn wedding() -> (Headless, Vec<PhotoId>) {
     let mut s = lightcraft_engine::Session::with_demo();
     let mut ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).collect();
     ids.sort();
@@ -51,7 +51,7 @@ fn runs(h: &Headless) -> Arc<Vec<DateRun>> {
     h.view.ctx.data(|d| d.get_temp::<(u64, bool, Arc<Vec<DateRun>>)>(egui::Id::new("moment-runs"))).expect("moment groups were drawn").2
 }
 
-fn widget(h: &Headless, id: &str) -> Option<egui::Rect> {
+pub(crate) fn widget(h: &Headless, id: &str) -> Option<egui::Rect> {
     h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r)
 }
 

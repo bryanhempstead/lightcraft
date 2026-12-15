@@ -188,6 +188,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     crate::missing::bar(app, ui);
     // moments.: each camera's clock against the main camera's
     crate::moments_ui::bar(app, ui);
+    crate::moments_ui::editor(app, ui);
     if app.session.source == lightcraft_engine::LibrarySource::Merges {
         // merges.: its own bar (with its kind. / confidence. / camera. drop-downs) and its own view
         // (each group a tile, a stacked wave of its frames); the filter bar doesn't apply to it
@@ -1227,6 +1228,19 @@ pub fn sequence_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, g
     }
 }
 
+/// An album's name with its folders in front (`Weddings / Erika`), for menus.
+fn album_path(c: &lightcraft_catalog::Catalog, a: &lightcraft_catalog::Album) -> String {
+    let mut parts = vec![a.name.clone()];
+    let mut parent = a.parent;
+    for _ in 0..8 {
+        let Some(p) = parent.and_then(|p| c.album(p)) else { break };
+        parts.push(p.name.clone());
+        parent = p.parent;
+    }
+    parts.reverse();
+    parts.join(" / ")
+}
+
 pub fn context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     if !app.session.selection.contains(id) {
         let _ = app.run("library.select", json!({"ids": [id.0]}));
@@ -1293,6 +1307,37 @@ pub fn context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         }
     });
+    // move.to.: the selected photos into a moment (while moments show) or an album (out of the one shown)
+    let moving = app.session.targets(&json!({})).len();
+    let mv = ui.menu_button(crate::i18n::tr("move.to."), |ui| {
+        if app.session.moments_active()
+            && let Some(key) = crate::moments_ui::move_menu(app, ui)
+        {
+            if let Err(e) = app.run("moments.move", json!({"to": key})) {
+                app.toast(ui.ctx(), e);
+            }
+            ui.close();
+        }
+        let albums: Vec<(u64, String)> =
+            app.session.catalog.albums().filter(|a| !a.folder && !a.is_smart()).map(|a| (a.id.0, album_path(&app.session.catalog, a))).collect();
+        if !albums.is_empty() {
+            if app.session.moments_active() {
+                ui.separator();
+            }
+            for (aid, name) in albums {
+                let r = ui.button(name);
+                crate::widgets::register(ui.ctx(), format!("menu:moveToAlbum-{aid}"), r.rect);
+                if r.clicked() {
+                    match app.run("album.movePhotos", json!({"to": aid})) {
+                        Ok(_) => app.toast(ui.ctx(), crate::i18n::tr_format!("Moved {n} photo{}", if moving == 1 { "" } else { "s" }, n = moving)),
+                        Err(e) => app.toast(ui.ctx(), e),
+                    }
+                    ui.close();
+                }
+            }
+        }
+    });
+    crate::widgets::register(ui.ctx(), "menu:moveTo", mv.response.rect);
     // in a (non-smart) album: take the selection out of it, or make this photo its cover
     if let lightcraft_engine::LibrarySource::Album(aid) = app.session.source
         && app.session.catalog.album(aid).is_some_and(|a| !a.folder && !a.is_smart())
