@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lightcraft_catalog::{Filter, PhotoId};
 use lightcraft_engine::LibrarySource;
-use lightcraft_engine::export::{ExportOptions, ExportService, ExportTo, Resize};
+use lightcraft_engine::export::{ExportOptions, ExportService, ExportTo, MomentFolders, Resize};
 use lightcraft_engine::moments::MomentFolder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -170,6 +170,9 @@ pub struct PagePrefs {
     pub recent: Vec<Recent>,
     /// The quick locations bar: saved destination folders, in his order.
     pub locations: Vec<Location>,
+    /// custom.order. per source (`album:<id>` …): the photos as he dragged them, kept when the order goes back to by.time.
+    /// and across restarts. Never the library grid's order.
+    pub custom: BTreeMap<String, lightcraft_engine::export_custom::CustomOrder>,
     pub dates_open: bool,
     /// Thumbnail size (points).
     pub tile: f32,
@@ -195,6 +198,7 @@ impl Default for PagePrefs {
             remembered: BTreeMap::new(),
             recent: Vec::new(),
             locations: Vec::new(),
+            custom: BTreeMap::new(),
             dates_open: true,
             tile: 120.0,
             merge_src: false,
@@ -235,6 +239,13 @@ impl PagePrefs {
         for l in &mut self.locations {
             l.path.truncate(4096);
             l.label = crate::export_sets::clean(&l.label).unwrap_or_else(|| folder_label(&l.path));
+        }
+        if self.custom.len() > 200 {
+            self.custom = std::mem::take(&mut self.custom).into_iter().take(200).collect();
+        }
+        self.custom.retain(|_, c| !c.is_default());
+        for c in self.custom.values_mut() {
+            c.sanitize();
         }
         self.recent.truncate(5);
         for r in &mut self.recent {
@@ -302,7 +313,12 @@ impl OptState {
         self.full_size = opts.resize.is_none() && ExportOptions::has_size_param(&v);
         self.resize = opts.resize.unwrap_or_default();
         self.limit_kb = opts.limit_kb.unwrap_or(0);
+        // (the custom order is kept per source, not in the saved options: what was in hand stays unless these carry one)
+        let custom = std::mem::take(&mut self.opts.moments.custom);
         self.opts = ExportOptions { extra_keywords: Vec::new(), ..opts };
+        if self.opts.moments.custom.is_default() {
+            self.opts.moments.custom = custom;
+        }
         if let Some(d) = v.get("dir").and_then(Value::as_str).filter(|d| !d.trim().is_empty()) {
             self.dir = d.to_string();
         }
@@ -452,6 +468,12 @@ pub struct Runtime {
     renaming: Option<String>,
     /// A quick location being renamed, and a chip being dragged.
     renaming_loc: Option<usize>,
+    /// The source on show has taken its own custom order (before that, there is nothing to save under it).
+    ready_source: bool,
+    /// The photos picked in the tree (custom.order.).
+    pub(crate) tree_picked: HashSet<u64>,
+    /// save.as.favourite.: the label being typed, once the box is open.
+    pub(crate) fav_label: Option<String>,
     /// The last export started from the page, once it is written.
     pub done: Option<Done>,
     started: Option<String>,
@@ -800,6 +822,7 @@ fn set_source(app: &mut LightcraftApp, key: &str, fresh: bool) -> Result<(), Str
     }
     // the source changed (not the first look): the file name and package start from its name
     let before = if app.export_page.source.is_empty() { app.ui.export_page.source.clone() } else { app.export_page.source.clone() };
+    sync_custom(app);
     app.export_page.source = key.to_string();
     app.export_page.src = None;
     app.export_page.anchor = None;
@@ -830,9 +853,26 @@ fn set_source(app: &mut LightcraftApp, key: &str, fresh: bool) -> Result<(), Str
             }
         }
     }
+    // custom.order.: this source's own (none: chronological)
+    app.export_page.opts.opts.moments.custom = app.ui.export_page.custom.get(key).cloned().unwrap_or_default();
+    app.export_page.ready_source = true;
     sync_root(app);
     persist(app);
     Ok(())
+}
+
+/// The custom order in hand goes to the saved prefs under the source on show (and out of them when there is none).
+fn sync_custom(app: &mut LightcraftApp) {
+    let key = app.export_page.source.clone();
+    if key.is_empty() || !app.export_page.ready_source {
+        return;
+    }
+    let live = app.export_page.opts.opts.moments.custom.clone();
+    if live.is_default() {
+        app.ui.export_page.custom.remove(&key);
+    } else if app.ui.export_page.custom.len() < 200 || app.ui.export_page.custom.contains_key(&key) {
+        app.ui.export_page.custom.insert(key, live);
+    }
 }
 
 /// The page opens (the tab was clicked, or the app started on it).
@@ -905,12 +945,17 @@ fn persist(app: &mut LightcraftApp) {
 
 /// Per frame: the options in hand are saved when they changed.
 fn persist_options(app: &mut LightcraftApp) {
-    let v = app.export_page.opts.value();
+    let mut v = app.export_page.opts.value();
     let s = serde_json::to_string(&v).unwrap_or_default();
     if s == app.export_page.options_json {
         return;
     }
     app.export_page.options_json = s;
+    sync_custom(app);
+    // (the custom order is saved per source in `custom`, not in the options)
+    if let Some(m) = v.get_mut("moments").and_then(Value::as_object_mut) {
+        m.remove("custom");
+    }
     let key = app.export_page.source.clone();
     if app.ui.export_page.remembered.contains_key(&key) {
         app.ui.export_page.remembered.insert(key, v.clone());
@@ -1086,6 +1131,8 @@ fn state_json(app: &LightcraftApp) -> Value {
         "full": app.ui.export_page.full,
         "photosFrac": app.ui.export_page.photos_frac,
         "sourcesFrac": app.ui.export_page.sources_frac,
+        "customOrder": rt.opts.opts.moments.custom.on,
+        "customSaved": rt.opts.opts.moments.custom.folders.iter().map(|f| f.ids.len()).sum::<usize>(),
     })
 }
 
@@ -1263,6 +1310,89 @@ pub fn run_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Resul
                 if !app.ui.export_page.sets.delete(id) {
                     return Err(format!("`{id}` is not one of your sets (a premade set is reset, not deleted)"));
                 }
+            }
+            "exportPage.order" => {
+                // {mode: custom|time}: custom.order. follows his arrangement; by.time. is chronological again, the arrangement
+                // kept (as Lightroom keeps a collection's User Order when its sort goes back to Capture Time)
+                let on = match p.get("mode").and_then(Value::as_str) {
+                    Some("custom") => true,
+                    Some("time") => false,
+                    _ => return Err("mode: custom or time".into()),
+                };
+                if on && !matches!(app.export_page.opts.opts.moments.folders, MomentFolders::Only | MomentFolders::Also) {
+                    return Err("custom.order. drags photos between the moment folders: choose by.moments. or both. first.".into());
+                }
+                app.export_page.opts.opts.moments.custom.on = on;
+                app.export_page.tree_picked.clear();
+                sync_custom(app);
+            }
+            "exportPage.treePick" => {
+                // {mode: replace|toggle|all|none, ids?}: the photos picked in the custom.order. tree (click, ⌘-click, ⇧-click,
+                // all., none.)
+                let ids = ids_param(p, "ids");
+                let picked = &mut app.export_page.tree_picked;
+                match p.get("mode").and_then(Value::as_str) {
+                    Some("none") => picked.clear(),
+                    Some("all") => {
+                        let all = app.export_page.checked_ids();
+                        let mx = app.export_page.opts.opts.moments.clone();
+                        let every: Vec<u64> = app.session.moment_arrangement(&all, &mx).into_iter().flat_map(|a| a.ids).map(|i| i.0).collect();
+                        app.export_page.tree_picked = every.into_iter().collect();
+                    }
+                    Some("toggle") => {
+                        for id in ids {
+                            if !picked.remove(&id) {
+                                picked.insert(id);
+                            }
+                        }
+                    }
+                    Some("replace") => *picked = ids.into_iter().collect(),
+                    _ => return Err("mode: replace, toggle, all or none".into()),
+                }
+                return Ok(json!({"picked": app.export_page.tree_picked.len()}));
+            }
+            "exportPage.orderClear" => {
+                // clr.: the arrangement is forgotten
+                app.export_page.opts.opts.moments.custom.clear();
+                app.export_page.tree_picked.clear();
+                sync_custom(app);
+            }
+            "exportPage.movePhotos" => {
+                // {ids: [photo ids], folder: a folder's key (`m12`, `no-time`) or its name, before?: a photo id}: drag photos
+                // to a folder, in front of a photo (none: the end)
+                let wanted: Vec<PhotoId> = ids_param(p, "ids").into_iter().map(PhotoId).collect();
+                if wanted.is_empty() {
+                    return Err("ids: the photos to move".into());
+                }
+                let folder = p.get("folder").and_then(Value::as_str).ok_or("folder: where to (its key or name)")?;
+                if !matches!(app.export_page.opts.opts.moments.folders, MomentFolders::Only | MomentFolders::Also) {
+                    return Err("Photos move between the moment folders: choose by.moments. or both. first.".into());
+                }
+                let before = p.get("before").and_then(Value::as_u64).map(PhotoId);
+                let all = app.export_page.checked_ids();
+                let mx = app.export_page.opts.opts.moments.clone();
+                let current: Vec<(String, Vec<PhotoId>)> =
+                    app.session.moment_arrangement(&all, &mx).into_iter().map(|a| (a.folder.key, a.ids)).collect();
+                let key = app
+                    .session
+                    .moment_arrangement(&all, &mx)
+                    .into_iter()
+                    .find(|a| a.folder.key == folder || a.folder.name == folder)
+                    .map(|a| a.folder.key)
+                    .ok_or_else(|| format!("`{folder}` is not one of the folders"))?;
+                let moved = app.export_page.opts.opts.moments.custom.move_photos(&current, &wanted, &key, before);
+                sync_custom(app);
+                app.export_page.touch();
+                return Ok(json!({"moved": moved}));
+            }
+            "exportPage.locationRepick" => {
+                // a saved folder that moved: the same label, a new folder
+                let i = location_index(app, p)?;
+                let path = p.get("path").and_then(Value::as_str).map(str::trim).filter(|d| !d.is_empty()).ok_or("path: the folder")?.to_string();
+                if let Some(l) = app.ui.export_page.locations.get_mut(i) {
+                    l.path = path;
+                }
+                return Ok(json!({"locations": app.ui.export_page.locations}));
             }
             "exportPage.locationSave" => {
                 let path = p.get("path").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| app.export_page.opts.dir.trim().to_string());
@@ -2467,14 +2597,22 @@ fn dest_card(app: &mut LightcraftApp, ui: &mut egui::Ui, sk: &Skin, st: &mut Opt
                 egui::TextEdit::singleline(&mut buf).hint_text(crate::i18n::tr("a name for this folder (the folder itself isn't renamed)")),
             );
             register(row.ctx(), "field:exportLocName", r.rect);
+            // (the box takes the keyboard when it opens)
+            let fid = egui::Id::new(("export-loc-name-focus", i));
+            if !ctx.data(|d| d.get_temp::<bool>(fid)).unwrap_or(false) {
+                r.request_focus();
+                ctx.data_mut(|d| d.insert_temp(fid, true));
+            }
             let ok = text_button(&mut row, "exportLocNameOk", "ok.", false).clicked()
                 || (r.lost_focus() && row.input(|i| i.key_pressed(egui::Key::Enter)));
             if ok {
                 cmds.push(("exportPage.locationRename", json!({"index": i, "label": buf})));
                 app.export_page.renaming_loc = None;
+                ctx.data_mut(|d| d.remove_temp::<bool>(fid));
             } else {
                 if text_button(&mut row, "exportLocNameCancel", "cancel.", false).clicked() {
                     app.export_page.renaming_loc = None;
+                    ctx.data_mut(|d| d.remove_temp::<bool>(fid));
                 }
                 app.export_page.inputs.insert("loc".into(), buf);
             }
@@ -2584,7 +2722,7 @@ fn go_card(app: &mut LightcraftApp, ui: &mut egui::Ui, sk: &Skin, st: &mut OptSt
             row.spacing_mut().item_spacing.x = 8.0;
             let msg = format!("done · {} file{}", d.count, if d.count == 1 { "" } else { "s" });
             row.label(egui::RichText::new(msg).font(t.font(12.5)).color(t.text));
-            if text_button(&mut row, "exportPageOpen", "open.", false).on_hover_text(crate::i18n::tr("Show the folder")).clicked()
+            if text_button(&mut row, "exportPageOpen", "show.in.finder.", false).on_hover_text(crate::i18n::tr("Show the folder in Finder")).clicked()
                 && let Err(e) = app.run("exportPage.openFolder", json!({}))
             {
                 app.toast(&ctx, e);
@@ -2593,6 +2731,43 @@ fn go_card(app: &mut LightcraftApp, ui: &mut egui::Ui, sk: &Skin, st: &mut OptSt
             text_line(ui, left, &first, t.font(12.0), t.text_label, "exportFirstFile");
         }
         online_gallery(app, ui, Rect::from_min_size(pos2(r2.right() - GO_W, r2.top()), vec2(GO_W, ROW_H)), st);
+        // right after an export: keep its folder as a favourite (a label of his own, the folder's name to start with)
+        if app.export.is_none()
+            && let Some(d) = app.export_page.done.clone().filter(|d| !d.dir.trim().is_empty())
+        {
+            let known = app.ui.export_page.locations.iter().find(|l| l.path == d.dir).map(|l| l.label.clone());
+            let (rf, _) = ui.allocate_exact_size(vec2(iw, ROW_H), Sense::hover());
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rf).layout(Layout::left_to_right(Align::Center)));
+            row.spacing_mut().item_spacing.x = 8.0;
+            if let Some(label) = known {
+                row.label(egui::RichText::new(format!("★ favourite: {label}")).font(t.font(12.0)).color(t.text_label));
+                register(row.ctx(), "label:exportFavouriteSaved", rf);
+            } else if let Some(mut buf) = app.export_page.fav_label.take() {
+                let r = row.add_sized(
+                    [(rf.width() - 150.0).max(80.0), ROW_H],
+                    egui::TextEdit::singleline(&mut buf).hint_text(crate::i18n::tr("a name for this favourite")),
+                );
+                register(row.ctx(), "field:exportFavouriteName", r.rect);
+                if row.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::new("export-fav-fresh"))).unwrap_or(false) {
+                    r.request_focus();
+                }
+                let ok = text_button(&mut row, "exportFavouriteOk", "ok.", false).clicked()
+                    || (r.lost_focus() && row.input(|i| i.key_pressed(egui::Key::Enter)));
+                if ok {
+                    app.export_page.deferred.push(("exportPage.locationSave", json!({"path": d.dir, "label": buf})));
+                } else if text_button(&mut row, "exportFavouriteCancel", "cancel.", false).clicked() {
+                    // dropped
+                } else {
+                    app.export_page.fav_label = Some(buf);
+                }
+            } else if text_button(&mut row, "exportFavouriteSave", "save.as.favourite.", false)
+                .on_hover_text(crate::i18n::tr("Keep this folder as a quick location, with a name of your own"))
+                .clicked()
+            {
+                app.export_page.fav_label = Some(folder_label(&d.dir));
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("export-fav-fresh"), true));
+            }
+        }
         // the gallery it makes: its name, and its link once made
         let gallery_name = st.opts.package.as_ref().filter(|p| p.jpg && p.gallery_jpg).map(|p| p.folder_name());
         if let Some(name) = gallery_name {
@@ -2646,7 +2821,8 @@ fn moment_tree(app: &mut LightcraftApp, ctx: &egui::Context, mx: &lightcraft_eng
 }
 
 /// The files each folder gets (what an opened folder lists), kept for a moment while nothing that names them changes.
-fn moment_files(app: &mut LightcraftApp, ctx: &egui::Context, opts: &ExportOptions) -> Arc<Vec<(String, Vec<String>)>> {
+type FileList = Arc<Vec<(String, Vec<(PhotoId, String)>)>>;
+fn moment_files(app: &mut LightcraftApp, ctx: &egui::Context, opts: &ExportOptions) -> FileList {
     use std::hash::{Hash, Hasher};
     let ids = app.export_page.checked_ids();
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2656,13 +2832,13 @@ fn moment_files(app: &mut LightcraftApp, ctx: &egui::Context, opts: &ExportOptio
     let sig = h.finish();
     let key = egui::Id::new("export-moment-files");
     let now = ctx.input(|i| i.time);
-    if let Some((s, at, list)) = ctx.data(|d| d.get_temp::<(u64, f64, Arc<Vec<(String, Vec<String>)>>)>(key))
+    if let Some((s, at, list)) = ctx.data(|d| d.get_temp::<(u64, f64, FileList)>(key))
         && s == sig
         && now - at < 2.0
     {
         return list;
     }
-    let list = Arc::new(lightcraft_engine::export::moment_file_preview(&mut app.session, &ids, opts));
+    let list = Arc::new(lightcraft_engine::export::moment_file_list(&mut app.session, &ids, opts));
     ctx.data_mut(|d| d.insert_temp(key, (sig, now, list.clone())));
     list
 }
@@ -2765,9 +2941,58 @@ fn folder_layout(app: &mut LightcraftApp, ui: &mut egui::Ui, sk: &Skin, s: &mut 
                 Some(d) => std::path::Path::new(&d).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(d),
                 None => "next to the originals".into(),
             };
+            // custom.order.: by.time. / custom.order. like Lightroom's sort choice (the dragged order stays saved when it goes back
+            // to time), clr. forgets it; all. / none. pick the listed photos
+            let custom = s.opts.moments.custom.on;
+            let saved = s.opts.moments.custom.folders.iter().any(|f| !f.ids.is_empty());
+            let mut cmds: Vec<(&'static str, Value)> = Vec::new();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if text_button(ui, "exportOrderTime", "by.time.", !custom)
+                    .on_hover_text(crate::i18n::tr("Chronological, by corrected capture time"))
+                    .clicked()
+                {
+                    cmds.push(("exportPage.order", json!({"mode": "time"})));
+                }
+                if text_button(ui, "exportOrderCustom", "custom.order.", custom)
+                    .on_hover_text(crate::i18n::tr("Drag photos inside a folder or to another one: the files are numbered in that order"))
+                    .clicked()
+                {
+                    cmds.push(("exportPage.order", json!({"mode": "custom"})));
+                }
+                if custom {
+                    if text_button(ui, "exportOrderAll", "all.", false).clicked() {
+                        cmds.push(("exportPage.treePick", json!({"mode": "all"})));
+                    }
+                    if text_button(ui, "exportOrderNone", "none.", false).clicked() {
+                        cmds.push(("exportPage.treePick", json!({"mode": "none"})));
+                    }
+                }
+                if saved && text_button(ui, "exportOrderClear", "clr.", false).on_hover_text(crate::i18n::tr("Forget the dragged order")).clicked() {
+                    cmds.push(("exportPage.orderClear", json!({})));
+                }
+            });
+            if custom {
+                ui.label(
+                    egui::RichText::new(crate::i18n::tr("open a folder, then drag photos (⌘ ⇧ pick several) in it or onto another folder"))
+                        .font(t.font(12.0))
+                        .color(t.text_dim),
+                );
+            }
             let opened = ctx.data(|d| d.get_temp::<TreeState>(egui::Id::new("export-tree-state"))).is_some_and(|st| !st.open.is_empty());
-            let files = if opened { moment_files(app, &ctx, s.opts) } else { Arc::default() };
-            paint_tree(ui, sk, &root, &mut s.opts.moments, &list, &files, app.export_page.checked_ids().len());
+            let files: FileList = if opened { moment_files(app, &ctx, s.opts) } else { Arc::default() };
+            let picked = app.export_page.tree_picked.clone();
+            cmds.extend(paint_tree(
+                ui,
+                sk,
+                &root,
+                &mut s.opts.moments,
+                &list,
+                &files,
+                app.export_page.checked_ids().len(),
+                custom.then_some(&picked),
+            ));
+            app.export_page.deferred.extend(cmds);
         }
         if s.opts.moments.on() && !s.opts.metadata.is_full() {
             ui.label(
@@ -3247,6 +3472,17 @@ struct TreeState {
     rename: Option<(String, String)>,
     /// The name box takes the keyboard on its first frame.
     fresh: bool,
+    /// custom.order.: the photos being dragged (ids, in tree order).
+    drag: Option<Vec<u64>>,
+}
+
+/// Where a photo being dragged can land in the tree.
+#[derive(Clone, Copy)]
+enum DropOn {
+    /// Folder `i`'s own line: at the end of it.
+    Folder(usize),
+    /// File `k` of folder `i`'s files (photo `id`): in front of it, or (lower half) after it.
+    File(usize, usize, u64),
 }
 
 /// A line of the tree under the main folder.
@@ -3272,20 +3508,22 @@ fn paint_tree(
     root: &str,
     mx: &mut lightcraft_engine::export::MomentsExport,
     list: &[MomentFolder],
-    files: &[(String, Vec<String>)],
+    files: &[(String, Vec<(PhotoId, String)>)],
     n: usize,
-) {
+    picked: Option<&HashSet<u64>>,
+) -> Vec<(&'static str, Value)> {
     let t = sk.t;
     let ctx = ui.ctx().clone();
+    let mut cmds: Vec<(&'static str, Value)> = Vec::new();
     let sid = egui::Id::new("export-tree-state");
     let mut st: TreeState = ctx.data(|d| d.get_temp(sid)).unwrap_or_default();
     let pitch = 24.0;
     // the lines: the folders (the first few, or all), each followed by its files when it is open
     let cut = list.len() > TREE_ROWS;
     let shown = if st.all || !cut { list.len() } else { TREE_ROWS };
-    let no_files: Vec<String> = Vec::new();
+    let no_files: Vec<(PhotoId, String)> = Vec::new();
     let opened = st.open.clone();
-    let files_of = |i: usize| -> &[String] {
+    let files_of = |i: usize| -> &[(PhotoId, String)] {
         let open = list.get(i).filter(|f| opened.contains(&f.key));
         open.and_then(|f| files.iter().find(|(d, _)| *d == f.name)).map_or(no_files.as_slice(), |(_, v)| v.as_slice())
     };
@@ -3305,6 +3543,14 @@ fn paint_tree(
     if cut {
         rows.push(if st.all { TreeRow::Less } else { TreeRow::More(list.len() - shown) });
     }
+    // every listed photo, top to bottom (what a ⇧-click runs over)
+    let flat: Vec<u64> = rows
+        .iter()
+        .filter_map(|r| match r {
+            TreeRow::File(i, k) => files_of(*i).get(*k).map(|(id, _)| id.0),
+            _ => None,
+        })
+        .collect();
     let body_h = rows.len().clamp(1, TREE_MAX_ROWS) as f32 * pitch;
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0 + pitch + body_h), Sense::hover());
     register(ui.ctx(), "label:exportMomentTree", r);
@@ -3329,13 +3575,14 @@ fn paint_tree(
     let body = Rect::from_min_max(pos2(r.left() + 1.0, r.top() + 10.0 + pitch), pos2(r.right() - 1.0, r.top() + 10.0 + pitch + body_h));
     if list.is_empty() {
         p.text(pos2(x + 24.0, body.top() + pitch / 2.0), Align2::LEFT_CENTER, crate::i18n::tr("no photos checked"), t.font(12.0), t.text_dim);
-        return;
+        return cmds;
     }
     let line = Stroke::new(1.0, t.text_dim.gamma_multiply(0.55));
     p.line_segment([pos2(x, cy0 + 10.0), pos2(x, body.top())], line);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(Layout::top_down(Align::Min)));
     child.spacing_mut().item_spacing = vec2(0.0, 0.0);
     let last = rows.len().saturating_sub(1);
+    let mut targets: Vec<(Rect, DropOn)> = Vec::new();
     egui::ScrollArea::vertical().id_salt("export-tree-scroll").max_height(body_h).auto_shrink([false, false]).show(&mut child, |ui| {
         let p = ui.painter().clone();
         for (ri, row) in rows.iter().enumerate() {
@@ -3359,6 +3606,9 @@ fn paint_tree(
                     let Some(f) = list.get(*i) else { continue };
                     let open = st.open.contains(&f.key);
                     let renaming = st.rename.as_ref().is_some_and(|(k, _)| *k == f.key);
+                    if whole && picked.is_some() {
+                        targets.push((rr, DropOn::Folder(*i)));
+                    }
                     let hot = ui.rect_contains_pointer(rr) || renaming;
                     if hot {
                         p.rect_filled(rr.shrink2(vec2(6.0, 1.0)), CornerRadius::same(4), t.hover.gamma_multiply(0.5));
@@ -3433,11 +3683,49 @@ fn paint_tree(
                     }
                 }
                 TreeRow::File(i, k) => {
-                    let Some(name) = files_of(*i).get(*k) else { continue };
+                    let Some((pid, name)) = files_of(*i).get(*k) else { continue };
                     let sub = x + ICON_X;
                     let end = ri + 1 >= rows.len() || !matches!(rows.get(ri + 1), Some(TreeRow::File(..) | TreeRow::FilesMore(_)));
                     p.line_segment([pos2(sub, rr.top()), pos2(sub, if end { cy } else { rr.bottom() })], line);
                     p.line_segment([pos2(sub, cy), pos2(sub + 12.0, cy)], line);
+                    let hit = Rect::from_min_max(pos2(sub + 14.0, rr.top() + 1.0), pos2(right + 6.0, rr.bottom() - 1.0));
+                    if let Some(picked) = picked {
+                        // custom.order.: click = this one, ⌘-click = add / remove, ⇧-click = the run from the last click; drag = move
+                        // every picked photo (a drag from one that isn't picked picks it alone first)
+                        let resp = ui.interact(hit, egui::Id::new(("export-file", pid.0)), Sense::click_and_drag());
+                        let mine = picked.contains(&pid.0);
+                        if mine {
+                            p.rect_filled(hit, CornerRadius::same(4), accent.gamma_multiply(0.28));
+                        } else if resp.hovered() {
+                            p.rect_filled(hit, CornerRadius::same(4), t.hover.gamma_multiply(0.5));
+                        }
+                        if resp.drag_started() {
+                            let set: Vec<u64> = if mine { flat.iter().copied().filter(|f| picked.contains(f)).collect() } else { vec![pid.0] };
+                            if !mine {
+                                cmds.push(("exportPage.treePick", json!({"ids": [pid.0], "mode": "replace"})));
+                            }
+                            st.drag = Some(set);
+                        } else if resp.clicked() {
+                            let mode = crate::panels::grid::pick_mode(ui.input(|inp| inp.modifiers));
+                            let run = |a: u64| -> Option<Vec<u64>> {
+                                let (x0, x1) = (flat.iter().position(|f| *f == a)?, flat.iter().position(|f| *f == pid.0)?);
+                                flat.get(x0.min(x1)..=x0.max(x1)).map(<[u64]>::to_vec)
+                            };
+                            let anchor = ctx.data(|d| d.get_temp::<u64>(egui::Id::new("export-tree-anchor")));
+                            match (mode, anchor.and_then(run)) {
+                                ("range", Some(ids)) => cmds.push(("exportPage.treePick", json!({"ids": ids, "mode": "replace"}))),
+                                ("toggle", _) => cmds.push(("exportPage.treePick", json!({"ids": [pid.0], "mode": "toggle"}))),
+                                _ => cmds.push(("exportPage.treePick", json!({"ids": [pid.0], "mode": "replace"}))),
+                            }
+                            if mode != "range" || anchor.is_none() {
+                                ctx.data_mut(|d| d.insert_temp(egui::Id::new("export-tree-anchor"), pid.0));
+                            }
+                        }
+                        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, mine, name));
+                        if whole {
+                            targets.push((hit, DropOn::File(*i, *k, pid.0)));
+                        }
+                    }
                     let g = crate::export_look::fit_end(&p, name, t.font(11.5), t.text_label, (right - (sub + 20.0)).max(40.0));
                     p.galley(pos2(sub + 20.0, cy - g.size().y / 2.0), g, t.text_label);
                     register(
@@ -3478,8 +3766,58 @@ fn paint_tree(
                 }
             }
         }
+        // custom.order.: a photo (or several) on its way: where it would land, and the drop
+        if let Some(dragged) = st.drag.clone() {
+            let ptr = ui.input(|inp| inp.pointer.latest_pos());
+            let down = ui.input(|inp| inp.pointer.primary_down());
+            let accent_line = Stroke::new(2.0, accent);
+            let spot = ptr.and_then(|pp| targets.iter().find(|(r, _)| r.contains(pp)).map(|(r, on)| (*r, *on, pp)));
+            // (folder key, in front of this photo) and where the mark goes
+            let drop: Option<(String, Option<u64>)> = spot.and_then(|(r, on, pp)| match on {
+                DropOn::Folder(i) => {
+                    p.rect_stroke(r.shrink2(vec2(6.0, 1.0)), CornerRadius::same(4), accent_line, StrokeKind::Inside);
+                    list.get(i).map(|f| (f.key.clone(), None))
+                }
+                DropOn::File(i, k, id) => {
+                    if dragged.contains(&id) {
+                        return None;
+                    }
+                    let after = pp.y >= r.center().y;
+                    let y = if after { r.bottom() } else { r.top() };
+                    p.line_segment([pos2(r.left(), y), pos2(r.right(), y)], accent_line);
+                    let before = if after { files_of(i).get(k + 1).map(|(n, _)| n.0) } else { Some(id) };
+                    list.get(i).map(|f| (f.key.clone(), before))
+                }
+            });
+            if let Some(pp) = ptr {
+                // near the top or bottom edge the tree scrolls by itself
+                if pp.y < body.top() + 18.0 {
+                    ui.scroll_with_delta(vec2(0.0, 8.0));
+                } else if pp.y > body.bottom() - 18.0 {
+                    ui.scroll_with_delta(vec2(0.0, -8.0));
+                }
+                let label = format!("{} photo{}.", dragged.len(), if dragged.len() == 1 { "" } else { "s" });
+                let lp = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("export-drag-ghost")));
+                let g = lp.layout_no_wrap(label, t.font(12.0), t.text);
+                let box_r = Rect::from_min_size(pp + vec2(14.0, 14.0), g.size() + vec2(16.0, 8.0));
+                lp.rect(box_r, 6.0, t.button, Stroke::new(1.0, accent), StrokeKind::Inside);
+                lp.galley(box_r.min + vec2(8.0, 4.0), g, t.text);
+                ui.ctx().request_repaint();
+            }
+            if !down {
+                if let Some((folder, before)) = drop {
+                    let mut q = json!({"ids": dragged, "folder": folder});
+                    if let Some(b) = before {
+                        q["before"] = json!(b);
+                    }
+                    cmds.push(("exportPage.movePhotos", q));
+                }
+                st.drag = None;
+            }
+        }
     });
     ctx.data_mut(|d| d.insert_temp(sid, st));
+    cmds
 }
 
 /// What a row of the where. section says: where the files go (the folder itself is in the card above), and what happens
@@ -3675,7 +4013,7 @@ fn saved_folders(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: Rect, st: &m
                     let ink = if here && t.tools_accent.is_some() { crate::theme::text_on(fill) } else { t.text };
                     ui.painter().galley(pos2(r.left() + 10.0, r.center().y - g.size().y / 2.0), g, ink);
                     let tip = match &problem {
-                        Some(why) => format!("⚠ {why}"),
+                        Some(why) => format!("⚠ {why} Click to pick the folder again."),
                         None => l.path.clone(),
                     };
                     let resp = resp.on_hover_text(tip);
@@ -3685,13 +4023,28 @@ fn saved_folders(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: Rect, st: &m
                         && (pos.x < r.left() - 10.0 || pos.x > r.right() + 10.0)
                     {
                         dragged = Some((i, pos.x));
+                    } else if resp.double_clicked() {
+                        app.export_page.renaming_loc = Some(i);
+                        app.export_page.inputs.insert("loc".into(), l.label.clone());
                     } else if resp.clicked() {
-                        cmds.push(("exportPage.locationUse", json!({"index": i})));
+                        // a folder that is gone is picked again (same label); one that is there is used
+                        let repick = problem.is_some().then(|| app.services.pick_folder.as_mut().and_then(|f| f())).flatten();
+                        match repick {
+                            Some(d) => cmds.push(("exportPage.locationRepick", json!({"index": i, "path": d}))),
+                            None if problem.is_some() && app.services.pick_folder.is_some() => {}
+                            None => cmds.push(("exportPage.locationUse", json!({"index": i}))),
+                        }
                     }
                     resp.context_menu(|ui| {
                         if ui.button(crate::i18n::tr("Rename…")).clicked() {
                             app.export_page.renaming_loc = Some(i);
                             app.export_page.inputs.insert("loc".into(), l.label.clone());
+                            ui.close();
+                        }
+                        if app.services.pick_folder.is_some() && ui.button(crate::i18n::tr("Re-pick folder…")).clicked() {
+                            if let Some(d) = app.services.pick_folder.as_mut().and_then(|f| f()) {
+                                cmds.push(("exportPage.locationRepick", json!({"index": i, "path": d})));
+                            }
                             ui.close();
                         }
                         if ui.button(crate::i18n::tr("Remove")).clicked() {

@@ -941,6 +941,7 @@ pub(crate) fn location_to(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut St
         ExportTo::SpecificFolder => {
             if folder_row {
                 row(ui, "Folder:", |ui| folder_field(app, ui, s.dir));
+                favourites(app, ui, s);
             }
         }
         ExportTo::ChooseLater => {
@@ -956,6 +957,30 @@ pub(crate) fn location_to(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut St
             row(ui, "Folder:", |ui| ui.label(egui::RichText::new(short_path(&d)).color(t.text_label)));
         }
     }
+}
+
+/// Favourites: the folders saved on the export. page as quick chips, with the labels he gave them (a folder that is gone shows
+/// ⚠ and its reason; it stays a full-strength chip). Click = export there.
+pub(crate) fn favourites(app: &mut LightcraftApp, ui: &mut egui::Ui, s: &mut State<'_>) {
+    let locs = app.ui.export_page.locations.clone();
+    if locs.is_empty() {
+        return;
+    }
+    row(ui, "Favourites:", |ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+        ui.horizontal_wrapped(|ui| {
+            for (i, l) in locs.iter().enumerate() {
+                let problem = crate::export_page::location_problem(app, &l.path);
+                let here = s.dir.trim() == l.path;
+                let label = if problem.is_some() { format!("⚠ {}", l.label) } else { l.label.clone() };
+                let tip = problem.clone().unwrap_or_else(|| l.path.clone());
+                if crate::widgets::text_button(ui, &format!("exportFav-{i}"), &label, here).on_hover_text(tip).clicked() {
+                    *s.dir = l.path.clone();
+                    s.opts.export_to = ExportTo::SpecificFolder;
+                }
+            }
+        });
+    });
 }
 
 /// Put in Subfolder, Add to This Catalog and Existing Files.

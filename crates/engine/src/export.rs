@@ -824,12 +824,15 @@ pub struct MomentsExport {
     /// `subfld.` (Bryan, 2026-12-12): how the real subfolders are laid out (names, order, combined, moved).
     #[serde(skip_serializing_if = "crate::export_layout::SubLayout::is_default")]
     pub layout: crate::export_layout::SubLayout,
+    /// `custom.order.` (Bryan, 2026-12-15): his own order of the photos and the folder each is in, instead of time.
+    #[serde(skip_serializing_if = "crate::export_custom::CustomOrder::is_default")]
+    pub custom: crate::export_custom::CustomOrder,
 }
 
 impl MomentsExport {
     /// Moment order applies (a folder per moment needs it).
     pub fn on(&self) -> bool {
-        self.order || matches!(self.folders, MomentFolders::Only | MomentFolders::Also)
+        self.order || matches!(self.folders, MomentFolders::Only | MomentFolders::Also) || (self.custom.on && !self.subfolders())
     }
 
     /// The folders are the real subfolders of the master folder ([`MomentFolders::Subfolders`]).
@@ -852,7 +855,7 @@ impl MomentsExport {
     /// `v` as written in a request: `{order?: bool, folders?: none|only|also|subfolders, num?, time?, count?: bool, names?: {key: name},
     /// layout?: {root?, names?, parents?, into?, order?}}`.
     pub fn validate(cmd: &str, v: &serde_json::Value) -> crate::Result<()> {
-        const KEYS: [&str; 7] = ["order", "folders", "num", "time", "count", "names", "layout"];
+        const KEYS: [&str; 8] = ["order", "folders", "num", "time", "count", "names", "layout", "custom"];
         let bad = |m: String| crate::cmd::bad(cmd, m);
         let Some(o) = v.as_object() else {
             return Err(
@@ -872,6 +875,9 @@ impl MomentsExport {
         }
         if let Some(l) = o.get("layout") {
             crate::export_layout::SubLayout::validate(cmd, l)?;
+        }
+        if let Some(c) = o.get("custom") {
+            crate::export_custom::CustomOrder::validate(cmd, c)?;
         }
         if let Some(n) = o.get("names") {
             let ok = n
@@ -2896,6 +2902,16 @@ fn video_file_name(file_name: &str, path: &str, format: crate::video::VideoForma
 /// folder in its tree is opened. Photos with no capture time are in `no-time`; a folder with nothing (its photos are
 /// videos left out) has none.
 pub fn moment_file_preview(session: &mut crate::Session, ids: &[lightcraft_catalog::PhotoId], o: &ExportOptions) -> Vec<(String, Vec<String>)> {
+    moment_file_list(session, ids, o).into_iter().map(|(folder, files)| (folder, files.into_iter().map(|(_, name)| name).collect())).collect()
+}
+
+/// [`moment_file_preview`] with the photo each file is made from, in the order the export writes them (the export page's
+/// tree drags these around with `custom.order.`).
+pub fn moment_file_list(
+    session: &mut crate::Session,
+    ids: &[lightcraft_catalog::PhotoId],
+    o: &ExportOptions,
+) -> Vec<(String, Vec<(lightcraft_catalog::PhotoId, String)>)> {
     if !o.moments.on() && !o.moments.subfolders() {
         return Vec::new();
     }
@@ -2904,7 +2920,7 @@ pub fn moment_file_preview(session: &mut crate::Session, ids: &[lightcraft_catal
     let total = order.len();
     let numbered = moment_numbered(o, o.moments.on());
     let o = numbered.as_ref().unwrap_or(o);
-    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    let mut out: Vec<(String, Vec<(lightcraft_catalog::PhotoId, String)>)> = Vec::new();
     for (i, id) in order.iter().enumerate() {
         let (Some(p), Some(slot)) = (session.catalog.photo(*id), plan.slots.get(id)) else { continue };
         let mut name = o.file_name_in(p, i + 1, total);
@@ -2914,8 +2930,8 @@ pub fn moment_file_preview(session: &mut crate::Session, ids: &[lightcraft_catal
             name = video_file_name(&name, path, o.video.format);
         }
         match out.last_mut().filter(|(f, _)| *f == slot.folder) {
-            Some((_, files)) => files.push(name),
-            None => out.push((slot.folder.clone(), vec![name])),
+            Some((_, files)) => files.push((*id, name)),
+            None => out.push((slot.folder.clone(), vec![(*id, name)])),
         }
     }
     out

@@ -1154,3 +1154,289 @@ fn export_page_v2_is_classic_with_related_fields_side_by_side() {
     look(&mut h, "exportui/v2-7-keywords-open.png");
     crate::tests_spacing_export_page::audit(&mut h, "v2 keywords open");
 }
+
+// ------------------------------------------------------------------------------- custom order and favourites
+
+/// The photos of each moment folder as the export would write them now.
+fn arrangement(h: &mut Headless) -> Vec<Vec<u64>> {
+    let (ids, mx) = (h.app.export_page.checked_ids(), h.app.export_page.opts.opts.moments.clone());
+    h.app.session.moment_arrangement(&ids, &mx).into_iter().map(|a| a.ids.into_iter().map(|i| i.0).collect()).collect()
+}
+
+/// Drag the photo row `from` to `(x, y)`.
+fn drag_row(h: &mut Headless, from: &str, to: (f32, f32)) {
+    h.step();
+    h.step();
+    let r = h.request("ui.dragWidget", json!({"id": from, "toX": to.0, "toY": to.1, "steps": 12}), T);
+    assert_eq!(r["ok"], true, "{from}: {r}");
+    for _ in 0..6 {
+        h.step();
+    }
+    settle(h);
+}
+
+fn centre(h: &mut Headless, id: &str) -> (f32, f32) {
+    let r = widget(h, id).unwrap_or_else(|| panic!("no widget {id}"));
+    ((r[0] + r[2] / 2.0) as f32, (r[1] + r[3] / 2.0) as f32)
+}
+
+/// A page on 20 photos in five moments of four, `by.moments.`, the tree's first three folders open.
+fn custom_page(tag: &str, size: egui::Vec2) -> (Headless, crate::tests_library2::TempDir) {
+    let dir = temp(tag);
+    let mut h = headless(looks_library(20));
+    h.size = size;
+    h.app.run("view.export", json!({})).unwrap();
+    settle(&mut h);
+    set_out(&mut h, &dir.0.join("Smith Wedding"));
+    click(&mut h, "button:exportMomentFolders-1");
+    (h, dir)
+}
+
+#[test]
+fn export_page_custom_order_drags_photos_within_and_between_folders_and_is_kept() {
+    let (mut h, _dir) = custom_page("export-page-custom", egui::vec2(1600.0, 1000.0));
+    let chrono = arrangement(&mut h);
+    assert_eq!(chrono.len(), 5);
+    assert!(widget(&mut h, "button:exportOrderCustom").is_some() && widget(&mut h, "button:exportOrderTime").is_some());
+    assert!(widget(&mut h, "button:exportOrderAll").is_none(), "all. / none. are for custom.order.");
+    click(&mut h, "button:exportOrderCustom");
+    assert!(h.app.export_page.opts.opts.moments.custom.on);
+    for i in 0..3 {
+        click(&mut h, &format!("button:exportFolderOpen-{i}"));
+    }
+    assert!(widget(&mut h, "button:exportOrderAll").is_some() && widget(&mut h, "button:exportOrderNone").is_some());
+    assert_eq!(arrangement(&mut h), chrono, "turning it on changes nothing until a photo is dragged");
+
+    // drag the first photo of folder 1 to below the third (it lands in front of the fourth)
+    let to = centre(&mut h, "label:exportFolderFile-0-2");
+    drag_row(&mut h, "label:exportFolderFile-0-0", (to.0, to.1 + 7.0));
+    let a = arrangement(&mut h);
+    assert_eq!(a[0], [chrono[0][1], chrono[0][2], chrono[0][0], chrono[0][3]], "{a:?}");
+    assert_eq!(a[1..], chrono[1..], "the others are as they were");
+
+    // a photo dragged onto another folder goes to the end of it
+    let folder0 = centre(&mut h, "label:exportFolderLabel-0");
+    drag_row(&mut h, "label:exportFolderFile-1-0", folder0);
+    let a = arrangement(&mut h);
+    assert_eq!(a[0].last(), Some(&chrono[1][0]), "{a:?}");
+    assert_eq!(a[1], chrono[1][1..], "and left its own folder");
+
+    // two picked photos (click, ⌘-click) travel together, in the order they had
+    click(&mut h, "label:exportFolderFile-1-0");
+    click_with(&mut h, "label:exportFolderFile-1-1", true, false);
+    assert_eq!(h.app.export_page.tree_picked.len(), 2);
+    let folder2 = centre(&mut h, "label:exportFolderLabel-2");
+    drag_row(&mut h, "label:exportFolderFile-1-0", folder2);
+    let b = arrangement(&mut h);
+    assert_eq!(b[2][4..], [chrono[1][1], chrono[1][2]], "{b:?}");
+    assert_eq!(b[1], chrono[1][3..]);
+    // ⇧-click runs from the last click; none. / all.
+    h.app.run("exportPage.treePick", json!({"mode": "none"})).unwrap();
+    assert!(h.app.export_page.tree_picked.is_empty());
+    click(&mut h, "button:exportOrderAll");
+    assert_eq!(h.app.export_page.tree_picked.len(), 20);
+    click(&mut h, "button:exportOrderNone");
+    assert!(h.app.export_page.tree_picked.is_empty());
+    click(&mut h, "label:exportFolderFile-2-0");
+    click_with(&mut h, "label:exportFolderFile-2-2", false, true);
+    assert_eq!(h.app.export_page.tree_picked.len(), 3, "the run between the two clicks");
+
+    // the export numbers the files in that order, and the page lists the same names
+    let o = h.app.export_page.opts.opts.clone();
+    let ids = h.app.export_page.checked_ids();
+    let listed = lightcraft_engine::export::moment_file_list(&mut h.app.session, &ids, &o);
+    let order: Vec<u64> = listed.iter().flat_map(|(_, l)| l.iter().map(|(i, _)| i.0)).collect();
+    assert_eq!(order, b.concat(), "files in his order");
+    assert!(listed[0].1[0].1.starts_with("001-"), "{:?}", listed[0].1[0]);
+
+    // kept per source: by.time. is chronological again, custom.order. brings it back; a restart too
+    click(&mut h, "button:exportOrderTime");
+    assert_eq!(arrangement(&mut h), chrono);
+    assert!(h.app.ui.export_page.custom.values().any(|c| !c.folders.is_empty()), "the dragged order stays saved");
+    click(&mut h, "button:exportOrderCustom");
+    assert_eq!(arrangement(&mut h), b);
+    let ui: crate::UiState = serde_json::from_str(&serde_json::to_string(&h.app.ui).unwrap()).unwrap();
+    let session = std::mem::replace(&mut h.app.session, lightcraft_engine::Session::with_demo());
+    let mut n = headless(session);
+    n.app.ui = ui.sanitized();
+    n.app.ui.view = ViewMode::Export;
+    settle(&mut n);
+    assert!(n.app.export_page.opts.opts.moments.custom.on, "on again after a restart");
+    assert_eq!(arrangement(&mut n), b);
+    // the library's grid order is untouched, and clr. forgets the order
+    click(&mut n, "button:exportOrderClear");
+    assert_eq!(arrangement(&mut n), chrono);
+    assert!(n.app.ui.export_page.custom.is_empty());
+}
+
+#[test]
+fn export_page_old_settings_without_custom_order_or_favourite_labels_still_load() {
+    let old: crate::export_page::PagePrefs = serde_json::from_value(json!({
+        "source": "all",
+        "locations": [{"path": "/Users/me/Pictures/Weddings 2026"}, {"path": "/Volumes/Work/Prints", "label": "Prints"}],
+    }))
+    .unwrap();
+    let old = old.sanitized();
+    assert!(old.custom.is_empty());
+    assert_eq!(old.locations[0].label, "Weddings 2026", "no label: named after the folder");
+    assert_eq!(old.locations[1].label, "Prints");
+    // labels and the custom order round-trip
+    let mut p = old.clone();
+    p.locations[0].label = "Client weddings".into();
+    p.custom.insert(
+        "album:3".into(),
+        lightcraft_engine::export_custom::CustomOrder {
+            on: true,
+            folders: vec![lightcraft_engine::export_custom::CustomFolder { key: "m1".into(), ids: vec![5, 4] }],
+        },
+    );
+    let back: crate::export_page::PagePrefs = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+    assert_eq!(back.sanitized(), p);
+}
+
+#[test]
+fn export_page_save_as_favourite_after_an_export_then_rename_reorder_and_repick() {
+    let (mut h, _dir) = custom_page("export-page-favourite", egui::vec2(1600.0, 1000.0));
+    click(&mut h, "button:exportMomentFolders-0");
+    let out = _dir.0.join("Smith Wedding");
+    assert!(widget(&mut h, "button:exportFavouriteSave").is_none(), "nothing to save before an export");
+    click(&mut h, "button:exportPageGo");
+    let t0 = std::time::Instant::now();
+    while h.app.export.is_some() && t0.elapsed() < std::time::Duration::from_secs(240) {
+        h.step();
+    }
+    settle(&mut h);
+    assert!(h.app.export_page.done.is_some());
+    assert!(widget(&mut h, "button:exportPageOpen").is_some(), "show.in.finder.");
+    assert!(h.view.texts().iter().any(|(t, ..)| t == "show.in.finder."));
+    // save.as.favourite.: a label box, the folder's name to start with
+    click(&mut h, "button:exportFavouriteSave");
+    assert!(widget(&mut h, "field:exportFavouriteName").is_some());
+    assert_eq!(h.app.export_page.fav_label.as_deref(), Some("Smith Wedding"));
+    request(&mut h, "ui.key", json!({"key": "a", "cmd": true}));
+    request(&mut h, "ui.text", json!({"text": "Smith — finals"}));
+    click(&mut h, "button:exportFavouriteOk");
+    let locs = h.app.ui.export_page.locations.clone();
+    assert_eq!(locs.len(), 1);
+    assert_eq!(locs[0].label, "Smith — finals");
+    assert_eq!(locs[0].path, out.to_string_lossy());
+    assert!(widget(&mut h, "label:exportFavouriteSaved").is_some(), "it says it is a favourite now");
+    assert!(widget(&mut h, "chip:exportLoc-0").is_some(), "a chip in the quick locations bar");
+    // the export dialog's Favourites chips use the same labels (the dialog reads the same prefs)
+    h.app.run("exportPage.locationSave", json!({"path": _dir.0.join("Prints").to_string_lossy(), "label": "Prints"})).unwrap();
+    h.app.run("exportPage.locationMove", json!({"index": 1, "to": 0})).unwrap();
+    assert_eq!(h.app.ui.export_page.locations.iter().map(|l| l.label.as_str()).collect::<Vec<_>>(), ["Prints", "Smith — finals"]);
+    // a double-click on a chip renames it (the folder is not touched)
+    settle(&mut h);
+    let c = centre(&mut h, "chip:exportLoc-1");
+    h.advance_time(1.0);
+    h.step();
+    request(&mut h, "ui.click", json!({"x": c.0, "y": c.1, "count": 2}));
+    settle(&mut h);
+    assert!(widget(&mut h, "field:exportLocName").is_some(), "the name box");
+    request(&mut h, "ui.key", json!({"key": "a", "cmd": true}));
+    request(&mut h, "ui.text", json!({"text": "Finals"}));
+    request(&mut h, "ui.key", json!({"key": "enter"}));
+    settle(&mut h);
+    assert_eq!(h.app.ui.export_page.locations[1].label, "Finals");
+    assert!(out.is_dir());
+    // a folder that is gone: ⚠ and a way to pick it again, label kept
+    let gone = _dir.0.join("Unplugged");
+    h.app.run("exportPage.locationSave", json!({"path": gone.to_string_lossy(), "label": "Drive A"})).unwrap();
+    settle(&mut h);
+    assert!(crate::export_page::location_problem(&h.app, &gone.to_string_lossy()).is_some());
+    assert!(h.view.texts().iter().any(|(t, ..)| t == "⚠ Drive A"), "a full-strength chip with ⚠");
+    let again = _dir.0.join("Replug");
+    std::fs::create_dir_all(&again).unwrap();
+    h.app.run("exportPage.locationRepick", json!({"index": 2, "path": again.to_string_lossy()})).unwrap();
+    assert_eq!(h.app.ui.export_page.locations[2].label, "Drive A");
+    assert_eq!(h.app.ui.export_page.locations[2].path, again.to_string_lossy());
+    settle(&mut h);
+    assert!(h.view.texts().iter().any(|(t, ..)| t == "Drive A"), "no longer ⚠");
+    assert!(h.app.run("exportPage.locationRepick", json!({"index": 9, "path": "/x"})).is_err());
+    // remove one: only the chip goes
+    h.app.run("exportPage.locationRemove", json!({"index": 0})).unwrap();
+    assert_eq!(h.app.ui.export_page.locations.len(), 2);
+}
+
+/// Screenshots (with `LIGHTCRAFT_TEST_SHOTS`) of the page with custom.order. on and favourite chips, at two sizes, and a
+/// spacing audit of each.
+#[test]
+fn export_page_custom_order_and_favourites_look_right_at_two_sizes() {
+    for (size, name) in [(egui::vec2(1600.0, 1000.0), "1600x1000"), (egui::vec2(1100.0, 800.0), "1100x800")] {
+        let (mut h, dir) = custom_page(&format!("export-page-look-{name}"), size);
+        for (n, label) in [("Smith Wedding", "Smith Wedding"), ("Prints", "Print lab"), ("Album proofs", "Album proofs")] {
+            let f = dir.0.join(n);
+            std::fs::create_dir_all(&f).unwrap();
+            h.app.run("exportPage.locationSave", json!({"path": f.to_string_lossy(), "label": label})).unwrap();
+        }
+        h.app.run("exportPage.locationSave", json!({"path": dir.0.join("Unplugged drive").to_string_lossy(), "label": "Client drive"})).unwrap();
+        click(&mut h, "button:exportOrderCustom");
+        for i in 0..2 {
+            click(&mut h, &format!("button:exportFolderOpen-{i}"));
+        }
+        let to = centre(&mut h, "label:exportFolderFile-0-1");
+        drag_row(&mut h, "label:exportFolderFile-0-0", (to.0, to.1 + 7.0));
+        click(&mut h, "label:exportFolderFile-1-1");
+        click_with(&mut h, "label:exportFolderFile-1-2", true, false);
+        look(&mut h, &format!("export-custom-{name}.png"));
+        crate::tests_spacing_export_page::audit(&mut h, &format!("custom order {name}"));
+        let (gap, room) = crate::tests_spacing_export_page::audit_cards(&mut h, &format!("custom order {name}"));
+        eprintln!("AUDIT {name}: cards {gap:.1} px apart, controls {room:.1} px inside their cards");
+    }
+}
+
+/// Real files, through the real page commands (`cargo test -- --ignored export_page_real_files`): `LC_REAL_FILES` (a
+/// list of photo paths, copies are fine), `LC_REAL_OUT` (a new folder). Imports them into a throwaway catalog, drags some
+/// around with custom.order., exports, saves the folder as a favourite and prints what was written.
+#[test]
+#[ignore = "needs real photos: LC_REAL_FILES and LC_REAL_OUT"]
+fn export_page_real_files_custom_order_and_favourite() {
+    let (Ok(files), Ok(out)) = (std::env::var("LC_REAL_FILES"), std::env::var("LC_REAL_OUT")) else { return };
+    let paths: Vec<&str> = files.split('\n').filter(|p| !p.trim().is_empty()).collect();
+    let mut s = lightcraft_engine::Session::new().with_fs().with_system_clock();
+    let r = s.execute("library.import", &json!({"paths": paths})).unwrap();
+    assert!(r["imported"].as_array().is_some_and(|a| !a.is_empty()), "{r}");
+    let mut h = headless(s);
+    h.size = egui::vec2(1600.0, 1000.0);
+    h.app.run("view.export", json!({})).unwrap();
+    settle(&mut h);
+    h.app.run("exportPage.source", json!({"key": "all"})).unwrap();
+    set_out(&mut h, Path::new(&out));
+    h.app.export_page.opts.opts.moments.folders = lightcraft_engine::export::MomentFolders::Only;
+    h.app.export_page.opts.opts.naming = "{name}".into();
+    h.app.export_page.opts.resize = lightcraft_engine::export::Resize::long_edge(800);
+    settle(&mut h);
+    let chrono = arrangement(&mut h);
+    eprintln!("chronological: {chrono:?}");
+    h.app.run("exportPage.order", json!({"mode": "custom"})).unwrap();
+    // the last photo of the first folder to its front; with a second folder, its first photo to the end of the first
+    let (all, mx) = (h.app.export_page.checked_ids(), h.app.export_page.opts.opts.moments.clone());
+    let key0 = h.app.session.moment_arrangement(&all, &mx)[0].folder.key.clone();
+    let first = chrono[0].clone();
+    if first.len() > 1 {
+        h.app.run("exportPage.movePhotos", json!({"ids": [first[first.len() - 1]], "folder": key0, "before": first[0]})).unwrap();
+    }
+    if chrono.len() > 1 {
+        h.app.run("exportPage.movePhotos", json!({"ids": [chrono[1][0]], "folder": key0})).unwrap();
+    }
+    let want = arrangement(&mut h);
+    eprintln!("custom: {want:?}");
+    h.app.run("exportPage.export", json!({})).unwrap();
+    let t0 = std::time::Instant::now();
+    while h.app.export.is_some() && t0.elapsed() < std::time::Duration::from_secs(900) {
+        h.step();
+    }
+    settle(&mut h);
+    let done = h.app.export_page.done.clone().expect("done");
+    let saved = h.app.run("exportPage.locationSave", json!({"path": done.dir, "label": "BONUSBOY export test"})).unwrap();
+    assert_eq!(saved["saved"], true);
+    let mut written = tree(Path::new(&out));
+    written.sort();
+    eprintln!("WRITTEN {} files:", written.len());
+    for w in &written {
+        eprintln!("  {w}");
+    }
+    assert_eq!(written.len(), want.iter().map(Vec::len).sum::<usize>());
+    assert_eq!(h.app.ui.export_page.locations[0].label, "BONUSBOY export test");
+}
