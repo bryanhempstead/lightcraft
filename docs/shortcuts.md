@@ -376,7 +376,7 @@ Keys are the Mac ones (⌘ = Cmd, ⌥ = Alt, ⇧ = Shift, ⌃ = Ctrl); on Window
 
 ### Window
 
-46 items, 40 with keys.
+47 items, 40 with keys.
 
 | item | keys | command |
 |---|---|---|
@@ -424,6 +424,7 @@ Keys are the Mac ones (⌘ = Cmd, ⌥ = Alt, ⇧ = Shift, ⌃ = Ctrl); on Window
 | Second Window | `⌘F11` | `view.secondWindow` |
 | Merge |  | `view.merges` |
 | Export | `⌘⌥5` | `view.export` |
+| Clients and Email… |  | `view.clients` |
 | Galleries | `⌘⌥4` | `view.galleries` |
 | Slideshow | `⌘⌥6` | `view.slideshowEditor` |
 

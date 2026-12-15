@@ -42,6 +42,15 @@ pub mod fav_keep;
 pub mod files;
 pub mod fonts;
 pub mod galleries;
+// LC-CLIENT-EMAIL: clients, email templates, composing and sending (SMTP + keychain: native only)
+#[cfg(not(target_arch = "wasm32"))]
+pub mod clients;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod email_compose;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod email_send;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod email_template;
 pub mod gallery_html;
 pub mod gallery_media;
 pub mod gallery_names;
@@ -1621,6 +1630,9 @@ mod tests_folders;
 mod tests_forget_local;
 #[cfg(test)]
 mod tests_galleries;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_clients;
 #[cfg(test)]
 mod tests_gallery_server;
 #[cfg(test)]

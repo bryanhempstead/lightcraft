@@ -13,6 +13,8 @@ pub(crate) mod convert;
 pub mod copy_subsets;
 pub mod cull;
 pub(crate) use cull::scores_of as cull_scores;
+#[cfg(not(target_arch = "wasm32"))]
+mod clients;
 pub mod curves;
 pub(crate) mod delete;
 pub(crate) mod develop;
@@ -185,6 +187,8 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(tether::specs());
         v.extend(map::specs());
         v.extend(galleries::specs());
+        #[cfg(not(target_arch = "wasm32"))]
+        v.extend(clients::specs());
         v.extend(slideshow::specs());
         v.extend(sb_pipeline::specs());
         v.extend(publish::specs());

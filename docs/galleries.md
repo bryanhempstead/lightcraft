@@ -88,7 +88,7 @@ removed in one shows up in the other. Code: `crates/engine/src/gallery_sync.rs`;
 ## What isn't built yet
 
 - Videos, PDF / 3D / audio viewers in the page, print orders and the print shop (`allowPrints` is forced off in the page), proofs,
-  slideshows beyond what the slideshow. tab does ([slideshow.md](slideshow.md)), sending mail (a draft only).
+  slideshows beyond what the slideshow. tab does ([slideshow.md](slideshow.md)). Sending mail is the clients. page ([client-email.md](client-email.md)); the Mail section here stays a draft.
 
 ## UX
 
