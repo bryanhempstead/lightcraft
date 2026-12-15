@@ -1623,14 +1623,31 @@ impl Session {
     /// Photos with no capture time are in `no-time`, last. What the export page draws as the tree before exporting.
     pub fn moment_folder_list(&mut self, ids: &[PhotoId], o: &MomentsExport) -> Vec<MomentFolder> {
         let set = self.moment_set(ids);
-        folder_list(&set, ids.len(), o)
+        let mut folders = folder_list(&set, ids.len(), o);
+        with_custom_counts(&set, ids, &mut folders, o);
+        folders
+    }
+
+    /// The folders of an export of `ids` with the photos in each, in the order the export writes them: chronological
+    /// (moment by moment, photos by corrected time, the untimed last in `no-time`), or as he arranged them with
+    /// `custom.order.` ([`crate::export_custom::CustomOrder`]). What the export page's tree lists and drags.
+    pub fn moment_arrangement(&mut self, ids: &[PhotoId], o: &MomentsExport) -> Vec<ArrangedFolder> {
+        let set = self.moment_set(ids);
+        let mut folders = folder_list(&set, ids.len(), o);
+        let lists = arranged(&set, ids, &folders, o);
+        for (f, l) in folders.iter_mut().zip(&lists) {
+            f.count = l.len();
+        }
+        folders.into_iter().zip(lists).map(|(folder, ids)| ArrangedFolder { folder, ids }).collect()
     }
 
     /// An export of `ids` in moment order: numbered in order, each photo's capture time on the main camera's clock and
-    /// moved on, if moments overlap in time, so that sorting by time gives moment order.
+    /// moved on, if moments overlap in time, so that sorting by time gives moment order. With `custom.order.` the order
+    /// and the folders are the ones he dragged them into, and the times follow that order.
     pub fn moment_export_plan(&mut self, ids: &[PhotoId], o: &MomentsExport) -> ExportPlan {
         let set = self.moment_set(ids);
         let folders = folder_list(&set, ids.len(), o);
+        let lists = arranged(&set, ids, &folders, o);
         let no_time = folders.iter().find(|f| f.key == NO_TIME).map_or_else(|| NO_TIME.to_string(), |f| f.name.clone());
         let mut plan = ExportPlan::default();
         let mut floor: Option<i64> = None;
@@ -1639,7 +1656,7 @@ impl Session {
             // a moment keeps its own spacing and starts after the one before it ended
             let shift = floor.map_or(0, |f| (f + 1 - m.start).max(0));
             let folder = folders.get(n).map_or_else(|| NO_TIME.to_string(), |f| f.name.clone());
-            for id in &m.ids {
+            for id in lists.get(n).map(Vec::as_slice).unwrap_or_default() {
                 seq += 1;
                 // strictly later than the photo before, so a time sort has no ties to break the wrong way
                 let at = (set.corrected(*id).unwrap_or(m.start) + shift).max(floor.map_or(i64::MIN, |f| f + 1));
@@ -1649,20 +1666,45 @@ impl Session {
                 plan.order.push(*id);
             }
         }
-        for id in &set.untimed {
+        // the untimed, and anything the set didn't see: last, in `no-time`
+        for id in lists.get(set.moments.len()).map(Vec::as_slice).unwrap_or_default() {
             seq += 1;
             let original = self.catalog.photo(*id).and_then(|p| p.captured.clone());
             plan.slots.insert(*id, ExportSlot { seq, moment: 0, folder: no_time.clone(), shifted: None, original });
             plan.order.push(*id);
         }
-        // anything the set didn't see keeps its place at the end
-        for id in ids {
-            if !plan.slots.contains_key(id) {
-                seq += 1;
-                plan.slots.insert(*id, ExportSlot { seq, moment: 0, folder: no_time.clone(), shifted: None, original: None });
-                plan.order.push(*id);
-            }
-        }
         plan
     }
+}
+
+/// With the custom order on, the photos a folder holds are the ones dragged into it.
+fn with_custom_counts(set: &MomentSet, ids: &[PhotoId], folders: &mut [MomentFolder], o: &MomentsExport) {
+    if o.custom.on {
+        let lists = arranged(set, ids, folders, o);
+        for (f, l) in folders.iter_mut().zip(&lists) {
+            f.count = l.len();
+        }
+    }
+}
+
+/// A folder of an export by moments with its photos in the order they are written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArrangedFolder {
+    pub folder: MomentFolder,
+    pub ids: Vec<PhotoId>,
+}
+
+/// The photos of each of `folders` (moments in order, then `no-time`): chronological, or as `o.custom` arranged them.
+fn arranged(set: &MomentSet, ids: &[PhotoId], folders: &[MomentFolder], o: &MomentsExport) -> Vec<Vec<PhotoId>> {
+    let mut base: Vec<Vec<PhotoId>> = set.moments.iter().map(|m| m.ids.clone()).collect();
+    if folders.len() > base.len() {
+        // `no-time`: the untimed, then anything the set didn't see, as given
+        let seen: std::collections::HashSet<PhotoId> = set.moments.iter().flat_map(|m| m.ids.iter().copied()).collect();
+        let mut rest: Vec<PhotoId> = set.untimed.clone();
+        let have: std::collections::HashSet<PhotoId> = rest.iter().copied().collect();
+        rest.extend(ids.iter().copied().filter(|id| !seen.contains(id) && !have.contains(id)));
+        base.push(rest);
+    }
+    let keys: Vec<&str> = folders.iter().map(|f| f.key.as_str()).collect();
+    o.custom.arrange(&keys, base)
 }
