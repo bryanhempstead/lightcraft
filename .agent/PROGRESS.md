@@ -1,5 +1,12 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-14 — side session: merges. page buttons + places kept, syncs queue, album detail zeroed — LIVE (installed with tools/install-app.sh)
+- Bryan: "merge button bigger, bottom right, the accent green … two merge buttons (start / adjust) … go back and edit it later … stuff doesn't shift around" + "allow multiple syncs at the same time" + "current album: get rid of all sharpness and noise reduction".
+- 3e2eeacd9 LC-MERGES-PAGE: tile bottom-right green (theme::CROP) adj.merge. (box) + merge. (mergeGroups now, page options, same recipe); merged / sent-back groups keep their place this visit (merges.rs Slots) with edit. (merge.remergeOptions → NEW photo beside the old) / restore.; fixed tile heights, hover spread moves nothing, only ←/→ scroll. M still = box; no key for instant merge. tests_merges 9/9, merge* 73/73.
+- 159cb9c30 LC-SYNC-QUEUE: sync / match exposure while one runs → queued (sync_run.rs, lib.rs sync_queue), snapshot at ask, run in order, one undo step each, bar "· N more". tests_sync_queue 6/6, sync 39/39. No cancel for queued jobs.
+- His open album (840 photos, active 10070): develop.set detail.sharpenAmount/nrLuminance/nrColor = 0 in one undo step (835 had sharpening, 833 colour NR); backup Backups/2026-12-15 003451 first.
+- Not run: full cargo xtask ci (targeted tests + clippy -p ui-egui only).
+
 ## 12-12 15:20 — side session: no-SDK guard + match exposure by picture — LIVE (installed with tools/install-app.sh)
 - a9f600fc3: macOS release builds REFUSE without DNG SDK/LibRaw (override LIGHTCRAFT_ALLOW_NO_SDK=1; CI unaffected);
   in-app notice if a no-SDK binary starts; tools/install-app.sh = the only install path (main checkout only, nm check
