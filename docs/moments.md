@@ -51,6 +51,16 @@ toasts, dances, cake, the party: all one).
   one side: one group named for the side with most photos (never a plain `getting ready`). Everything else is strictly in corrected-time order and does not overlap.
 - Groups of fewer than 4 photos only remain when alone in time.
 
+Why getting-ready shots and the posed portraits used to land in `ceremony` (fixed 2026-12-15): (1) the day's ceremony
+was its *first* `ceremony` run, so a room of robes and dresses that CLIP scored a little like an aisle at the start of the
+day became "the ceremony" and everything after it was measured against that; it is now the *biggest* run, and a
+smaller `ceremony` (or `first look`) run before it is relabelled to its best allowed phase. (2) runs under a 45th of the
+stretch were absorbed by the neighbour, which swallowed the 10-30 photo family / wedding-party runs of a 1400 photo day
+into the ceremony beside them; now a 150th (at least 8). (3) a phase with many prompts won more often (the best of more
+scores): each phase's score is lowered by `0.01 * sqrt(2 ln n)` for its `n` prompts; family, wedding party, couple, first
+look and the getting-ready sides got more prompts, and details are `details:<kind>` prompts. After the ceremony begins
+there is no first look either.
+
 On the Erika and Connor wedding (1410 photos) this is 10 groups (getting ready girls / details / girls / guys / first look / wedding party / couple / details / ceremony / reception). **Without CLIP** (no AI search index, or no text
 model) there is no naming and no phase: the photos are cut at time gaps over 5 minutes and at clear changes of look
 (`groups_of`; labels are `moment N`), which gives many more groups.
@@ -72,8 +82,29 @@ model) there is no naming and no phase: the photos are cut at time gaps over 5 m
   folders. card draws the tree: `more.` / `less.` show every folder (it scrolls inside a fixed height), a folder's arrow
   lists the file names it gets, and a double-click on a name (or its pencil) renames it: that name is what is written.
 
+## Editing the moments (`edit.` in the clocks. bar)
+
+The automatic grouping is the `default.` setup. The first hand edit of a shoot day *freezes* its moments into a layout
+kept as a library record (`moments.layout:<day>`, so each edit is one undo step and travels with the library):
+moments with a name and a place in the day; a photo is where it was **pinned** by hand (kept when the grouping runs again),
+else in the moment whose start is the last one before its corrected time, else with the photo before it. Moments stay in order
+by where they sit in the day (a moment that photos are moved into keeps its place).
+
+- `edit.` opens a fixed-height panel under the bar: the moments as rows (click = this one, ⌘-click = add / remove, ⇧-click =
+  the run; `all.` / `none.`), `rename.` `add.` `del.` `merge.` `split.` (at the photo selected in the grid) `move.to.`
+  (the photos selected in the grid), or drag photos from the grid onto a row. Right-click ▸ `move.to.` in the grid lists the
+  moments (while moments show) and the albums: into an album and out of the album being viewed (`album.movePhotos`).
+- `details.` (needs the AI search index): `auto.` as classified, `combined.` all detail shots (rings, dress, shoes,
+  accessories, flowers, decor, invitation, food: a photo whose best prompt is a detail one, anywhere in the day) in one
+  `details` moment, `split.` a moment for each kind you switch on and one for the rest.
+- `setup.`: `default.` (automatic), `simple.`, `full.` and your own, saved with `save.` (names, order, which automatic phases
+  each takes, the details option) in `moment-presets.json` of the settings folder; `del.setup.` deletes one of yours.
+
 ## Commands
 
+`moments.rename {key, name}`, `moments.add {name?, after?}`, `moments.delete {key|keys}`, `moments.merge {keys}`, `moments.split {key, at?, name?}`,
+`moments.move {to, ids?}`, `moments.details {mode: auto|combined|split, kinds?}`, `moments.reset`, `moments.preset.list|save|apply|delete`,
+`album.movePhotos {to, from?, ids?}` (all take `source?: view|all|selection` like `moments.compute`),
 `view.moments {on?}`, `moments.compute {source?: view|all|selection, ids?, withIds?}` (cameras carry `offset`, `found`,
 `synced`, `candidate`, `matched`, `rival`, `events`, `spread`), `moments.setOffset {camera, seconds | delta | seconds:
 null}`, and the `moments: {order?, folders?: none|only|also, num?, time?, count?, names?: {<moment key>: name}}` export option (`app.export`, MCP, CLI).

@@ -63,3 +63,6 @@ another session ran the repair on 2026-11-23 after Bryan's "oka fix it now" (PRO
 Bryan dropped claude/asshot (library.repairAsShot, 9f40be367). Photos imported before the 10-08 Tint sign flip keep the old-sign
 stored Photo.as_shot_wb. Pixels and the Temp/Tint rows are right (decoder white, Session::shown_wb); only reset-to-As-Shot defaults,
 the unedited check and lens-cast stats read the stale value. If it comes back: port fresh on main with a new catalog format number.
+
+## 2026-12-15 — Moments are editable; the automatic grouping stays the default
+Bryan: "an area where I can choose the different groupings … combine all detail shots into one folder … pre-save lists … move multiple images at once". Built: `edit.` panel in the clocks bar, layouts as catalog records (`moments.layout:<day>`, undo = one step), pins keep hand moves, details combined/split by kind, setups (`default.`, `simple.`, `full.`, own) in `moment-presets.json`. Classification fix: ceremony = biggest ceremony run (not first), absorb threshold 150th, prompt-count bias, more prompts. See docs/moments.md.

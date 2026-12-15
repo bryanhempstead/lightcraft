@@ -5,6 +5,7 @@ use lightcraft_catalog::PhotoId;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, str_param};
+use crate::moments_edit::{self as edit, Edit};
 use crate::{Result, Session};
 
 /// The photos `source` names: the view (default), the whole library, the selection, or `ids`.
@@ -27,7 +28,191 @@ fn compute(s: &mut Session, p: &Value) -> Result<Value> {
     let set = s.moment_set(&ids);
     let mut out = set.to_json(super::bool_or(p, "withIds", true));
     out["view"] = json!(s.moments.prefs.view);
+    out["edited"] = json!(set.edited);
+    out["empty"] = json!(set.empty.iter().map(|m| json!({"key": m.key, "label": m.label, "day": m.day, "role": m.role})).collect::<Vec<_>>());
+    out["details"] = edit::details_json(s, &set);
     Ok(out)
+}
+
+/// The photos of the view the edit works on (`source`: view, all or selection; never `ids`, which are the photos to move).
+fn view_of(s: &mut Session, c: &str, p: &Value) -> Result<Vec<PhotoId>> {
+    let mut q = json!({});
+    if let Some(src) = p.get("source") {
+        q["source"] = src.clone();
+    }
+    photos_of(s, c, &q)
+}
+
+fn keys_param(p: &Value) -> Vec<String> {
+    let mut v: Vec<String> =
+        p.get("keys").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    if let Some(k) = str_param(p, "key") {
+        v.push(k.to_string());
+    }
+    v
+}
+
+/// Run `f` on the edit of the view, write it as one undo step, answer with the moments.
+fn edited(s: &mut Session, c: &str, label: &str, p: &Value, f: impl FnOnce(&mut Edit) -> Result<Value>) -> Result<Value> {
+    let ids = view_of(s, c, p)?;
+    let mut e = Edit::open(s, &ids);
+    let extra = f(&mut e)?;
+    e.commit(s, label)?;
+    let mut out = compute(s, &json!({"withIds": false, "source": p.get("source").cloned().unwrap_or(json!("view"))}))?;
+    out["result"] = extra;
+    Ok(out)
+}
+
+fn rename(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "moments.rename";
+    let key = str_param(p, "key").ok_or_else(|| bad(C, "missing `key` (a moment's key, from moments.compute)"))?.to_string();
+    let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?.to_string();
+    edited(s, C, "Rename Moment", p, |e| edit::rename(e, &key, &name).map(|()| json!({"key": key})))
+}
+
+fn add(s: &mut Session, p: &Value) -> Result<Value> {
+    let name = str_param(p, "name").unwrap_or("").to_string();
+    let after = str_param(p, "after").map(str::to_string);
+    edited(s, "moments.add", "Add Moment", p, |e| edit::add(e, &name, after.as_deref()).map(|k| json!({"key": k})))
+}
+
+fn delete(s: &mut Session, p: &Value) -> Result<Value> {
+    let keys = keys_param(p);
+    if keys.is_empty() {
+        return Err(bad("moments.delete", "missing `key` / `keys`"));
+    }
+    edited(s, "moments.delete", "Delete Moment", p, |e| edit::delete(e, &keys).map(|n| json!({"deleted": n})))
+}
+
+fn merge(s: &mut Session, p: &Value) -> Result<Value> {
+    let keys = keys_param(p);
+    edited(s, "moments.merge", "Merge Moments", p, |e| edit::merge(e, &keys).map(|k| json!({"key": k})))
+}
+
+fn split(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "moments.split";
+    let key = str_param(p, "key").ok_or_else(|| bad(C, "missing `key`"))?.to_string();
+    let at = p.get("at").and_then(Value::as_u64).map(PhotoId);
+    let name = str_param(p, "name").unwrap_or("").to_string();
+    let ids = view_of(s, C, p)?;
+    // default: the first selected photo that is in the moment
+    let at = match at {
+        Some(a) => a,
+        None => {
+            let sel = s.targets(&json!({}));
+            let set = s.moment_set(&ids);
+            let m = set.moments.iter().find(|m| m.key == key).ok_or_else(|| bad(C, format!("no moment `{key}`")))?;
+            m.ids
+                .iter()
+                .copied()
+                .find(|i| sel.contains(i))
+                .ok_or_else(|| bad(C, "give `at` (a photo id in the moment) or select the photo to split at"))?
+        }
+    };
+    edited(s, C, "Split Moment", p, |e| edit::split(e, &key, at, &name).map(|k| json!({"key": k})))
+}
+
+fn move_to(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "moments.move";
+    let to = str_param(p, "to").ok_or_else(|| bad(C, "missing `to` (a moment's key, from moments.compute)"))?.to_string();
+    let ids: Vec<PhotoId> = match p.get("ids").and_then(Value::as_array) {
+        Some(a) => a.iter().filter_map(Value::as_u64).map(PhotoId).collect(),
+        None => s.targets(&json!({})),
+    };
+    if ids.is_empty() {
+        return Err(bad(C, "no photos: select some or give `ids`"));
+    }
+    edited(s, C, "Move to Moment", p, |e| edit::move_photos(e, &ids, &to).map(|n| json!({"moved": n})))
+}
+
+fn details(s: &mut Session, p: &Value) -> Result<Value> {
+    let mode = str_param(p, "mode").unwrap_or("auto").to_string();
+    let kinds: Vec<String> =
+        p.get("kinds").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    edited(s, "moments.details", "Moment Details", p, |e| edit::details(e, &mode, &kinds).map(|n| json!({"moved": n})))
+}
+
+fn reset(s: &mut Session, p: &Value) -> Result<Value> {
+    edited(s, "moments.reset", "Reset Moments", p, |e| {
+        edit::reset(e);
+        Ok(json!({}))
+    })
+}
+
+fn preset_list(s: &mut Session, _p: &Value) -> Result<Value> {
+    let current = edit::setup(&s.catalog);
+    let presets: Vec<Value> = std::iter::once(json!({"name": edit::DEFAULT_PRESET, "builtin": true, "moments": [], "details": {"mode": "auto", "kinds": []}}))
+        .chain(edit::all_presets(s).into_iter().map(|p| json!({"name": p.name, "builtin": p.builtin, "moments": p.entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>(), "details": p.details})))
+        .collect();
+    Ok(json!({"presets": presets, "current": current.preset.unwrap_or_else(|| edit::DEFAULT_PRESET.to_string())}))
+}
+
+fn preset_save(s: &mut Session, p: &Value) -> Result<Value> {
+    let name = str_param(p, "name").ok_or_else(|| bad("moments.preset.save", "missing `name`"))?.to_string();
+    let ids = view_of(s, "moments.preset.save", p)?;
+    let saved = edit::save_preset(s, &ids, &name)?;
+    let mut out = preset_list(s, p)?;
+    out["saved"] = json!(saved.name);
+    Ok(out)
+}
+
+fn preset_delete(s: &mut Session, p: &Value) -> Result<Value> {
+    let name = str_param(p, "name").ok_or_else(|| bad("moments.preset.delete", "missing `name`"))?.to_string();
+    edit::delete_preset(s, &name)?;
+    preset_list(s, p)
+}
+
+fn preset_apply(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "moments.preset.apply";
+    let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?.to_string();
+    if name.eq_ignore_ascii_case(edit::DEFAULT_PRESET) {
+        return reset(s, p);
+    }
+    let preset = edit::all_presets(s)
+        .into_iter()
+        .find(|x| x.name.eq_ignore_ascii_case(&name))
+        .ok_or_else(|| bad(C, format!("no saved setup `{name}` (see moments.preset.list)")))?;
+    edited(s, C, "Apply Moment Setup", p, |e| edit::apply_preset(e, &preset).map(|()| json!({"preset": preset.name})))
+}
+
+/// `album.movePhotos`: into album `to`, out of the album shown (or `from`).
+fn album_move(s: &mut Session, p: &Value) -> Result<Value> {
+    use lightcraft_catalog::{AlbumId, Op};
+    const C: &str = "album.movePhotos";
+    let to = AlbumId(p.get("to").and_then(Value::as_u64).ok_or_else(|| bad(C, "missing `to` (an album id)"))?);
+    let from = p.get("from").and_then(Value::as_u64).map(AlbumId).or(match s.source {
+        crate::LibrarySource::Album(a) => Some(a),
+        _ => None,
+    });
+    let ids: Vec<PhotoId> = match p.get("ids").and_then(Value::as_array) {
+        Some(a) => a.iter().filter_map(Value::as_u64).map(PhotoId).collect(),
+        None => s.targets(&json!({})),
+    };
+    let target = s.catalog.album(to).ok_or_else(|| bad(C, "no such album"))?;
+    if target.is_smart() || target.folder {
+        return Err(bad(C, "smart albums and folders can't hold photos"));
+    }
+    let mut photos = target.photos.clone();
+    let before = photos.len();
+    for t in &ids {
+        if !photos.contains(t) {
+            photos.push(*t);
+        }
+    }
+    let cover = target.cover.or(photos.first().copied());
+    let mut ops = vec![Op::SetAlbumPhotos { id: to, photos: photos.clone() }, Op::SetAlbumCover { id: to, cover }];
+    let mut removed = 0;
+    if let Some(f) = from.filter(|f| *f != to) {
+        let src = s.catalog.album(f).ok_or_else(|| bad(C, "no such album to move from"))?;
+        if src.is_smart() {
+            return Err(bad(C, "smart albums update automatically: change their rules"));
+        }
+        let rest: Vec<PhotoId> = src.photos.iter().copied().filter(|x| !ids.contains(x)).collect();
+        removed = src.photos.len() - rest.len();
+        ops.push(Op::SetAlbumPhotos { id: f, photos: rest });
+    }
+    s.commit("Move to Album", Op::Batch { ops })?;
+    Ok(json!({"added": photos.len() - before, "removed": removed}))
 }
 
 /// The camera of `camera` (its key, or its name) among the cameras of the photos `p` names.
@@ -80,6 +265,115 @@ fn view_moments(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
+        cmd!(
+            "moments.rename",
+            "Rename Moment",
+            [],
+            None,
+            "{key, name, source?} → moments.compute — a moment's name (kept; the day's moments are then edited by hand)",
+            always,
+            rename
+        ),
+        cmd!(
+            "moments.add",
+            "Add Moment",
+            [],
+            None,
+            "{name?, after?: moment key, source?} → moments.compute (result.key) — a new empty moment after `after` (default the last)",
+            always,
+            add
+        ),
+        cmd!(
+            "moments.delete",
+            "Delete Moment",
+            [],
+            None,
+            "{key | keys, source?} → moments.compute — the photos of each go to the moment before it",
+            always,
+            delete
+        ),
+        cmd!(
+            "moments.merge",
+            "Merge Moments",
+            [],
+            None,
+            "{keys: [moment keys], source?} → moments.compute (result.key) — into the earliest of them",
+            always,
+            merge
+        ),
+        cmd!(
+            "moments.split",
+            "Split Moment",
+            [],
+            None,
+            "{key, at?: photo id (default: the selected photo in it), name?, source?} → moments.compute (result.key) — the photos from `at` on become a new moment",
+            always,
+            split
+        ),
+        cmd!(
+            "moments.move",
+            "Move to Moment",
+            [],
+            None,
+            "{to: moment key, ids?: [photo ids] (default the selection), source?} → moments.compute — pinned there: kept when moments are found again",
+            always,
+            move_to
+        ),
+        cmd!(
+            "moments.details",
+            "Moment Details",
+            [],
+            None,
+            "{mode: auto|combined|split, kinds?: [rings, dress, shoes, accessories, flowers, decor, invitation, food], source?} → moments.compute — all detail shots in one moment, or a moment of their own for each of `kinds` (the other detail shots together), or back to the automatic grouping",
+            always,
+            details
+        ),
+        cmd!(
+            "moments.reset",
+            "Reset Moments",
+            [],
+            None,
+            "{source?} → moments.compute — drops every hand edit of the view's days: the automatic moments (the `default.` setup)",
+            always,
+            reset
+        ),
+        cmd!(query "moments.preset.list", "Moment Setups", [], None, "{} → {presets: [{name, builtin, moments, details}], current} — `default.` (the automatic grouping), `simple.`, `full.` and the user's own", always, preset_list),
+        cmd!(
+            "moments.preset.save",
+            "Save Moment Setup",
+            [],
+            None,
+            "{name, source?} → moments.preset.list — the moment names, their order and the details option of the view's biggest day, saved as a setup (settings folder)",
+            always,
+            preset_save
+        ),
+        cmd!(
+            "moments.preset.apply",
+            "Apply Moment Setup",
+            [],
+            None,
+            "{name, source?} → moments.compute — the setup's moments over every day of the view (`default.` = back to automatic)",
+            always,
+            preset_apply
+        ),
+        cmd!(
+            "moments.preset.delete",
+            "Delete Moment Setup",
+            [],
+            None,
+            "{name} → moments.preset.list — one of the user's own setups",
+            always,
+            preset_delete
+        ),
+        cmd!(
+            "album.movePhotos",
+            "Move to Album",
+            [],
+            None,
+            "{to: albumId, from?: albumId (default: the album shown), ids?: [photoIds]} (default: selection) → {added, removed} — into `to` and out of the album being viewed, one undo step",
+            always,
+            album_move
+        ),
         cmd!(
             "view.moments",
             "Moments",

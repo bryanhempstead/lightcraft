@@ -7,7 +7,7 @@ use lightcraft_catalog::PhotoId;
 use crate::moments::{MIN_GROUP, PHASE_GAP, SPLIT_GAP, Shot, cluster, cluster_labelled, cluster_with};
 
 /// splitmix64: a deterministic stream, no `rand`.
-struct Rng(u64);
+pub(crate) struct Rng(pub u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -23,20 +23,20 @@ impl Rng {
     }
 }
 
-const BASE: i64 = 1_780_000_000;
+pub(crate) const BASE: i64 = 1_780_000_000;
 
 /// A subject's picture: a unit vector along axis `k` with a little noise (CLIP-like: one scene's frames are alike).
-fn picture(rng: &mut Rng, k: usize) -> Vec<f32> {
+pub(crate) fn picture(rng: &mut Rng, k: usize) -> Vec<f32> {
     let v: Vec<f32> = (0..8).map(|i| (rng.range(0, 100) as f32 / 100.0 - 0.5) * 0.12 + if i == k { 1.0 } else { 0.0 }).collect();
     let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     v.iter().map(|x| x / n).collect()
 }
 
 /// One body's frames: `(time, picture)`.
-type Frames = Vec<(i64, Vec<f32>)>;
+pub(crate) type Frames = Vec<(i64, Vec<f32>)>;
 
 /// Shots of the bodies (index = body), ids in order.
-fn shots_of(bodies: &[&Frames]) -> Vec<Shot<'static>> {
+pub(crate) fn shots_of(bodies: &[&Frames]) -> Vec<Shot<'static>> {
     // the pictures live as long as the test: leak them (a test process is short)
     let mut out = Vec::new();
     let mut id = 0u64;
@@ -326,7 +326,7 @@ fn the_same_photos_make_the_same_groups_whatever_order_they_come_in() {
 
 /// Text vectors for the pictures of `picture(_, k)`: axis 0 girls getting ready, 4 guys getting ready, 1 details,
 /// 2 ceremony, 3 reception, 5 couple, 6 family, 7 wedding party.
-fn vocab() -> Vec<(String, Vec<f32>)> {
+pub(crate) fn vocab() -> Vec<(String, Vec<f32>)> {
     let axis = |k: usize| -> Vec<f32> { (0..8).map(|i| if i == k { 1.0 } else { 0.0 }).collect() };
     [
         ("girls getting ready", 0),
@@ -442,7 +442,7 @@ fn a_getting_ready_with_only_one_side_names_that_side_never_plain() {
 }
 
 /// A picture of subject `k` with some of subject `k2` in it (a second best for the label).
-fn blend(rng: &mut Rng, k: usize, k2: usize) -> Vec<f32> {
+pub(crate) fn blend(rng: &mut Rng, k: usize, k2: usize) -> Vec<f32> {
     let (a, b) = (picture(rng, k), picture(rng, k2));
     let v: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x + 0.5 * y).collect();
     let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -590,7 +590,7 @@ use crate::Session;
 /// the second shooter (A7, clock 20 s ahead) shoots the cake at the same time as the rings, then the first kiss too.
 /// Ring and cake frames alternate in time. Pictures (CLIP-like vectors) are put in the AI search index. Returns the
 /// ids by subject: (rings, cake, kiss).
-fn wedding(s: &mut Session) -> (Vec<PhotoId>, Vec<PhotoId>, Vec<PhotoId>) {
+pub(crate) fn wedding(s: &mut Session) -> (Vec<PhotoId>, Vec<PhotoId>, Vec<PhotoId>) {
     let t0 = 14 * 3600 + 5; // 14:00:05
     let at = |secs: i64| format!("2026-06-01T{:02}:{:02}:{:02}", secs / 3600, secs % 3600 / 60, secs % 60);
     let mut rng = Rng(77);
@@ -800,6 +800,7 @@ fn named_set(moments: &[(&str, usize, &str)]) -> crate::moments::MomentSet {
             ids,
             cams: Vec::new(),
             label: label.to_string(),
+            ..Default::default()
         });
     }
     set

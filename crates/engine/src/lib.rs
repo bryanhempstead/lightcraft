@@ -72,6 +72,7 @@ pub mod merge_prefs;
 pub mod merge_redo;
 pub mod look;
 pub mod moments;
+pub mod moments_edit;
 pub mod originals;
 pub mod pano_hint;
 pub mod people;
@@ -1355,7 +1356,8 @@ impl Session {
         }
         if self.moments_active() {
             // moments.: the clock offsets and the search index's pictures change the order
-            key.1.push_str(&format!("|moments {} {} {}", self.moments.rev, self.vision.generation, self.moments.looks.generation()));
+            let edits = self.moments_layout_sig();
+            key.1.push_str(&format!("|moments {} {} {} {edits}", self.moments.rev, self.vision.generation, self.moments.looks.generation()));
         }
         if self.visible_key.as_ref() != Some(&key) && self.source == LibrarySource::Merges {
             // merges.: the groups of a folder or collection, then its merged photos (no filter)
@@ -1655,6 +1657,8 @@ mod tests_metadata_status;
 mod tests_missing;
 #[cfg(test)]
 mod tests_moments;
+#[cfg(test)]
+mod tests_moments_edit;
 #[cfg(test)]
 mod tests_multi_exposure;
 #[cfg(test)]
