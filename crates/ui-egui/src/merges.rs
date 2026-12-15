@@ -12,12 +12,18 @@
 //! * the merges. view's bar ([`bar`]: find., the kind. / confidence. / camera. drop-downs with the
 //!   group count, all., none., merge., send.back., both., merges.only., unmerge., layout., aspect.,
 //!   per.row., smaller., bigger.) and the view itself ([`view`]): a tile per group, per.row. of them
-//!   across (Bryan, 2026-11-24: 4 by default) — kind (a menu), confidence, frames, merge. /
-//!   send.back., camera and subfolder, reasons — with its frames as a fan of overlapping cards on a
-//!   gentle wave that spreads side by side on hover (kept spread by a click on its empty area), or
+//!   across (Bryan, 2026-11-24: 4 by default) — kind (a menu), confidence, frames, send.back.,
+//!   camera and subfolder, reasons, and two big green buttons at its bottom right (2026-12-14):
+//!   adj.merge. (the Merge box) and merge. (starts the merge at once with the box's options) —
+//!   with its frames as a fan of overlapping cards on a gentle wave that spreads side by side on
+//!   hover (kept spread by a click on its empty area), or
 //!   grid. / strip. inside the tile; focus. is one big group. A click on a card takes the frame out
 //!   of the group or puts it back (`merge.setFrames`), a double-click opens it; then the merged
-//!   photos, then the groups sent back (restore.). Groups are picked by their header (click,
+//!   photos, then the groups sent back (restore.). Nothing shifts while he goes through them
+//!   (2026-12-14): a tile's height never depends on its content (three header lines, two lines of
+//!   reasons, the buttons' row and the whole fan's box are always reserved), and a group merged or
+//!   sent back keeps its place as a done card (`merged.` / `sent.back.`, edit. / restore.) until
+//!   the folder changes or the page is left ([`Slots`]). Groups are picked by their header (click,
 //!   ⌘-click, ⇧-click, all. / none., ⌘A), which picks their frames (`library.select`);
 //! * the kind tag on thumbnails ([`tag`]: `hdr.`, `panorama.`, `focus.stack.`, `hdr.panorama.`).
 //!
@@ -1002,18 +1008,24 @@ fn spread_id(gid: &str) -> String {
 const PAD: f32 = 12.0;
 const HEAD_H: f32 = 28.0;
 const BLOCK_GAP: f32 = 12.0;
-/// A tile's header: two lines (kind., confidence., frames / merge., send.back.) and, when the
-/// group has a camera or subfolder, a third with their chips, this far apart.
+/// A tile's header: three lines (kind., confidence., frames / send.back. / the camera and subfolder
+/// chips), this far apart. Always three, whatever the group has, so a tile's height never depends
+/// on its chips (Bryan, 2026-12-14: "the stuff doesn't shift around while im going through them").
 pub(crate) const HEAD_LINE_GAP: f32 = 10.0;
-fn tile_head_h(gv: &GroupView) -> f32 {
-    let lines = if gv.cameras.is_empty() && gv.subfolders.is_empty() { 2.0 } else { 3.0 };
-    lines * HEAD_H + (lines - 1.0) * HEAD_LINE_GAP
+fn tile_head_h() -> f32 {
+    3.0 * HEAD_H + 2.0 * HEAD_LINE_GAP
 }
-/// The narrowest a group's tile gets (per.row. gives way to it on a narrow view): room for
-/// merge. and send.back. side by side.
+/// The narrowest a group's tile gets (per.row. gives way to it on a narrow view): room for the
+/// adj.merge. and merge. buttons side by side (they shrink a little to fit it).
 const MIN_TILE_W: f32 = 184.0;
-/// Lines of reasons a tile shows (the rest on hover).
+/// Lines of reasons a tile shows (the rest on hover); a tile always reserves both.
 const TILE_REASON_LINES: usize = 2;
+/// The big green buttons at a tile's bottom right (adj.merge. and merge., edit., restore.).
+const BTN_H: f32 = 32.0;
+/// Between the big buttons, and between them and the cards above.
+const BTN_GAP: f32 = 8.0;
+const BTN_ABOVE: f32 = 10.0;
+const BTN_FONT: f32 = 12.5;
 const SECTION_H: f32 = 32.0;
 
 /// A group's pieces: header, reasons and wave, top to bottom (relative to the block's top).
@@ -1032,9 +1044,11 @@ fn block(open: bool, head_h: f32, reasons_h: f32, wave: &Wave, t: f32) -> Block 
         return Block { height: PAD + head_h + PAD, head_h, reasons_top, wave_top: 0.0, wave_h: 0.0, t };
     }
     let wave_top = reasons_top + reasons_h + BLOCK_GAP;
-    // spreading never shrinks it (a pointer near its bottom would leave, and it would fold back)
-    let wave_h = (wave.stack_h + (wave.spread_h - wave.stack_h) * t).max(wave.stack_h);
-    Block { height: wave_top + wave_h + PAD + 2.0, head_h, reasons_top, wave_top, wave_h, t }
+    // the box is as tall as the taller of the stacked and the spread cards, always: hovering
+    // spreads the fan inside it and never pushes the tile (or the ones under it) around
+    let wave_h = wave.stack_h.max(wave.spread_h);
+    // the big buttons' row is always there, under the cards
+    Block { height: wave_top + wave_h + BTN_ABOVE + BTN_H + PAD, head_h, reasons_top, wave_top, wave_h, t }
 }
 
 /// The merges. view (Bryan, 2026-11-24: not the grid — "a stacked wave that shows all the
@@ -1090,19 +1104,24 @@ pub fn view(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let mean = if cards.is_empty() { 1.5 } else { cards.iter().map(|a| a.clamp(0.4, 2.5)).sum::<f32>() / cards.len() as f32 };
         (cell_w / mean).round().clamp(40.0, 900.0)
     };
-    // focus.: one group (the one picked, else the first), as big as the view lets it be
-    let open_groups: Vec<GroupView> = if layout == Layout::Focus {
+    // focus.: one group (the one picked, else the first), as big as the view lets it be; the
+    // others: every group in the place it had when this visit began (one merged or sent back
+    // stays where it was, done)
+    let slots: Vec<(GroupView, SlotKind)> = if layout == Layout::Focus {
         let i = crate::merge_page::focus(app, &data.open).unwrap_or(0);
-        data.open.get(i).cloned().into_iter().collect()
+        data.open.get(i).cloned().into_iter().map(|g| (g, SlotKind::Open)).collect()
     } else {
-        data.open.clone()
+        slots_of(app, &ctx, &data)
     };
+    let slotted: std::collections::HashSet<&str> = slots.iter().map(|(g, _)| g.g.id.as_str()).collect();
+    // (a group sent back that holds a slot is shown there, not twice)
+    let sent_groups: Vec<GroupView> = data.sent.iter().filter(|g| !slotted.contains(g.g.id.as_str())).cloned().collect();
     let focus_h = (ui.available_height() - PAD * 2.0 - HEAD_H - 80.0).clamp(160.0, 900.0).round();
     let hovered_before: Option<String> = ctx.data(|d| d.get_temp::<Option<String>>(egui::Id::new("merges-hover"))).flatten();
     let wave_w = if tiled { tile_inner } else { inner_w };
     // lay out every block first (the scroll area needs the height)
     let mut blocks: Vec<(Rect, Block, Wave, Arc<egui::Galley>)> = Vec::new();
-    for gv in &open_groups {
+    for (gv, _) in &slots {
         let open = crate::folds::is_open(&ctx, &fold_id(&gv.g.id));
         let pinned = crate::folds::is_open_or(&ctx, &spread_id(&gv.g.id), false);
         let target = if layout != Layout::Waves || pinned || hovered_before.as_deref() == Some(gv.g.id.as_str()) { 1.0 } else { 0.0 };
@@ -1128,8 +1147,10 @@ pub fn view(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         } else {
             ui.painter().layout(gv.reasons.clone(), t.font(11.5), t.text_dim, wave_w)
         };
-        let head_h = if tiled { tile_head_h(gv) } else { HEAD_H };
-        let b = block(open, head_h, if open { reasons.size().y } else { 0.0 }, &wave, tt);
+        // a tile reserves its two lines of reasons, one or none written
+        let reasons_h = if tiled { reasons.size().y.max(reasons_two_lines(ui, &t)) } else { reasons.size().y };
+        let head_h = if tiled { tile_head_h() } else { HEAD_H };
+        let b = block(open, head_h, if open { reasons_h } else { 0.0 }, &wave, tt);
         blocks.push((Rect::NOTHING, b, wave, reasons));
     }
     // the tiles flow `cols` to a row, the tiles of a row as tall as the tallest
@@ -1155,8 +1176,8 @@ pub fn view(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let sent_top = y;
     let sent_open = crate::folds::is_open_or(&ctx, "merges.sentBack", false);
     let sent_h = (ch * 0.45).round();
-    let sent_waves: Vec<Wave> = data.sent.iter().map(|g| wave_layout(&aspect.cards(&g.aspects), sent_h, inner_w)).collect();
-    if !data.sent.is_empty() {
+    let sent_waves: Vec<Wave> = sent_groups.iter().map(|g| wave_layout(&aspect.cards(&g.aspects), sent_h, inner_w)).collect();
+    if !sent_groups.is_empty() {
         y += SECTION_H + 8.0;
         if sent_open {
             for w in &sent_waves {
@@ -1172,9 +1193,11 @@ pub fn view(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), total_h), Sense::hover());
         let origin = area.min + vec2(16.0, 0.0);
         let near = viewport.expand2(vec2(0.0, viewport.height() * 0.5));
-        let order: Vec<(String, Vec<PhotoId>)> = data.open.iter().map(|g| (g.g.id.clone(), g.frames.clone())).collect();
+        // (⇧-click picks the run between two groups: in the order drawn)
+        let order: Vec<(String, Vec<PhotoId>)> =
+            slots.iter().filter(|(_, k)| *k == SlotKind::Open).map(|(g, _)| (g.g.id.clone(), g.frames.clone())).collect();
         let reveal = app.merge.reveal.take();
-        for (gv, (rect, b, wave, reasons)) in open_groups.iter().zip(&blocks) {
+        for ((gv, kind), (rect, b, wave, reasons)) in slots.iter().zip(&blocks) {
             if b.t > 0.001 && b.t < 0.999 {
                 animating = true;
             }
@@ -1187,8 +1210,12 @@ pub fn view(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 continue;
             }
             let r = rect.translate(origin.to_vec2());
-            if group_block(app, ui, gv, r, b, wave, reasons.clone(), &order, ppp, &mut seen, layout, tiled) {
-                hovered_now = Some(gv.g.id.clone());
+            if *kind == SlotKind::Open {
+                if group_block(app, ui, gv, r, b, wave, reasons.clone(), &order, ppp, &mut seen, layout, tiled) {
+                    hovered_now = Some(gv.g.id.clone());
+                }
+            } else {
+                done_block(app, ui, gv, *kind, r, b, wave, reasons.clone(), ppp, &mut seen);
             }
         }
         if !data.merged.is_empty() {
@@ -1213,9 +1240,9 @@ pub fn view(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 }
             }
         }
-        if !data.sent.is_empty() {
+        if !sent_groups.is_empty() {
             let r = Rect::from_min_size(pos2(0.0, sent_top), vec2(panel_w, SECTION_H)).translate(origin.to_vec2());
-            let n = data.sent.len();
+            let n = sent_groups.len();
             section_header(
                 ui,
                 "merges.sentBack",
@@ -1227,7 +1254,7 @@ pub fn view(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             );
             if sent_open {
                 let mut sy = r.bottom() + 8.0;
-                for (gv, w) in data.sent.iter().zip(&sent_waves) {
+                for (gv, w) in sent_groups.iter().zip(&sent_waves) {
                     let h = PAD + HEAD_H + 8.0 + w.stack_h + PAD;
                     let br = Rect::from_min_size(pos2(r.left(), sy), vec2(panel_w, h));
                     sent_block(app, ui, gv, br, w, ppp, &mut seen);
@@ -1299,6 +1326,196 @@ pub(crate) fn confidence_color(c: Confidence) -> Color32 {
         Confidence::Sure => Color32::from_rgb(98, 186, 110),
         Confidence::Likely => Color32::from_rgb(222, 176, 72),
         Confidence::Maybe => Color32::from_rgb(120, 156, 220),
+    }
+}
+
+// ------------------------------------------------------------------- places, big buttons, done cards
+
+/// What a place in the view holds: an open group, or a group that was merged or sent back during
+/// this visit (drawn where it was, done, so the groups after it never move).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlotKind {
+    Open,
+    /// Merged: the merged photo (while it is still in the library).
+    Merged(Option<PhotoId>),
+    Sent,
+}
+
+/// The places of the groups on the merges. page during one visit (Bryan, 2026-12-14: "make it so
+/// the stuff doesnt shift around while im going through them"). The order is the one the folder's
+/// groups were first shown in; a group found later goes at the end. A visit ends when the folder
+/// (scope) changes or the page is left.
+#[derive(Default)]
+pub struct Slots {
+    key: String,
+    /// The last frame the view drew them (a gap means the page was left).
+    drawn: u64,
+    /// The catalog revision `last` was taken at.
+    rev: Option<u64>,
+    order: Vec<String>,
+    /// The last look at each group while it was open: what a done card draws.
+    last: std::collections::HashMap<String, GroupView>,
+}
+
+/// The groups of the view, each in its place: open ones as they are now, merged and sent-back ones
+/// as done cards. Groups the filters hide, and groups that are gone, leave no place.
+fn slots_of(app: &mut LightcraftApp, ctx: &egui::Context, data: &ViewData) -> Vec<(GroupView, SlotKind)> {
+    let key = format!("{:?}", app.session.merges_scope);
+    let frame = ctx.cumulative_frame_nr();
+    let rev = app.session.catalog.revision;
+    let cat = &app.session.catalog;
+    let st = &mut app.merge.slots;
+    if st.key != key || frame > st.drawn + 1 {
+        *st = Slots { key, ..Slots::default() };
+    }
+    st.drawn = frame;
+    let fresh = st.rev != Some(rev);
+    st.rev = Some(rev);
+    for gv in &data.open {
+        if !st.order.contains(&gv.g.id) {
+            st.order.push(gv.g.id.clone());
+        }
+        if fresh || !st.last.contains_key(&gv.g.id) {
+            st.last.insert(gv.g.id.clone(), gv.clone());
+        }
+    }
+    let open: std::collections::HashMap<&str, &GroupView> = data.open.iter().map(|g| (g.g.id.as_str(), g)).collect();
+    let mut out = Vec::with_capacity(st.order.len());
+    for id in &st.order {
+        if let Some(gv) = open.get(id.as_str()) {
+            out.push(((*gv).clone(), SlotKind::Open));
+            continue;
+        }
+        let Some(last) = st.last.get(id) else { continue };
+        match merge_find::group(cat, id) {
+            Some(g) if g.state == GroupState::Merged => out.push((last.clone(), SlotKind::Merged(g.live_result(cat)))),
+            Some(g) if g.state == GroupState::Dismissed => out.push((last.clone(), SlotKind::Sent)),
+            // (open but not shown: the filters hide it; or gone)
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A tile reserves two lines for its reasons, one written or none.
+fn reasons_two_lines(ui: &egui::Ui, t: &Tokens) -> f32 {
+    ui.painter().layout_no_wrap("A\nA".to_string(), t.font(11.5), t.text_dim).size().y
+}
+
+/// The width of a big button that can say any of `labels`.
+fn big_width(ui: &egui::Ui, labels: &[&str]) -> f32 {
+    let t = Tokens::get(ui.ctx());
+    let w = labels
+        .iter()
+        .map(|l| ui.painter().layout_no_wrap(crate::i18n::tr(l).to_string(), t.semibold(BTN_FONT), Color32::PLACEHOLDER).size().x)
+        .fold(0.0, f32::max);
+    (w + 16.0).max(60.0)
+}
+
+/// A big filled green button (Bryan, 2026-12-14: "have it be the accent color green we use for the
+/// other things"): `theme::CROP`, a dark label, `BTN_H` tall, in `r`. Never greyed: a busy one just
+/// says so. `button:{id}`.
+fn big_button(ui: &mut egui::Ui, id: &str, label: &str, r: Rect) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    let label = crate::i18n::tr(label);
+    let resp = ui.interact(r, egui::Id::new(("merges-big", id)), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    register(ui.ctx(), format!("button:{id}"), r);
+    let press = crate::widgets::Press::of(ui.ctx(), id, &resp);
+    let green = crate::theme::CROP;
+    let base = if resp.hovered() { crate::widgets::lerp(green, Color32::WHITE, 0.14) } else { green };
+    let fill = crate::widgets::lerp(base, Color32::BLACK, 0.18 * press.down);
+    let body = press.rect(r);
+    let ink = crate::theme::text_on(fill);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), t.semibold(BTN_FONT), ink);
+    ui.painter().rect_filled(body, 6.0, fill);
+    ui.painter().galley(body.center() - galley.size() / 2.0, galley, ink);
+    press.ripple(ui.painter(), r, 6, ink);
+    resp
+}
+
+/// A group merged or sent back during this visit, in its place and its size: its frames dimmed,
+/// a `merged.` / `sent.back.` chip, and edit. (the Merge box on its recipe: confirming merges
+/// again) or restore. at the bottom right. Nothing in it moves.
+#[allow(clippy::too_many_arguments)]
+fn done_block(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    gv: &GroupView,
+    kind: SlotKind,
+    r: Rect,
+    b: &Block,
+    wave: &Wave,
+    reasons: Arc<egui::Galley>,
+    ppp: f32,
+    seen: &mut std::collections::HashSet<PhotoId>,
+) {
+    let t = Tokens::get(ui.ctx());
+    let ctx = ui.ctx().clone();
+    let g = &gv.g;
+    let p = ui.painter().clone();
+    p.rect(r, 8.0, t.cell, Stroke::new(1.0, t.divider), egui::StrokeKind::Inside);
+    register(&ctx, format!("mergeTile:{}", g.id), r);
+    let head = Rect::from_min_size(r.min + vec2(PAD, PAD), vec2(r.width() - 2.0 * PAD, b.head_h));
+    register(&ctx, format!("group:merges:done:{}", g.id), head);
+    let line1 = Rect::from_min_size(head.min, vec2(head.width(), HEAD_H));
+    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(line1).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    row.spacing_mut().item_spacing.x = 8.0;
+    row.set_clip_rect(line1.intersect(ui.clip_rect()));
+    let open = crate::folds::triangle(&mut row, &fold_id(&g.id), 24.0);
+    chip(&mut row, &format!("mergesDoneKind-{}", g.id), g.kind.tag(), None);
+    let (status, tip) = match kind {
+        SlotKind::Sent => ("sent.back.", "Sent back: not a merge, never suggested again (restore. brings it back)"),
+        _ => ("merged.", "Merged: its frames are folded into the merged photo (edit. changes how and merges them again)"),
+    };
+    chip(&mut row, &format!("mergesDone-{}", g.id), status, None).on_hover_text(crate::i18n::tr(tip));
+    let n = gv.frames.len();
+    let count = format!("{n} frames");
+    let count_w = row.painter().layout_no_wrap(count.clone(), t.font(12.5), t.text_dim).size().x;
+    if row.cursor().left() + count_w <= line1.right() {
+        let (cr, _) = row.allocate_exact_size(vec2(count_w, 24.0), Sense::hover());
+        row.painter().text(cr.left_center(), Align2::LEFT_CENTER, count, t.font(12.5), t.text_dim);
+    }
+    if !open {
+        return;
+    }
+    let reasons_rect = Rect::from_min_size(pos2(r.left() + PAD, r.top() + b.reasons_top), reasons.size());
+    p.galley(reasons_rect.min, reasons, t.text_dim);
+    // its frames, dimmed, stacked as they were (nothing to hover, nothing to click)
+    let wr = Rect::from_min_size(pos2(r.left() + PAD, r.top() + b.wave_top), vec2(r.width() - 2.0 * PAD, b.wave_h));
+    register(&ctx, format!("mergeWave:{}", g.id), wr);
+    let cp = p.with_clip_rect(wr.expand(4.0).intersect(ui.clip_rect()));
+    for (pid, c) in gv.frames.iter().zip(&wave.stack) {
+        let cr = c.translate(wr.min.to_vec2());
+        if !cr.intersects(ui.clip_rect().expand(200.0)) {
+            continue;
+        }
+        seen.insert(*pid);
+        crate::panels::grid::request_thumb(app, *pid, crate::panels::grid::thumb_px(cr.width().max(cr.height()), ppp), 5);
+        cp.rect_filled(cr.translate(vec2(2.0, 3.0)), 4.0, Color32::from_black_alpha(110));
+        card_image(app, &cp, *pid, cr, Color32::from_gray(80));
+        cp.rect_stroke(cr, 4.0, Stroke::new(1.0, Color32::from_black_alpha(160)), egui::StrokeKind::Inside);
+    }
+    // the one button, bottom right
+    let (id, label, tip) = match kind {
+        SlotKind::Sent => (format!("mergesRestore-{}", g.id), "restore.", "It is a merge after all: back with the groups to review"),
+        _ => (
+            format!("mergesGroupEdit-{}", g.id),
+            "edit.",
+            "Edit this merge: the Merge box opens with its options and frames; confirming merges them again as a new photo",
+        ),
+    };
+    let w = big_width(ui, &[label]);
+    let at = Rect::from_min_size(pos2(r.right() - PAD - w, r.bottom() - PAD - BTN_H), vec2(w, BTN_H));
+    if big_button(ui, &id, label, at).on_hover_text(crate::i18n::tr(tip)).clicked() {
+        let done = match kind {
+            SlotKind::Sent => app.run("merge.restore", json!({"ids": [g.id]})).map(|r| crate::sequences::say_note(app, &ctx, &r)),
+            SlotKind::Merged(Some(photo)) => app.run("merge.remergeOptions", json!({"id": photo.0})).map(|_| ()),
+            _ => Err("its merged photo is no longer in the library: nothing to edit".to_string()),
+        };
+        if let Err(e) = done {
+            app.toast(&ctx, e);
+        }
     }
 }
 
@@ -1389,13 +1606,11 @@ fn group_block(
         Confidence::Likely => "likely.: most things say so",
         Confidence::Maybe => "maybe.: a borderline match — look before merging",
     });
-    // merge. / send.back.
+    // send.back. at the header's right; merge. / adj.merge. are the big buttons at the bottom right
     let queued = app.merge.group_queue.iter().any(|q| q.group == g.id);
     let running = app.merge.final_task.as_ref().and_then(|t| t.group.as_ref()).is_some_and(|(q, _)| *q == g.id);
     let is_seq = g.kind == MergeType::Sequence;
-    let merge_label = if is_seq {
-        "play."
-    } else if running {
+    let merge_label = if running {
         "merging…"
     } else if queued {
         "waiting…"
@@ -1407,7 +1622,7 @@ fn group_block(
     let count_w = row.painter().layout_no_wrap(count.clone(), t.font(12.5), t.text_dim).size().x;
     let mut chips: Vec<(String, String)> = gv.cameras.iter().map(|c| (format!("mergesCamera-{}", g.id), c.clone())).collect();
     chips.extend(gv.subfolders.iter().map(|s| (format!("mergesSubfolder-{}", g.id), s.clone())));
-    let (merge_w, back_w) = (tb(&row, merge_label), tb(&row, "send.back."));
+    let back_w = tb(&row, "send.back.");
     let draw_chips = |row: &mut egui::Ui, limit: f32| {
         for (k, (id, label)) in chips.iter().enumerate() {
             let w = chip_width(row, label, false);
@@ -1430,27 +1645,6 @@ fn group_block(
         }
     };
     let keep_w = if is_seq && !g.kept { tb(&row, "keep.") + 8.0 } else { 0.0 };
-    let merge_btn = |app: &mut LightcraftApp, ui: &mut egui::Ui| {
-        if is_seq {
-            if crate::widgets::text_button(ui, &format!("mergesGroupPlay-{}", g.id), "play.", false)
-                .on_hover_text(crate::i18n::tr("Play it as a loop: fps, hold the last frame, ping-pong"))
-                .clicked()
-                && let Err(e) = app.run("dialog.sequencePreview", json!({"id": g.id}))
-            {
-                app.toast(&ctx, e);
-            }
-            return;
-        }
-        if crate::widgets::text_button(ui, &format!("mergesGroupMerge-{}", g.id), merge_label, running || queued)
-            .on_hover_text(crate::i18n::tr("Merge this group: the Merge box opens on its kind, with the frames that are in it"))
-            .clicked()
-            && !running
-            && !queued
-            && let Err(e) = app.run("merge.openGroups", json!({"ids": [g.id]}))
-        {
-            app.toast(&ctx, e);
-        }
-    };
     let back_btn = |app: &mut LightcraftApp, ui: &mut egui::Ui| {
         if crate::widgets::text_button(ui, &format!("mergesGroupSendBack-{}", g.id), "send.back.", false)
             .on_hover_text(crate::i18n::tr(
@@ -1476,11 +1670,10 @@ fn group_block(
             let (cr, _) = row.allocate_exact_size(vec2(count_w, 24.0), Sense::hover());
             row.painter().text(cr.left_center(), Align2::LEFT_CENTER, count, t.font(12.5), t.text_dim);
         }
-        // line 2: merge., send.back.
+        // line 2: send.back. (keep. for a sequence)
         let mut row2 = ui.new_child(egui::UiBuilder::new().max_rect(line2).layout(egui::Layout::left_to_right(egui::Align::Center)));
         row2.spacing_mut().item_spacing.x = 8.0;
         row2.set_clip_rect(line2.intersect(ui.clip_rect()));
-        merge_btn(app, &mut row2);
         if keep_w > 0.0 && row2.cursor().left() + keep_w - 8.0 + back_w <= line2.right() + 0.5 {
             keep_btn(app, &mut row2);
         }
@@ -1511,8 +1704,8 @@ fn group_block(
         }
     } else {
         chip(&mut row, &format!("mergesConfidence-{}", g.id), conf.tag(), Some(confidence_color(conf))).on_hover_text(conf_tip);
-        // merge. / send.back. at the right; the chips give way to them
-        let right_w = merge_w + back_w + keep_w + 8.0 + 8.0;
+        // send.back. at the right; the chips give way to it
+        let right_w = back_w + keep_w + 8.0 + 8.0;
         draw_chips(&mut row, head.right() - right_w - count_w - 8.0);
         if row.cursor().left() + count_w <= head.right() - right_w {
             let (cr, _) = row.allocate_exact_size(vec2(count_w, 24.0), Sense::hover());
@@ -1524,10 +1717,54 @@ fn group_block(
         if keep_w > 0.0 {
             keep_btn(app, &mut right);
         }
-        merge_btn(app, &mut right);
     }
     if !open {
         return false;
+    }
+    // the big green buttons, bottom right (the room under the cards is always there)
+    let actions = Rect::from_min_max(pos2(r.left() + PAD, r.bottom() - PAD - BTN_H), pos2(r.right() - PAD, r.bottom() - PAD));
+    if is_seq {
+        let w = big_width(ui, &["play."]);
+        let at = Rect::from_min_size(pos2(actions.right() - w, actions.top()), vec2(w, BTN_H));
+        if big_button(ui, &format!("mergesGroupPlay-{}", g.id), "play.", at)
+            .on_hover_text(crate::i18n::tr("Play it as a loop: fps, hold the last frame, ping-pong"))
+            .clicked()
+            && let Err(e) = app.run("dialog.sequencePreview", json!({"id": g.id}))
+        {
+            app.toast(&ctx, e);
+        }
+    } else {
+        // (as wide as its widest label, so merging… never changes the row)
+        let (mut mw, mut aw) = (big_width(ui, &["merge.", "waiting…", "merging…"]), big_width(ui, &["adj.merge."]));
+        // (on the narrowest tile they give up a few points each to stay 8 px apart inside it)
+        let room = actions.width() - BTN_GAP;
+        if aw + mw > room && room > 0.0 {
+            let k = room / (aw + mw);
+            (mw, aw) = (mw * k, aw * k);
+        }
+        let merge_r = Rect::from_min_size(pos2(actions.right() - mw, actions.top()), vec2(mw, BTN_H));
+        let adj_r = Rect::from_min_size(pos2(merge_r.left() - BTN_GAP - aw, actions.top()), vec2(aw, BTN_H));
+        let busy = running || queued;
+        // adj.merge.: the Merge box (adjust, then merge)
+        if big_button(ui, &format!("mergesGroupAdjust-{}", g.id), "adj.merge.", adj_r)
+            .on_hover_text(crate::i18n::tr("Adjust, then merge: the Merge box opens on its kind, with the frames that are in it (M)"))
+            .clicked()
+            && !busy
+            && let Err(e) = app.run("merge.openGroups", json!({"ids": [g.id]}))
+        {
+            app.toast(&ctx, e);
+        }
+        // merge.: starts right away with the options the Merge box would start with
+        if big_button(ui, &format!("mergesGroupMerge-{}", g.id), merge_label, merge_r)
+            .on_hover_text(crate::i18n::tr("Merge it now, no box: with the merge. page's options (edit. on the merged card opens them again)"))
+            .clicked()
+            && !busy
+        {
+            match app.run("merge.mergeGroups", json!({"ids": [g.id]})) {
+                Ok(_) => crate::merge_page::after_merge(app, std::slice::from_ref(&g.id)),
+                Err(e) => app.toast(&ctx, e),
+            }
+        }
     }
     let reasons_rect = Rect::from_min_size(pos2(r.left() + PAD, r.top() + b.reasons_top), reasons.size());
     p.galley(reasons_rect.min, reasons, t.text_dim);

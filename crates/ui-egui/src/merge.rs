@@ -304,6 +304,9 @@ pub struct MergeState {
     pub filter: crate::merge_page::Filter,
     /// A group to bring into view in the merges. view (← / → on the merge. page).
     pub reveal: Option<String>,
+    /// The merges. view's places for the groups this visit: a group merged or sent back keeps its
+    /// slot, so the others never shift while Bryan goes through them (`crate::merges::Slots`).
+    pub slots: crate::merges::Slots,
     /// The screen size the window is on (`crate::merges::screen_bucket`).
     pub screen: String,
     /// The crop frame's aspect lock: an id of the Crop tool's strip (`original`, `4x5`, …); `None`: free.
@@ -506,8 +509,8 @@ pub fn review_next(app: &mut LightcraftApp) -> Result<Value, String> {
         if open && let Ok(v) = open_one(app, &id) {
             app.merge.review.at += 1;
             let frames: Vec<u64> = merge_find::group(&app.session.catalog, &id).map(|g| g.photos.iter().map(|p| p.0).collect()).unwrap_or_default();
+            // (picked, not scrolled to: only ← / → move the view, so it never shifts under him)
             let _ = app.run("library.select", json!({"ids": frames}));
-            app.merge.reveal = Some(id);
             return Ok(v);
         }
         // (merged or sent back meanwhile, or too few frames left: not shown)

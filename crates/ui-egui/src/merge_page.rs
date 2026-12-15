@@ -109,12 +109,15 @@ fn picked(app: &LightcraftApp, groups: &[GroupView]) -> Vec<GroupView> {
     groups.iter().filter(|g| g.frames.iter().any(|f| sel.contains(*f))).cloned().collect()
 }
 
-/// Pick group `i` of `groups` (its frames) and bring it into view.
-fn pick(app: &mut LightcraftApp, groups: &[GroupView], i: usize) -> Result<Value, String> {
+/// Pick group `i` of `groups` (its frames); `reveal`: and bring it into view (← / → only: after a
+/// merge. or send.back. the view stays where it is, Bryan, 2026-12-14: "stuff doesn't shift around").
+fn pick(app: &mut LightcraftApp, groups: &[GroupView], i: usize, reveal: bool) -> Result<Value, String> {
     let Some(g) = groups.get(i) else { return Ok(json!({"group": null})) };
     let ids: Vec<u64> = g.frames.iter().map(|p| p.0).collect();
     app.run("library.select", json!({"ids": ids}))?;
-    app.merge.reveal = Some(g.g.id.clone());
+    if reveal {
+        app.merge.reveal = Some(g.g.id.clone());
+    }
     Ok(json!({"group": g.g.id, "index": i, "of": groups.len()}))
 }
 
@@ -131,7 +134,7 @@ fn step(app: &mut LightcraftApp, by: i64) -> Result<Value, String> {
         None if by < 0 => last,
         None => 0,
     };
-    pick(app, &groups, to as usize)
+    pick(app, &groups, to as usize, true)
 }
 
 /// After the picked groups were merged or sent back: the group after them is picked (the review
@@ -141,7 +144,7 @@ fn advance(app: &mut LightcraftApp, groups: &[GroupView], done: &[GroupView]) {
     let next = after.and_then(|i| groups.iter().skip(i + 1).position(|g| !done.iter().any(|d| d.g.id == g.g.id)).map(|k| i + 1 + k));
     match next {
         Some(i) => {
-            let _ = pick(app, groups, i);
+            let _ = pick(app, groups, i, false);
         }
         None => {
             let _ = app.run("library.select", json!({"ids": []}));

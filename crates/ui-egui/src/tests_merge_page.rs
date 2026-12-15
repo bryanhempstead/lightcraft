@@ -644,7 +644,7 @@ fn merge_groups_options_reach_the_merge() {
 
 /// `n` brackets (3 frames each, ten minutes apart, two cameras in turn) in one shoot folder, the
 /// merge. page open on it: every group its own tile.
-fn tiles_page(tag: &str, n: usize, size: [f32; 2]) -> (Headless, std::path::PathBuf, Vec<String>) {
+pub(crate) fn tiles_page(tag: &str, n: usize, size: [f32; 2]) -> (Headless, std::path::PathBuf, Vec<String>) {
     use lightcraft_catalog::{Op, PhotoId};
     let dir = std::env::temp_dir().join(format!("lc-ui-mergetiles-wedding-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

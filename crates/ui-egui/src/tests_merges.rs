@@ -162,9 +162,15 @@ fn merges_are_found_shown_merged_and_tagged() {
     }
     let head = format!("group:merges:group:{}", g.id);
     assert!(has(h, &head), "a header for the group");
-    for b in [format!("mergesKind-{}", g.id), format!("mergesGroupMerge-{}", g.id), format!("mergesGroupSendBack-{}", g.id)] {
+    for b in [format!("mergesKind-{}", g.id), format!("mergesGroupSendBack-{}", g.id)] {
         let r = widget(h, &format!("button:{b}"));
         assert!(widget(h, &head).contains_rect(r.shrink(1.0)), "{b} inside its header");
+    }
+    // merge. and adj.merge. are the big green buttons at the tile's bottom right, not in the header
+    for b in [format!("mergesGroupMerge-{}", g.id), format!("mergesGroupAdjust-{}", g.id)] {
+        let r = widget(h, &format!("button:{b}"));
+        assert!(!widget(h, &head).intersects(r), "{b} is not in the header");
+        assert!(widget(h, &format!("mergeTile:{}", g.id)).contains_rect(r.shrink(1.0)), "{b} inside its tile");
     }
     // the bar's buttons: one height, 8 px apart, inside the bar
     let bar = widget(h, "merges:bar");
@@ -197,8 +203,8 @@ fn merges_are_found_shown_merged_and_tagged() {
     h.app.run("merge.setKind", json!({"id": g.id, "kind": "hdr."})).unwrap();
 
     // merge.: on the worker; the originals leave, the merged photo comes in, tagged
-    // merge. opens the Merge box on the group's kind and frames; its OK merges the group
-    click(h, &format!("button:mergesGroupMerge-{}", g.id));
+    // adj.merge. opens the Merge box on the group's kind and frames; its OK merges the group
+    click(h, &format!("button:mergesGroupAdjust-{}", g.id));
     match &h.app.ui.dialog {
         Some(crate::state::Dialog::Merge { opts }) => assert_eq!(opts.command, "merge.hdr"),
         other => panic!("the Merge box: {other:?}"),
@@ -388,7 +394,6 @@ fn the_merges_view_is_a_stacked_wave_per_group() {
         for w in [
             format!("button:mergesKind-{}", g.id),
             format!("chip:mergesConfidence-{}", g.id),
-            format!("button:mergesGroupMerge-{}", g.id),
             format!("button:mergesGroupSendBack-{}", g.id),
             format!("chip:mergesCamera-{}-0", g.id),
         ] {
@@ -488,14 +493,16 @@ fn the_merges_view_is_a_stacked_wave_per_group() {
     assert_eq!(h.app.session.selection.ids.len(), 8);
     click(&mut h, "button:mergesNone");
 
-    // send.back.: the group goes to the sent back. section; restore. brings it back
+    // send.back.: the group stays in its place as a done card (sent.back. chip, restore.); the
+    // sent back. section lists it once the page is left and visited again
+    let tile = widget(&h, &format!("mergeTile:{}", hdr.id));
     click(&mut h, &format!("button:mergesGroupSendBack-{}", hdr.id));
     h.settle(SETTLE);
     assert_eq!(merge_find::group(&h.app.session.catalog, &hdr.id).unwrap().state, GroupState::Dismissed);
-    assert!(rect_of(&h, &format!("group:merges:group:{}", hdr.id)).is_none());
-    assert!(has(&h, "group:merges:sentBack"));
-    click(&mut h, "fold:merges.sentBack");
-    h.settle(SETTLE);
+    assert!(rect_of(&h, &format!("group:merges:group:{}", hdr.id)).is_none(), "no open header any more");
+    assert_eq!(widget(&h, &format!("mergeTile:{}", hdr.id)), tile, "it keeps its place and size");
+    assert!(has(&h, &format!("chip:mergesDone-{}", hdr.id)), "a sent.back. chip");
+    assert!(!has(&h, "group:merges:sentBack"), "not listed twice");
     let faults = crate::tests_panels::layout_faults(&h, h.app.canvas_rect.unwrap());
     assert!(faults.is_empty(), "{faults:#?}");
     shot(&mut h, "mergewave-4-sent-back.png");
@@ -571,4 +578,196 @@ fn the_merge_tab_opens_every_merge() {
     h.settle(SETTLE);
     assert!(matches!(h.app.session.source, lightcraft_engine::LibrarySource::LibraryFolder), "{:?}", h.app.session.source);
     assert_eq!(h.app.session.library_folder.as_deref(), Some(folder.as_str()));
+}
+
+// ---------------------------------------------------------------- the big buttons, and nothing shifting
+
+/// The tiles' rects, in the order given (`None`: scrolled out of the drawn range).
+fn tile_rects(h: &Headless, order: &[String]) -> Vec<Option<egui::Rect>> {
+    order.iter().map(|g| rect_of(h, &format!("mergeTile:{g}"))).collect()
+}
+
+fn merge_box_open(h: &Headless) -> bool {
+    matches!(h.app.ui.dialog, Some(crate::state::Dialog::Merge { .. }))
+}
+
+/// Bryan, 2026-12-14: "make the merge button bigger and on the bottom right of each … two merge
+/// buttons one to just start the merge and one work how it does now with the adjustments".
+/// adj.merge. and merge.: big, at the card's bottom right, 8 px from its edges and from each other,
+/// never over the frames.
+#[test]
+fn every_group_has_adj_merge_and_merge_at_its_bottom_right() {
+    let (mut h, dir, order) = crate::tests_merge_page::tiles_page("bigbtns", 4, [1400.0, 900.0]);
+    for g in &order {
+        let tile = widget(&h, &format!("mergeTile:{g}"));
+        let adj = widget(&h, &format!("button:mergesGroupAdjust-{g}"));
+        let mrg = widget(&h, &format!("button:mergesGroupMerge-{g}"));
+        for (name, b) in [("adj.merge.", adj), ("merge.", mrg)] {
+            assert!(b.height() >= 30.0, "{name} is big: {b:?}");
+            assert!(tile.right() - b.right() >= 8.0 - 0.5, "{name} 8 px in from the right edge: {b:?} {tile:?}");
+            assert!(tile.bottom() - b.bottom() >= 8.0 - 0.5 && tile.bottom() - b.bottom() <= 20.0, "{name} at the bottom: {b:?} {tile:?}");
+            for (_, c) in cards(&h, g) {
+                assert!(!c.expand(4.0).intersects(b), "{name} clear of the frames: {b:?} {c:?}");
+            }
+        }
+        assert!((adj.height() - mrg.height()).abs() < 0.5, "one height");
+        assert!(tile.right() - mrg.right() <= 20.0, "merge. at the right edge: {mrg:?} {tile:?}");
+        assert!(adj.right() < mrg.left() && mrg.left() - adj.right() >= 8.0 - 0.5, "8 px apart: {adj:?} {mrg:?}");
+        // (merge. is gone from the header: send.back. is its only button on line 2)
+        let head = widget(&h, &format!("group:merges:group:{g}"));
+        assert!(!head.intersects(mrg) && !head.intersects(adj), "not in the header");
+    }
+    let faults = crate::tests_panels::layout_faults(&h, h.app.canvas_rect.expect("the grid"));
+    assert!(faults.is_empty(), "{faults:#?}");
+    shot(&mut h, "mergebtns-1-buttons.png");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// merge. starts the merge at once (no Merge box) with the options the box would start with, and
+/// stores the same recipe as adj.merge. does, so Merge Again works from either.
+#[test]
+fn merge_starts_at_once_and_keeps_the_same_recipe_as_adj_merge() {
+    let (mut h, dir, order) = crate::tests_merge_page::tiles_page("immediate", 2, [1400.0, 900.0]);
+    let (a, b) = (order[0].clone(), order[1].clone());
+    click(&mut h, &format!("button:mergesGroupMerge-{a}"));
+    assert!(!merge_box_open(&h), "no Merge box");
+    let state = |h: &Headless, g: &str| merge_find::group(&h.app.session.catalog, g).map(|g| g.state);
+    assert!(
+        state(&h, &a) == Some(GroupState::Merged) || h.app.merge.final_task.as_ref().and_then(|t| t.group.as_ref()).is_some_and(|(q, _)| *q == a),
+        "merging on the worker"
+    );
+    assert!(h.step_until(Duration::from_secs(120), |h| state(h, &a) == Some(GroupState::Merged)), "merged: {}", h.app.ui.status);
+    // adj.merge.: the box, then the same merge
+    click(&mut h, &format!("button:mergesGroupAdjust-{b}"));
+    assert!(merge_box_open(&h), "the Merge box");
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(Duration::from_secs(120), |h| state(h, &b) == Some(GroupState::Merged)), "merged: {}", h.app.ui.status);
+    let result = |h: &Headless, g: &str| merge_find::group(&h.app.session.catalog, g).and_then(|g| g.result).expect("a merged photo");
+    let (ra, rb) = (h.app.session.merge_recipe(result(&h, &a)).expect("a recipe"), h.app.session.merge_recipe(result(&h, &b)).expect("a recipe"));
+    assert_eq!((ra.command.as_str(), ra.frames.len()), ("merge.hdr", 3), "{ra:?}");
+    assert_eq!((&ra.command, ra.frames.len(), &ra.params), (&rb.command, rb.frames.len(), &rb.params), "the same options either way");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Bryan, 2026-12-14: "make it so the stuff doesnt shift around while im going through them".
+/// A group merged or sent back stays where it was (done), the others never move, hovering a card
+/// moves nothing, and edit. on a merged card opens the Merge box on its recipe.
+#[test]
+fn groups_keep_their_places_while_going_through_them() {
+    let (mut h, dir, order) = crate::tests_merge_page::tiles_page("places", 6, [1400.0, 900.0]);
+    let before = tile_rects(&h, &order);
+    assert!(before[0].is_some() && before[1].is_some() && before[2].is_some(), "the first row is drawn");
+    // (a row of tiles is one height, whatever the groups hold)
+    let first_row: Vec<f32> =
+        before.iter().flatten().filter(|r| (r.top() - before[0].map_or(0.0, |f| f.top())).abs() < 0.5).map(|r| r.height()).collect();
+    assert!(first_row.len() >= 2 && first_row.windows(2).all(|w| (w[0] - w[1]).abs() < 0.5), "a row is one height: {first_row:?}");
+    // merged: its place stays, as a done card with edit.
+    let a = order[1].clone();
+    click(&mut h, &format!("button:mergesGroupMerge-{a}"));
+    assert!(
+        h.step_until(Duration::from_secs(120), |h| merge_find::group(&h.app.session.catalog, &a).is_some_and(|g| g.state == GroupState::Merged)),
+        "merged: {}",
+        h.app.ui.status
+    );
+    h.settle(SETTLE);
+    assert_eq!(tile_rects(&h, &order), before, "nothing moved after a merge");
+    assert!(has(&h, &format!("chip:mergesDone-{a}")), "a merged. chip in its place");
+    assert!(!has(&h, &format!("group:merges:group:{a}")), "no open header");
+    let tile = widget(&h, &format!("mergeTile:{a}"));
+    let edit = widget(&h, &format!("button:mergesGroupEdit-{a}"));
+    assert!(edit.height() >= 30.0 && tile.contains_rect(edit.shrink(1.0)), "edit. at the bottom right: {edit:?} {tile:?}");
+    assert!(tile.right() - edit.right() >= 8.0 - 0.5 && tile.bottom() - edit.bottom() >= 8.0 - 0.5);
+    assert!(!has(&h, &format!("button:mergesGroupMerge-{a}")) && !has(&h, &format!("button:mergesGroupAdjust-{a}")));
+    // sent back: the same
+    let s = order[2].clone();
+    click(&mut h, &format!("button:mergesGroupSendBack-{s}"));
+    h.settle(SETTLE);
+    assert_eq!(tile_rects(&h, &order), before, "nothing moved after a send.back.");
+    assert!(has(&h, &format!("chip:mergesDone-{s}")) && has(&h, &format!("button:mergesRestore-{s}")), "sent.back. and restore.");
+    // hovering a card spreads its fan inside its own box: no tile moves or changes size
+    let r = h.request("ui.hoverWidget", json!({"id": format!("mergeWave:{}", order[0]), "fx": 0.9}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..30 {
+        h.step();
+    }
+    assert_eq!(tile_rects(&h, &order), before, "nothing moved on hover");
+    let faults = crate::tests_panels::layout_faults(&h, h.app.canvas_rect.expect("the grid"));
+    assert!(faults.is_empty(), "{faults:#?}");
+    shot(&mut h, "mergebtns-2-places.png");
+    // restore.: the group is open again, in the same place
+    click(&mut h, &format!("button:mergesRestore-{s}"));
+    h.settle(SETTLE);
+    assert_eq!(tile_rects(&h, &order), before, "nothing moved after restore.");
+    assert!(has(&h, &format!("button:mergesGroupMerge-{s}")), "open again");
+
+    // edit.: the Merge box on the merged photo's recipe; its OK merges again, into a new photo
+    let result = merge_find::group(&h.app.session.catalog, &a).and_then(|g| g.result).expect("a merged photo");
+    click(&mut h, &format!("button:mergesGroupEdit-{a}"));
+    assert!(merge_box_open(&h), "the Merge box: {:?}", h.app.ui.toast);
+    assert_eq!(h.app.merge.remerge.as_ref().map(|(old, f)| (*old, f.len())), Some((result, 3)), "in remerge mode");
+    // (the same options on the same frames make the same file, which the library refuses: change one)
+    if let Some(crate::state::Dialog::Merge { opts }) = h.app.ui.dialog.as_mut() {
+        opts.deghost = "high".into();
+    }
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.merge.final_task.as_ref().and_then(|t| t.remerge), Some(result), "merges again from that photo");
+    assert!(h.step_until(Duration::from_secs(120), |h| h.app.merge.final_task.is_none()), "{}", h.app.ui.status);
+    h.settle(SETTLE);
+    assert_eq!(
+        h.app.merge.last_result.as_ref().and_then(|v| v["from"].as_u64()),
+        Some(result.0),
+        "{} {:?}",
+        h.app.ui.status,
+        h.app.merge.last_result
+    );
+    assert_eq!(tile_rects(&h, &order), before, "nothing moved after editing");
+
+    // a merged photo whose frames are gone: edit. says so, in the usual way, and nothing opens
+    let frames = merge_find::group(&h.app.session.catalog, &a).map(|g| g.photos).unwrap_or_default();
+    for f in &frames {
+        if let Some(lightcraft_catalog::Source::File { path }) = h.app.session.catalog.photo(*f).map(|p| p.source.clone()) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    h.app.ui.toast = None;
+    click(&mut h, &format!("button:mergesGroupEdit-{a}"));
+    assert!(!merge_box_open(&h), "nothing to open");
+    assert!(h.app.ui.toast.is_some(), "it says why");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One group open, one just merged, one sent back (what the screenshots show), at two sizes.
+fn buttons_page(size: [f32; 2], shot_name: &str) {
+    let (mut h, dir, order) = crate::tests_merge_page::tiles_page(&format!("shots{}", size[0]), 4, size);
+    let a = order[0].clone();
+    click(&mut h, &format!("button:mergesGroupMerge-{a}"));
+    assert!(
+        h.step_until(Duration::from_secs(120), |h| merge_find::group(&h.app.session.catalog, &a).is_some_and(|g| g.state == GroupState::Merged)),
+        "merged: {}",
+        h.app.ui.status
+    );
+    click(&mut h, &format!("button:mergesGroupSendBack-{}", order[1]));
+    h.settle(SETTLE);
+    assert!(has(&h, &format!("chip:mergesDone-{a}")) && has(&h, &format!("chip:mergesDone-{}", order[1])));
+    for g in &order {
+        let tile = widget(&h, &format!("mergeTile:{g}"));
+        for w in ["button:mergesGroupMerge-", "button:mergesGroupAdjust-", "button:mergesGroupEdit-", "button:mergesRestore-"] {
+            if let Some(r) = rect_of(&h, &format!("{w}{g}")) {
+                assert!(r.height() >= 30.0 && tile.contains_rect(r.shrink(1.0)), "{w}: {r:?} in {tile:?}");
+                assert!(tile.right() - r.right() >= 8.0 - 0.5 && tile.bottom() - r.bottom() >= 8.0 - 0.5, "{w}: {r:?} in {tile:?}");
+            }
+        }
+    }
+    let faults = crate::tests_panels::layout_faults(&h, h.app.canvas_rect.expect("the grid"));
+    assert!(faults.is_empty(), "{size:?}: {faults:#?}");
+    shot(&mut h, shot_name);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_page_with_a_merged_a_sent_back_and_open_groups_is_clean_at_1600_and_1100() {
+    buttons_page([1600.0, 1000.0], "mergebtns.png");
+    buttons_page([1100.0, 800.0], "mergebtns-1100.png");
 }
