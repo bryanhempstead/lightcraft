@@ -14,9 +14,9 @@ use crate::headless::Headless;
 use crate::state::LastSync;
 use crate::{LightcraftApp, Services};
 
-const T: Duration = Duration::from_secs(60);
+pub(crate) const T: Duration = Duration::from_secs(60);
 
-fn demo() -> Headless {
+pub(crate) fn demo() -> Headless {
     let png = |img: &lightcraft_raster::Rgba8| {
         lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(img), &lightcraft_codecs::EncodeMeta::default()).unwrap_or_default()
     };
@@ -32,13 +32,13 @@ fn demo() -> Headless {
     h
 }
 
-fn exec(h: &mut Headless, command: &str, params: Value) -> Value {
+pub(crate) fn exec(h: &mut Headless, command: &str, params: Value) -> Value {
     let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
     assert_eq!(r["ok"], true, "{command}: {r}");
     r["result"].clone()
 }
 
-fn shot(h: &mut Headless, name: &str) {
+pub(crate) fn shot(h: &mut Headless, name: &str) {
     if let Some(dir) = std::env::var_os("LIGHTCRAFT_TEST_SHOTS") {
         let _ = std::fs::create_dir_all(&dir);
         let path = std::path::Path::new(&dir).join(name);
@@ -47,12 +47,12 @@ fn shot(h: &mut Headless, name: &str) {
     }
 }
 
-fn widget(h: &Headless, id: &str) -> Option<egui::Rect> {
+pub(crate) fn widget(h: &Headless, id: &str) -> Option<egui::Rect> {
     h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r)
 }
 
 /// The reference edited (Exposure +1.25, Contrast +20), every photo picked; the others to match exposure.
-fn setup(h: &mut Headless) -> (PhotoId, Vec<PhotoId>) {
+pub(crate) fn setup(h: &mut Headless) -> (PhotoId, Vec<PhotoId>) {
     let ids: Vec<PhotoId> = h.app.session.visible_cloned();
     assert!(ids.len() >= 8);
     let a = ids[2];
@@ -64,7 +64,7 @@ fn setup(h: &mut Headless) -> (PhotoId, Vec<PhotoId>) {
     (a, ids.into_iter().filter(|x| *x != a).collect())
 }
 
-fn all_settings(h: &Headless, ids: &[PhotoId]) -> Vec<lightcraft_develop::DevelopSettings> {
+pub(crate) fn all_settings(h: &Headless, ids: &[PhotoId]) -> Vec<lightcraft_develop::DevelopSettings> {
     ids.iter().map(|id| (*h.app.session.develop_of(*id).unwrap()).clone()).collect()
 }
 

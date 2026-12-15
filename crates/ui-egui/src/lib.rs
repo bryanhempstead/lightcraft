@@ -241,6 +241,8 @@ mod tests_switch_library;
 #[cfg(test)]
 mod tests_sync_bar;
 #[cfg(test)]
+mod tests_sync_queue;
+#[cfg(test)]
 mod tests_sync_source;
 #[cfg(test)]
 mod tests_tab_folder;
@@ -460,6 +462,9 @@ pub struct LightcraftApp {
     pub merge_tab: bool,
     /// Sync Settings running a few photos a frame, its bar in the top bar ([`sync_run`]).
     pub sync_run: Option<sync_run::SyncRun>,
+    /// Syncs asked for while one runs: each took its snapshot (reference, settings, targets) when asked and
+    /// waits its turn, one after another ([`sync_run`]).
+    pub sync_queue: std::collections::VecDeque<sync_run::SyncRun>,
     /// Photos a frame a sync works out; 0: as many as fit in a frame's time (tests set a number to look at the bar).
     pub sync_per_frame: usize,
     /// Tests hold a sync where it is to look at its bar.
@@ -653,6 +658,7 @@ impl LightcraftApp {
             dust_delay: 1.0,
             merge_tab: false,
             sync_run: None,
+            sync_queue: std::collections::VecDeque::new(),
             sync_per_frame: 0,
             sync_pause: false,
             merge_back: None,
