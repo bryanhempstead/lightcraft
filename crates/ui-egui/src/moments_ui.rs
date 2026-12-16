@@ -195,6 +195,9 @@ struct Editor {
     /// Keys of the picked moments, and the one picked last (for ⇧-click).
     picked: Vec<String>,
     last: Option<usize>,
+    /// The photos picked in the `unsure.` strip, and the one picked last (for ⇧-click).
+    u_picked: Vec<u64>,
+    u_last: Option<usize>,
 }
 
 fn editor_id() -> egui::Id {
@@ -314,6 +317,12 @@ pub fn editor(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 cmd = Some(("moments.move", json!({"to": k})));
             }
         });
+        if crate::widgets::text_button(ui, "momentsRescan", "rescan.", false)
+            .on_hover_text(crate::i18n::tr("Look again for the photos of every moment you named with words (cake cutting, first dance...)"))
+            .clicked()
+        {
+            cmd = Some(("moments.rescan", json!({})));
+        }
     });
     // row 2: the details option
     let details = app.session.catalog.record(lightcraft_engine::moments_edit::SETUP_KEY).and_then(|v| v.get("details").cloned());
@@ -448,5 +457,152 @@ pub fn editor(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
             Err(e) => app.toast(&ctx, e),
         }
+    }
+}
+
+// ---------------------------------------------------------------- the unsure. strip
+
+/// Height of the `unsure.` strip when it holds photos (fixed: the cards scroll inside), and when it only has a notice.
+const UNSURE_H: f32 = 244.0;
+const NOTICE_H: f32 = 54.0;
+/// A card: the photo and a chip for each of its best categories.
+const CARD_W: f32 = 132.0;
+const CARD_PHOTO_H: f32 = 70.0;
+const CHIP_H: f32 = 20.0;
+
+/// The strip under the editor: what the scan of the typed categories couldn't decide, each photo with its best two or
+/// three categories as chips (one click picks; ⌘ / ⇧ pick several, then a chip assigns them all; `skip.` leaves them where
+/// time puts them), and the scan's notice (no AI search index yet) with a button to build it.
+pub fn unsure_strip(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    if !app.session.moments_active() || !editor_open(ui.ctx()) {
+        return;
+    }
+    let Some(set) = app.session.moments.last.clone() else { return };
+    let cards = lightcraft_engine::moments_scan::unsure_of(&lightcraft_engine::moments_edit::layouts(&app.session.catalog), &set);
+    let notice = app.session.moments.scan.as_ref().filter(|r| !r.notice.is_empty()).map(|r| (r.notice.clone(), r.needs_index));
+    if cards.is_empty() && notice.is_none() {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    let ctx = ui.ctx().clone();
+    let mut ed = ctx.data(|d| d.get_temp::<Editor>(editor_id())).unwrap_or_default();
+    ed.u_picked.retain(|id| cards.iter().any(|c| c.id.0 == *id));
+    let h = if cards.is_empty() { NOTICE_H } else { UNSURE_H };
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+    ui.painter().rect_filled(r, 0.0, t.inset);
+    ui.painter().line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, t.button_border));
+    crate::widgets::register(&ctx, "panel:momentsUnsure", r);
+    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(16.0, 10.0))).layout(Layout::top_down(Align::Min)));
+    c.spacing_mut().item_spacing = vec2(8.0, 10.0);
+    c.set_clip_rect(r);
+    let mut cmd: Option<(&str, serde_json::Value)> = None;
+    c.horizontal(|ui| {
+        if !cards.is_empty() {
+            let l = ui.add_sized(
+                vec2(84.0, 24.0),
+                egui::Label::new(egui::RichText::new(format!("{} {}", crate::i18n::tr("unsure."), cards.len())).color(t.text)),
+            );
+            crate::widgets::register(ui.ctx(), "label:momentsUnsure", l.rect);
+            if crate::widgets::text_button(ui, "momentsUnsureAll", "all.", false).clicked() {
+                ed.u_picked = cards.iter().map(|c| c.id.0).collect();
+            }
+            if crate::widgets::text_button(ui, "momentsUnsureNone", "none.", false).clicked() {
+                ed.u_picked.clear();
+            }
+            if crate::widgets::text_button(ui, "momentsUnsureSkip", "skip.", false)
+                .on_hover_text(crate::i18n::tr("Leave the picked photos (all, when none is picked) where time puts them"))
+                .clicked()
+            {
+                cmd = Some(("moments.skip", json!({"ids": ed.u_picked})));
+            }
+        }
+        if let Some((text, needs_index)) = &notice {
+            let room = (ui.available_width() - if *needs_index { 120.0 } else { 0.0 }).max(80.0);
+            let l = ui.add_sized(vec2(room, 24.0), egui::Label::new(egui::RichText::new(text).color(t.text_dim)).truncate());
+            crate::widgets::register(ui.ctx(), "label:momentsUnsureNotice", l.rect);
+            l.on_hover_text(text);
+            if *needs_index && crate::widgets::text_button(ui, "momentsBuildIndex", "build.index.", false).clicked() {
+                cmd = Some(("search.index", json!({"scope": "all"})));
+            }
+        }
+    });
+    if !cards.is_empty() {
+        let top = c.cursor().top();
+        let (view, _) = c.allocate_exact_size(vec2(c.available_width(), (r.bottom() - 10.0 - top).max(CARD_PHOTO_H)), Sense::hover());
+        crate::widgets::register(&ctx, "scroll:momentsUnsure", view);
+        let mut lc = c.new_child(egui::UiBuilder::new().max_rect(view).layout(Layout::left_to_right(Align::Min)));
+        let (cmd_key, shift) = lc.input(|i| (i.modifiers.command, i.modifiers.shift));
+        lc.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        egui::ScrollArea::horizontal().id_salt("moments-unsure-list").auto_shrink([false, false]).show(&mut lc, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                for (i, card) in cards.iter().enumerate() {
+                    ui.allocate_ui_with_layout(vec2(CARD_W, view.height() - 14.0), Layout::top_down(Align::Min), |ui| {
+                        // stacked blocks 12 px apart
+                        ui.spacing_mut().item_spacing = vec2(8.0, 12.0);
+                        let id = card.id;
+                        crate::panels::grid::request_thumb(app, id, 128, 6);
+                        let (pr, resp) = ui.allocate_exact_size(vec2(CARD_W, CARD_PHOTO_H), Sense::click());
+                        crate::widgets::register(ui.ctx(), format!("card:momentsUnsure-{i}"), pr);
+                        let on = ed.u_picked.contains(&id.0);
+                        ui.painter().rect_filled(pr, 4.0, t.button);
+                        if let Some(tex) = app.renderer.thumb(id) {
+                            let (w, hh) = (tex.size[0].max(1) as f32, tex.size[1].max(1) as f32);
+                            let k = (pr.width() / w).min(pr.height() / hh);
+                            let img = Rect::from_center_size(pr.center(), vec2(w * k, hh * k));
+                            ui.painter().image(
+                                tex.tex.id(),
+                                img,
+                                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                egui::Color32::WHITE,
+                            );
+                        }
+                        ui.painter().rect_stroke(
+                            pr,
+                            4.0,
+                            Stroke::new(if on { 2.0 } else { 1.0 }, if on { t.accent } else { t.button_border }),
+                            egui::StrokeKind::Inside,
+                        );
+                        if resp.clicked() {
+                            if shift && let Some(l) = ed.u_last {
+                                let (a, b) = (l.min(i), l.max(i));
+                                ed.u_picked = cards.iter().skip(a).take(b - a + 1).map(|c| c.id.0).collect();
+                            } else if cmd_key {
+                                if on {
+                                    ed.u_picked.retain(|x| *x != id.0);
+                                } else {
+                                    ed.u_picked.push(id.0);
+                                }
+                                ed.u_last = Some(i);
+                            } else {
+                                ed.u_picked = vec![id.0];
+                                ed.u_last = Some(i);
+                            }
+                        }
+                        for (j, (key, label)) in card.top.iter().enumerate() {
+                            let (cr, cresp) = ui.allocate_exact_size(vec2(CARD_W, CHIP_H), Sense::click());
+                            crate::widgets::register(ui.ctx(), format!("button:momentsChip-{i}-{j}"), cr);
+                            let fill = if cresp.hovered() { t.hover } else { t.button };
+                            ui.painter().rect(cr, 4.0, fill, Stroke::new(1.0, t.button_border), egui::StrokeKind::Inside);
+                            let name: String =
+                                if label.chars().count() > 17 { label.chars().take(16).collect::<String>() + "…" } else { label.clone() };
+                            ui.painter().text(cr.center(), egui::Align2::CENTER_CENTER, name, t.font(11.0), t.text);
+                            cresp.clone().on_hover_text(label.as_str());
+                            if cresp.clicked() {
+                                // a chip on a picked card gives the whole pick that category
+                                let ids: Vec<u64> = if on && ed.u_picked.len() > 1 { ed.u_picked.clone() } else { vec![id.0] };
+                                cmd = Some(("moments.move", json!({"to": key, "ids": ids})));
+                            }
+                        }
+                    });
+                }
+            });
+        });
+    }
+    ctx.data_mut(|d| d.insert_temp(editor_id(), ed));
+    if let Some((id, p)) = cmd
+        && let Err(e) = app.run(id, p)
+    {
+        app.toast(&ctx, e);
     }
 }

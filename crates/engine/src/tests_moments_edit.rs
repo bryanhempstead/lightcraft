@@ -12,7 +12,7 @@ use crate::moments_edit::{self as me, Edit, Layout, Setup};
 use crate::tests_moments::{BASE, Frames, Rng, blend, picture, shots_of, vocab};
 
 /// A day of automatic moments: `(label, photos, start HH:MM:SS)`, a photo every 5 s; ids count up from 2.
-fn day(moments: &[(&str, usize, &str)]) -> MomentSet {
+pub(crate) fn day(moments: &[(&str, usize, &str)]) -> MomentSet {
     let mut set = MomentSet::default();
     let mut next = 1u64;
     for (label, n, at) in moments {
@@ -44,17 +44,17 @@ fn day(moments: &[(&str, usize, &str)]) -> MomentSet {
     set
 }
 
-fn edit_of(set: &MomentSet) -> Edit {
+pub(crate) fn edit_of(set: &MomentSet) -> Edit {
     Edit::from_parts(Arc::new(set.clone()), BTreeMap::new(), Setup::default())
 }
 
 /// What the next command sees: the automatic set with the edits so far laid over it.
-fn again(auto: &MomentSet, e: &Edit) -> Edit {
+pub(crate) fn again(auto: &MomentSet, e: &Edit) -> Edit {
     Edit::from_parts(Arc::new(me::apply(auto, &e.layouts)), e.layouts.clone(), Setup::default())
 }
 
 /// The moments as the layouts of `e` make them: `(label, ids)`.
-fn shown(auto: &MomentSet, e: &Edit) -> Vec<(String, Vec<u64>)> {
+pub(crate) fn shown(auto: &MomentSet, e: &Edit) -> Vec<(String, Vec<u64>)> {
     let set = me::apply(auto, &e.layouts);
     set.moments.iter().map(|m| (m.label.clone(), m.ids.iter().map(|i| i.0).collect())).collect()
 }
@@ -222,7 +222,7 @@ fn temp_file(name: &str) -> std::path::PathBuf {
 }
 
 /// A session with two cameras at a wedding (as tests_moments), the second shooter's clock hand-set.
-fn session() -> (crate::Session, Vec<PhotoId>) {
+pub(crate) fn session() -> (crate::Session, Vec<PhotoId>) {
     let mut s = crate::Session::new();
     let (r, c, k) = crate::tests_moments::wedding(&mut s);
     s.execute("library.sort", &json!({"key": "captureDate", "ascending": true})).unwrap();
@@ -233,7 +233,7 @@ fn session() -> (crate::Session, Vec<PhotoId>) {
     (s, all)
 }
 
-fn moment_labels(s: &mut crate::Session) -> Vec<(String, u64)> {
+pub(crate) fn moment_labels(s: &mut crate::Session) -> Vec<(String, u64)> {
     let r = s.execute("moments.compute", &json!({})).unwrap();
     r["moments"].as_array().unwrap().iter().map(|m| (m["label"].as_str().unwrap().to_string(), m["count"].as_u64().unwrap())).collect()
 }

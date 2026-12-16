@@ -60,6 +60,9 @@ pub struct Def {
     pub claims: bool,
     /// `details` / `details:<kind>` for the moments the `details.` option makes, else empty.
     pub role: String,
+    /// The words the user typed for a category (`cake cutting`): the CLIP query that fills it ([`crate::moments_scan`]);
+    /// empty for every other moment.
+    pub ask: String,
 }
 
 /// The moments of one shoot day as edited.
@@ -71,6 +74,12 @@ pub struct Layout {
     pub pins: BTreeMap<String, Vec<u64>>,
     /// The next number of a `c<n>` key.
     pub next: u64,
+    /// Def key → the photos a setup or a category scan put there (not by hand: a pin wins, a rescan replaces them).
+    pub soft: BTreeMap<String, Vec<u64>>,
+    /// Photos a category scan couldn't decide between categories (asked in the `unsure.` strip).
+    pub unsure: Vec<crate::moments_scan::Unsure>,
+    /// Photos of `unsure` the user skipped: not asked again.
+    pub skipped: Vec<u64>,
 }
 
 impl Layout {
@@ -153,13 +162,29 @@ pub fn assign(l: &Layout, photos: &[(i64, PhotoId)]) -> Vec<usize> {
             }
         }
     }
-    let mut out: Vec<Option<usize>> = photos.iter().map(|(t, id)| pinned.get(&id.0).copied().or_else(|| l.claimed_by(*t, id.0))).collect();
-    // the rest follow the photo before them (the first ones, the one after)
-    let first = out.iter().flatten().next().copied().unwrap_or(0);
+    // a setup's or a scan's placement beats time; a hand pin beats both
+    let mut soft: HashMap<u64, usize> = HashMap::new();
+    for (key, ids) in &l.soft {
+        if let Some(i) = l.index(key) {
+            for id in ids {
+                soft.insert(*id, i);
+            }
+        }
+    }
+    let mut out: Vec<Option<usize>> =
+        photos.iter().map(|(t, id)| pinned.get(&id.0).or_else(|| soft.get(&id.0)).copied().or_else(|| l.claimed_by(*t, id.0))).collect();
+    // the rest follow the photo before them (the first ones, the one after); a typed category holds only what was found
+    // for it, so the photos around it follow what was before it
+    let typed: HashSet<usize> = l.defs.iter().enumerate().filter(|(_, d)| !d.ask.is_empty()).map(|(i, _)| i).collect();
+    let first = out.iter().flatten().find(|i| !typed.contains(i)).copied().unwrap_or(0);
     let mut last = first;
     for o in out.iter_mut() {
         match o {
-            Some(i) => last = *i,
+            Some(i) => {
+                if !typed.contains(i) {
+                    last = *i;
+                }
+            }
             None => *o = Some(last),
         }
     }
@@ -290,10 +315,14 @@ fn setup_op(s: &Setup) -> Op {
 pub struct Edit {
     pub set: Arc<MomentSet>,
     pub(crate) layouts: BTreeMap<String, Layout>,
-    touched: BTreeSet<String>,
-    setup: Setup,
-    setup_changed: bool,
-    days: HashMap<PhotoId, String>,
+    pub(crate) touched: BTreeSet<String>,
+    pub(crate) setup: Setup,
+    pub(crate) setup_changed: bool,
+    pub(crate) days: HashMap<PhotoId, String>,
+    /// The CLIP scores a category scan reads ([`crate::moments_scan`]); none: no scan.
+    pub(crate) scanner: Option<crate::moments_scan::Scanner>,
+    /// Set by an edit that made or changed a typed category: the scan runs once the edit is done.
+    pub(crate) rescan: bool,
 }
 
 impl Edit {
@@ -306,22 +335,22 @@ impl Edit {
     /// The edit of `set` with `layouts` already laid over it.
     pub(crate) fn from_parts(set: Arc<MomentSet>, layouts: BTreeMap<String, Layout>, setup: Setup) -> Edit {
         let days = day_map(&set);
-        Edit { layouts, setup, set, touched: BTreeSet::new(), setup_changed: false, days }
+        Edit { layouts, setup, set, touched: BTreeSet::new(), setup_changed: false, days, scanner: None, rescan: false }
     }
 
-    fn moment(&self, key: &str) -> Option<&Moment> {
+    pub(crate) fn moment(&self, key: &str) -> Option<&Moment> {
         self.set.moments.iter().chain(&self.set.empty).find(|m| m.key == key)
     }
 
     /// The moments of `day` in order (those with photos and the empty ones, by start).
-    fn ordered(&self, day: &str) -> Vec<&Moment> {
+    pub(crate) fn ordered(&self, day: &str) -> Vec<&Moment> {
         let mut v: Vec<&Moment> = self.set.moments.iter().chain(&self.set.empty).filter(|m| m.day == day).collect();
         v.sort_by_key(|m| m.at);
         v
     }
 
     /// The photos of `day` in time order.
-    fn day_photos(&self, day: &str) -> Vec<(i64, PhotoId)> {
+    pub(crate) fn day_photos(&self, day: &str) -> Vec<(i64, PhotoId)> {
         let mut v: Vec<(i64, PhotoId)> =
             self.days.iter().filter(|(_, d)| d.as_str() == day).filter_map(|(id, _)| Some((self.set.corrected(*id)?, *id))).collect();
         v.sort_unstable();
@@ -329,7 +358,7 @@ impl Edit {
     }
 
     /// The layout of `day`, frozen from what the set shows when it has none yet.
-    fn layout(&mut self, day: &str) -> &mut Layout {
+    pub(crate) fn layout(&mut self, day: &str) -> &mut Layout {
         self.touched.insert(day.to_string());
         if !self.layouts.contains_key(day) {
             let l = self.freeze(day);
@@ -351,6 +380,7 @@ impl Edit {
                 start_id: first,
                 claims: !m.ids.is_empty(),
                 role: m.role.clone(),
+                ask: String::new(),
             });
         }
         // an empty moment of the set (none in an unedited day) claims nothing; `next` clear of every `c<n>` key
@@ -363,7 +393,7 @@ impl Edit {
                 && moments.get(w).is_some_and(|m| m.key != def.key)
                 && let Some(m) = moments.get(w)
             {
-                l.pins.entry(m.key.clone()).or_default().push(id.0);
+                l.soft.entry(m.key.clone()).or_default().push(id.0);
             }
         }
         l
@@ -371,15 +401,23 @@ impl Edit {
 
     /// Put `photos` (`(time, id)`) in the moment `key` of `day`: pinned only where time wouldn't put them there.
     fn place(&mut self, day: &str, photos: &[(i64, PhotoId)], key: &str) -> Result<()> {
+        self.place_with(day, photos, key, false)
+    }
+
+    /// [`Edit::place`]; `hand`: a choice of the user (a move, an answer to the `unsure.` strip) is always pinned, so a
+    /// category scan never takes the photo away.
+    pub(crate) fn place_with(&mut self, day: &str, photos: &[(i64, PhotoId)], key: &str, hand: bool) -> Result<()> {
         let l = self.layout(day);
         let Some(target) = l.index(key) else { return Err(bad("moments", format!("no moment `{key}` on {day}"))) };
         let moving: HashSet<u64> = photos.iter().map(|p| p.1.0).collect();
-        for ids in l.pins.values_mut() {
+        for ids in l.pins.values_mut().chain(l.soft.values_mut()) {
             ids.retain(|i| !moving.contains(i));
         }
+        l.unsure.retain(|u| !moving.contains(&u.id));
+        l.skipped.retain(|i| !moving.contains(i));
         let mut pin = Vec::new();
         for (t, id) in photos {
-            if l.claimed_by(*t, id.0) != Some(target) {
+            if hand || l.claimed_by(*t, id.0) != Some(target) {
                 pin.push(id.0);
             }
         }
@@ -387,6 +425,7 @@ impl Edit {
             l.pins.entry(key.to_string()).or_default().extend(pin);
         }
         l.pins.retain(|_, v| !v.is_empty());
+        l.soft.retain(|_, v| !v.is_empty());
         Ok(())
     }
 
@@ -405,6 +444,7 @@ impl Edit {
         let l = self.layout(day);
         l.defs.retain(|d| d.key != key);
         l.pins.remove(key);
+        l.soft.remove(key);
     }
 
     /// Which defs of `day` hold no photo in the working layout.
@@ -450,10 +490,16 @@ fn clean_name(c: &str, name: &str) -> Result<String> {
 pub fn rename(e: &mut Edit, key: &str, name: &str) -> Result<()> {
     const C: &str = "moments.rename";
     let name = clean_name(C, name)?;
-    let day = e.moment(key).map(|m| m.day.clone()).ok_or_else(|| bad(C, format!("no moment `{key}`")))?;
+    let (day, empty) = e.moment(key).map(|m| (m.day.clone(), m.ids.is_empty())).ok_or_else(|| bad(C, format!("no moment `{key}`")))?;
     let l = e.layout(&day);
     let d = l.defs.iter_mut().find(|d| d.key == key).ok_or_else(|| bad(C, format!("no moment `{key}`")))?;
-    d.name = name;
+    d.name = name.clone();
+    // a name given to an empty moment, or to a category, is words to look for; a moment that holds photos is only renamed
+    let typed = empty || !d.ask.is_empty();
+    if typed {
+        d.ask = name;
+    }
+    e.rescan |= typed;
     Ok(())
 }
 
@@ -468,7 +514,8 @@ pub fn add(e: &mut Edit, name: &str, after: Option<&str>) -> Result<String> {
     };
     let day = anchor.day.clone();
     let n = e.ordered(&day).len();
-    let name = if name.trim().is_empty() { format!("moment {}", n + 1) } else { clean_name(C, name)? };
+    let typed = !name.trim().is_empty();
+    let name = if typed { clean_name(C, name)? } else { format!("moment {}", n + 1) };
     let l = e.layout(&day);
     if l.defs.len() >= MAX_DEFS {
         return Err(bad(C, "a day can have 500 moments at most"));
@@ -476,7 +523,10 @@ pub fn add(e: &mut Edit, name: &str, after: Option<&str>) -> Result<String> {
     let key = l.fresh_key();
     // it sits right after the moment it was added after (its end), and holds nothing until photos are moved in
     let pos = l.index(&anchor.key).map_or(l.defs.len(), |i| i + 1);
-    l.defs.insert(pos, Def { key: key.clone(), name, start: anchor.end, start_id: u64::MAX, claims: false, role: String::new() });
+    // words the user typed are a category: the scan fills it (a name left to the app, `moment 4`, is not)
+    let ask = if typed { name.clone() } else { String::new() };
+    l.defs.insert(pos, Def { key: key.clone(), name, start: anchor.end, start_id: u64::MAX, claims: false, role: String::new(), ask });
+    e.rescan |= typed;
     Ok(key)
 }
 
@@ -542,7 +592,8 @@ pub fn split(e: &mut Edit, key: &str, at: PhotoId, name: &str) -> Result<String>
     }
     let new = l.fresh_key();
     let at_pos = l.index(&m.key).map_or(l.defs.len(), |i| i + 1);
-    l.defs.insert(at_pos, Def { key: new.clone(), name, start: first.0, start_id: first.1.0, claims: true, role: m.role.clone() });
+    l.defs
+        .insert(at_pos, Def { key: new.clone(), name, start: first.0, start_id: first.1.0, claims: true, role: m.role.clone(), ask: String::new() });
     e.place(&m.day, &tail, &new)?;
     Ok(new)
 }
@@ -563,7 +614,7 @@ pub fn move_photos(e: &mut Edit, ids: &[PhotoId], to: &str) -> Result<usize> {
     }
     photos.sort_unstable();
     photos.dedup();
-    e.place(&target.day, &photos, to)?;
+    e.place_with(&target.day, &photos, to, true)?;
     Ok(photos.len())
 }
 
@@ -633,7 +684,7 @@ pub fn details(e: &mut Edit, mode: &str, kinds: &[String]) -> Result<usize> {
                 return d.key.clone();
             }
             let key = l.fresh_key();
-            l.defs.push(Def { key: key.clone(), name: name.to_string(), start, start_id, claims: false, role: role.to_string() });
+            l.defs.push(Def { key: key.clone(), name: name.to_string(), start, start_id, claims: false, role: role.to_string(), ask: String::new() });
             key
         };
         let combined = ensure(e, "details", "details");
@@ -686,6 +737,8 @@ pub struct PresetEntry {
     pub phases: Vec<String>,
     /// `details` / `details:<kind>` for the detail shots (all, or one kind), else empty.
     pub role: String,
+    /// Typed words (a category): the scan looks for them on every wedding the setup is applied to.
+    pub ask: String,
 }
 
 /// A saved setup: the moments to make, in order, and the details option.
@@ -703,7 +756,7 @@ pub struct Preset {
 pub const DEFAULT_PRESET: &str = "default.";
 
 fn entry(name: &str, phases: &[&str], role: &str) -> PresetEntry {
-    PresetEntry { name: name.into(), phases: phases.iter().map(|p| (*p).to_string()).collect(), role: role.into() }
+    PresetEntry { name: name.into(), phases: phases.iter().map(|p| (*p).to_string()).collect(), role: role.into(), ask: String::new() }
 }
 
 /// The setups that come with the app (the automatic one is [`DEFAULT_PRESET`], no list).
@@ -827,7 +880,9 @@ pub fn save_preset(s: &mut Session, ids: &[PhotoId], name: &str) -> Result<Prese
         }
         // the phases that make up a fifth of it or more
         let phases: Vec<String> = count.iter().filter(|(_, n)| **n * 5 >= m.ids.len()).map(|(p, _)| (*p).to_string()).collect();
-        entries.push(PresetEntry { name: m.label.clone(), phases: if m.role.is_empty() { phases } else { Vec::new() }, role: m.role.clone() });
+        let ask = e.layouts.get(&day).and_then(|l| l.defs.iter().find(|d| d.key == m.key)).map(|d| d.ask.clone()).unwrap_or_default();
+        let phases = if m.role.is_empty() && ask.is_empty() { phases } else { Vec::new() };
+        entries.push(PresetEntry { name: m.label.clone(), phases, role: m.role.clone(), ask });
     }
     let p = Preset { name, entries, details: e.setup.details.clone(), builtin: false };
     let mut all = load_presets(s);
@@ -871,7 +926,13 @@ pub fn apply_preset(e: &mut Edit, p: &Preset) -> Result<()> {
         let photos = e.day_photos(&day);
         let mut l = Layout::default();
         for (n, en) in p.entries.iter().take(MAX_DEFS).enumerate() {
-            l.defs.push(Def { key: format!("c{}", n + 1), name: en.name.clone(), role: en.role.clone(), ..Default::default() });
+            l.defs.push(Def {
+                key: format!("c{}", n + 1),
+                name: en.name.clone(),
+                role: en.role.clone(),
+                ask: en.ask.trim().to_string(),
+                ..Default::default()
+            });
         }
         l.next = l.defs.len() as u64;
         let mut first: Vec<Option<(i64, u64)>> = vec![None; l.defs.len()];
@@ -883,7 +944,7 @@ pub fn apply_preset(e: &mut Edit, p: &Preset) -> Result<()> {
             let at = by_role.or_else(|| info.phase_name().and_then(|ph| p.entries.iter().position(|x| x.role.is_empty() && phase_matches(x, ph))));
             if let Some(i) = at.filter(|i| *i < l.defs.len()) {
                 if let Some(d) = l.defs.get(i) {
-                    l.pins.entry(d.key.clone()).or_default().push(id.0);
+                    l.soft.entry(d.key.clone()).or_default().push(id.0);
                 }
                 if let Some(f) = first.get_mut(i)
                     && f.is_none()
@@ -909,6 +970,7 @@ pub fn apply_preset(e: &mut Edit, p: &Preset) -> Result<()> {
         e.touched.insert(day.clone());
         e.layouts.insert(day, l);
     }
+    e.rescan |= p.entries.iter().any(|x| !x.ask.is_empty());
     e.setup = Setup { details: p.details.clone(), preset: Some(p.name.clone()) };
     e.setup_changed = true;
     Ok(())
