@@ -312,6 +312,9 @@ pub struct Vision {
     pub auto_last_plan: Vec<PhotoId>,
     /// The newest photo the automatic run knows of: newer ones (an import) join its front.
     auto_newest: PhotoId,
+    /// Tells this session's temporary index folder (a library not on disk) from every other session's in the process,
+    /// so two sessions never read each other's `search.lcidx`.
+    scratch: u64,
 }
 
 impl Default for Vision {
@@ -335,6 +338,10 @@ impl Default for Vision {
             failed: Default::default(),
             auto_last_plan: Vec::new(),
             auto_newest: PhotoId(0),
+            scratch: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            },
         }
     }
 }
@@ -493,7 +500,9 @@ impl Session {
         }
         match self.library.as_ref().filter(|l| l.on_disk) {
             Some(l) => l.dir.join("vision"),
-            None => std::env::temp_dir().join(format!("lightcraft-vision-{}-{}", std::process::id(), self.library_generation())),
+            None => {
+                std::env::temp_dir().join(format!("lightcraft-vision-{}-{}-{}", std::process::id(), self.vision.scratch, self.library_generation()))
+            }
         }
     }
 
