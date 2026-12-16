@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, str_param};
 use crate::moments_edit::{self as edit, Edit};
+use crate::moments_scan as scan;
 use crate::{Result, Session};
 
 /// The photos `source` names: the view (default), the whole library, the selection, or `ids`.
@@ -31,6 +32,10 @@ fn compute(s: &mut Session, p: &Value) -> Result<Value> {
     out["edited"] = json!(set.edited);
     out["empty"] = json!(set.empty.iter().map(|m| json!({"key": m.key, "label": m.label, "day": m.day, "role": m.role})).collect::<Vec<_>>());
     out["details"] = edit::details_json(s, &set);
+    let cats = scan::json_of(&edit::layouts(&s.catalog), &set);
+    out["unsure"] = cats["unsure"].clone();
+    out["typed"] = cats["typed"].clone();
+    out["scan"] = s.moments.scan.as_ref().map_or(Value::Null, scan::ScanReport::to_json);
     Ok(out)
 }
 
@@ -52,15 +57,25 @@ fn keys_param(p: &Value) -> Vec<String> {
     v
 }
 
-/// Run `f` on the edit of the view, write it as one undo step, answer with the moments.
-fn edited(s: &mut Session, c: &str, label: &str, p: &Value, f: impl FnOnce(&mut Edit) -> Result<Value>) -> Result<Value> {
+/// Run `f` on the edit of the view, write it as one undo step, answer with the moments. An edit that made or changed a
+/// typed category scans the day for it first (`scan`: scan anyway), in the same step; without the AI search index that is
+/// no change but a notice (`moments.compute` → `scan`).
+fn edited_with(s: &mut Session, c: &str, label: &str, p: &Value, force_scan: bool, f: impl FnOnce(&mut Edit) -> Result<Value>) -> Result<Value> {
     let ids = view_of(s, c, p)?;
     let mut e = Edit::open(s, &ids);
     let extra = f(&mut e)?;
+    if e.rescan || force_scan {
+        scan::prepare(s, &mut e, &ids, &[]);
+        scan::finish(s, &mut e, true);
+    }
     e.commit(s, label)?;
     let mut out = compute(s, &json!({"withIds": false, "source": p.get("source").cloned().unwrap_or(json!("view"))}))?;
     out["result"] = extra;
     Ok(out)
+}
+
+fn edited(s: &mut Session, c: &str, label: &str, p: &Value, f: impl FnOnce(&mut Edit) -> Result<Value>) -> Result<Value> {
+    edited_with(s, c, label, p, false, f)
 }
 
 fn rename(s: &mut Session, p: &Value) -> Result<Value> {
@@ -123,6 +138,24 @@ fn move_to(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "no photos: select some or give `ids`"));
     }
     edited(s, C, "Move to Moment", p, |e| edit::move_photos(e, &ids, &to).map(|n| json!({"moved": n})))
+}
+
+/// `moments.rescan`: every typed category read again (after several were added, or the index was built).
+fn rescan(s: &mut Session, p: &Value) -> Result<Value> {
+    let reask = super::bool_or(p, "reask", false);
+    edited_with(s, "moments.rescan", "Rescan Moments", p, true, |e| {
+        if reask {
+            scan::forget_skipped(e);
+        }
+        Ok(json!({}))
+    })
+}
+
+/// `moments.skip`: the unsure photos (or `ids`) stay where time puts them and are not asked again.
+fn skip(s: &mut Session, p: &Value) -> Result<Value> {
+    let ids: Vec<PhotoId> =
+        p.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(PhotoId).collect()).unwrap_or_default();
+    edited(s, "moments.skip", "Skip Unsure Photos", p, |e| Ok(json!({"skipped": scan::skip(e, &ids)})))
 }
 
 fn details(s: &mut Session, p: &Value) -> Result<Value> {
@@ -270,7 +303,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rename Moment",
             [],
             None,
-            "{key, name, source?} → moments.compute — a moment's name (kept; the day's moments are then edited by hand)",
+            "{key, name, source?} → moments.compute — a moment's name (kept; the day's moments are then edited by hand). A name given to an empty moment or a category is words to look for (as `moments.add`)",
             always,
             rename
         ),
@@ -279,7 +312,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Moment",
             [],
             None,
-            "{name?, after?: moment key, source?} → moments.compute (result.key) — a new empty moment after `after` (default the last)",
+            "{name?, after?: moment key, source?} → moments.compute (result.key) — a new moment after `after` (default the last). With a name it is a category: its words are looked for among the day's photos (AI search index) and the photos that clearly fit go in, close calls to `unsure`; no index: an empty moment and `scan.notice`. One undo step",
             always,
             add
         ),
@@ -315,9 +348,27 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move to Moment",
             [],
             None,
-            "{to: moment key, ids?: [photo ids] (default the selection), source?} → moments.compute — pinned there: kept when moments are found again",
+            "{to: moment key, ids?: [photo ids] (default the selection), source?} → moments.compute — pinned there: kept when moments are found again and by every rescan; it also answers `unsure`",
             always,
             move_to
+        ),
+        cmd!(
+            "moments.rescan",
+            "Rescan Moments",
+            [],
+            None,
+            "{reask?: bool (ask again about the skipped photos), source?} → moments.compute — every typed category (a moment added or renamed with words: `cake cutting`) is looked for again among the day's photos with the AI search index; close calls go to `unsure` (one undo step; no index: nothing changes but `scan.notice`)",
+            always,
+            rescan
+        ),
+        cmd!(
+            "moments.skip",
+            "Skip Unsure Photos",
+            [],
+            None,
+            "{ids?: [photo ids] (default: every unsure photo), source?} → moments.compute — they stay where time puts them and are not asked about again (until `moments.rescan {reask: true}`)",
+            always,
+            skip
         ),
         cmd!(
             "moments.details",

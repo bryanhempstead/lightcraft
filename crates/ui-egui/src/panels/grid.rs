@@ -189,6 +189,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // moments.: each camera's clock against the main camera's
     crate::moments_ui::bar(app, ui);
     crate::moments_ui::editor(app, ui);
+    crate::moments_ui::unsure_strip(app, ui);
     if app.session.source == lightcraft_engine::LibrarySource::Merges {
         // merges.: its own bar (with its kind. / confidence. / camera. drop-downs) and its own view
         // (each group a tile, a stacked wave of its frames); the filter bar doesn't apply to it

@@ -100,10 +100,40 @@ by where they sit in the day (a moment that photos are moved into keeps its plac
 - `setup.`: `default.` (automatic), `simple.`, `full.` and your own, saved with `save.` (names, order, which automatic phases
   each takes, the details option) in `moment-presets.json` of the settings folder; `del.setup.` deletes one of yours.
 
+## Categories by words (`crates/engine/src/moments_scan.rs`)
+
+`add.` (or `rename.` on an empty moment) with free text (`cake cutting`, `first dance`, `bouquet toss`, `grandparents`,
+`food details`) makes a **category**: the words are a CLIP text query and the scan fills it from the shoot day's photos, in the
+same undo step (Bryan, 2026-12-15). No new matcher; it is what the phases and `ai.` search already do:
+
+- **Scores**: for each photo, the best cosine over `a wedding photo of <text>`, `a photo of <text>` and `<text>` (the search
+  index's vectors, the phases' text embedding), less the phases' more-prompts bias (`PROMPT_BIAS`).
+- **What pulls** (`ai.` search): a category's cut for the day is its best photo less `SEARCH_SPREAD` (0.07), never under
+  `SEARCH_MIN` (0.2): text nothing matches pulls nothing. Evidence is the score over the cut in the phases' softmax units
+  (`PHASE_TAU`), less how much the photo's own phase describes it better than the words (slack 0.03: a posed family portrait is
+  not `cake cutting`).
+- **Time**: the phases' Viterbi, for any number of categories: a category is a time-contiguous run, a blip stays in the run,
+  a run of fewer than 3 photos is none, no run crosses an hour's gap. Detail-type words (food, rings, dress, shoes, decor,
+  flowers, invitation, table, details ...) skip time: every photo that scores well is in, wherever in the day.
+- **Questions**: where the best two categories are close (0.02 cosine) the photo is not assigned. It goes to the `unsure.`
+  strip under the editor (fixed height, scrolls inside, `unsure. 14`), each card with its top two or three category chips: a
+  click on a card picks it, ⌘ / ⇧ pick several (`all.` / `none.`), a chip assigns the picked ones (`moments.move`: pinned, one
+  undo step); `skip.` leaves them where time puts them and they are not asked again (`rescan.` keeps the skips).
+- **Hand moves are final**: pinned photos (every hand move and every answer) are never scanned. The scan's own placement
+  (`soft` in the layout) is replaced by every scan; moments stay in order by where they start.
+- `rescan.` (`moments.rescan`) reads every typed category again (after several were added, or the index was built). Typed
+  words are saved in setups (`save.`) and filled on the next wedding when the setup is applied.
+- **No AI index** (or no search model): the category is still added, empty; the strip says so and offers `build.index.`
+  (`search.index`); `rescan.` fills it afterwards. Never an error.
+- Renaming a moment that holds photos is only a rename; a name given to an empty moment (or a category) is words to look for.
+
+`cargo run --release -p lightcraft-engine --example moments_scan_dump <library copy> <folder> "<text>"...` shows what typed
+words pull from a library COPY (counts and stretches of the day).
+
 ## Commands
 
 `moments.rename {key, name}`, `moments.add {name?, after?}`, `moments.delete {key|keys}`, `moments.merge {keys}`, `moments.split {key, at?, name?}`,
-`moments.move {to, ids?}`, `moments.details {mode: auto|combined|split, kinds?}`, `moments.reset`, `moments.preset.list|save|apply|delete`,
+`moments.move {to, ids?}`, `moments.rescan {reask?}`, `moments.skip {ids?}`, `moments.details {mode: auto|combined|split, kinds?}`, `moments.reset`, `moments.preset.list|save|apply|delete`,
 `album.movePhotos {to, from?, ids?}` (all take `source?: view|all|selection` like `moments.compute`),
 `view.moments {on?}`, `moments.compute {source?: view|all|selection, ids?, withIds?}` (cameras carry `offset`, `found`,
 `synced`, `candidate`, `matched`, `rival`, `events`, `spread`), `moments.setOffset {camera, seconds | delta | seconds:

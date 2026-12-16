@@ -102,7 +102,7 @@ fn the_editor_renames_adds_merges_splits_deletes_and_moves_with_buttons() {
         .app
         .widgets
         .iter()
-        .filter(|(w, r)| w.starts_with("thumb:") && r.center().y > 420.0 && r.center().y < 900.0)
+        .filter(|(w, r)| w.starts_with("thumb:") && r.center().y > 520.0 && r.center().y < 900.0)
         .map(|(w, r)| (w.clone(), r.center()))
         .find(|(w, _)| w.strip_prefix("thumb:").and_then(|i| i.parse::<u64>().ok()).is_some_and(|i| set.moments[idx].ids.iter().all(|m| m.0 != i)))
         .expect("a tile in view to drag");
@@ -111,7 +111,16 @@ fn the_editor_renames_adds_merges_splits_deletes_and_moves_with_buttons() {
     request(&mut h, "ui.drag", json!({"x": from.x, "y": from.y, "toX": to.x, "toY": to.y, "steps": 12}));
     settle(&mut h);
     let set = h.app.session.moments.last.clone().unwrap();
-    assert!(set.moments.iter().any(|m| m.label == "toasts" && m.ids.len() == 3 && m.ids.contains(&dragged)), "dropped on the row: {:?}", names(&h));
+    assert!(
+        set.moments.iter().any(|m| m.label == "toasts" && m.ids.len() == 3 && m.ids.contains(&dragged)),
+        "dropped on the row: {:?} {:?} dragged {:?} from {:?} to {:?} dragging {:?}",
+        names(&h),
+        set.moments.iter().map(|m| (m.label.clone(), m.ids.len())).collect::<Vec<_>>(),
+        dragged,
+        from,
+        to,
+        h.app.ui.dragging_photos
+    );
     // delete it again: the photos go to the neighbour; one undo brings it back
     click(&mut h, "button:momentsNone");
     click(&mut h, &format!("momentRow:{idx}"));
@@ -202,4 +211,89 @@ fn right_click_move_to_offers_moments_and_albums_and_moves_the_selected_photos()
         assert_eq!(s.catalog.album_count(b), 3, "added to the target");
         assert_eq!(s.catalog.album_count(a), ids.len() - 3, "and out of the album being viewed");
     }
+}
+
+/// The wedding with two typed categories whose photos overlap: `first dance` over the first ten photos, `father daughter
+/// dance` over ten from the seventh, four of them scoring the same for both (CLIP scores stand in for the AI index).
+fn typed_categories() -> (Headless, Vec<lightcraft_catalog::PhotoId>) {
+    use lightcraft_engine::moments_scan::Scanner;
+    let (mut h, ids) = open_editor();
+    let score = |lo: usize, hi: usize| -> Vec<(lightcraft_catalog::PhotoId, f64)> {
+        ids.iter().enumerate().map(|(i, id)| (*id, if (lo..hi).contains(&i) { 0.30 } else { 0.15 })).collect()
+    };
+    let (a, b) = (score(0, 10), score(6, 16));
+    h.app.session.moments.scan_hook = Some(Scanner::with_scores(&[("first dance", &a), ("father daughter dance", &b)], &[]));
+    click(&mut h, "button:momentsAdd");
+    answer(&mut h, "first dance");
+    click(&mut h, "button:momentsAdd");
+    answer(&mut h, "father daughter dance");
+    (h, ids)
+}
+
+fn unsure_left(h: &Headless) -> usize {
+    lightcraft_engine::moments_edit::layouts(&h.app.session.catalog).values().map(|l| l.unsure.len()).sum()
+}
+
+fn pins(h: &Headless) -> usize {
+    lightcraft_engine::moments_edit::layouts(&h.app.session.catalog).values().map(|l| l.pins.values().map(Vec::len).sum::<usize>()).sum()
+}
+
+#[test]
+fn typed_categories_ask_about_close_calls_in_the_unsure_strip_and_a_chip_assigns_and_pins() {
+    let (mut h, _) = typed_categories();
+    assert!(widget(&h, "panel:momentsUnsure").is_some(), "the unsure. strip shows");
+    assert_eq!(unsure_left(&h), 4, "the four close calls");
+    let cards: Vec<String> = h.app.widgets.iter().filter(|(w, _)| w.starts_with("card:momentsUnsure-")).map(|(w, _)| w.clone()).collect();
+    assert!(cards.len() >= 3, "cards are drawn: {cards:?}");
+    assert!(widget(&h, "button:momentsChip-0-0").is_some() && widget(&h, "button:momentsChip-0-1").is_some(), "two category chips each");
+    shot(&mut h, "catscan-strip.png");
+    let undo = h.app.session.undo.len();
+    // ⇧-pick the first two cards, a chip on the first gives both that category (pinned)
+    click(&mut h, "card:momentsUnsure-0");
+    click_with(&mut h, "card:momentsUnsure-1", json!({"shift": true}));
+    click(&mut h, "button:momentsChip-0-0");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the answer");
+    assert_eq!(unsure_left(&h), 2, "two answered, two still asked");
+    assert!(pins(&h) >= 2, "every pick pins");
+    // one click on a single card picks just it; skip. leaves it where time puts it
+    click(&mut h, "card:momentsUnsure-0");
+    click(&mut h, "button:momentsUnsureSkip");
+    assert_eq!(unsure_left(&h), 1, "skip. takes the picked one only");
+    // rescan. keeps the answers and asks nothing again
+    let kept = pins(&h);
+    click(&mut h, "button:momentsRescan");
+    assert_eq!(pins(&h), kept);
+    assert_eq!(unsure_left(&h), 1);
+}
+
+#[test]
+fn the_unsure_strip_passes_the_spacing_audit_at_two_sizes() {
+    for (w, hgt) in [(1600.0, 1000.0), (1100.0, 800.0)] {
+        let (mut h, _) = typed_categories();
+        h.size = egui::vec2(w, hgt);
+        request(&mut h, "ui.resize", json!({"width": w, "height": hgt}));
+        settle(&mut h);
+        shot(&mut h, &format!("catscan-{}x{}.png", w as u32, hgt as u32));
+        let all = collect(&mut h);
+        let bounds = all.iter().find(|(i, _)| i == "panel:momentsUnsure").map(|(_, r)| *r).expect("the strip");
+        let member = |id: &str, r: egui::Rect| (id.starts_with("button:moments") || id.starts_with("label:moments")) && bounds.contains_rect(r);
+        let region = Region { name: &format!("unsure strip {w}x{hgt}"), bounds, y_edges: false, view: None, fixed: &|_| false, member: &member };
+        let (bad, looked) = audit(&region, &all);
+        assert!(looked >= 6, "looked at {looked} controls");
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+        assert_eq!(bounds.height(), 244.0, "fixed height: the cards scroll inside");
+    }
+}
+
+#[test]
+fn without_the_ai_index_a_typed_moment_is_empty_with_a_notice_and_a_build_button() {
+    let (mut h, _) = open_editor();
+    h.app.session.moments.scan_hook = Some(lightcraft_engine::moments_scan::Scanner::default());
+    click(&mut h, "button:momentsAdd");
+    answer(&mut h, "cake cutting");
+    let set = h.app.session.moments.last.clone().unwrap();
+    assert!(set.empty.iter().any(|m| m.label == "cake cutting"), "an empty moment");
+    assert!(widget(&h, "panel:momentsUnsure").is_some() && widget(&h, "label:momentsUnsureNotice").is_some(), "the notice shows");
+    assert!(widget(&h, "button:momentsBuildIndex").is_some(), "build.index. offered");
+    shot(&mut h, "catscan-no-index.png");
 }

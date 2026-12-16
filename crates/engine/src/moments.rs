@@ -138,6 +138,12 @@ pub struct State {
     pub presets_file: Option<std::path::PathBuf>,
     pub(crate) presets_mem: Vec<crate::moments_edit::Preset>,
     vocab: Option<Option<Arc<Vec<(String, Vec<f32>)>>>>,
+    /// The CLIP text vectors of the typed categories' prompts, by text ([`crate::moments_scan`]).
+    pub(crate) texts: HashMap<String, Vec<Vec<f32>>>,
+    /// What the last category scan did (the editor shows its notice).
+    pub scan: Option<crate::moments_scan::ScanReport>,
+    /// Tests: the CLIP scores to scan with instead of the search index's.
+    pub scan_hook: Option<crate::moments_scan::Scanner>,
     /// Cheap look signatures of the photos the search index has no embedding for.
     pub looks: Arc<Looks>,
 }
@@ -281,7 +287,7 @@ fn sim(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// `v` scaled to unit length (the zero vector stays).
-fn unit(mut v: Vec<f32>) -> Vec<f32> {
+pub(crate) fn unit(mut v: Vec<f32>) -> Vec<f32> {
     let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if n.is_finite() && n > 1e-12 {
         v.iter_mut().for_each(|x| *x /= n);
@@ -722,7 +728,7 @@ fn groups_of(shots: &[Shot<'_>], at: &[i64]) -> Vec<Vec<usize>> {
 pub const PHASES: &[&str] = &["getting ready", "details", "first look", "ceremony", "family", "wedding party", "couple", "reception"];
 const NP: usize = 8;
 /// Softmax temperature of the CLIP text scores of a photo (the scores of the phases differ by a few hundredths).
-const PHASE_TAU: f64 = 0.02;
+pub(crate) const PHASE_TAU: f64 = 0.02;
 /// What a change of phase costs (nats): a photo's own scores must beat this to leave the phase around it, so a
 /// blip of a few photos (a kiss during the dances, a ring shot while getting ready) stays inside.
 const SWITCH: f64 = 15.0;
@@ -733,7 +739,7 @@ pub const PHASE_GAP: i64 = 3600;
 const SEG_SHARE: usize = 150;
 const SEG_MIN: usize = 8;
 /// What the number of prompts of a phase costs it, per sqrt(2 ln n) (cosine units).
-const PROMPT_BIAS: f64 = 0.01;
+pub(crate) const PROMPT_BIAS: f64 = 0.01;
 /// The guys / girls switch of one shooter while getting ready (nats).
 const GENDER_SWITCH: f64 = 10.0;
 
@@ -1553,7 +1559,7 @@ impl Session {
         prompts.iter().map(|p| self.embed_query(p).ok().map(unit)).collect()
     }
 
-    fn moment_vocab(&mut self) -> Option<Arc<Vec<(String, Vec<f32>)>>> {
+    pub(crate) fn moment_vocab(&mut self) -> Option<Arc<Vec<(String, Vec<f32>)>>> {
         if let Some(v) = &self.moments.vocab {
             return v.clone();
         }
@@ -1573,7 +1579,7 @@ impl Session {
     }
 
     /// The CLIP embeddings of `ids` the AI search index has (unit length), by position; empty when it has none.
-    fn moment_embeddings(&mut self, ids: &[PhotoId]) -> Vec<Option<Vec<f32>>> {
+    pub(crate) fn moment_embeddings(&mut self, ids: &[PhotoId]) -> Vec<Option<Vec<f32>>> {
         let none = || vec![None; ids.len()];
         let has_index = self.vision_dir().join("search.lcidx").exists();
         if !has_index {

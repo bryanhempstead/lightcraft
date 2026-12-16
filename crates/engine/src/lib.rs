@@ -82,6 +82,7 @@ pub mod merge_redo;
 pub mod look;
 pub mod moments;
 pub mod moments_edit;
+pub mod moments_scan;
 pub mod originals;
 pub mod pano_hint;
 pub mod people;
@@ -1671,6 +1672,8 @@ mod tests_missing;
 mod tests_moments;
 #[cfg(test)]
 mod tests_moments_edit;
+#[cfg(test)]
+mod tests_moments_scan;
 #[cfg(test)]
 mod tests_multi_exposure;
 #[cfg(test)]
