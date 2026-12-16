@@ -1,5 +1,26 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-15 10:08 — scrn.brd fix-note: LightCraft Photo Merge menu panorama first — ALREADY DONE
+- Screenshot 20261215-100351-6969.png still on board (count=1).
+- LightCraft already has Panorama first in the photo right-click Photo Merge submenu: `[("dialog.mergePanorama", "Panorama…"), ("dialog.mergeHdr", "HDR…"), ("dialog.mergeHdrPanorama", "HDR Panorama…")]` in `crates/ui-egui/src/panels/grid.rs:1372`.
+- Commit: 25139000b "LC-MERGE-MENU: Panorama first in the photo right-click Photo Merge menu" (2026-12-15 13:29).
+- Action: logged to `/Users/bryanhempstead/.hammerspoon/shot-board/plans/fix-log.md` as already done. No code change needed.
+
+## 12-15 14:47 — scrn.brd fix-note: LightCraft Panorama Merge Preview per-face swap — IN PROGRESS
+- Screenshot 20261215-100403-3034.png still on board (count=1).
+- Note: "please add a swap faces area for every face and let me choose the faces inididually to swap them from whatever group of photos in selected and make sure i can see them easily and be able to preview enlarge them and choose easily and be able to have blending and editing options easily accessible"
+- Work order created: `plan/work-order-face-swap-panorama.md`
+- Existing face-swap only covers `merge.take` / `merge.focus`; panorama needs source-frame face rects mapped into stitched output space before swaps can be applied.
+- Read `crates/merge/src/pano/mod.rs`: mapping is `Camera::ray` + `Projection::forward` + `origin` offset; `PanoResult` carries `cameras`, `projection`, `focal`, `origin` and per-frame gains.
+- Next step: add a `PanoFace` type and a post-stitch `apply_pano_swaps` that projects donor/base boxes from source frames into panorama pixels, composites donor regions with feather/colour-match, and wire it into the merge worker.
+- [x] Log note + create work order
+- [ ] Map source-frame face rectangles into panorama output space
+- [ ] Generalize `apply_swaps` or add panorama-specific face-swap compositor
+- [ ] Show `faces.` section in Panorama Merge Preview for every detected face
+- [ ] Per-face donor picker with enlargeable previews
+- [ ] Blending/editing controls accessible per face
+- [ ] Run `cargo xtask ci`
+
 ## 12-14 — side session: merges. page buttons + places kept, syncs queue, album detail zeroed — LIVE (installed with tools/install-app.sh)
 - Bryan: "merge button bigger, bottom right, the accent green … two merge buttons (start / adjust) … go back and edit it later … stuff doesn't shift around" + "allow multiple syncs at the same time" + "current album: get rid of all sharpness and noise reduction".
 - 3e2eeacd9 LC-MERGES-PAGE: tile bottom-right green (theme::CROP) adj.merge. (box) + merge. (mergeGroups now, page options, same recipe); merged / sent-back groups keep their place this visit (merges.rs Slots) with edit. (merge.remergeOptions → NEW photo beside the old) / restore.; fixed tile heights, hover spread moves nothing, only ←/→ scroll. M still = box; no key for instant merge. tests_merges 9/9, merge* 73/73.
@@ -1498,3 +1519,12 @@ Checked in git (all ancestors of main): Monogram Temp/Tint dial lag fix 81ab9e75
   blacks-knee worktree. origin/claude/asshot and origin/claude/blacks-knee still on the remote. `git branch --no-merged main` is now empty.
 - Stale lines spotted, not fixed: PROGRESS ~1320/1345 list "ProRAW gain table map" as Next (done); docs/lr-match.md:82 says per-photo
   ProRAW profile not handled (done in 3579e708c); PROGRESS:204 "asshot must renumber to 15" (dropped).
+
+## 2026-12-15 — export / categories / client email round (orchestrator session e8dcbdb2)
+- [x] LC-EXPORT-ORDER (267b6b81a): custom.order./by.time./clr. on the export page, drag within/between moment folders, {seq} follows it, saved per source; show.in.finder. + save.as.favourite. labelled chips (⚠ when gone). Real export proven on /Volumes/BONUSBOY/lightcraft-export-test/ (Bryan may delete).
+- [x] LC-MOMENTS-EDIT (2e87d6cbb): edit. panel (rename/add/del/merge/split/move.to.), details auto/combined/split, setups (moment-presets.json), album.movePhotos; ceremony = biggest run, short runs kept, prompt-count penalty (getting ready no longer "ceremony").
+- [x] LC-MOMENTS-SCAN (a3f32181c): typed categories scan the shoot (CLIP text query + phase Viterbi), unsure. strip, rescan./skip.; real check on Ashley & Zach: first dance 52 (7:11-7:25 pm), cake cutting 4 (6:35 pm). Gap: unsure chips truncate long names; category groups can interleave with their host moment in the grid.
+- [x] LC-CLIENT-EMAIL (024eada99): clients (couples/families), minijinja templates with field chips, CID cover link card, lettre SMTP + Keychain password, send.test., history, follow-up dates. Bryan must set SMTP once (needs.you 601). Old gallery.clientBook / SB clients.json (empty) untouched — two client stores; fold together later.
+- [x] LC-TEST-ISOLATION (c31002098 merge): per-session scratch ai. index dir (tests leaked demo embeddings across sessions).
+- [x] LC-MERGE-MENU (25139000b, 84ba83718): right-click Photo Merge = Panorama, HDR, HDR Panorama, Focus Stack, Best Take, Multiple Exposure.
+- PAUSED (uncommitted work kept in worktrees, resume after this install): face swap (agent-aed81a63a27b6219b — flaky pano "none. byte-for-byte" test still open), shadows/Lightroom tone match (agent-ad0913f99d4dda514; target = match LR exactly, Adobe colour untouched), camera short names + thumbnail index numbers (agent-ad3c999b1d47285d6), OpenCV pano/seamlessClone (agent-a402c778638662bd5), MediaPipe face mesh (agent-a2c340d55f7659f09). Research: .agent/research-pano-faces.md.
