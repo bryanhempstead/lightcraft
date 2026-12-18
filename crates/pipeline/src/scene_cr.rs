@@ -261,6 +261,9 @@ pub struct MapBase {
     /// The photo's dark key before Exposure: the 0.1th percentile of the map's log2 luminance
     /// ([`crate::black_cr::dark_of`]).
     pub dark: f32,
+    /// The cells that are the photo's (`None`: all of them); an empty margin's cells hold their
+    /// neighbours' values for the filters and are left out of every statistic ([`crate::margin`]).
+    valid: Option<Vec<bool>>,
     detail: OnceLock<ClarityDetail>,
     rule: OnceLock<RuleStats>,
     /// The map covers the whole uncropped photo ([`MapBase::whole_photo`]), not the frame of
@@ -286,12 +289,24 @@ impl MapBase {
         if w == 0 || h == 0 || lum.len() != w * h {
             return None;
         }
-        let logs: Vec<f32> = lum.iter().map(|y| level(*y)).collect();
+        let mut logs: Vec<f32> = lum.iter().map(|y| level(*y)).collect();
+        // a panorama's empty corners are not part of the photo (`margin`): the map reads the picture
+        // beside them there, so its key, dark key, base and histogram are the photo's own
+        let mut valid = None;
+        if let Some(m) = crate::margin::Margin::of_plane(&logs, w, h, level(0.0) + 1e-3).filter(|m| m.grid() == (w, h)) {
+            m.fill_nearest(&mut logs);
+            valid = Some((0..w * h).map(|i| !m.cell(i)).collect::<Vec<bool>>());
+        }
         let r = ((RADIUS * w.max(h) as f32).round() as usize).max(1);
         let (a, b) = guided_coefficients(&logs, w, h, r, EPSILON);
-        let clarity_key = 0.25 * percentile(&logs, 0.999) + 0.75 * percentile(&logs, 0.99);
-        let dark = crate::black_cr::dark_of(&logs).unwrap_or(FLOOR.log2());
-        Some(MapBase { w, h, logs, a, b, clarity_key, dark, detail: OnceLock::new(), rule: OnceLock::new(), whole: false })
+        let kept: Vec<f32> = match &valid {
+            Some(v) => logs.iter().zip(v).filter(|(_, ok)| **ok).map(|(l, _)| *l).collect(),
+            None => Vec::new(),
+        };
+        let stat = if valid.is_some() { &kept } else { &logs };
+        let clarity_key = 0.25 * percentile(stat, 0.999) + 0.75 * percentile(stat, 0.99);
+        let dark = crate::black_cr::dark_of(stat).unwrap_or(FLOOR.log2());
+        Some(MapBase { w, h, logs, a, b, clarity_key, dark, valid, detail: OnceLock::new(), rule: OnceLock::new(), whole: false })
     }
 
     /// This map marked as the whole uncropped photo's: Camera Raw measures the whole image
@@ -334,7 +349,7 @@ impl MapBase {
         let ceil = rule_ceiling();
         let logs: Vec<f32> = self.logs.iter().map(|l| l.min(ceil)).collect();
         let bases: Vec<f32> = self.bases().into_iter().map(|b| b.min(ceil)).collect();
-        let r = RuleStats::new(&logs, &bases, self.w, self.h);
+        let r = RuleStats::new(&logs, &bases, self.w, self.h, self.valid.as_deref());
         self.rule.get_or_init(|| r)
     }
 
@@ -347,11 +362,12 @@ impl MapBase {
         }
         let curves = self.hs_curves(ev);
         let bases = self.bases();
+        let kept = |i: usize| self.valid.as_ref().is_none_or(|v| v.get(i).copied().unwrap_or(true));
         let mut gains: Vec<f32> = if sh > 0.0 {
-            bases.iter().map(|b| curves.gain(b + ev, sh, 0.0)).collect()
+            bases.iter().enumerate().filter(|(i, _)| kept(*i)).map(|(_, b)| curves.gain(b + ev, sh, 0.0)).collect()
         } else {
             let count = (self.logs.len() / 1000).max(1);
-            let mut order: Vec<usize> = (0..self.logs.len()).collect();
+            let mut order: Vec<usize> = (0..self.logs.len()).filter(|i| kept(*i)).collect();
             if count < order.len() {
                 order.select_nth_unstable_by(count - 1, |a, b| self.logs[*a].total_cmp(&self.logs[*b]));
             }
@@ -1115,8 +1131,9 @@ impl Hist {
 }
 
 impl RuleStats {
-    fn new(logs: &[f32], base: &[f32], w: usize, h: usize) -> RuleStats {
-        let mut order: Vec<u32> = (0..base.len() as u32).collect();
+    fn new(logs: &[f32], base: &[f32], w: usize, h: usize, valid: Option<&[bool]>) -> RuleStats {
+        let kept = |i: usize| valid.is_none_or(|v| v.get(i).copied().unwrap_or(true));
+        let mut order: Vec<u32> = (0..base.len() as u32).filter(|&i| kept(i as usize)).collect();
         order.sort_by(|&a, &b| base[a as usize].total_cmp(&base[b as usize]));
         let sorted: Vec<f32> = order.iter().map(|&i| base[i as usize]).collect();
         let n = sorted.len().max(1);
@@ -1125,7 +1142,10 @@ impl RuleStats {
         let top = sorted.last().copied().unwrap_or(0.);
         let smooth = blur(logs, w, h, TEXTURE_RADIUS);
         let (mut sum, mut sum_top, mut count_top) = (0f64, 0f64, 0usize);
-        for ((l, s), b) in logs.iter().zip(&smooth).zip(base) {
+        for (i, ((l, s), b)) in logs.iter().zip(&smooth).zip(base).enumerate() {
+            if !kept(i) {
+                continue;
+            }
             let d = f64::from(l - s) * f64::from(l - s);
             sum += d;
             if *b > top - TOP_BAND {
@@ -1552,6 +1572,27 @@ mod tests {
         let hostile = [f32::MAX; rule_data::FEATURES];
         let (_, spread) = ensemble(&hostile, &rule_data::W1, &rule_data::B1, &rule_data::W2, &rule_data::B2, &rule_data::W3, &rule_data::B3);
         assert!(spread >= 0. || spread.is_nan());
+    }
+
+    /// A panorama's empty corners are not part of the photo: the map reads the picture beside them
+    /// (its dark key, the rule's histogram and its base are the photo's own).
+    #[test]
+    fn a_black_margin_leaves_the_maps_statistics_alone() {
+        let (w, h, px, py) = (200usize, 120usize, 16usize, 10usize);
+        let scene = |x: usize, y: usize| 0.002 * 2f32.powf(8.0 * x as f32 / w as f32) * (0.8 + 0.4 * y as f32 / h as f32);
+        let plain = MapBase::new((0..w * h).map(|i| scene(i % w, i / w)).collect(), w, h).unwrap();
+        let (pw, ph) = (w + 2 * px, h + 2 * py);
+        let lum = (0..pw * ph)
+            .map(|i| {
+                let (x, y) = (i % pw, i / pw);
+                if x >= px && y >= py && x < px + w && y < py + h { scene(x - px, y - py) } else { 0.0 }
+            })
+            .collect();
+        let padded = MapBase::new(lum, pw, ph).unwrap();
+        assert!((plain.dark - padded.dark).abs() < 0.2, "dark key {} with the margin, {} without", padded.dark, plain.dark);
+        let (a, b) = (plain.hs_curves(0.0), padded.hs_curves(0.0));
+        let (ga, gb) = (a.gain(-6.0, 1.0, 0.0), b.gain(-6.0, 1.0, 0.0));
+        assert!((ga - gb).abs() < 0.25, "Shadows' gain at -6 EV: {gb} with the margin, {ga} without");
     }
 
     #[test]

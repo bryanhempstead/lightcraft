@@ -996,7 +996,24 @@ fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderRequest, inf
             map(cx, "subsample", m, &[step as u32], [Some(&log_l), None, None], &sub);
             let v: Vec<f32> = cx.read(&sub, m);
             cx.flush();
-            let k = lightcraft_pipeline::tone::lr::stats_of(v.into_iter());
+            // a panorama's empty corners are not shadows: the floor values among the samples say whether
+            // the photo may have a margin, and only then is the whole plane read to find it (as the CPU
+            // reads it, `local::prepare`)
+            let floor = local::log_lum([0.0; 3]) + 1e-3;
+            let floored = v.iter().filter(|x| **x <= floor).count();
+            let margin = if floored as f32 >= lightcraft_pipeline::margin::MIN_SHARE * m as f32 * 0.5 {
+                let plane: Vec<f32> = cx.read(&log_l, n);
+                cx.flush();
+                local::margin_of(&plane, w, h)
+            } else {
+                None
+            };
+            let k = match margin {
+                Some(mg) => {
+                    lightcraft_pipeline::tone::lr::stats_of(v.into_iter().enumerate().filter(|(i, _)| !mg.contains_index(i * step)).map(|(_, x)| x))
+                }
+                None => lightcraft_pipeline::tone::lr::stats_of(v.into_iter()),
+            };
             planes.tone_stats = k;
             k
         }

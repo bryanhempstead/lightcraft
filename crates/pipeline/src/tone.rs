@@ -245,6 +245,16 @@ pub mod lr {
         stats_of(log_l.iter().step_by(KEY_STEP).copied())
     }
 
+    /// [`image_stats`] without the picture's empty margin ([`crate::margin::Margin`]: a panorama's
+    /// black corners are not shadows of the scene, and counted as the darkest 10 % of the photo they
+    /// moved its key, dark key and percentiles, so the panorama rendered unlike its own frames).
+    pub fn image_stats_without(log_l: &[f32], margin: Option<&crate::margin::Margin>) -> Option<ToneStats> {
+        match margin {
+            None => image_stats(log_l),
+            Some(m) => stats_of(log_l.iter().enumerate().step_by(KEY_STEP).filter(|(i, _)| !m.contains_index(*i)).map(|(_, v)| *v)),
+        }
+    }
+
     /// [`image_stats`] of values already taken every [`KEY_STEP`]-th (the GPU reads them back so).
     pub fn stats_of(values: impl Iterator<Item = f32>) -> Option<ToneStats> {
         let mut v: Vec<f32> = values.filter(|v| v.is_finite()).map(|v| v.clamp(-14.0, 10.0)).collect();
