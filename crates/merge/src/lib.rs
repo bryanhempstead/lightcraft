@@ -35,7 +35,7 @@ pub use hdr::{Deghost, HdrOptions, HdrResult, merge_hdr};
 pub use multi::{Blend, Layer, Mask, MaskShape, MultiOptions, MultiResult};
 pub use output::{DngSamples, write_linear_dng};
 pub use pano::{PanoOptions, PanoResult, Projection, stitch};
-pub use take::{FaceSwap, TakeOptions, TakeResult, best_take};
+pub use take::{FaceSwap, TakeOptions, TakeResult, best_take, swap_frames};
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum MergeError {

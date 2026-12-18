@@ -53,9 +53,19 @@ pub fn params_of(kind: &MergeKind, finish: &MergeFinish) -> Value {
             o.insert(k.into(), x);
         }
     };
+    // (the faces picked from other photos stay picked in a merge made again, with their blend settings; absent when
+    // none, as in recipes made before they were)
+    let put_swaps = |v: &mut Value, swaps: &[lightcraft_merge::FaceSwap]| {
+        if !swaps.is_empty()
+            && let Some(o) = v.as_object_mut()
+        {
+            o.insert("swaps".into(), serde_json::to_value(swaps).unwrap_or(json!([])));
+        }
+    };
     let hdr = |v: &mut Value, h: &lightcraft_merge::HdrOptions| {
         put(v, "align", json!(h.align));
         put(v, "deghost", serde_json::to_value(h.deghost).unwrap_or(json!("none")));
+        put_swaps(v, &h.swaps);
     };
     let pano = |v: &mut Value, p: &lightcraft_merge::PanoOptions| {
         put(v, "projection", serde_json::to_value(p.projection).unwrap_or(json!("auto")));
@@ -63,6 +73,7 @@ pub fn params_of(kind: &MergeKind, finish: &MergeFinish) -> Value {
         put(v, "autoCrop", json!(p.auto_crop));
         put(v, "fillEdges", json!(p.fill_edges));
         put(v, "maxMegapixels", json!(p.max_megapixels));
+        put_swaps(v, &p.swaps);
     };
     // (denoised frames stay denoised in a merge made again; the key is absent when off, as in recipes made before it)
     if finish.denoise > 0.0 && !matches!(kind, MergeKind::MultiExposure { .. }) {

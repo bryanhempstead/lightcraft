@@ -379,3 +379,107 @@ fn a_focus_stack_takes_the_picked_face_too_and_remembers_it() {
     assert!(s.execute("merge.focus", &json!({"ids": ids, "swaps": "nope"})).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Faces picked from other photos are a parameter of every kind: HDR, panorama and HDR panorama carry them (each
+/// swap names the photo it goes `onto`) with their blend., match. and size., into the recipe and back; bad ones are
+/// errors, never a panic; none is absent from the recipe, as in recipes made before.
+#[test]
+fn face_swaps_are_a_parameter_of_every_kind_and_stay_in_the_recipe() {
+    let swaps = json!([{"donor": 2, "target": 0, "baseBox": [0.1, 0.1, 0.2, 0.2], "donorBox": [0.12, 0.1, 0.2, 0.2],
+        "blend": 20.0, "matchColor": false, "grow": 120.0}]);
+    for id in ["merge.hdr", "merge.panorama", "merge.hdrPanorama", "merge.focus", "merge.take"] {
+        let (kind, finish) = crate::merge::parse(id, &json!({"swaps": swaps})).unwrap();
+        let v = crate::merge_redo::params_of(&kind, &finish);
+        assert_eq!(v["swaps"], swaps, "{id}: {v}");
+        let (k2, f2) = crate::merge::parse(id, &json!({})).unwrap();
+        let v2 = crate::merge_redo::params_of(&k2, &f2);
+        if id != "merge.take" {
+            assert!(v2.get("swaps").is_none(), "{id}: no swaps, none in the recipe: {v2}");
+        }
+        assert!(crate::merge::parse(id, &json!({"swaps": "nope"})).is_err(), "{id}");
+        assert!(crate::merge::parse(id, &json!({"swaps": [{"donor": "x"}]})).is_err(), "{id}");
+    }
+}
+
+/// An HDR merge with a face taken from the other bracket: every frame gets that face before they are merged, so the
+/// merged face is the donor's (not a blend of both), in the right brightness, and the rest of the picture is untouched.
+#[test]
+fn an_hdr_merge_carries_a_swapped_face_through() {
+    let dir = temp_dir("hdr-face");
+    let (w, h) = (200usize, 160usize);
+    let face = |x: usize, y: usize, id: f64| {
+        let (dx, dy) = (x as f64 - 100.0, y as f64 - 80.0);
+        (dx * dx + dy * dy < 30.0 * 30.0).then(|| 0.25 + 0.12 * ((dx * (0.30 + 0.1 * id)).sin() * (dy * 0.25).cos()) as f32)
+    };
+    let color = lightcraft_merge::Frame::from_linear_rec2020(lightcraft_raster::Rgb32f::new(2, 2), None).color;
+    let mut paths = Vec::new();
+    for k in 0..2usize {
+        let gain = 2f32.powi(k as i32);
+        let mut img = lightcraft_raster::Rgb32f::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let v = face(x, y, k as f64).unwrap_or(0.08 + 0.02 * (((x / 3) + (y / 5)) % 2) as f32);
+                img.data[y * w + x] = [v * gain, v * gain, v * gain];
+            }
+        }
+        let meta = lightcraft_meta::Metadata {
+            make: Some("LightCraft".into()),
+            model: Some("Synthetic".into()),
+            exposure_time: Some(gain as f64 / 125.0),
+            f_number: Some(8.0),
+            iso: Some(100),
+            ..Default::default()
+        };
+        let dng =
+            lightcraft_merge::write_linear_dng(&img, &color, lightcraft_geom::Orientation::Normal, &meta, 0.0, lightcraft_merge::DngSamples::U16)
+                .unwrap();
+        let p = dir.join(format!("H_{k}.dng"));
+        std::fs::write(&p, dng).unwrap();
+        paths.push(p.to_string_lossy().to_string());
+    }
+    let mut s = Session::new().with_fs();
+    let ids: Vec<lightcraft_catalog::PhotoId> = import(&mut s, paths).into_iter().map(lightcraft_catalog::PhotoId).collect();
+    let bb = [70.0 / w as f64, 50.0 / h as f64, 60.0 / w as f64, 60.0 / h as f64];
+    let run = |s: &mut Session, params: serde_json::Value| {
+        let (kind, finish) = crate::merge::parse("merge.hdr", &params).unwrap();
+        let job = s.plan_merge(kind, finish, &ids, false).unwrap();
+        let out = job.run(&|_, _| true).unwrap();
+        lightcraft_merge::load_frame(&out.dng, None, true).unwrap().image
+    };
+    let plain = run(&mut s, json!({"align": false}));
+    let swaps = json!([{"donor": 1, "target": 0, "baseBox": bb, "donorBox": bb}]);
+    let swapped = run(&mut s, json!({"align": false, "swaps": swaps}));
+    // zero-mean correlation of the merged face with each frame's face pattern
+    let corr = |img: &lightcraft_raster::Rgb32f, id: f64| {
+        let pts: Vec<(f64, f64)> = (62..138)
+            .flat_map(|y| (72..128).map(move |x| (x, y)))
+            .filter_map(|(x, y)| face(x, y, id).map(|v| (f64::from(img.get(x, y)[1]), f64::from(v))))
+            .collect();
+        let n = pts.len() as f64;
+        let (ma, mb) = (pts.iter().map(|p| p.0).sum::<f64>() / n, pts.iter().map(|p| p.1).sum::<f64>() / n);
+        let (mut sab, mut saa, mut sbb) = (0.0, 0.0, 0.0);
+        for (a, b) in &pts {
+            sab += (a - ma) * (b - mb);
+            saa += (a - ma).powi(2);
+            sbb += (b - mb).powi(2);
+        }
+        sab / (saa * sbb).sqrt().max(1e-12)
+    };
+    eprintln!(
+        "MEASURE hdr face: plain corr with 1st {:.3} / 2nd {:.3}; swapped {:.3} / {:.3}",
+        corr(&plain, 0.0),
+        corr(&plain, 1.0),
+        corr(&swapped, 0.0),
+        corr(&swapped, 1.0)
+    );
+    assert!(corr(&swapped, 1.0) > 0.9, "the merged face is the donor's: {}", corr(&swapped, 1.0));
+    assert!(corr(&swapped, 0.0) < corr(&plain, 0.0), "less of the first frame's face than the plain merge");
+    // the picture elsewhere is the plain merge
+    for (x, y) in [(10, 10), (190, 10), (10, 150), (190, 150), (100, 140)] {
+        assert!((plain.get(x, y)[1] - swapped.get(x, y)[1]).abs() < 0.01, "({x},{y})");
+    }
+    // a swap onto a photo that isn't there is an error
+    let (kind, finish) = crate::merge::parse("merge.hdr", &json!({"swaps": [{"donor": 1, "target": 5, "baseBox": bb, "donorBox": bb}]})).unwrap();
+    assert!(s.plan_merge(kind, finish, &ids, false).unwrap().run(&|_, _| true).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}

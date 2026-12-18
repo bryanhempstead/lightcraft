@@ -494,7 +494,7 @@ fn the_keep_strip_and_the_footer_are_laid_out() {
 }
 
 /// Best take on two brackets with one tagged face (Kate) on both: the dialog lists her with a face
-/// per photo, the faces are 72 px, and clicking photo 2's face (`takeFace-0-1`) swaps donor 1 in.
+/// per photo, the faces are 92 px, and clicking photo 2's face (`swapFace-0-1`) swaps donor 1 in.
 #[test]
 fn best_take_lists_faces_and_a_click_swaps_one_in() {
     use lightcraft_catalog::{Op, PhotoId};
@@ -548,14 +548,14 @@ fn best_take_lists_faces_and_a_click_swaps_one_in() {
     let o = opts(&h);
     assert_eq!(o.people.len(), 1, "{o:?}");
     assert_eq!(o.people[0].name, "Kate");
-    let (f0, f1) = (widget(&h, "takeFace-0-0"), widget(&h, "takeFace-0-1"));
-    assert!((f0.width() - 72.0).abs() < 0.5 && (f0.height() - 72.0).abs() < 0.5, "{f0:?}");
+    let (f0, f1) = (widget(&h, "swapFace-0-0"), widget(&h, "swapFace-0-1"));
+    assert!((f0.width() - 92.0).abs() < 0.5 && (f0.height() - 92.0).abs() < 0.5, "{f0:?}");
     assert!(f1.left() - f0.right() >= 8.0 - 0.5, "faces 8 px apart: {f0:?} {f1:?}");
 
     // the start photo is the first one; photo 2's face is used for Kate
     click(&mut h, "takeBase-0");
     assert_eq!(opts(&h).base, 0);
-    click(&mut h, "takeFace-0-1");
+    click(&mut h, "swapFace-0-1");
     let o = opts(&h);
     assert_eq!(o.people[0].from, 1, "{o:?}");
     let swaps = o.params()["swaps"].clone();

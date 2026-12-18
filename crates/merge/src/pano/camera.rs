@@ -295,11 +295,13 @@ pub fn bundle_adjust(cams: &[Option<Camera>], pairs: &[PairMatch], anchor: usize
     for _ in 0..100 {
         iterations += 1;
         // normal equations (Huber IRLS weights)
-        let (jtj, jtr) = obs
-            .par_iter()
-            .fold(
-                || (vec![0.0f64; np * np], vec![0.0f64; np]),
-                |(mut jtj, mut jtr), o| {
+        // (summed in fixed chunks, in order: a parallel fold/reduce adds floats in whatever order the threads split the
+        // work, and a different last bit moves the cameras, so the same photos would not stitch to the same picture)
+        let chunk = obs.len().div_ceil(64).max(32);
+        let partial: Vec<(Vec<f64>, Vec<f64>)> = obs
+            .par_chunks(chunk)
+            .map(|part| {
+                part.iter().fold((vec![0.0f64; np * np], vec![0.0f64; np]), |(mut jtj, mut jtr), o| {
                     let (Some(ci), Some(cj)) = (cur[o.i].as_ref(), cur[o.j].as_ref()) else { return (jtj, jtr) };
                     let r = residual(ci, cj, o.a, o.b);
                     let mut cols: Vec<(usize, [f64; 4])> = Vec::with_capacity(8);
@@ -332,20 +334,18 @@ pub fn bundle_adjust(cams: &[Option<Camera>], pairs: &[PairMatch], anchor: usize
                         }
                     }
                     (jtj, jtr)
-                },
-            )
-            .reduce(
-                || (vec![0.0f64; np * np], vec![0.0f64; np]),
-                |(mut a, mut b), (c, d)| {
-                    for (x, y) in a.iter_mut().zip(&c) {
-                        *x += y;
-                    }
-                    for (x, y) in b.iter_mut().zip(&d) {
-                        *x += y;
-                    }
-                    (a, b)
-                },
-            );
+                })
+            })
+            .collect();
+        let (mut jtj, mut jtr) = (vec![0.0f64; np * np], vec![0.0f64; np]);
+        for (c, d) in &partial {
+            for (x, y) in jtj.iter_mut().zip(c) {
+                *x += y;
+            }
+            for (x, y) in jtr.iter_mut().zip(d) {
+                *x += y;
+            }
+        }
         let mut improved = false;
         for _ in 0..10 {
             let mut a = jtj.clone();

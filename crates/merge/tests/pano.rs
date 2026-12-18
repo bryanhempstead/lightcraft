@@ -245,3 +245,21 @@ fn unrelated_photos_do_not_stitch() {
     let frames: Vec<Frame> = a.iter().take(2).map(|s| Frame::from_linear_rec2020(s.render(400, 300), None)).collect();
     assert!(stitch(frames, &PanoOptions::default(), &no_progress).is_err());
 }
+
+/// The same photos stitched again give the same picture to the last bit: no parallel sum in registration or blending
+/// may depend on how the work was split between threads (a face swap's "nowhere else is touched" relies on it).
+#[test]
+fn stitching_twice_gives_identical_pixels() {
+    let views = lightcraft_merge::synth::pano_views(480, 360, 420.0, &[-25.0, 0.0, 25.0]).unwrap();
+    let opts = PanoOptions { projection: Projection::Cylindrical, ..Default::default() };
+    let stitched = || {
+        let frames: Vec<Frame> = views.iter().map(|v| Frame::from_linear_rec2020(v.clone(), None)).collect();
+        stitch(frames, &opts, &no_progress).unwrap().image
+    };
+    let first = stitched();
+    for k in 1..=6 {
+        let again = stitched();
+        assert_eq!((again.width, again.height), (first.width, first.height), "run {k}: the canvas");
+        assert!(again.data == first.data, "run {k}: the pixels differ");
+    }
+}

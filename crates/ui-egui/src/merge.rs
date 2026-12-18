@@ -65,15 +65,37 @@ pub struct MergeDialog {
     pub swaps: Vec<lightcraft_merge::FaceSwap>,
 }
 
-/// One person in a best take.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// "No photo": a person whose face is left as the merge makes it (a panorama or HDR has no base photo).
+pub const NO_PHOTO: usize = usize::MAX;
+
+/// One person in the swap.faces. area.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TakePick {
     pub name: String,
     /// Their face in each photo (`None` where it wasn't found): normalized `[x, y, w, h]`.
     pub boxes: Vec<Option<[f64; 4]>>,
-    /// The photo (index) their face comes from.
+    /// The photo (index) their face comes from; the base photo, or [`NO_PHOTO`], is no swap.
     pub from: usize,
+    /// Edge feather of the swapped face, 0..100 (`blend.`).
+    pub blend: f64,
+    /// Match its brightness and colour to the picture around it (`match.`).
+    pub match_color: bool,
+    /// Size of the oval taken around the face, percent (`size.`, 80..150).
+    pub grow: f64,
+}
+
+impl Default for TakePick {
+    fn default() -> Self {
+        TakePick {
+            name: String::new(),
+            boxes: Vec::new(),
+            from: 0,
+            blend: lightcraft_merge::take::DEFAULT_BLEND,
+            match_color: true,
+            grow: lightcraft_merge::take::DEFAULT_GROW,
+        }
+    }
 }
 
 impl TakePick {
@@ -179,32 +201,69 @@ impl MergeDialog {
     pub fn is_pano(&self) -> bool {
         matches!(self.command.as_str(), "merge.panorama" | "merge.hdrPanorama")
     }
-    /// Does this kind take faces from other photos (the faces. row)? Best take, and a focus stack (its result
-    /// has the first photo's picture, so a face from another photo goes onto it where the first photo has the
-    /// face). Not HDR (the photos differ in exposure and a bracket's people are deghosted), a panorama (the
-    /// stitched picture is no photo's) or a multiple exposure (layers laid over each other).
+    /// Does this kind take faces from other photos (the swap.faces. area)? Every kind but a multiple exposure
+    /// (layers laid over each other: no face of its own).
     pub fn takes_faces(&self) -> bool {
+        self.command != crate::multi_exposure::COMMAND
+    }
+    /// A best take and a focus stack have a base photo: the picture the faces go onto. The others (HDR, panorama,
+    /// HDR panorama) merge all their photos, so a face is swapped onto every photo it shows in.
+    pub fn has_base(&self) -> bool {
         matches!(self.command.as_str(), "merge.take" | "merge.focus")
     }
-    /// The photo everything else comes from: the start photo of a best take, the first photo of a stack.
+    /// The photo whose faces stay as they are: the start photo of a best take, the first photo of a stack;
+    /// [`NO_PHOTO`] for the kinds without one (a face is "as merged" until a photo's is picked).
     pub fn base_photo(&self) -> usize {
-        if self.command == "merge.take" { self.base } else { 0 }
+        match self.command.as_str() {
+            "merge.take" => self.base,
+            "merge.focus" => 0,
+            _ => NO_PHOTO,
+        }
     }
-    /// The face swaps the picks make: each person whose face comes from another photo than the base photo,
-    /// their face there onto them here (`merge.take` / `merge.focus` `swaps`).
+    /// The face swaps the picks make, as the `merge.*` commands' `swaps`. With a base photo: each person whose
+    /// face comes from another photo than it, their face there onto them here. Without: each person picked,
+    /// their picked photo's face onto every other photo that shows them (`target`), in the photos' own pixels
+    /// before they are merged. Each carries the person's blend, match and size.
     pub fn face_swaps(&self) -> Vec<Value> {
         if !self.takes_faces() {
             return Vec::new();
         }
         let base = self.base_photo();
-        self.people
-            .iter()
-            .filter(|p| p.from != base)
-            .filter_map(|p| {
-                let (donor, onto) = (p.box_at(p.from)?, p.box_at(base)?);
-                Some(json!({"donor": p.from, "baseBox": onto, "donorBox": donor}))
-            })
-            .collect()
+        let mut out = Vec::new();
+        for p in self.people.iter().filter(|p| p.from != base) {
+            let look = |v: Value| {
+                let mut v = v;
+                if let Some(o) = v.as_object_mut() {
+                    if (p.blend - lightcraft_merge::take::DEFAULT_BLEND).abs() > 1e-9 {
+                        o.insert("blend".into(), json!(p.blend));
+                    }
+                    if !p.match_color {
+                        o.insert("matchColor".into(), json!(false));
+                    }
+                    if (p.grow - lightcraft_merge::take::DEFAULT_GROW).abs() > 1e-9 {
+                        o.insert("grow".into(), json!(p.grow));
+                    }
+                }
+                v
+            };
+            let Some(donor) = p.boxes.get(p.from).copied().flatten().or_else(|| p.box_at(p.from)) else { continue };
+            if self.has_base() {
+                if let Some(onto) = p.box_at(base) {
+                    out.push(look(json!({"donor": p.from, "baseBox": onto, "donorBox": donor})));
+                }
+                continue;
+            }
+            // (an HDR's frames are the same view: where a photo missed the face, the nearest photo's spot is used; a
+            // panorama's frames are not, so only the photos that found the face get it)
+            let same_view = self.command == "merge.hdr";
+            for j in (0..p.boxes.len()).filter(|j| *j != p.from) {
+                let at = if same_view { p.box_at(j) } else { p.boxes.get(j).copied().flatten() };
+                if let Some(onto) = at {
+                    out.push(look(json!({"donor": p.from, "target": j, "baseBox": onto, "donorBox": donor})));
+                }
+            }
+        }
+        out
     }
     pub fn params(&self) -> Value {
         let mut v = serde_json::to_value(self).unwrap_or_default();
@@ -340,6 +399,11 @@ pub struct MergeState {
     /// merges. page: the faces picked per found group (its id), for the merge. that follows and for the
     /// Merge box opened on it. Picks of a group whose frames changed are dropped.
     pub group_picks: std::collections::HashMap<String, Vec<TakePick>>,
+    /// swap.faces.: the face shown large (person, photo), the photo last clicked (all. takes everyone's face from
+    /// it) and the pictures of the faces as textures (kept while the Merge box is open).
+    pub swap_zoom: Option<(usize, usize)>,
+    pub swap_anchor: Option<usize>,
+    pub face_tex: std::collections::HashMap<(Vec<u64>, usize, usize), egui::TextureHandle>,
 }
 
 /// The faces of a set of photos: being looked for, or the answer.
@@ -365,7 +429,8 @@ pub const KINDS: [(&str, &str, &str); 6] = [
 impl MergeState {
     /// A preview or a merge is running.
     pub fn busy(&self) -> bool {
-        self.preview_task.is_some() || self.final_task.is_some()
+        // (a preview waiting for a dragged slider to pause counts: a script that waits sees the picture it asked for)
+        self.preview_task.is_some() || self.final_task.is_some() || self.preview_due.is_some()
     }
     /// Faces are being looked for.
     pub fn faces_busy(&self) -> bool {
@@ -591,6 +656,9 @@ fn open_ids(app: &mut LightcraftApp, command: &str, ids: Vec<PhotoId>) -> Result
     opts.people.clear();
     opts.swaps.clear();
     app.merge.faces.clear();
+    app.merge.face_tex.clear();
+    app.merge.swap_zoom = None;
+    app.merge.swap_anchor = None;
     if command == crate::multi_exposure::COMMAND {
         crate::multi_exposure::start(app, &mut opts);
     }
@@ -655,14 +723,15 @@ pub fn set_view(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
 }
 
 /// Keep a started merge's options for Merge with Last Settings: all but the crop frame, which
-/// belongs to the photos it was dragged on.
+/// belongs to the photos it was dragged on, and the faces picked.
 pub(crate) fn remember_last(app: &mut LightcraftApp, opts: &MergeDialog) {
     // (a multiple exposure's layers belong to the photos it was made of, and Merge… must not start opening on it: the
     // kind used last is the last of the found kinds)
     if opts.command == crate::multi_exposure::COMMAND {
         return;
     }
-    app.merge.last.insert(opts.command.clone(), MergeDialog { crop: None, keep: None, ..opts.clone() });
+    // (nor the faces picked: they belong to the photos they were found in, so a merge with last settings swaps none)
+    app.merge.last.insert(opts.command.clone(), MergeDialog { crop: None, keep: None, people: Vec::new(), swaps: Vec::new(), ..opts.clone() });
     app.merge.last_kind = Some(opts.command.clone());
 }
 
@@ -743,13 +812,19 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         Some(opts) => {
             let current = app.merge.preview_task.as_ref().map(|t| &t.options).or(app.merge.preview.as_ref().map(|p| &p.2));
             let stale = !current.is_some_and(|c| same_render(c, opts)) && !last_failed_matches(app, opts);
+            if !stale {
+                // (changed back before the wait was over: nothing is due)
+                app.merge.preview_due = None;
+            }
             if stale {
                 if let Some(t) = app.merge.preview_task.take() {
                     t.cancel.store(true, Ordering::Relaxed);
                 }
                 // (a multiple exposure is changed by dragging: the preview starts when the changes pause)
                 let now = web_time::Instant::now();
-                let wait = if opts.command == crate::multi_exposure::COMMAND && app.merge.preview.is_some() {
+                // (so is a blend. / size. slider dragged: the faces' settings change as fast as a layer's)
+                let drags = opts.command == crate::multi_exposure::COMMAND || !opts.face_swaps().is_empty();
+                let wait = if drags && app.merge.preview.is_some() {
                     let due = match &app.merge.preview_due {
                         Some((o, at)) if same_render(o, opts) => *at,
                         _ => now + MULTI_DEBOUNCE,
@@ -780,6 +855,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         None => {
             // the Merge box is closed (confirmed: `start_final` took it; cancelled: it is no re-merge now)
             app.merge.remerge = None;
+            app.merge.preview_due = None;
             if let Some(t) = app.merge.preview_task.take() {
                 t.cancel.store(true, Ordering::Relaxed);
             }
@@ -1097,15 +1173,16 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
                 ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, e, t.font(13.0), t.text);
             }
             if app.merge.preview.is_some() {
+                let swapped = opts.people.iter().filter(|p| p.from != opts.base_photo() && p.from < p.boxes.len()).count();
+                let faces = if swapped == 0 {
+                    String::new()
+                } else {
+                    format!(" · {swapped} {}", crate::i18n::tr(if swapped == 1 { "face swapped" } else { "faces swapped" }))
+                };
                 let txt = if opts.command == "merge.take" {
-                    let n = opts.people.iter().filter(|p| p.from != opts.base).count();
-                    format!(
-                        "{} · {n} {}",
-                        crate::i18n::tr_format!("{} photos", app.merge.ids.len()),
-                        crate::i18n::tr(if n == 1 { "face swapped" } else { "faces swapped" })
-                    )
+                    format!("{}{faces}", crate::i18n::tr_format!("{} photos", app.merge.ids.len()))
                 } else if opts.command == "merge.focus" {
-                    format!("{} · {}", crate::i18n::tr_format!("{} photos", app.merge.ids.len()), crate::i18n::tr("focus stack"))
+                    format!("{} · {}{faces}", crate::i18n::tr_format!("{} photos", app.merge.ids.len()), crate::i18n::tr("focus stack"))
                 } else if opts.is_pano() {
                     format!(
                         "{} photos · {} · {:.0}° × {:.0}°",
@@ -1113,15 +1190,20 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
                         info["projection"].as_str().unwrap_or(""),
                         info["fov"][0].as_f64().unwrap_or(0.0),
                         info["fov"][1].as_f64().unwrap_or(0.0)
-                    )
+                    ) + &faces
                 } else {
                     let ev: Vec<String> =
                         info["ev"].as_array().map(|a| a.iter().filter_map(Value::as_f64).map(|v| format!("{v:+.1}")).collect()).unwrap_or_default();
-                    crate::i18n::tr_format!("{} photos · exposures {} EV", ev.len(), ev.join(" / "))
+                    crate::i18n::tr_format!("{} photos · exposures {} EV", ev.len(), ev.join(" / ")) + &faces
                 };
                 // wrapped lines 10 px apart
                 ui.spacing_mut().item_spacing.y = 10.0;
                 ui.add(egui::Label::new(egui::RichText::new(txt).color(t.text_dim)).wrap());
+            }
+            // swap.faces.: per person, their face in each photo, to swap from whichever photo is best
+            if opts.takes_faces() {
+                ui.add_space(12.0);
+                crate::merge_swap::area(app, ui, opts, pbox.x);
             }
             // the source photos: which stay visible after the merge
             ui.add_space(12.0);
@@ -1133,19 +1215,12 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
             ui.set_width(OPTIONS_W);
             kind_switcher(app, ui, opts);
             ui.add_space(12.0);
+            // stacked checkboxes 10 px apart (DESIGN.md §15), like the wrapped buttons (and the start photo's under them)
+            ui.spacing_mut().item_spacing.y = 10.0;
             if opts.command == "merge.take" {
                 take_picker(app, ui, opts);
-            } else if opts.takes_faces() {
-                // a stack: each person found in two photos or more, the face to use (the first photo's by default)
-                let ids = app.merge.ids.clone();
-                let (mut people, mut restore) = (std::mem::take(&mut opts.people), std::mem::take(&mut opts.swaps));
-                faces_block(app, ui, &ids, &mut people, &mut restore, "takeFace", true);
-                (opts.people, opts.swaps) = (people, restore);
-                ui.add_space(12.0);
             }
             let (auto_crop, stack) = (opts.auto_crop, opts.stack);
-            // stacked checkboxes 10 px apart (DESIGN.md §15), like the wrapped buttons
-            ui.spacing_mut().item_spacing.y = 10.0;
             options(ui, opts, "merge");
             // stack. again: every source follows it again (the keep. ticks start over)
             if opts.stack != stack {
@@ -1169,6 +1244,10 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
             }
         });
     });
+    // a face shown large over the box (swap.faces.: space, or its enlarge icon)
+    if opts.takes_faces() {
+        crate::merge_swap::zoom(app, ui, opts, ui.min_rect());
+    }
 }
 
 /// The kind: switch between the merges without closing the dialog.
@@ -1189,6 +1268,7 @@ pub(crate) fn kind_switcher(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &m
                     opts.keep = Some(k);
                 }
                 app.merge.crop_aspect = None;
+                app.merge.face_tex.clear();
                 if cmd == crate::multi_exposure::COMMAND {
                     crate::multi_exposure::start(app, opts);
                 }
@@ -1249,8 +1329,9 @@ fn keep_strip(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog
         }
     });
     let side = 44.0;
-    // two rows show; more scroll inside (the dialog never grows with the pile)
-    egui::ScrollArea::vertical().id_salt("mergeKeep").max_height(side * 2.0 + 10.0 + 4.0).auto_shrink([false, true]).show(ui, |ui| {
+    // two rows show (one under the swap.faces. area, which needs the room); more scroll inside (the dialog never grows with the pile)
+    let rows = if opts.takes_faces() { 1.0 } else { 2.0 };
+    egui::ScrollArea::vertical().id_salt("mergeKeep").max_height(side * rows + 10.0 * (rows - 1.0) + 4.0).auto_shrink([false, true]).show(ui, |ui| {
         ui.set_width(width);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
@@ -1486,8 +1567,7 @@ pub fn options(ui: &mut egui::Ui, opts: &mut MergeDialog, pre: &str) -> bool {
     *opts != before
 }
 
-/// Best take: which photo to start from, then per person their face in each photo — click the one
-/// to use (the highlighted face is used; faces in the start photo stay as they are).
+/// Best take: which photo to start from (the people and their faces are the swap.faces. area's).
 fn take_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let ids = app.merge.ids.clone();
@@ -1507,49 +1587,10 @@ fn take_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialo
             }
         }
     });
-    ui.add_space(12.0);
-    match faces_of(app, ui.ctx(), &ids) {
-        None => {
-            quiet_note(ui, "takeFacesLoading", "…");
-        }
-        Some(Err(e)) => {
-            quiet_note(ui, "takeFacesError", &e);
-            ui.add_space(8.0);
-            if crate::widgets::text_button(ui, "takeFind", "find.", false).on_hover_text(crate::i18n::tr("Look for faces again")).clicked() {
-                app.merge.faces.clear();
-            }
-        }
-        Some(Ok(found)) => {
-            let restoring = !opts.swaps.is_empty();
-            if sync_people(&mut opts.people, &mut opts.swaps, &found, ids.len(), opts.base)
-                && !restoring
-                && let Some(a) = app.session.active()
-            {
-                // a fresh list: start on the photo being looked at
-                let at = ids.iter().position(|x| *x == a).unwrap_or(0);
-                if at != opts.base {
-                    opts.base = at;
-                    for p in opts.people.iter_mut() {
-                        p.from = at;
-                    }
-                }
-            }
-            if opts.people.is_empty() {
-                quiet_note(ui, "takeNoFaces", "No faces found in these photos");
-                ui.add_space(8.0);
-                if crate::widgets::text_button(ui, "takeFind", "find.", false).on_hover_text(crate::i18n::tr("Look for faces again")).clicked() {
-                    app.merge.faces.clear();
-                }
-                return;
-            }
-            let base = opts.base;
-            people_list(app, ui, &ids, &mut opts.people, base, "takeFace", false);
-        }
-    }
 }
 
 /// A quiet line (dim, wrapped) with a widget id for the tests.
-fn quiet_note(ui: &mut egui::Ui, id: &str, text: &str) {
+pub(crate) fn quiet_note(ui: &mut egui::Ui, id: &str, text: &str) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let r = ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr(text)).color(t.text_dim)).wrap());
     crate::widgets::register(ui.ctx(), format!("label:{id}"), r.rect);
@@ -1557,9 +1598,24 @@ fn quiet_note(ui: &mut egui::Ui, id: &str, text: &str) {
 
 /// The faces of `ids`, grouped into people: `None` while they are being looked for (the first call starts the
 /// search on a worker thread, so the window stays alive), then the answer, kept until the Merge box is opened again.
-pub fn faces_of(app: &mut LightcraftApp, ctx: &egui::Context, ids: &[PhotoId]) -> Option<Result<Vec<lightcraft_engine::faces::TakePerson>, String>> {
+/// The key a face search is kept under (a panorama's search follows people through the cameras: not the burst reading).
+pub(crate) fn faces_key(ids: &[PhotoId], register: bool) -> Vec<u64> {
+    let mut key: Vec<u64> = ids.iter().map(|i| i.0).collect();
+    if register {
+        key.push(u64::MAX);
+    }
+    key
+}
+
+/// `register`: the photos are views of one panorama, so people are followed from view to view through the cameras.
+pub fn faces_of(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    ids: &[PhotoId],
+    register: bool,
+) -> Option<Result<Vec<lightcraft_engine::faces::TakePerson>, String>> {
     use std::sync::mpsc::TryRecvError;
-    let key: Vec<u64> = ids.iter().map(|i| i.0).collect();
+    let key = faces_key(ids, register);
     match app.merge.faces.get(&key) {
         Some(FacesEntry::Done(r)) => return Some(r.clone()),
         Some(FacesEntry::Loading(rx)) => {
@@ -1580,7 +1636,7 @@ pub fn faces_of(app: &mut LightcraftApp, ctx: &egui::Context, ids: &[PhotoId]) -
         app.merge.faces.insert(key, FacesEntry::Done(Ok(Vec::new())));
         return Some(Ok(Vec::new()));
     }
-    let job = match app.session.plan_take_faces(ids) {
+    let job = match app.session.plan_faces(ids, register) {
         Ok(j) => j,
         Err(e) => {
             app.merge.faces.insert(key, FacesEntry::Done(Err(e.clone())));
@@ -1610,7 +1666,7 @@ pub fn faces_of(app: &mut LightcraftApp, ctx: &egui::Context, ids: &[PhotoId]) -
 /// Put the people found into `people`, everyone on `base` (the photo whose face stays), unless the list already
 /// is these people. The picks a merge was made with (`restore`) are put back onto the people they were made for.
 /// Whether the list was made again.
-fn sync_people(
+pub(crate) fn sync_people(
     people: &mut Vec<TakePick>,
     restore: &mut Vec<lightcraft_merge::FaceSwap>,
     found: &[lightcraft_engine::faces::TakePerson],
@@ -1620,17 +1676,19 @@ fn sync_people(
     if people.len() == found.len() && people.iter().zip(found).all(|(a, b)| a.boxes == b.boxes) {
         return false;
     }
-    *people = found.iter().map(|p| TakePick { name: p.name.clone(), boxes: p.boxes.clone(), from: base }).collect();
+    *people = found.iter().map(|p| TakePick { name: p.name.clone(), boxes: p.boxes.clone(), from: base, ..Default::default() }).collect();
     let centre = |b: &[f64; 4]| (b[0] + b[2] / 2.0, b[1] + b[3] / 2.0);
     for sw in std::mem::take(restore) {
         if sw.donor >= n {
             continue;
         }
+        // (a swap onto a photo of the merge names it: the person's face there; else it is the base photo's)
+        let at = sw.target.unwrap_or(base);
         let (cx, cy) = centre(&sw.base_box);
         let near = people
             .iter_mut()
             .filter_map(|p| {
-                let b = p.box_at(base)?;
+                let b = p.box_at(at)?;
                 let (x, y) = centre(&b);
                 Some(((x - cx).hypot(y - cy), p))
             })
@@ -1638,6 +1696,9 @@ fn sync_people(
             .min_by(|a, b| a.0.total_cmp(&b.0));
         if let Some((_, p)) = near {
             p.from = sw.donor;
+            p.blend = sw.blend;
+            p.match_color = sw.match_color;
+            p.grow = sw.grow;
         }
     }
     true
@@ -1667,7 +1728,7 @@ pub fn faces_block(
         crate::widgets::register(ui.ctx(), format!("label:{prefix}Title"), r.rect);
         ui.add_space(8.0);
     }
-    match faces_of(app, ui.ctx(), ids) {
+    match faces_of(app, ui.ctx(), ids, false) {
         None => quiet_note(ui, &format!("{prefix}Loading"), "…"),
         Some(Err(e)) => quiet_note(ui, &format!("{prefix}Error"), &e),
         Some(Ok(found)) => {
@@ -1845,7 +1906,7 @@ fn keep_card_long_edge(ctx: &egui::Context, tile: egui::Rect) -> f32 {
     (tile.top() - 8.0 - pane.top() - 60.0).clamp(160.0, 320.0)
 }
 
-fn super_thumb_request(app: &mut LightcraftApp, id: PhotoId) {
+pub(crate) fn super_thumb_request(app: &mut LightcraftApp, id: PhotoId) {
     crate::panels::grid::request_thumb(app, id, 512, 4);
 }
 

@@ -63,7 +63,9 @@ fn temp_tint(bytes: &[u8]) -> (f64, f64) {
 
 fn merged(files: &[Vec<u8>]) -> Vec<u8> {
     let frames: Vec<Frame> = files.iter().map(|b| lightcraft_merge::load_frame(b, None, false).unwrap()).collect();
-    let r = lightcraft_merge::merge_hdr(frames, &HdrOptions { align: false, deghost: lightcraft_merge::Deghost::None }, &|_, _| true).unwrap();
+    let r =
+        lightcraft_merge::merge_hdr(frames, &HdrOptions { align: false, deghost: lightcraft_merge::Deghost::None, swaps: Vec::new() }, &|_, _| true)
+            .unwrap();
     write_linear_dng(&r.radiance, &r.color, r.orientation, &r.metadata, r.baseline_exposure, DngSamples::Half).unwrap()
 }
 
@@ -142,8 +144,12 @@ fn a_vendor_raws_merged_dng_reads_the_frames_temp_and_tint() {
                     }
                 })
                 .collect();
-            let r =
-                lightcraft_merge::merge_hdr(frames, &HdrOptions { align: false, deghost: lightcraft_merge::Deghost::None }, &|_, _| true).unwrap();
+            let r = lightcraft_merge::merge_hdr(
+                frames,
+                &HdrOptions { align: false, deghost: lightcraft_merge::Deghost::None, swaps: Vec::new() },
+                &|_, _| true,
+            )
+            .unwrap();
             let merged = write_linear_dng(&r.radiance, &r.color, r.orientation, &r.metadata, r.baseline_exposure, DngSamples::Half).unwrap();
             let (mt, mi) = temp_tint(&merged);
             eprintln!("vendor {model} {wb:?}: frame {ft} / {fi}  merged {mt} / {mi}");
