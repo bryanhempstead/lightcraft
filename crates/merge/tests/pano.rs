@@ -1,11 +1,13 @@
 //! Panorama stitching on synthetic input: a procedural scene is used as a spherical environment
 //! (longitude/latitude map) and photographed by pinhole cameras with known rotations and focal
 //! length. The stitch must recover the geometry and reproduce the environment without seams.
+//! The first tests pin the home-grown stitcher (`opencv: false`); the OpenCV ones run with the
+//! `opencv` cargo feature.
 
 use lightcraft_merge::frame::Frame;
 use lightcraft_merge::linalg::{self, M3};
 use lightcraft_merge::no_progress;
-use lightcraft_merge::pano::{PanoOptions, Projection, stitch};
+use lightcraft_merge::pano::{PanoEngine, PanoOptions, Projection, stitch};
 use lightcraft_raster::Rgb32f;
 
 const THETA: f64 = 200.0; // degrees of longitude covered by the environment map
@@ -85,6 +87,11 @@ fn run(shots: &[Shot], f: f64, opts: &PanoOptions) -> (lightcraft_merge::pano::P
 /// Check the recovered geometry and compare the panorama with the environment rendered through the
 /// recovered projection; returns (median, p99) of the log error over covered pixels.
 fn check(res: &lightcraft_merge::pano::PanoResult, rs: &[M3], e: &Rgb32f, f: f64) -> (f32, f32, f32) {
+    check_tol(res, rs, e, f, 0.1)
+}
+
+/// [`check`] with the allowed error (degrees) of every relative rotation.
+fn check_tol(res: &lightcraft_merge::pano::PanoResult, rs: &[M3], e: &Rgb32f, f: f64, rot_tol: f64) -> (f32, f32, f32) {
     let cams: Vec<_> = res.cameras.iter().map(|c| c.expect("all frames used")).collect();
     for c in &cams {
         assert!((c.f - f).abs() / f < 0.01, "focal {} vs {f}", c.f);
@@ -94,7 +101,8 @@ fn check(res: &lightcraft_merge::pano::PanoResult, rs: &[M3], e: &Rgb32f, f: f64
             let truth = linalg::mul3(&rs[i], &linalg::transpose3(&rs[j]));
             let got = linalg::mul3(&cams[i].r, &linalg::transpose3(&cams[j].r));
             let err = angle_between(&truth, &got);
-            assert!(err < 0.1, "relative rotation {i}-{j} off by {err:.3}°");
+            eprintln!("relative rotation {i}-{j} off by {err:.3}° (focals {:.1} {:.1} vs {f})", cams[i].f, cams[j].f);
+            assert!(err < rot_tol, "relative rotation {i}-{j} off by {err:.3}°");
         }
     }
     // world alignment: recovered world → environment world
@@ -194,7 +202,7 @@ fn spherical_panorama_recovers_geometry_without_seams() {
         Shot { yaw: 61.0, pitch: 1.0, roll: -1.0, gain: 1.0 },
     ];
     let f = 700.0;
-    let opts = PanoOptions { projection: Projection::Spherical, max_megapixels: 100.0, ..Default::default() };
+    let opts = PanoOptions { projection: Projection::Spherical, max_megapixels: 100.0, opencv: false, ..Default::default() };
     let (res, rs, e) = run(&shots, f, &opts);
     assert_eq!(res.used.len(), 5);
     assert!(res.rms < 0.5, "BA rms {}", res.rms);
@@ -218,7 +226,8 @@ fn auto_projection_and_finishing() {
         Shot { yaw: 21.0, pitch: 0.8, roll: -0.4, gain: 1.0 },
     ];
     let f = 800.0;
-    let (res, rs, e) = run(&shots, f, &PanoOptions { projection: Projection::Auto, auto_crop: true, max_megapixels: 100.0, ..Default::default() });
+    let (res, rs, e) =
+        run(&shots, f, &PanoOptions { projection: Projection::Auto, auto_crop: true, max_megapixels: 100.0, opencv: false, ..Default::default() });
     assert_eq!(res.projection, Projection::Perspective, "a ~90° set is shown rectilinear");
     let (med, p99, seam) = check(&res, &rs, &e, f);
     eprintln!("perspective: median {med:.4}, p99 {p99:.4}, seam step {seam:.4}");
@@ -232,8 +241,11 @@ fn auto_projection_and_finishing() {
         }
     }
     // boundary warp fills the canvas; cylindrical also works
-    let (warped, _, _) =
-        run(&shots, f, &PanoOptions { projection: Projection::Cylindrical, boundary_warp: 100.0, fill_edges: true, ..Default::default() });
+    let (warped, _, _) = run(
+        &shots,
+        f,
+        &PanoOptions { projection: Projection::Cylindrical, boundary_warp: 100.0, fill_edges: true, opencv: false, ..Default::default() },
+    );
     let cover = warped.alpha.data.iter().filter(|a| **a >= 0.5).count() as f64 / warped.alpha.data.len() as f64;
     assert!(cover > 0.97, "boundary warp coverage {cover}");
     assert!(warped.image.data.iter().all(|p| p.iter().all(|v| v.is_finite())));
@@ -262,4 +274,90 @@ fn stitching_twice_gives_identical_pixels() {
         assert_eq!((again.width, again.height), (first.width, first.height), "run {k}: the canvas");
         assert!(again.data == first.data, "run {k}: the pixels differ");
     }
+}
+
+fn five_shots() -> [Shot; 5] {
+    [
+        Shot { yaw: -60.0, pitch: 1.5, roll: 0.8, gain: 1.0 },
+        Shot { yaw: -30.0, pitch: -1.0, roll: -0.5, gain: 1.0 },
+        Shot { yaw: 0.0, pitch: 0.5, roll: 1.0, gain: 1.0 },
+        Shot { yaw: 31.0, pitch: -1.5, roll: 0.0, gain: 1.3 },
+        Shot { yaw: 61.0, pitch: 1.0, roll: -1.0, gain: 1.0 },
+    ]
+}
+
+/// `opencv: false` always runs the home-grown stitcher, without a notice (the feature on or off).
+#[test]
+fn opencv_off_uses_the_home_grown_stitcher() {
+    let opts = PanoOptions { projection: Projection::Spherical, max_megapixels: 100.0, opencv: false, ..Default::default() };
+    let (res, rs, e) = run(&five_shots(), 700.0, &opts);
+    assert_eq!(res.engine, PanoEngine::Native);
+    assert!(res.notice.is_none(), "{:?}", res.notice);
+    assert_eq!(res.used.len(), 5);
+    let (med, p99, seam) = check(&res, &rs, &e, 700.0);
+    assert!(med < 0.02 && p99 < 0.15 && seam < 0.05, "median {med}, p99 {p99}, seam {seam}");
+}
+
+/// Without the `opencv` feature the default options still stitch (natively, silently).
+#[cfg(not(feature = "opencv"))]
+#[test]
+fn without_the_feature_the_default_options_fall_back_silently() {
+    let (res, _, _) = run(&five_shots(), 700.0, &PanoOptions { projection: Projection::Spherical, max_megapixels: 100.0, ..Default::default() });
+    assert_eq!(res.engine, PanoEngine::Native);
+    assert!(res.notice.is_none());
+}
+
+/// With OpenCV: its cameras and graph-cut seams reproduce the environment like the home-grown ones.
+#[cfg(feature = "opencv")]
+#[test]
+fn opencv_cameras_and_seams_match_the_environment() {
+    if !lightcraft_opencv_sys::available() {
+        eprintln!("OpenCV not linked in this build; skipping");
+        return;
+    }
+    let f = 700.0;
+    let opts = PanoOptions { projection: Projection::Spherical, max_megapixels: 100.0, ..Default::default() };
+    let (res, rs, e) = run(&five_shots(), f, &opts);
+    assert_eq!(res.engine, PanoEngine::OpenCv, "notice: {:?}", res.notice);
+    assert!(res.notice.is_none(), "{:?}", res.notice);
+    assert_eq!(res.used.len(), 5);
+    assert!(res.rms < 1.0, "OpenCV reprojection rms {}", res.rms);
+    // (OpenCV's SIFT finds only ~200 keypoints on this smooth synthetic scene, so its rotations are good to ~0.25°, not the home-grown 0.1°)
+    assert!((res.fov.0 - 182.0).abs() < 8.0, "fov {:?}", res.fov);
+    let g = &res.gains;
+    assert!((g[3] / ((g[2] + g[4]) / 2.0) - 1.0 / 1.3).abs() < 0.03, "gains {g:?}");
+    let (med, p99, seam) = check_tol(&res, &rs, &e, f, 0.25);
+    eprintln!("OpenCV: log error vs environment: median {med:.4}, p99 {p99:.4}, seam step {seam:.4}");
+    assert!(med < 0.02 && p99 < 0.15 && seam < 0.05, "median {med}, p99 {p99}, seam {seam}");
+    // same canvas as the home-grown stitcher (within a few percent), and every pixel the frames cover is covered
+    let native = run(&five_shots(), f, &PanoOptions { opencv: false, ..opts.clone() }).0;
+    let (a, b) = ((res.image.width * res.image.height) as f64, (native.image.width * native.image.height) as f64);
+    assert!((a / b - 1.0).abs() < 0.1, "canvas {a} vs {b}");
+    assert!(res.alpha.data.iter().filter(|v| **v >= 1.0).count() as f64 > 0.95 * native.alpha.data.iter().filter(|v| **v >= 1.0).count() as f64);
+}
+
+/// Perspective + finishing through the OpenCV path (the default engine when built in).
+#[test]
+fn default_engine_handles_perspective_and_finishing() {
+    let shots = [
+        Shot { yaw: -22.0, pitch: 0.5, roll: 0.3, gain: 1.0 },
+        Shot { yaw: 0.0, pitch: -0.4, roll: 0.0, gain: 1.0 },
+        Shot { yaw: 21.0, pitch: 0.8, roll: -0.4, gain: 1.0 },
+    ];
+    let (res, rs, e) =
+        run(&shots, 800.0, &PanoOptions { projection: Projection::Perspective, auto_crop: true, max_megapixels: 100.0, ..Default::default() });
+    let (med, p99, seam) = check_tol(&res, &rs, &e, 800.0, 0.25);
+    eprintln!("{:?}: median {med:.4}, p99 {p99:.4}, seam step {seam:.4}", res.engine);
+    // (the scene has a hard light/shadow edge in the middle; a ~1 px registration difference between two photos shows there
+    // as a column step, so the seam bound is looser than for the home-grown path's tighter registration)
+    assert!(med < 0.02 && p99 < 0.12 && seam < 0.15, "median {med}, p99 {p99}, seam {seam}");
+    assert!(res.crop.is_some());
+}
+
+/// Photos too small to stitch are an error (OpenCV's failure falls back to the home-grown stitcher, which also refuses), never a panic.
+#[test]
+fn tiny_photos_fail_cleanly() {
+    let frames: Vec<Frame> =
+        (0..3).map(|i| Frame::from_linear_rec2020(Rgb32f::from_fn(8, 8, |x, y| [(x + i) as f32 / 8.0, y as f32 / 8.0, 0.5]), None)).collect();
+    assert!(stitch(frames, &PanoOptions::default(), &no_progress).is_err());
 }

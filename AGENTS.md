@@ -41,7 +41,10 @@ of it. Full standard: `../craftrules/standards/never-crash.md`
   allocator pages to macOS after raw decodes, `pthread_set_qos_class_self_np`, that runs the photo on
   screen ahead of background work, and `localtime_r`, the local time-zone offset a zip's DOS timestamps are written in), **`crates/dng-sdk-sys`** (the C ABI shim over Adobe's DNG SDK; see
   *Fork rules*) **and `crates/libraw-sys`** (the C ABI shim over LibRaw, the fallback raw decoder: open + unpack only,
-  every exception caught, everything it reports bounds-checked in safe Rust). Every other production crate root has `#![forbid(unsafe_code)]`. A new
+  every exception caught, everything it reports bounds-checked in safe Rust) **and `crates/opencv-sys`** (the C ABI
+  shim over the system OpenCV: panorama camera estimation + graph-cut seams on previews, behind the `opencv` cargo
+  feature of `lightcraft-merge`; `brew install opencv`, or `LIGHTCRAFT_OPENCV=<prefix>`; without it, or on any OpenCV
+  error, the home-grown stitcher runs, with a notice). Every other production crate root has `#![forbid(unsafe_code)]`. A new
   unsafe need goes in an isolated, well-tested helper crate like it: `// SAFETY:` on every block, a safe API, a safe
   fallback where possible, and a line here naming it.
 - **Input-derived numbers are hostile:** `get()` instead of `[i]`/`[a..b]` for offsets from files, users, agents or
@@ -79,7 +82,7 @@ of it. Full standard: `../craftrules/standards/never-crash.md`
 
 ## Non-negotiables
 - **Layering** (`plan/architecture.md` §3, enforced by `cargo xtask layers`): nothing below L5 depends on egui/eframe/winit/rfd.
-  `dng-sdk-sys` and `libraw-sys` are L0 helpers (no LightCraft deps); `color`/`pipeline` use the DNG SDK and `raw`
+  `dng-sdk-sys`, `libraw-sys` and `opencv-sys` are L0 helpers (no LightCraft deps); `color`/`pipeline` use the DNG SDK and `raw`
   uses LibRaw behind their safe APIs.
 - **Everything is a command** (`crates/engine`): id, label, menu path, shortcut, params, enabled(), run(). UI, CLI, control channel and MCP all dispatch by id. Every slider is a `develop` control spec.
 - **Resolution independence:** settings use normalized image coordinates and relative radii; previews and exports must match.

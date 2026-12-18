@@ -497,6 +497,8 @@ fn pano_info(r: &lightcraft_merge::PanoResult, sources: &[(PhotoId, String)]) ->
         "rmsPx": r.rms,
         "gains": r.gains,
         "crop": r.crop,
+        "engine": r.engine,
+        "notice": r.notice,
     })
 }
 
@@ -588,6 +590,7 @@ pub fn parse(id: &str, p: &Value) -> Result<(MergeKind, MergeFinish)> {
         fill_edges: p.get("fillEdges").and_then(Value::as_bool).unwrap_or(false),
         max_megapixels: p.get("maxMegapixels").and_then(Value::as_f64).unwrap_or(40.0),
         swaps: if matches!(id, "merge.panorama" | "merge.hdrPanorama") { swaps.clone() } else { Vec::new() },
+        opencv: p.get("opencv").and_then(Value::as_bool).unwrap_or(true),
     };
     let kind = match id {
         "merge.hdr" => MergeKind::Hdr { hdr },

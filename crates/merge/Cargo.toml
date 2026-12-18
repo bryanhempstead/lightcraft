@@ -17,9 +17,16 @@ lightcraft-codecs = { workspace = true }
 lightcraft-meta = { workspace = true }
 lightcraft-scenes = { workspace = true }
 lightcraft-inpaint = { workspace = true }
+# panorama cameras + seams from OpenCV (`opencv` feature; system OpenCV, see crates/opencv-sys)
+lightcraft-opencv-sys = { workspace = true, optional = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 rayon = { workspace = true }
+
+[features]
+# OpenCV's Brown-Lowe camera estimation and graph-cut seams for panoramas (falls back to the home-grown
+# stitcher when OpenCV is missing or fails). Off for the web build.
+opencv = ["dep:lightcraft-opencv-sys"]
 
 [dev-dependencies]
 serde_json = { workspace = true }

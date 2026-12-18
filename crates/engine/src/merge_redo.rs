@@ -74,6 +74,7 @@ pub fn params_of(kind: &MergeKind, finish: &MergeFinish) -> Value {
         put(v, "fillEdges", json!(p.fill_edges));
         put(v, "maxMegapixels", json!(p.max_megapixels));
         put_swaps(v, &p.swaps);
+        put(v, "opencv", json!(p.opencv));
     };
     // (denoised frames stay denoised in a merge made again; the key is absent when off, as in recipes made before it)
     if finish.denoise > 0.0 && !matches!(kind, MergeKind::MultiExposure { .. }) {
