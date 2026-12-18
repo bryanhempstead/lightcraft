@@ -336,17 +336,9 @@ pub fn describe(cat: &Catalog, g: &MergeGroup) -> Vec<String> {
     out
 }
 
-/// A camera as a chip says it: the model with the maker's first word once ("RICOH GR III", not
-/// "RICOH IMAGING COMPANY, LTD. RICOH GR III"; "LEICA M (Typ 262)").
+/// A camera as a chip says it ("M262", "GR III"): [`crate::cameras::camera_short`].
 pub fn short_camera(camera: &str) -> String {
-    match crate::export::split_camera(camera) {
-        (Some(make), Some(model)) => {
-            let brand = make.split_whitespace().next().unwrap_or_default();
-            if brand.is_empty() || model.to_lowercase().starts_with(&brand.to_lowercase()) { model } else { format!("{brand} {model}") }
-        }
-        (_, Some(model)) => model,
-        _ => camera.trim().to_string(),
-    }
+    crate::cameras::camera_short(camera)
 }
 
 fn frame_shown(p: &Photo) -> bool {

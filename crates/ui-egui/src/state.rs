@@ -465,7 +465,9 @@ pub struct AppSettings {
     pub film_badges: bool,
     /// Grid: when to show the rating / flag / edited badges.
     pub grid_badges: GridBadges,
-    /// Square Grid: each cell's index number in front of its caption (Lightroom's Index Number).
+    /// Each grid and filmstrip cell's index number, big and faded in its top-left corner (Lightroom's Index
+    /// Number); on by default. (Saved as `gridNumbers`: older files kept the old off-by-default `gridIndex`.)
+    #[serde(rename = "gridNumbers")]
     pub grid_index: bool,
     /// The colour space photos are shown in (`app.viewSpace`): Display P3 on a Mac so the loupe
     /// matches the export, or sRGB for an sRGB monitor.
@@ -587,7 +589,7 @@ impl Default for AppSettings {
             film_names: true,
             film_badges: true,
             grid_badges: GridBadges::Auto,
-            grid_index: false,
+            grid_index: true,
             view_space: crate::display_p3::ViewSpace::Auto,
             loupe_info: LoupeInfo::default(),
             grid_expanded: false,

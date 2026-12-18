@@ -332,7 +332,8 @@ fn a_shoot_folder_with_camera_subfolders_is_one_pool() {
             m.camera = cam.into();
             s.catalog.apply(Op::SetMeta { id: *id, meta: Box::new(m) }).unwrap();
         }
-        by_cam.push((cam, sub, ids));
+        // (the groups say the camera as a chip does: "M262", "GR III")
+        by_cam.push((crate::cameras::camera_short(cam), sub, ids));
     }
     let root = shoot.to_string_lossy().to_string();
     let r = s.execute("merge.find", &json!({"path": root, "deep": true})).unwrap();
@@ -343,7 +344,7 @@ fn a_shoot_folder_with_camera_subfolders_is_one_pool() {
     for g in gs {
         assert_eq!(g["cameras"].as_array().unwrap().len(), 1, "never two cameras in a group: {g}");
         let cam = g["cameras"][0].as_str().unwrap();
-        let (_, sub, ids) = by_cam.iter().find(|(c, _, _)| *c == cam).unwrap();
+        let (_, sub, ids) = by_cam.iter().find(|(c, _, _)| c == cam).unwrap();
         assert_eq!(g["subfolders"], json!([sub]));
         assert_eq!(ids_of(&g["photos"]), *ids);
         assert_eq!(g["frames"][0]["subfolder"], *sub);
@@ -414,7 +415,7 @@ fn candidates_and_thumbs_json_shape() {
     }
     assert_eq!(g["confidence"], "sure");
     assert_eq!(g["reasons"][1], "exposures \u{2212}2 / 0 / +2");
-    assert_eq!(g["cameras"], json!(["LEICA M (Typ 262)"]));
+    assert_eq!(g["cameras"], json!(["M262"]));
     assert_eq!(g["subfolders"], json!([""]), "the pool's own folder");
     let f = &g["frames"][0];
     let keys: Vec<&String> = f.as_object().unwrap().keys().collect();
@@ -422,7 +423,7 @@ fn candidates_and_thumbs_json_shape() {
     assert_eq!(f["id"], ids[0].0);
     assert!(f["file"].as_str().unwrap().ends_with("IMG_0.dng") && f["file"].as_str().unwrap().starts_with('/'));
     assert_eq!(f["folder"], g["folder"]);
-    assert_eq!(f["camera"], "LEICA M (Typ 262)");
+    assert_eq!(f["camera"], "M262");
     assert_eq!(f["captured"], "2026-11-20T09:30:00");
     assert_eq!(f["exposure"], "1/500 f/8 ISO 200");
     assert_eq!(f["inGroup"], true);

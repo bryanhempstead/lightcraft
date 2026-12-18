@@ -143,7 +143,7 @@ fn the_merge_page_is_three_columns_with_the_picked_group_on_the_right() {
     h.settle(SETTLE);
     let n_best = [&pano, &hdr].iter().filter(|g| g.confidence() >= best).count();
     assert_eq!(order(&h).len(), n_best);
-    h.app.run("merge.filter", json!({"from": "maybe", "camera": "RICOH GR III"})).unwrap();
+    h.app.run("merge.filter", json!({"from": "maybe", "camera": "GR III"})).unwrap();
     h.settle(SETTLE);
     assert_eq!(order(&h), vec![pano.id.clone()], "camera. GR III");
     h.app.run("merge.filter", json!({"clear": true})).unwrap();

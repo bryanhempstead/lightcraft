@@ -380,6 +380,24 @@ pub fn info_shown(photo: &Photo, img: Rect) -> bool {
     photo.captured.is_some() && img.width() >= INFO_MIN_W && img.height() >= INFO_H * 2.0
 }
 
+/// The caption's forms, longest first, as (grey prefix, white time): `M262 · 19 Sep · 3:55 pm`, then
+/// `M262 · 3:55 pm` (the day header has the date; the camera is what a sync is about), `19 Sep ·
+/// 3:55 pm`, `3:55 pm`. The camera is its short name ([`lightcraft_engine::cameras::camera_short`]), so
+/// it still fits on a narrow thumbnail; the full name is in the tooltip and the Info panel.
+pub fn info_candidates(photo: &Photo, iso: &str, h24: bool) -> Vec<(String, String)> {
+    let cam = lightcraft_engine::cameras::camera_short(&photo.meta.camera);
+    let (date, time) = (date_short(iso), time_at(iso, h24));
+    [
+        (!cam.is_empty()).then(|| (format!("{cam} · {date} · "), time.clone())),
+        (!cam.is_empty()).then(|| (format!("{cam} · "), time.clone())),
+        Some((format!("{date} · "), time.clone())),
+        Some((String::new(), time)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 /// Paint the camera / date / time line along `img`'s bottom edge (a strip [`INFO_H`] high with a
 /// colour dot for the camera). Returns the time text's rect, the double-click target. `None`
 /// (nothing drawn) when the thumbnail is too narrow or the photo has no capture time.
@@ -388,23 +406,12 @@ pub fn paint_cell_info(p: &egui::Painter, t: &Tokens, photo: &Photo, img: Rect, 
     let strip = Rect::from_min_max(pos2(img.left(), img.bottom() - INFO_H), img.right_bottom());
     p.rect_filled(strip, 0.0, Color32::from_black_alpha(165));
     let key = camera_key(&photo.meta);
-    let cam = photo.meta.camera.trim();
     let font = t.font(9.5);
-    let (date, time) = (date_short(iso), time_at(iso, h24));
     let dot_w = 12.0;
     let avail = (strip.width() - 12.0 - dot_w).max(0.0);
     let width = |s: &str| p.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x;
-    // the longest form that fits: camera · date · time, camera · time (the day header has the
-    // date; the camera is what a sync is about), date · time, time
-    let candidates: Vec<(String, String)> = [
-        (!cam.is_empty()).then(|| (format!("{cam} · {date} · "), time.clone())),
-        (!cam.is_empty()).then(|| (format!("{cam} · "), time.clone())),
-        Some((format!("{date} · "), time.clone())),
-        Some((String::new(), time.clone())),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let candidates = info_candidates(photo, iso, h24);
+    let time = candidates.last().map(|(_, b)| b.clone()).unwrap_or_default();
     let (prefix, tail) = candidates
         .iter()
         .find(|(a, b)| width(a) + width(b) <= avail)

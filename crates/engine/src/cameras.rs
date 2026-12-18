@@ -47,6 +47,94 @@ pub fn display_name(camera: &str) -> &str {
     camera.trim()
 }
 
+/// Company words a make carries that no one says ("Camera AG", "IMAGING COMPANY, LTD.", "Corporation").
+const MAKE_NOISE: &[&[&str]] = &[
+    &["camera", "ag"],
+    &["imaging", "company,", "ltd."],
+    &["imaging", "corp."],
+    &["digital", "solutions"],
+    &["co.,", "ltd."],
+    &["co.", "ltd."],
+    &["co.,ltd."],
+    &["corporation"],
+    &["company"],
+    &["techwin"],
+    &["corp."],
+    &["inc."],
+    &["ltd."],
+];
+
+/// Sony's body codes as people say them.
+const SHORT_MODELS: &[(&str, &str)] = &[
+    ("ilce-7m2", "A7 II"),
+    ("ilce-7m3", "A7 III"),
+    ("ilce-7m4", "A7 IV"),
+    ("ilce-7sm3", "A7S III"),
+    ("ilce-7rm3", "A7R III"),
+    ("ilce-7rm4", "A7R IV"),
+    ("ilce-7rm5", "A7R V"),
+    ("ilce-7cm2", "A7C II"),
+    ("ilce-6700", "A6700"),
+];
+
+/// The camera as a thumbnail caption says it: no make, no company words, a Leica's `(Typ NNN)` as its
+/// code. "Leica Camera AG LEICA M (Typ 262)" → "M262", "RICOH IMAGING COMPANY, LTD. RICOH GR III" →
+/// "GR III", "RICOH GR IIIx" → "GR IIIx", "Canon Canon EOS R6" → "EOS R6", "SONY ILCE-7SM3" → "A7S III".
+/// `display_name` (the full Exif model) stays what the Info panel shows.
+pub fn camera_short(camera: &str) -> String {
+    // the words, with the company words taken out
+    let all: Vec<&str> = camera.split_whitespace().collect();
+    let mut words: Vec<&str> = Vec::with_capacity(all.len());
+    let mut i = 0;
+    'next: while i < all.len() {
+        for noise in MAKE_NOISE {
+            let hit = all.get(i..i + noise.len()).is_some_and(|w| w.iter().zip(noise.iter()).all(|(a, b)| a.eq_ignore_ascii_case(b)));
+            // never take out what would leave nothing to say
+            if hit && (i > 0 || all.len() > noise.len()) {
+                i += noise.len();
+                continue 'next;
+            }
+        }
+        if let Some(w) = all.get(i) {
+            words.push(w);
+        }
+        i += 1;
+    }
+    let joined = words.join(" ");
+    // a make said twice ("Canon Canon EOS R6", "RICOH RICOH GR III") says it once; then the make goes
+    let model = display_name(&joined);
+    let model = match model.split_once(' ') {
+        Some((_, rest)) if !rest.trim().is_empty() => rest.trim(),
+        _ => model,
+    };
+    let model = typ_code(model);
+    match SHORT_MODELS.iter().find(|(k, _)| k.eq_ignore_ascii_case(&model)) {
+        Some((_, short)) => (*short).to_string(),
+        None if model.is_empty() => camera.trim().to_string(),
+        None => model,
+    }
+}
+
+/// [`camera_short`] from the Exif make and model.
+pub fn camera_short_of(make: &str, model: &str) -> String {
+    camera_short(&format!("{} {}", make.trim(), model.trim()))
+}
+
+/// "M (Typ 262)" → "M262": a Leica's type number joins its model name.
+fn typ_code(model: &str) -> String {
+    if let Some(open) = model.find("(Typ ")
+        && let Some(len) = model.get(open + 5..).and_then(|t| t.find(')'))
+    {
+        let code = model.get(open + 5..open + 5 + len).unwrap_or_default().trim();
+        let before = model.get(..open).unwrap_or_default().trim_end();
+        let after = model.get(open + 5 + len + 1..).unwrap_or_default().trim();
+        if !code.is_empty() && !before.is_empty() {
+            return format!("{before}{code} {after}").trim().to_string();
+        }
+    }
+    model.to_string()
+}
+
 /// (make, model) of a stored "make model" camera: the part [`display_name`] drops is the make;
 /// otherwise the first word ("SONY ILCE-7M3" → SONY, ILCE-7M3).
 pub fn split(camera: &str) -> (String, String) {
@@ -565,6 +653,45 @@ mod tests {
         assert_eq!(display_name("Canon EOS R6"), "Canon EOS R6");
         assert_eq!(display_name("SONY ILCE-7M3"), "SONY ILCE-7M3");
         assert_eq!(display_name("  "), "");
+    }
+
+    #[test]
+    fn camera_short_says_the_body_in_a_word_or_two() {
+        let cases = [
+            ("Leica Camera AG LEICA M (Typ 262)", "M262"),
+            ("LEICA CAMERA AG LEICA M (Typ 240)", "M240"),
+            ("LEICA CAMERA AG LEICA Q2", "Q2"),
+            ("Leica Camera AG M10", "M10"),
+            ("RICOH IMAGING COMPANY, LTD. RICOH GR III", "GR III"),
+            ("RICOH IMAGING COMPANY, LTD. RICOH GR IIIx", "GR IIIx"),
+            ("RICOH IMAGING COMPANY, LTD. RICOH GR II", "GR II"),
+            ("Canon Canon EOS R6", "EOS R6"),
+            ("SONY ILCE-7SM3", "A7S III"),
+            ("FUJIFILM X-T2", "X-T2"),
+            ("Apple iPhone 13 Pro Max", "iPhone 13 Pro Max"),
+            ("X100F", "X100F"),
+            // an unknown make: the first word is the make, the rest the body
+            ("Acme Cam 5000", "Cam 5000"),
+            ("NIKON CORPORATION NIKON Z 6_2", "Z 6_2"),
+            ("Canon", "Canon"),
+            // a make with nothing after it: the make, without its company words
+            ("Leica Camera AG", "Leica"),
+            ("Leica Camera AG (Typ ", "(Typ"),
+            ("  ", ""),
+            ("", ""),
+        ];
+        for (camera, short) in cases {
+            assert_eq!(camera_short(camera), short, "{camera:?}");
+        }
+        assert_eq!(camera_short_of("Leica Camera AG", "LEICA M (Typ 262)"), "M262");
+        assert_eq!(camera_short_of("RICOH IMAGING COMPANY, LTD.", "RICOH GR III"), "GR III");
+    }
+
+    #[test]
+    fn camera_short_survives_hostile_text() {
+        for s in ["(Typ )", "M (Typ ", "M (Typ )", ") (Typ 1", "é (Typ é) é", "(Typ 262)", "Ag Camera AG"] {
+            let _ = camera_short(s);
+        }
     }
 
     #[test]
