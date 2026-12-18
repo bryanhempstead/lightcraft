@@ -1,5 +1,11 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-18 night — scheduled leftovers run (stopped early)
+- Committed the two fmt-only files (tests_merge_render.rs, pano/mod.rs).
+- NOT done: face-mesh UI wiring (step 2) — another session is already doing it right now (uncommitted merge.rs, merge_swap.rs, tests_merge_faces.rs, docs, people.rs; a cargo test was running at 15:03). Left untouched to avoid collisions.
+- NOT done: WHITES_C_MAX 3.5 LR-match check, full clippy/xtask/tests (would run on that session's half-edited tree).
+- No install, no app restart. Needs-you not added (nothing new landed to install).
+
 ## 12-18 — paused work finished + merged to main (NOT installed; app not restarted)
 - [x] LC-FACE-SWAP (af7400fbd): swap.faces. area for every merge kind but multiple exposure (panorama incl.); swaps go on the source frames before the stitch. Flaky "none. byte-for-byte" cause = rayon float sum order in pano `bundle_adjust` (now fixed chunks) + test `stitching_twice_gives_identical_pixels`.
 - [x] LR-TONE (3149513f5): panorama's exact-black corners (pipeline/src/margin.rs) no longer count as shadows in tone stats; no-margin photos bit-identical. Reverted the unrelated WHITES_C_MAX 3.5 tweak back to 2.2 — it needs its own commit + LR-match check. GPU path with a real margin only compile-checked.
