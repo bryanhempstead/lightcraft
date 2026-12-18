@@ -3346,6 +3346,7 @@ dependencies = [
  "lightcraft-geom",
  "lightcraft-inpaint",
  "lightcraft-meta",
+ "lightcraft-opencv-sys",
  "lightcraft-raster",
  "lightcraft-raw",
  "lightcraft-scenes",
@@ -3365,6 +3366,13 @@ dependencies = [
  "quick-xml 0.38.4",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "lightcraft-opencv-sys"
+version = "0.4.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

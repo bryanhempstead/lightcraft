@@ -21,6 +21,11 @@ serde_json = { workspace = true }
 log = { workspace = true }
 bytemuck = { workspace = true }
 
+[features]
+# Panoramas with OpenCV's cameras and graph-cut seams (`brew install opencv`; the binary then loads Homebrew's OpenCV
+# dylibs): `cargo build -p lightcraft --features opencv`. Without OpenCV at build time it compiles to the home-grown stitcher.
+opencv = ["lightcraft-engine/opencv"]
+
 [build-dependencies]
 # Icon + VERSIONINFO for lightcraft.exe; build.rs only uses it when targeting Windows.
 winresource = "0.1"

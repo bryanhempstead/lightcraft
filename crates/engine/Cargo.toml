@@ -61,6 +61,8 @@ keyring = { version = "3", default-features = false, features = ["apple-native",
 [features]
 # AI masks with SAM 3 (Object / Describe). Off for the web and CLI builds.
 sam = ["dep:lightcraft-segment"]
+# Panoramas: OpenCV's cameras and graph-cut seams (system OpenCV, falls back to the home-grown stitcher). Off by default.
+opencv = ["lightcraft-merge/opencv"]
 # Photo ▸ Enhance with its models (Denoise, Super Resolution, depth; candle). Off for the web build.
 enhance = ["lightcraft-enhance/models"]
 

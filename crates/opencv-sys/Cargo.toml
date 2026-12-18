@@ -1,0 +1,22 @@
+[package]
+name = "lightcraft-opencv-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bryan's fork (L0): OpenCV (Apache-2.0) stitching building blocks for panoramas behind a small C ABI shim and a safe API: SIFT features, matching, bundle adjustment and wave correction on grey previews (camera estimation), and the graph-cut seam finder. Links the system OpenCV (Homebrew `opencv`, or LIGHTCRAFT_OPENCV=<prefix>); without it every call reports \"unavailable\" and the home-grown stitcher keeps working."
+links = "lcopencv"
+build = "build.rs"
+
+# One of the workspace's few crates allowed `unsafe` (FFI into the C ABI shim), like
+# lightcraft-libraw-sys, lightcraft-dng-sdk-sys and lightcraft-sysmem.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+[dependencies]
+
+[build-dependencies]
+cc = { version = "1.2", features = ["parallel"] }

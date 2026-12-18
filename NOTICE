@@ -77,6 +77,11 @@ Distribution License 1.0 (vendor/LibRaw-0.22.3/LICENSE.LGPL, LICENSE.CDDL, COPYR
 built with it is distributed under those terms for the LibRaw part. Builds without vendor/ (and
 the web build) contain no LibRaw code.
 
+OpenCV (https://opencv.org, Apache License 2.0, Copyright the OpenCV team) provides the panorama camera estimation
+and graph-cut seam finder in this fork (crates/opencv-sys, `opencv` feature of lightcraft-merge). It is not in this
+repository: the build links the system install (Homebrew's `opencv`, or LIGHTCRAFT_OPENCV=<prefix>) and a binary
+built with it loads those libraries. Builds without OpenCV (and the web build) contain no OpenCV code.
+
 crates/denoise-core (lightcraft-denoise-core) and the network reader in crates/enhance (net.rs, onnx.rs,
 onnx_proto.rs, reference.rs, synthetic*.rs) are taken from upstream storytold/lightcraft
 (lightcraft-denoise-core / lightcraft-denoise), Copyright (c) 2026 the LightCraft contributors, MIT OR Apache-2.0.

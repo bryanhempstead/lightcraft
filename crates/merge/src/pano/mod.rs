@@ -1,6 +1,8 @@
 //! Panorama stitching.
 //!
-//! 1. Features ([`crate::features`]) on each frame at ≤ 1000 px, pairwise matching and RANSAC
+//! 1. (With the `opencv` feature, tried first: OpenCV's Brown–Lowe camera estimation and graph-cut
+//!    seams, [`ocv`]; any failure falls back to the home-grown path below with a notice.)
+//!    Features ([`crate::features`]) on each frame at ≤ 1000 px, pairwise matching and RANSAC
 //!    homographies, largest connected set ([`camera`]).
 //! 2. Camera rotations + focal lengths: initialised from the homographies, bundle-adjusted,
 //!    straightened ([`camera`]).
@@ -17,6 +19,7 @@
 pub mod blend;
 pub mod camera;
 pub mod finish;
+mod ocv;
 pub mod project;
 
 use lightcraft_raster::{Plane, Rgb32f};
@@ -41,11 +44,14 @@ pub struct PanoOptions {
     pub fill_edges: bool,
     /// Output size limit (megapixels); the panorama is scaled down to fit.
     pub max_megapixels: f64,
+    /// Use OpenCV's camera estimation and graph-cut seams when it is built in (the `opencv`
+    /// feature) and works; `false` forces the home-grown stitcher.
+    pub opencv: bool,
 }
 
 impl Default for PanoOptions {
     fn default() -> Self {
-        PanoOptions { projection: Projection::Auto, boundary_warp: 0.0, auto_crop: false, fill_edges: false, max_megapixels: 40.0 }
+        PanoOptions { projection: Projection::Auto, boundary_warp: 0.0, auto_crop: false, fill_edges: false, max_megapixels: 40.0, opencv: true }
     }
 }
 
@@ -79,6 +85,20 @@ pub struct PanoResult {
     pub metadata: lightcraft_meta::Metadata,
     pub raw: bool,
     pub baseline_exposure: f64,
+    /// Which code found the cameras and seams.
+    pub engine: PanoEngine,
+    /// Something the user should know (OpenCV was tried and failed, so the home-grown stitcher ran).
+    pub notice: Option<String>,
+}
+
+/// Which stitcher produced a panorama.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PanoEngine {
+    /// LightCraft's own features, bundle adjustment and seams.
+    Native,
+    /// OpenCV's cameras (and graph-cut seams when they worked).
+    OpenCv,
 }
 
 /// Field of view (degrees) of the cameras' union, measured in the spherical projection.
@@ -216,7 +236,21 @@ pub fn stitch(frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -> Re
         return Err(MergeError::TooFew(n, 2));
     }
     check(progress, 0.01, "Finding features")?;
-    let (cams, rms_before, rms) = register(&frames, progress)?;
+    let mut notice: Option<String> = None;
+    let mut engine = PanoEngine::Native;
+    let tried = if opts.opencv { ocv::register(&frames, progress) } else { Err(ocv::Skip::Off) };
+    let (cams, rms_before, rms) = match tried {
+        Ok(r) => {
+            engine = PanoEngine::OpenCv;
+            r
+        }
+        Err(ocv::Skip::Cancelled) => return Err(MergeError::Cancelled),
+        Err(ocv::Skip::Failed(why)) => {
+            notice = Some(format!("OpenCV couldn't align these photos ({why}); stitched with LightCraft's own aligner."));
+            register(&frames, progress)?
+        }
+        Err(ocv::Skip::Off) => register(&frames, progress)?,
+    };
     let used: Vec<usize> = (0..n).filter(|&i| cams[i].is_some()).collect();
     let fov = fov(&frames, &cams);
     let projection = match opts.projection {
@@ -315,6 +349,20 @@ pub fn stitch(frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -> Re
             }
         }
     }
+    if engine == PanoEngine::OpenCv {
+        match ocv::seam_labels(&tiles, &gains, pw, ph, progress) {
+            Ok(owned) => {
+                for (l, o) in label.iter_mut().zip(owned) {
+                    if o != u16::MAX {
+                        *l = o;
+                    }
+                }
+            }
+            Err(ocv::Skip::Cancelled) => return Err(MergeError::Cancelled),
+            Err(ocv::Skip::Failed(why)) => notice = Some(format!("OpenCV couldn't cut the seams ({why}); used LightCraft's own seams.")),
+            Err(ocv::Skip::Off) => {}
+        }
+    }
     check(progress, 0.7, "Blending")?;
     let mut blender = Blender::new(pw, ph, levels);
     for (i, t) in tiles.into_iter().enumerate() {
@@ -380,6 +428,8 @@ pub fn stitch(frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -> Re
         metadata: r.metadata.clone(),
         raw: r.raw,
         baseline_exposure: r.baseline_exposure,
+        engine,
+        notice,
     })
 }
 

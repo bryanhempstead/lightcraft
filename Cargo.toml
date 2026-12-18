@@ -17,6 +17,7 @@ lightcraft-geom = { path = "crates/geom" }
 lightcraft-sysmem = { path = "crates/sysmem" }
 lightcraft-dng-sdk-sys = { path = "crates/dng-sdk-sys" }
 lightcraft-libraw-sys = { path = "crates/libraw-sys" }
+lightcraft-opencv-sys = { path = "crates/opencv-sys" }
 lightcraft-color = { path = "crates/color" }
 lightcraft-raster = { path = "crates/raster" }
 lightcraft-tiff = { path = "crates/tiff" }

@@ -40,6 +40,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("sysmem", Class::Layer(0)),
     ("dng-sdk-sys", Class::Standalone),
     ("libraw-sys", Class::Standalone),
+    ("opencv-sys", Class::Standalone),
     ("fetch", Class::Layer(0)),
     ("rcd", Class::Layer(0)),
     ("raw", Class::Layer(1)),

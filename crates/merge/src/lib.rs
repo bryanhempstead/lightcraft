@@ -34,7 +34,7 @@ pub use frame::{Frame, FrameColor, RawDevelop, camera_color, load_frame, load_fr
 pub use hdr::{Deghost, HdrOptions, HdrResult, merge_hdr};
 pub use multi::{Blend, Layer, Mask, MaskShape, MultiOptions, MultiResult};
 pub use output::{DngSamples, write_linear_dng};
-pub use pano::{PanoOptions, PanoResult, Projection, stitch};
+pub use pano::{PanoEngine, PanoOptions, PanoResult, Projection, stitch};
 pub use take::{FaceSwap, TakeOptions, TakeResult, best_take};
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
