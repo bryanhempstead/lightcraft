@@ -101,6 +101,12 @@ const SUPPORTED: &[&str] = &[
     "Sigmoid",
     "Tanh",
     "Exp",
+    "Sqrt",
+    "Reciprocal",
+    "Neg",
+    "Abs",
+    "Pad",
+    "Slice",
     "ReduceSum",
     "ReduceMean",
     "Clip",
@@ -347,6 +353,12 @@ fn eval(step: &Step, args: &[Option<Arc<T>>]) -> Result<Vec<T>> {
         "Sigmoid" => one(map(arg(args, 0)?, |v| 1.0 / (1.0 + (-v).exp()))),
         "Tanh" => one(map(arg(args, 0)?, f32::tanh)),
         "Exp" => one(map(arg(args, 0)?, |v| v.min(80.0).exp())),
+        "Sqrt" => one(map(arg(args, 0)?, |v| v.max(0.0).sqrt())),
+        "Reciprocal" => one(map(arg(args, 0)?, |v| if v == 0.0 { 0.0 } else { 1.0 / v })),
+        "Neg" => one(map(arg(args, 0)?, |v| -v)),
+        "Abs" => one(map(arg(args, 0)?, f32::abs)),
+        "Pad" => one(pad(n, arg(args, 0)?, opt(args, 1), opt(args, 2))?),
+        "Slice" => one(slice(n, arg(args, 0)?, &args[1.min(args.len())..])?),
         "ReduceSum" | "ReduceMean" => {
             let x = arg(args, 0)?;
             let axes: Vec<i64> = match (n.ints("axes"), opt(args, 1)) {
@@ -456,6 +468,97 @@ fn eval(step: &Step, args: &[Option<Arc<T>>]) -> Result<Vec<T>> {
         "Dropout" | "Identity" => one(arg(args, 0)?.clone()),
         op => Err(bad(format!("the operator {op} isn't supported"))),
     }
+}
+
+/// `Pad` in constant mode (the only one MediaPipe's exports use): `pads` is `[begin_0.., end_0..]` (an input from
+/// opset 11, an attribute before); negative pads are refused.
+fn pad(n: &Node, x: &T, pads: Option<&T>, value: Option<&T>) -> Result<T> {
+    if let Some(m) = n.string("mode")
+        && m != "constant"
+    {
+        return Err(bad(format!("Pad mode {m} isn't supported")));
+    }
+    let rank = x.shape.len();
+    let p: Vec<i64> = match (pads, n.ints("pads")) {
+        (Some(t), _) => t.data.iter().map(|&v| v as i64).collect(),
+        (None, Some(a)) => a.to_vec(),
+        (None, None) => return Err(bad("Pad without pads")),
+    };
+    if p.len() != rank * 2 || p.iter().any(|&v| !(0..=proto::MAX_ELEMENTS as i64).contains(&v)) {
+        return Err(bad("unsupported Pad amounts"));
+    }
+    let fill = value.and_then(|t| t.data.first().copied()).unwrap_or_else(|| n.float("value", 0.0));
+    let shape: Vec<usize> = (0..rank).map(|i| x.shape[i] + p[i] as usize + p[rank + i] as usize).collect();
+    let total = numel(&shape)?;
+    let mut data = vec![fill; total];
+    // row-major strides of the output
+    let mut st = vec![1usize; rank];
+    for i in (0..rank.saturating_sub(1)).rev() {
+        st[i] = st[i + 1] * shape[i + 1];
+    }
+    let row = x.shape.last().copied().unwrap_or(1).max(1);
+    for (r, src) in x.data.chunks(row).enumerate() {
+        // the row's index along every axis but the last
+        let mut rest = r;
+        let mut at = 0usize;
+        for i in (0..rank.saturating_sub(1)).rev() {
+            let d = x.shape[i].max(1);
+            at += (rest % d + p[i] as usize) * st[i];
+            rest /= d;
+        }
+        at += p.get(rank.saturating_sub(1)).copied().unwrap_or(0) as usize;
+        let dst = data.get_mut(at..at + src.len()).ok_or_else(|| bad("Pad out of range"))?;
+        dst.copy_from_slice(src);
+    }
+    T::new(shape, data)
+}
+
+/// `Slice` (opset 10+: `starts`, `ends`, optional `axes` and `steps` are inputs; before, `starts`/`ends`/`axes` were
+/// attributes). Positive steps only.
+fn slice(n: &Node, x: &T, rest: &[Option<Arc<T>>]) -> Result<T> {
+    let ints = |i: usize, attr: &str| -> Option<Vec<i64>> {
+        match rest.get(i).and_then(|a| a.as_deref()) {
+            Some(t) => Some(t.data.iter().map(|&v| v as i64).collect()),
+            None => n.ints(attr).map(<[i64]>::to_vec),
+        }
+    };
+    let starts = ints(0, "starts").ok_or_else(|| bad("Slice without starts"))?;
+    let ends = ints(1, "ends").ok_or_else(|| bad("Slice without ends"))?;
+    let rank = x.shape.len();
+    let axes: Vec<i64> = ints(2, "axes").unwrap_or_else(|| (0..starts.len() as i64).collect());
+    let steps: Vec<i64> = ints(3, "steps").unwrap_or_else(|| vec![1; starts.len()]);
+    if starts.len() != ends.len() || axes.len() != starts.len() || steps.len() != starts.len() || steps.iter().any(|&s| s < 1) {
+        return Err(bad("unsupported Slice"));
+    }
+    // per axis: (first, step, count)
+    let mut plan: Vec<(usize, usize, usize)> = x.shape.iter().map(|&d| (0, 1, d)).collect();
+    for (((&a, &s0), &e0), &st) in axes.iter().zip(&starts).zip(&ends).zip(&steps) {
+        let ax = norm_axis(a, rank)?;
+        let d = x.shape[ax] as i64;
+        let fix = |v: i64| (if v < 0 { v + d } else { v }).clamp(0, d);
+        let (s, e) = (fix(s0), fix(e0));
+        plan[ax] = (s as usize, st as usize, if e > s { ((e - s + st - 1) / st) as usize } else { 0 });
+    }
+    let shape: Vec<usize> = plan.iter().map(|p| p.2).collect();
+    let total = numel(&shape)?;
+    let mut st = vec![1usize; rank];
+    for i in (0..rank.saturating_sub(1)).rev() {
+        st[i] = st[i + 1] * x.shape[i + 1];
+    }
+    let mut data = Vec::with_capacity(total);
+    let mut idx = vec![0usize; rank];
+    for _ in 0..total {
+        let at: usize = (0..rank).map(|i| (plan[i].0 + idx[i] * plan[i].1) * st[i]).sum();
+        data.push(x.data.get(at).copied().ok_or_else(|| bad("Slice out of range"))?);
+        for i in (0..rank).rev() {
+            idx[i] += 1;
+            if idx[i] < plan[i].2 {
+                break;
+            }
+            idx[i] = 0;
+        }
+    }
+    T::new(shape, data)
 }
 
 /// Sum (or mean) over `axes`.
@@ -1113,6 +1216,37 @@ mod tests {
         assert!(transpose(&a, Some(&[0, 0, 1])).is_err());
         assert!(reshape(&a, &[4.0, -1.0]).is_err());
         assert_eq!(reshape(&a, &[0.0, -1.0]).unwrap().shape, vec![2, 3]);
+    }
+
+    #[test]
+    fn slice_cuts_and_strides() {
+        let n = node("Slice", vec![]);
+        let x = T::new(vec![2, 4], vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]).unwrap();
+        let t = |v: &[f32]| Some(Arc::new(T::new(vec![v.len()], v.to_vec()).unwrap()));
+        // x[:, 1:3]
+        let r = slice(&n, &x, &[t(&[1.0]), t(&[3.0]), t(&[1.0])]).unwrap();
+        assert_eq!((r.shape.clone(), r.data.clone()), (vec![2, 2], vec![1.0, 2.0, 5.0, 6.0]));
+        // x[1, ::2] with a negative start and an end past the edge
+        let r = slice(&n, &x, &[t(&[-1.0, 0.0]), t(&[99.0, 99.0]), t(&[0.0, 1.0]), t(&[1.0, 2.0])]).unwrap();
+        assert_eq!((r.shape.clone(), r.data.clone()), (vec![1, 2], vec![4.0, 6.0]));
+        // empty and refused slices are errors or empty, never a panic
+        assert_eq!(slice(&n, &x, &[t(&[3.0]), t(&[1.0]), t(&[1.0])]).unwrap().data.len(), 0);
+        assert!(slice(&n, &x, &[t(&[0.0]), t(&[1.0]), t(&[5.0])]).is_err());
+        assert!(slice(&n, &x, &[t(&[0.0]), t(&[1.0]), t(&[1.0]), t(&[-1.0])]).is_err());
+        assert!(slice(&n, &x, &[]).is_err());
+    }
+
+    #[test]
+    fn pad_puts_the_picture_in_a_frame() {
+        let n = node("Pad", vec![]);
+        let x = T::new(vec![1, 1, 2, 2], vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+        let p = T::new(vec![8], vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 2.0]).unwrap();
+        let r = pad(&n, &x, Some(&p), None).unwrap();
+        assert_eq!(r.shape, vec![1, 1, 3, 4]);
+        assert_eq!(r.data, vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 3.0, 4.0, 0.0, 0.0]);
+        // wrong length or negative amounts are errors, never a panic
+        assert!(pad(&n, &x, Some(&T::new(vec![2], vec![0.0, 0.0]).unwrap()), None).is_err());
+        assert!(pad(&n, &x, Some(&T::new(vec![8], vec![-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap()), None).is_err());
     }
 
     #[test]

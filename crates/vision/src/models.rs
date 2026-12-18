@@ -2,8 +2,9 @@
 //! downloaded from. None is part of LightCraft: each is downloaded only when the user asks (having seen its size and
 //! licence) into `<models dir>/<package>/`, size- and SHA-256-checked before it is used.
 //!
-//! Three packages: **faces** (YuNet + SFace + the eye-state network, 39 MB, for People and culling), **expressions**
-//! (OpenCV Zoo's facial expression network, 4.8 MB, for culling's smiles; optional on top of faces) and **search**
+//! Four packages: **faces** (YuNet + SFace + the eye-state network, 39 MB, for People and culling), **expressions**
+//! (OpenCV Zoo's facial expression network, 4.8 MB, for culling's smiles; optional on top of faces), **mesh** (MediaPipe's
+//! face landmarks and blendshapes, 6.8 MB, for Best Take's donor faces; optional) and **search**
 //! (CLIP ViT-B/32 trained by LAION, 607 MB, for natural-language search).
 
 use std::path::{Path, PathBuf};
@@ -18,6 +19,8 @@ pub enum Package {
     Search,
     /// Facial expressions (smiles), on the faces the face package finds.
     Expressions,
+    /// MediaPipe's face mesh and blendshapes (blink, smile) for Best Take's donor ranking.
+    Mesh,
 }
 
 /// One file of a package.
@@ -45,11 +48,13 @@ pub const YUNET: &str = "face_detection_yunet_2023mar.onnx";
 pub const SFACE: &str = "face_recognition_sface_2021dec.onnx";
 pub const EYES: &str = "open_closed_eye.onnx";
 pub const EXPRESSION: &str = "facial_expression_recognition_mobilefacenet_2022july.onnx";
+pub const MESH_LANDMARKS: &str = "face_landmarks_detector.onnx";
+pub const MESH_BLENDSHAPES: &str = "face_blendshapes.onnx";
 pub const CLIP_WEIGHTS: &str = "model.safetensors";
 pub const CLIP_VOCAB: &str = "vocab.json";
 pub const CLIP_MERGES: &str = "merges.txt";
 
-pub const PACKAGES: [PackageInfo; 3] = [
+pub const PACKAGES: [PackageInfo; 4] = [
     PackageInfo {
         id: Package::Faces,
         key: "faces",
@@ -153,6 +158,34 @@ pub const PACKAGES: [PackageInfo; 3] = [
             ],
         }],
     },
+    PackageInfo {
+        id: Package::Mesh,
+        key: "mesh",
+        name: "Face mesh (MediaPipe Face Landmarker)",
+        models: "MediaPipe Face Landmarker: 478-point face mesh and 52 blendshapes, ONNX conversions of the models in Google's face_landmarker.task (Google, Apache-2.0; conversion by t9749 on Hugging Face)",
+        licence: "Apache-2.0",
+        source: "https://huggingface.co/t9749/mediapipe-face-landmarker-onnx",
+        files: &[
+            ModelFile {
+                name: MESH_LANDMARKS,
+                size: 4_921_016,
+                sha256: "3cdfb2d9d9b3cfea1420e399e4a580b020083f91440ca68d3682bd0f2626a2e3",
+                urls: &[concat!(
+                    "https://huggingface.co/t9749/mediapipe-face-landmarker-onnx/resolve/5c3cc92b90fee044d05504404ed52983b3fd8eab/",
+                    "face_landmarks_detector.onnx"
+                )],
+            },
+            ModelFile {
+                name: MESH_BLENDSHAPES,
+                size: 1_883_829,
+                sha256: "3f2e7be8748d33766f8078f7165ab1da72aad0c90956ad56b0046eca96134715",
+                urls: &[concat!(
+                    "https://huggingface.co/t9749/mediapipe-face-landmarker-onnx/resolve/5c3cc92b90fee044d05504404ed52983b3fd8eab/",
+                    "face_blendshapes.onnx"
+                )],
+            },
+        ],
+    },
 ];
 
 pub fn info(id: Package) -> &'static PackageInfo {
@@ -160,6 +193,7 @@ pub fn info(id: Package) -> &'static PackageInfo {
         Package::Faces => &PACKAGES[0],
         Package::Search => &PACKAGES[1],
         Package::Expressions => &PACKAGES[2],
+        Package::Mesh => &PACKAGES[3],
     }
 }
 
