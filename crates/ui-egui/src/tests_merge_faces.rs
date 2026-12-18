@@ -626,3 +626,135 @@ fn kinds(h: &mut Headless, kinds: &[(&str, bool)]) {
         assert!(bad.is_empty(), "{kind}: spacing violations:\n{}", bad.join("\n"));
     }
 }
+
+// ---- face mesh scores in the swap.faces. area (LC-FACE-MESH wiring) -------------------------------------------------
+
+/// Two people in all three frames, as the finder would report them, with the mesh's reading of each face
+/// (`eyes`, `smile` per person per photo; sharpness the same everywhere): Ann's best face is photo 2's, Bea's photo 3's.
+fn scored_people(notice: Option<&str>) -> (Vec<lightcraft_engine::faces::TakePerson>, crate::merge::MeshInfo) {
+    use lightcraft_engine::faces::{FaceAnalysis, FaceScore, TakePerson};
+    let boxes = |x: f64| vec![Some([x, 0.40, 0.16, 0.22]), Some([x + 0.01, 0.41, 0.16, 0.22]), Some([x - 0.01, 0.40, 0.16, 0.22])];
+    let people = vec![
+        TakePerson { name: "Ann".into(), boxes: boxes(0.28), crops: Vec::new() },
+        TakePerson { name: "Bea".into(), boxes: boxes(0.60), crops: Vec::new() },
+    ];
+    let read = |eyes: [f32; 3], smile: [f32; 3]| -> Vec<Option<FaceAnalysis>> {
+        (0..3).map(|i| Some(FaceAnalysis { score: FaceScore::new(eyes[i], smile[i], 100.0), landmarks: Vec::new() })).collect()
+    };
+    let info = crate::merge::MeshInfo {
+        faces: vec![read([0.2, 0.9, 0.8], [0.9, 0.3, 0.9]), read([0.1, 0.5, 0.9], [0.5, 0.5, 0.2])],
+        notice: notice.map(str::to_string),
+    };
+    (people, info)
+}
+
+fn put_scored(h: &mut Headless, ids: &[PhotoId], people: Vec<lightcraft_engine::faces::TakePerson>, info: crate::merge::MeshInfo) {
+    let key: Vec<u64> = ids.iter().map(|i| i.0).collect();
+    h.app.merge.faces.insert(key.clone(), FacesEntry::Done(Ok(people)));
+    h.app.merge.scored.insert(key, info);
+    h.settle(SETTLE);
+}
+
+/// best. takes each person's best-scored face in one click (one change, like all.): Ann from photo 2, Bea from photo 3;
+/// the best photo's tile carries a `best.` tag (nothing moves for it), nothing is picked before the click, none. is the
+/// plain merge again (no swaps at all), the box keeps its gaps, and the enlarge view says how the face reads.
+#[test]
+fn best_takes_each_persons_best_scored_face_and_none_undoes_it() {
+    let (mut h, dir, ids, _frames) = app_with_frames("best", [1440.0, 900.0]);
+    crate::merge::open(&mut h.app, "merge.focus").unwrap();
+    let (people, info) = scored_people(None);
+    put_scored(&mut h, &ids, people, info);
+    assert!(has(&h, "button:swapBest"), "the chip is there");
+    assert!(!has(&h, "label:swapNotice") && !has(&h, "button:swapGetMesh"), "no notice, nothing to get");
+    // the tags on the best photo's tile of each person, nowhere else; nothing picked yet
+    assert!(has(&h, "swapBest-0-1") && has(&h, "swapBest-1-2"), "Ann's best is photo 2, Bea's photo 3");
+    assert_eq!((0..3).filter(|f| has(&h, &format!("swapBest-0-{f}"))).count(), 1);
+    assert_eq!((0..3).filter(|f| has(&h, &format!("swapBest-1-{f}"))).count(), 1);
+    let base = opts(&h).base_photo();
+    assert!(opts(&h).people.iter().all(|p| p.from == base), "scores alone pick nothing");
+    assert!(opts(&h).params()["swaps"].as_array().unwrap().is_empty());
+    let tile = widget(&h, "swapFace-0-1");
+    let bad = crate::tests_layout_slips::audit_merge_dialog(&mut h, "best tags");
+    assert!(bad.is_empty(), "spacing violations:\n{}", bad.join("\n"));
+    shot(&mut h, "merge-faces-best.png");
+    // one click: everyone's best
+    click(&mut h, "button:swapBest");
+    let o = opts(&h);
+    assert_eq!((o.people[0].from, o.people[1].from), (1, 2), "{:?}", o.people.iter().map(|p| p.from).collect::<Vec<_>>());
+    assert_eq!(o.params()["swaps"].as_array().map(Vec::len), Some(2));
+    assert_eq!(widget(&h, "swapFace-0-1"), tile, "the tag moved nothing");
+    shot(&mut h, "merge-faces-best-picked.png");
+    // none.: the plain merge, no swaps
+    click(&mut h, "button:swapNone");
+    let o = opts(&h);
+    assert!(o.people.iter().all(|p| p.from == base));
+    assert!(o.params()["swaps"].as_array().unwrap().is_empty(), "{}", o.params()["swaps"]);
+    // enlarge: eyes / smile of the face shown
+    h.app.merge.swap_zoom = Some((0, 1));
+    h.settle(T);
+    assert!(has(&h, "label:swapZoomRead"), "the scores of the enlarged face");
+    shot(&mut h, "merge-faces-best-enlarge.png");
+    h.request("ui.key", json!({"key": "escape"}), T);
+    h.settle(T);
+    assert!(!has(&h, "label:swapZoomRead"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A person with a single scored face has no best (nothing to choose between), and a face the mesh couldn't read has
+/// no score line when enlarged.
+#[test]
+fn a_lone_score_is_no_best_and_unscored_faces_have_no_line() {
+    let (people, mut info) = scored_people(None);
+    info.faces[1] = vec![None, None, info.faces[1][2].clone()];
+    assert_eq!(info.best(0), Some(1));
+    assert_eq!(info.best(1), None, "one scored face of Bea's");
+    assert!(info.score(1, 0).is_none() && info.score(1, 2).is_some());
+    assert_eq!(info.best(7), None, "no such person");
+    let (mut h, dir, ids, _frames) = app_with_frames("lone", [1440.0, 900.0]);
+    crate::merge::open(&mut h.app, "merge.focus").unwrap();
+    put_scored(&mut h, &ids, people, info);
+    assert!(has(&h, "swapBest-0-1") && !(0..3).any(|f| has(&h, &format!("swapBest-1-{f}"))));
+    h.app.merge.swap_zoom = Some((1, 0));
+    h.settle(T);
+    assert!(!has(&h, "label:swapZoomRead"), "Bea's photo 1 face was not read");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The notice is one quiet line under the head; `model missing:` adds `get.mesh.`; the box keeps its gaps with it, on
+/// a bigger screen too; another notice is the line alone. The download command takes `mesh`.
+#[test]
+fn the_notice_line_shows_and_offers_the_mesh_download() {
+    for size in [[1440.0, 900.0], [1700.0, 1000.0]] {
+        let (mut h, dir, ids, _frames) = app_with_frames("notice", size);
+        crate::merge::open(&mut h.app, "merge.focus").unwrap();
+        let missing = format!(
+            "{} Face mesh is not installed: download it (6.8 MB, Apache-2.0); using the faces as found, without blink / smile ranking",
+            lightcraft_engine::vision::models::NOT_INSTALLED
+        );
+        let (people, mut info) = scored_people(Some(&missing));
+        info.faces = vec![vec![None; 3]; 2];
+        put_scored(&mut h, &ids, people.clone(), info.clone());
+        assert!(has(&h, "label:swapNotice") && has(&h, "button:swapGetMesh"), "the line and the chip");
+        let (line, chip, head) = (widget(&h, "label:swapNotice"), widget(&h, "button:swapGetMesh"), widget(&h, "button:swapBest"));
+        assert!(chip.right() + 8.0 <= line.left() + 0.5, "the chip, then the line, 8 px apart: {chip:?} {line:?}");
+        assert!(head.bottom() + 8.0 <= chip.top() + 0.5, "under the head: {head:?} {chip:?}");
+        assert!(!has(&h, "swapBest-0-0") && !has(&h, "swapBest-0-1"), "nothing scored: no tags");
+        let bad = crate::tests_layout_slips::audit_merge_dialog(&mut h, "model missing");
+        assert!(bad.is_empty(), "spacing violations at {size:?}:\n{}", bad.join("\n"));
+        shot(&mut h, &format!("merge-faces-notice-{}x{}.png", size[0], size[1]));
+        // best. with nothing scored picks nothing (and is not greyed: it is there, full strength)
+        click(&mut h, "button:swapBest");
+        let base = opts(&h).base_photo();
+        assert!(opts(&h).people.iter().all(|p| p.from == base));
+        // another reason: the line only
+        info.notice = Some("faces aren't ranked for more than 12 photos at once".into());
+        put_scored(&mut h, &ids, people, info);
+        assert!(has(&h, "label:swapNotice") && !has(&h, "button:swapGetMesh"));
+        let bad = crate::tests_layout_slips::audit_merge_dialog(&mut h, "other notice");
+        assert!(bad.is_empty(), "spacing violations at {size:?}:\n{}", bad.join("\n"));
+        // the command the chip runs knows the package (it asks for the user's say-so first)
+        let e = h.app.session.execute("vision.model.download", &json!({"model": "mesh"})).unwrap_err().to_string();
+        assert!(e.contains("acknowledged"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

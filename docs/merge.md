@@ -137,9 +137,11 @@ own kind (`take.`) he had to choose on purpose. Now the choice is where he works
 - **The area** (`crates/ui-egui/src/merge_swap.rs`): head `swap.faces.` + `all.` / `none.`; below, one row per person
   found in two photos or more: their name, `as merged` / `photo n's face`, and a 92 px tile of their face from every
   photo that has them (a crop made with the faces from a 1600 px render, up to 400 px; the photo's number bottom left;
-  8 px apart, 12 px between people). A click uses that photo's face (the one used is outlined in the crop green; a click
+  8 px apart, 12 px between people; the photo the face mesh scored best for that person carries a `best.` tag top left,
+  drawn in place: nothing moves). A click uses that photo's face (the one used is outlined in the crop green; a click
   on it again goes back to the merge's own); `none.` puts everyone back (no swaps, the plain merge to the byte), `all.`
-  takes every person's face from the photo clicked last. The list scrolls inside its own height (one row on a small
+  takes every person's face from the photo clicked last, `best.` takes every person's best-scored face (one change,
+  like `all.`; see *Face mesh scores* below). The list scrolls inside its own height (one row on a small
   screen, up to ~300 px on a big one).
 - **Per swapped person, right in their row:** `blend.` (edge feather 0..100, 50 = the feather swaps always had), `match.`
   (brightness / colour matched on a ring around the face; on by default) and `size.` (80..150 %, the oval around the
@@ -149,6 +151,21 @@ own kind (`take.`) he had to choose on purpose. Now the choice is where he works
   `esc` / `close.` closes only that view. Widgets: `swapFace-<person>-<photo>`, `swapZoom-<person>-<photo>`,
   `swapZoomCard`, `swapZoomImage`, `button:swapZoom{Prev,Use,Next,Close}`, `label:swapTitle`, `label:swapLoading`,
   `label:swapNoFaces`, `scroll:swapFaces`, `slider:merge.faceBlend`, `slider:merge.faceSize`, `check:swapMatch-<person>`.
+- **Face mesh scores (LC-FACE-MESH wiring, 2026-12-18):** the faces are found with `Session::plan_faces_scored` /
+  `FacesJob::run_scored` (`merge::faces_of`, every kind, a panorama's with its `register`); the people go to
+  `merge.faces` as before and the mesh's reading to `merge.scored` (`MeshInfo`: per person per photo eyes open /
+  smile / sharpness, and the notice), same key. `MeshInfo::best(person)` = `engine::faces::best_donor`, only when two
+  or more of the person's faces were scored. **Nothing is picked from the scores on its own**: a person starts on the
+  merge's own face and `none.` is still the plain merge to the byte; the scores only mark (`best.` tag) and feed the
+  `best.` chip (always there at full strength; with nothing scored it picks nothing and the notice says why).
+  *Notice:* one quiet line under the head (`label:swapNotice`, truncated, the full text on hover), the mesh's own
+  notice (not installed, more than 12 photos, would not load). When it starts with `model missing:` a `get.mesh.`
+  chip (`button:swapGetMesh`) sits before it and runs `vision.model.download {model: "mesh", acknowledged: true}`
+  (the People view's `get.` flow; size and licence are in the line and its tooltip; progress `label:swapMeshProgress`,
+  a failure shows as `⚠ …`); once the package is installed the faces are looked for again, with scores. *Enlarge:*
+  `eyes 0.9 · smile 0.2` (`label:swapZoomRead`) under the face, only when it was scored. Widgets: `button:swapBest`,
+  `swapBest-<person>-<photo>` (the tag), `label:swapNotice`, `button:swapGetMesh`, `label:swapMeshProgress`,
+  `label:swapZoomRead`. Not done: the compositor's face-oval mask (`merge::hull_mask`) is not used by the swap yet.
 - **Where the swap lands:** a best take and a focus stack put the picked face on the merged picture with
   `take::apply_swaps` (the base photo's geometry). **HDR, panorama and HDR panorama swap in the source frames before
   they are merged** (`take::swap_frames`, each swap's `target` = the photo it goes onto): the donor's face is put onto
@@ -174,7 +191,9 @@ own kind (`take.`) he had to choose on purpose. Now the choice is where he works
 - Tests: `tests_merge::{best_take_puts_the_picked_face_in_and_the_recipe_keeps_the_pick,
   a_focus_stack_takes_the_picked_face_too_and_remembers_it}` (engine: pixels at the picked box = frame 3's, base pixels
   elsewhere, recipe round trip), `focus::tests::stack_takes_a_face_from_another_frame`,
-  `tests_merge_faces::*` (the row, `…`, `0 faces`, the pick through the dialog's merge, Merge Again, spacing audit).
+  `tests_merge_faces::*` (the row, `…`, `0 faces`, the pick through the dialog's merge, Merge Again, spacing audit;
+  `best_takes_each_persons_best_scored_face_and_none_undoes_it`, `a_lone_score_is_no_best_…`,
+  `the_notice_line_shows_and_offers_the_mesh_download` for the scores).
 
 ## Measured (synthetic tests, `cargo test -p lightcraft-merge`)
 

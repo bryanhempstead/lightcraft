@@ -196,7 +196,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Download Recognition Models",
             [],
             None,
-            "{model: faces|expressions|search, acknowledged: true} — download a model package (faces: YuNet + SFace + open-closed-eye, 39 MB, MIT / Apache-2.0; expressions: OpenCV Zoo's facial expression network for culling's smiles, 4.8 MB, Apache-2.0; search: CLIP ViT-B/32 LAION-2B, 607 MB, MIT) after the user has seen its size and licence; size- and SHA-256-checked, resumes",
+            "{model: faces|expressions|mesh|search, acknowledged: true} — download a model package (mesh: MediaPipe face mesh for Best Take's donor ranking, 6.8 MB, Apache-2.0; faces: YuNet + SFace + open-closed-eye, 39 MB, MIT / Apache-2.0; expressions: OpenCV Zoo's facial expression network for culling's smiles, 4.8 MB, Apache-2.0; search: CLIP ViT-B/32 LAION-2B, 607 MB, MIT) after the user has seen its size and licence; size- and SHA-256-checked, resumes",
             always,
             |s, p| {
                 const C: &str = "vision.model.download";

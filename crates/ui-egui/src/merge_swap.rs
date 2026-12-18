@@ -3,7 +3,10 @@
 //! judge, the one used outlined in the crop green (click = use that photo's face; the one already in the merge is the
 //! default). Space over a face, or its enlarge icon, shows it large over the box (← / → flip through that person's
 //! faces, enter uses the one shown, esc closes). A swapped person's blend., match. and size. sit right in their row.
-//! all. takes every person's face from the photo last clicked, none. puts everyone back as merged.
+//! all. takes every person's face from the photo last clicked, none. puts everyone back as merged, best. takes each
+//! person's best-scored face (the face mesh: eyes open, then smile, then sharpness); that photo's tile carries a
+//! `best.` tag. A quiet line says why there are no scores (`get.mesh.` downloads the optional `mesh` package), and the
+//! enlarge view gives a face's `eyes 0.9 · smile 0.2` when it was scored. Nothing is picked until a click.
 //!
 //! The picks are [`crate::merge::TakePick`]s on the dialog (`people`); they become the merge's `swaps`
 //! ([`crate::merge::MergeDialog::face_swaps`]) and are kept in the recipe, so Merge Again opens with them.
@@ -112,10 +115,14 @@ const CHROME_H: f32 = 295.0;
 /// What is kept clear above and below the box (the top bar's buttons stay out from under it).
 const SCREEN_GAP: f32 = 24.0;
 
-/// The room the list gets in this window: what is left of the screen after the box's other parts, at least one
-/// person's row (the list scrolls inside it, the box never grows with the number of people).
-fn list_height(ctx: &egui::Context) -> f32 {
-    let room = ctx.content_rect().height() - 2.0 * SCREEN_GAP - CHROME_H - crate::merge::preview_box(ctx).y;
+/// The notice line under the head: a chip row of this height (and the gap the box's column puts above the next part).
+const NOTICE_H: f32 = 24.0;
+
+/// The room the list gets in this window: what is left of the screen after the box's other parts (`extra`: the
+/// notice line, when there is one), at least one person's row (the list scrolls inside it, the box never grows with
+/// the number of people).
+fn list_height(ctx: &egui::Context, extra: f32) -> f32 {
+    let room = ctx.content_rect().height() - 2.0 * SCREEN_GAP - CHROME_H - extra - crate::merge::preview_box(ctx).y;
     if room.is_finite() { room.clamp(ROW_H, 300.0).floor() } else { ROW_H }
 }
 
@@ -129,7 +136,7 @@ pub fn area(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog, 
     let ids = app.merge.ids.clone();
     let n = ids.len();
     let base = opts.base_photo();
-    let (mut all, mut none) = (false, false);
+    let (mut all, mut none, mut best) = (false, false, false);
     // the head: the label and the all. / none. buttons, one control height
     ui.allocate_ui_with_layout(vec2(width, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -140,6 +147,9 @@ pub fn area(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog, 
             .clicked();
         none = crate::widgets::text_button(ui, "swapNone", "none.", false)
             .on_hover_text(crate::i18n::tr("No swaps: every face as the merge makes it"))
+            .clicked();
+        best = crate::widgets::text_button(ui, "swapBest", "best.", false)
+            .on_hover_text(crate::i18n::tr("Everyone's best face: eyes open, then smile, then sharpest (needs the face mesh)"))
             .clicked();
     });
     ui.add_space(8.0);
@@ -175,9 +185,32 @@ pub fn area(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog, 
                 find_button(app, ui);
                 return;
             }
+            let marks = marks(app, &ids, opts.is_pano(), opts.people.len());
+            // (the mesh came after the notice said it was missing: look again, now it can read the faces)
+            if marks.notice.as_deref().is_some_and(|n| n.starts_with(lightcraft_engine::vision::models::NOT_INSTALLED))
+                && app.session.vision.installed(lightcraft_engine::vision::models::Package::Mesh)
+            {
+                app.merge.faces.clear();
+                ui.ctx().request_repaint();
+                return;
+            }
+            if let Some(n) = &marks.notice {
+                notice_row(app, ui, width, n);
+            }
             if none {
                 for p in opts.people.iter_mut() {
                     p.from = base;
+                }
+            }
+            if best {
+                // each listed person's best-scored face, in one go (like all.); nobody scored: nothing to take
+                for r in &rows {
+                    if let Some(p) = opts.people.get_mut(*r)
+                        && let Some(b) = marks.best.get(*r).copied().flatten()
+                        && p.boxes.get(b).is_some_and(Option::is_some)
+                    {
+                        p.from = b;
+                    }
                 }
             }
             if all {
@@ -196,9 +229,67 @@ pub fn area(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog, 
                     }
                 }
             }
-            list(app, ui, &ids, &found, &mut opts.people, &rows, base, width);
+            let extra = if marks.notice.is_some() { NOTICE_H + ui.spacing().item_spacing.y } else { 0.0 };
+            list(app, ui, &ids, &found, &mut opts.people, &rows, base, width, &marks.best, extra);
         }
     }
+}
+
+/// What the face mesh said about the faces listed: each person's best photo (when two or more of their faces were
+/// scored) and why there are no scores.
+struct Marks {
+    best: Vec<Option<usize>>,
+    notice: Option<String>,
+}
+
+fn marks(app: &LightcraftApp, ids: &[PhotoId], pano: bool, people: usize) -> Marks {
+    match app.merge.scored.get(&crate::merge::faces_key(ids, pano)) {
+        Some(info) => Marks { best: (0..people).map(|pi| info.best(pi)).collect(), notice: info.notice.clone() },
+        None => Marks { best: vec![None; people], notice: None },
+    }
+}
+
+/// The one quiet line under the head about the scores: why there are none. When the `mesh` package is what is
+/// missing, `get.mesh.` downloads it (the same `vision.model.download` the People view's `get.` runs; its size and
+/// licence are in the line and the tooltip), with the progress or the failure in its place after.
+fn notice_row(app: &mut LightcraftApp, ui: &mut egui::Ui, width: f32, notice: &str) {
+    use lightcraft_engine::vision::models::{self, Package};
+    let t = crate::theme::Tokens::get(ui.ctx());
+    let missing = notice.starts_with(models::NOT_INSTALLED);
+    let i = models::info(Package::Mesh);
+    let (mb, licence) = (format!("{:.1}", i.size() as f64 / 1e6), i.licence);
+    let dl = app.session.vision.download_state(Package::Mesh);
+    let short = match (missing, &dl.error) {
+        (true, Some(e)) => format!("⚠ {e}"),
+        (true, None) => crate::i18n::tr_format!("no blink / smile ranking: face mesh not installed ({mb} MB, {l})", mb = mb.clone(), l = licence),
+        (false, _) => notice.to_string(),
+    };
+    ui.allocate_ui_with_layout(vec2(width, NOTICE_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if missing {
+            if dl.running {
+                let r = ui.label(egui::RichText::new(format!("{:.1} / {:.1} MB …", dl.done as f64 / 1e6, dl.total as f64 / 1e6)).color(t.text_dim));
+                crate::widgets::register(ui.ctx(), "label:swapMeshProgress", r.rect);
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            } else {
+                let tip = crate::i18n::tr_format!(
+                    "Download the face mesh: {m}, {mb} MB, {l}. Saved in {d}",
+                    m = i.models,
+                    mb = mb.clone(),
+                    l = licence,
+                    d = models::dir(&app.session.vision.root, Package::Mesh).display().to_string()
+                );
+                if crate::widgets::text_button(ui, "swapGetMesh", "get.mesh.", false).on_hover_text(tip).clicked()
+                    && let Err(e) = app.run("vision.model.download", serde_json::json!({"model": "mesh", "acknowledged": true}))
+                {
+                    app.toast_error(ui.ctx(), e);
+                }
+            }
+        }
+        let r = ui.add(egui::Label::new(egui::RichText::new(short).color(t.text_dim)).truncate());
+        crate::widgets::register(ui.ctx(), "label:swapNotice", r.rect);
+        r.on_hover_text(notice);
+    });
 }
 
 fn find_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
@@ -219,6 +310,8 @@ fn list(
     rows: &[usize],
     base: usize,
     width: f32,
+    best: &[Option<usize>],
+    extra: f32,
 ) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let n = ids.len();
@@ -228,7 +321,7 @@ fn list(
     let mut zoom: Option<(usize, usize)> = None;
     let mut clicked: Option<usize> = None;
     let ctx = ui.ctx().clone();
-    let scroll = egui::ScrollArea::vertical().id_salt("swapFaces").max_height(list_height(&ctx)).auto_shrink([false, true]).show(ui, |ui| {
+    let scroll = egui::ScrollArea::vertical().id_salt("swapFaces").max_height(list_height(&ctx, extra)).auto_shrink([false, true]).show(ui, |ui| {
         ui.set_width(width);
         for (k, &pi) in rows.iter().enumerate() {
             if k > 0 {
@@ -273,6 +366,14 @@ fn list(
                                 p.text(tag.center(), egui::Align2::CENTER_CENTER, format!("{}", fi + 1), t.font(11.0), egui::Color32::WHITE);
                                 if people[pi].from == fi {
                                     p.rect_stroke(rect, 4.0, egui::Stroke::new(2.0, crate::theme::CROP), egui::StrokeKind::Inside);
+                                }
+                                // the best face (the mesh's pick), top left: a tag drawn in place, so nothing moves
+                                if best.get(pi).copied().flatten() == Some(fi) {
+                                    let tag = Rect::from_min_size(rect.left_top() + vec2(5.0, 5.0), vec2(34.0, 16.0));
+                                    let p = ui.painter();
+                                    p.rect_filled(tag, 3.0, egui::Color32::from_black_alpha(150));
+                                    p.text(tag.center(), egui::Align2::CENTER_CENTER, "best.", t.font(10.0), crate::theme::CROP);
+                                    crate::widgets::register(&ctx, format!("swapBest-{pi}-{fi}"), tag);
                                 }
                                 // the enlarge icon, top right (a plain line magnifier)
                                 let icon = Rect::from_min_size(pos2(rect.right() - 5.0 - 20.0, rect.top() + 5.0), vec2(20.0, 20.0));
@@ -392,12 +493,21 @@ pub fn zoom(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog, 
         _ => Vec::new(),
     };
     let picture = pic(app, &ctx, &ids, &found, pi, person, now);
+    // eyes open / smile of this face, when the face mesh read it
+    let read = app
+        .merge
+        .scored
+        .get(&crate::merge::faces_key(&ids, opts.is_pano()))
+        .and_then(|m| m.score(pi, now))
+        .map(|f| crate::i18n::tr_format!("eyes {e} · smile {s}", e = format!("{:.1}", f.eyes_open), s = format!("{:.1}", f.smile)));
     let name = person.name.clone();
     let picked = person.from == now;
     // the card: well over half the box each way
     let card = Rect::from_center_size(body.center(), vec2(body.width() * 0.74, body.height() * 0.76));
     let (head, foot) = (28.0, 40.0);
-    let room = Rect::from_min_max(card.min + vec2(12.0, 12.0 + head), card.max - vec2(12.0, 12.0 + foot));
+    // (a line for the scores between the picture and the buttons, only when there are some)
+    let line = if read.is_some() { 22.0 } else { 0.0 };
+    let room = Rect::from_min_max(card.min + vec2(12.0, 12.0 + head), card.max - vec2(12.0, 12.0 + foot + line));
     let img = fit(room, picture.as_ref().map_or(1.0, |p| p.aspect));
     let (mut prev, mut next, mut use_it, mut shut) = (false, false, false, false);
     egui::Area::new(egui::Id::new("swapZoomArea")).order(egui::Order::Foreground).fixed_pos(body.min).show(&ctx, |ui| {
@@ -423,6 +533,11 @@ pub fn zoom(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog, 
         p.rect_filled(img, 4.0, t.canvas);
         if let Some(pc) = &picture {
             p.image(pc.tex, img, pc.uv, egui::Color32::WHITE);
+        }
+        if let Some(txt) = &read {
+            let at = pos2(card.center().x, room.bottom() + line / 2.0 + 2.0);
+            let g = p.text(at, egui::Align2::CENTER_CENTER, txt, t.font(11.0), t.text_dim);
+            crate::widgets::register(&ctx, "label:swapZoomRead", g);
         }
         if picked {
             p.rect_stroke(img.expand(3.0), 4.0, egui::Stroke::new(3.0, crate::theme::CROP), egui::StrokeKind::Outside);

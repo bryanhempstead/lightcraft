@@ -404,11 +404,38 @@ pub struct MergeState {
     pub swap_zoom: Option<(usize, usize)>,
     pub swap_anchor: Option<usize>,
     pub face_tex: std::collections::HashMap<(Vec<u64>, usize, usize), egui::TextureHandle>,
+    /// The face mesh's reading of the faces in `faces` (same keys): per person, per photo, and why there are none
+    /// when the mesh isn't there. Absent for sets found without it.
+    pub scored: std::collections::HashMap<Vec<u64>, MeshInfo>,
+}
+
+/// What the face mesh read off a set of photos' faces (the scored half of
+/// [`lightcraft_engine::faces::ScoredPeople`]; its people are in [`MergeState::faces`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MeshInfo {
+    /// `faces[person][photo]`, the order of `TakePerson::boxes`.
+    pub faces: Vec<Vec<Option<lightcraft_engine::faces::FaceAnalysis>>>,
+    /// Why there are no scores (starts with `model missing:` when the `mesh` package isn't downloaded).
+    pub notice: Option<String>,
+}
+
+impl MeshInfo {
+    /// How person `pi`'s face in photo `fi` reads, when it was scored.
+    pub fn score(&self, pi: usize, fi: usize) -> Option<lightcraft_engine::faces::FaceScore> {
+        self.faces.get(pi)?.get(fi)?.as_ref().map(|a| a.score)
+    }
+
+    /// The photo whose face of person `pi` is the best donor (eyes open, then smile, then sharpness); `None` unless
+    /// at least two of their faces were scored (one is nothing to choose between).
+    pub fn best(&self, pi: usize) -> Option<usize> {
+        let scores: Vec<Option<lightcraft_engine::faces::FaceScore>> = self.faces.get(pi)?.iter().map(|a| a.as_ref().map(|a| a.score)).collect();
+        (scores.iter().flatten().count() >= 2).then(|| lightcraft_engine::faces::best_donor(&scores)).flatten()
+    }
 }
 
 /// The faces of a set of photos: being looked for, or the answer.
 pub enum FacesEntry {
-    Loading(Receiver<Result<Vec<lightcraft_engine::faces::TakePerson>, String>>),
+    Loading(Receiver<Result<lightcraft_engine::faces::ScoredPeople, String>>),
     Done(Result<Vec<lightcraft_engine::faces::TakePerson>, String>),
 }
 
@@ -656,6 +683,7 @@ fn open_ids(app: &mut LightcraftApp, command: &str, ids: Vec<PhotoId>) -> Result
     opts.people.clear();
     opts.swaps.clear();
     app.merge.faces.clear();
+    app.merge.scored.clear();
     app.merge.face_tex.clear();
     app.merge.swap_zoom = None;
     app.merge.swap_anchor = None;
@@ -1627,6 +1655,11 @@ pub fn faces_of(
                 }
                 Err(TryRecvError::Disconnected) => Err("the face finder stopped".to_string()),
             };
+            // (the people go in `faces`; what the face mesh read off them in `scored`)
+            let r = r.map(|s| {
+                app.merge.scored.insert(key.clone(), MeshInfo { faces: s.faces, notice: s.notice });
+                s.people
+            });
             app.merge.faces.insert(key, FacesEntry::Done(r.clone()));
             return Some(r);
         }
@@ -1636,7 +1669,8 @@ pub fn faces_of(
         app.merge.faces.insert(key, FacesEntry::Done(Ok(Vec::new())));
         return Some(Ok(Vec::new()));
     }
-    let job = match app.session.plan_faces(ids, register) {
+    app.merge.scored.remove(&key);
+    let job = match app.session.plan_faces_scored(ids, register) {
         Ok(j) => j,
         Err(e) => {
             app.merge.faces.insert(key, FacesEntry::Done(Err(e.clone())));
@@ -1646,7 +1680,7 @@ pub fn faces_of(
     let (tx, rx) = channel();
     let work = move || {
         // (a panicking finder reports an error instead of leaving the … up forever)
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()))
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run_scored()))
             .unwrap_or_else(|_| Err("the face finder failed unexpectedly".into()));
         let _ = tx.send(r);
     };
