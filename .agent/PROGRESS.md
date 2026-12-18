@@ -1,5 +1,15 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-18 — paused work finished + merged to main (NOT installed; app not restarted)
+- [x] LC-FACE-SWAP (af7400fbd): swap.faces. area for every merge kind but multiple exposure (panorama incl.); swaps go on the source frames before the stitch. Flaky "none. byte-for-byte" cause = rayon float sum order in pano `bundle_adjust` (now fixed chunks) + test `stitching_twice_gives_identical_pixels`.
+- [x] LR-TONE (3149513f5): panorama's exact-black corners (pipeline/src/margin.rs) no longer count as shadows in tone stats; no-margin photos bit-identical. Reverted the unrelated WHITES_C_MAX 3.5 tweak back to 2.2 — it needs its own commit + LR-match check. GPU path with a real margin only compile-checked.
+- [x] LC-CAM-NAMES (1efcefa5f): camera_short captions (M262, GR III, EOS R6) in grid/filmstrip/merge chips; photo numbers in grid + filmstrip, one setting (`gridNumbers`, ON by default — Bryan to say if off). Justified grid w/ stack badge not eyeballed.
+- [x] LC-PANO-OPENCV (10dc02367): crates/opencv-sys + merge feature `opencv` (OFF by default; app feature `opencv` needs Homebrew OpenCV 5, dylib path risk after brew upgrade). Falls back to own stitcher with a notice. Untested on real M262 frames; confidence 0.8 untested vs false links.
+- [x] LC-FACE-MESH (c76f4ecdd): MediaPipe landmarker ONNX (optional `mesh` package, HF t9749/mediapipe-face-landmarker-onnx, sha-pinned in vision/models.rs), eyes-open/smile/sharpness score, `ScoredPeople::best_donor`, `hull_mask`. NOT wired into the swap.faces. UI yet: in ui-egui merge.rs `faces_of` use plan_take_faces_scored / plan_faces_scored + run_scored, preselect `best_donor`, show `notice` (model missing: → offer `mesh` download). Rank weights untuned.
+- Checked on merged main: clippy --workspace -D warnings, xtask layers/assets/parity green; engine lib 1190 pass. `xtask ci` stops at fmt (13 old unformatted files, not ours). Red, not ours: thumb_key_golden.
+- Merge note: tone test needed `swaps: Vec::new()` in HdrOptions after face-swap landed (af4201ae6).
+- Left: install (tools/install-app.sh, ask Bryan first), wire face-mesh into UI, real-photo checks of pano/OpenCV, delete worktrees/targets once he's happy.
+
 ## 12-15 10:08 — scrn.brd fix-note: LightCraft Photo Merge menu panorama first — ALREADY DONE
 - Screenshot 20261215-100351-6969.png still on board (count=1).
 - LightCraft already has Panorama first in the photo right-click Photo Merge submenu: `[("dialog.mergePanorama", "Panorama…"), ("dialog.mergeHdr", "HDR…"), ("dialog.mergeHdrPanorama", "HDR Panorama…")]` in `crates/ui-egui/src/panels/grid.rs:1372`.
