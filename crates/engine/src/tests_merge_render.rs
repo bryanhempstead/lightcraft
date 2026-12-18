@@ -96,7 +96,7 @@ fn a_merge_of_identical_frames_renders_like_one_frame() {
     for model in MODELS {
         let frame = dng(&img, model);
         let frames: Vec<Frame> = (0..3).map(|_| lightcraft_merge::load_frame(&frame, None, false).unwrap()).collect();
-        let r = lightcraft_merge::merge_hdr(frames, &HdrOptions { align: false, deghost: lightcraft_merge::Deghost::None }, &|_, _| true).unwrap();
+        let r = lightcraft_merge::merge_hdr(frames, &HdrOptions { align: false, deghost: lightcraft_merge::Deghost::None, swaps: Vec::new() }, &|_, _| true).unwrap();
         let merged = write_linear_dng(&r.radiance, &r.color, r.orientation, &r.metadata, r.baseline_exposure, DngSamples::Half).unwrap();
         for (name, s) in [("default", DevelopSettings::default()), ("edit", edit())] {
             let d = mean_diff(&rendered(&frame, &s), &rendered(&merged, &s), (0, 0), 0);
