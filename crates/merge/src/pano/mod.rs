@@ -56,7 +56,15 @@ pub struct PanoOptions {
 
 impl Default for PanoOptions {
     fn default() -> Self {
-        PanoOptions { projection: Projection::Auto, boundary_warp: 0.0, auto_crop: false, fill_edges: false, max_megapixels: 40.0, swaps: Vec::new(), opencv: true }
+        PanoOptions {
+            projection: Projection::Auto,
+            boundary_warp: 0.0,
+            auto_crop: false,
+            fill_edges: false,
+            max_megapixels: 40.0,
+            swaps: Vec::new(),
+            opencv: true,
+        }
     }
 }
 
