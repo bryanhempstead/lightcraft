@@ -264,10 +264,19 @@ fn cells(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
             p.rect_filled(cr, 2.0, crate::theme::label_background(base, label, selected));
             // names only when the strip is tall enough to keep a usable thumbnail under them
             let names = app.ui.settings.film_names && cr.height() >= 96.0;
+            let numbers = app.ui.settings.grid_index;
             if let Some(ph) = app.session.catalog.photo(*id).filter(|_| names) {
                 let name = ph.file_name.rsplit_once('.').map(|(n, _)| n).unwrap_or(&ph.file_name);
                 let c = if selected { t.text } else { t.text_dim };
-                p.text(pos2(cr.left() + 6.0, cr.top() + 9.0), Align2::LEFT_CENTER, film_label(name), t.font(10.0), c);
+                // (the index number first, in the name row's corner)
+                let dx = if numbers {
+                    let ir = super::grid::paint_index(p, &t, pos2(cr.left() + 6.0, cr.top() + 9.0), i, true, 12.0);
+                    crate::widgets::register(ui.ctx(), format!("film:index:{}", id.0), ir);
+                    ir.width() + 8.0
+                } else {
+                    0.0
+                };
+                p.text(pos2(cr.left() + 6.0 + dx, cr.top() + 9.0), Align2::LEFT_CENTER, film_label(name), t.font(10.0), c);
                 p.text(pos2(cr.right() - 6.0, cr.top() + 9.0), Align2::RIGHT_CENTER, &ph.format, t.semibold(8.5), c);
             }
             let top = if names { 18.0 } else { 6.0 };
@@ -285,6 +294,13 @@ fn cells(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                 }
                 if app.left_off.marker == Some(*id) {
                     crate::leftoff::paint_marker(p, &t, fr, true);
+                }
+                // no name row to carry it: the number on the thumbnail's top-left (the stack badge moves under it)
+                let num_dy = if numbers && !names { 20.0 } else { 0.0 };
+                if numbers && !names {
+                    let down = if app.left_off.marker == Some(*id) { 20.0 } else { 0.0 };
+                    let ir = super::grid::paint_index(p, &t, pos2(fr.left() + 4.0, fr.top() + 9.0 + down), i, false, 12.0);
+                    crate::widgets::register(ui.ctx(), format!("film:index:{}", id.0), ir);
                 }
                 if app.ui.settings.film_badges
                     && let Some(ph) = app.session.catalog.photo(*id)
@@ -308,13 +324,13 @@ fn cells(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                         (None, false) => format!("{}/{}", st.position(*id).unwrap_or(0) + 1, st.photos.len()),
                     };
                     let g = p.layout_no_wrap(text, t.semibold(9.5), Color32::WHITE);
-                    let br = Rect::from_min_size(fr.min + vec2(3.0, 3.0), vec2(g.size().x + 22.0, 15.0));
+                    let br = Rect::from_min_size(fr.min + vec2(3.0, 3.0 + num_dy), vec2(g.size().x + 22.0, 15.0));
                     p.rect_filled(br, 7.5, Color32::from_black_alpha(170));
                     crate::icons::paint(p, Rect::from_min_size(br.min + vec2(4.0, 2.0), vec2(11.0, 11.0)), crate::icons::Icon::Stack, Color32::WHITE);
                     p.galley(pos2(br.min.x + 17.0, br.center().y - g.size().y / 2.0), g, Color32::WHITE);
                 } else if let Some(k) = sref.map(|r| r.frames) {
                     // a found sequence that is not stacked: its badge alone
-                    let br = crate::sequences::badge(p, &t, fr.min + vec2(3.0, 3.0), k, true);
+                    let br = crate::sequences::badge(p, &t, fr.min + vec2(3.0, 3.0 + num_dy), k, true);
                     crate::widgets::register(ui.ctx(), format!("film:sequence:{}", id.0), br);
                 }
             }

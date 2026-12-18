@@ -441,8 +441,9 @@ fn grid_view_options() {
     h.app.ui.view = crate::state::ViewMode::SquareGrid;
     h.request("ui.key", json!({"key": "j", "cmd": true}), T);
     assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "interface".into() }));
+    assert!(h.app.ui.settings.grid_index, "the index numbers are on by default");
     click(&mut h, "check:settings.gridIndex");
-    assert!(h.app.ui.settings.grid_index);
+    assert!(!h.app.ui.settings.grid_index);
     shot(&mut h, "grid-options.png");
 }
 

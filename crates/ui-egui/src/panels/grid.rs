@@ -629,6 +629,39 @@ pub(crate) fn cell_tooltip(photo: &lightcraft_catalog::Photo, h24: bool) -> Stri
     lines.join("\n")
 }
 
+/// How far the badges at a justified cell's top-left (stack, sequence, file type) move down to
+/// leave the index number its row: the number's height plus 8 px.
+pub(crate) fn index_shift(index_on: bool, square: bool) -> f32 {
+    if index_on && !square { INDEX_ROW } else { 0.0 }
+}
+
+/// Height of the justified cell's index-number row.
+const INDEX_ROW: f32 = 26.0;
+
+/// Where a justified cell's index number starts (left, vertically centred in its row); under the
+/// left-off pill when that sits there.
+fn index_corner(img: Rect, marker: bool) -> egui::Pos2 {
+    pos2(img.left() + 7.0, img.top() + 5.0 + INDEX_ROW / 2.0 - 4.0 + if marker { 22.0 } else { 0.0 })
+}
+
+/// Paint a photo's 1-based index number at `at` (its left edge, vertically centred): faded grey in
+/// the square cell's strip, white with a dark edge on a justified photo. Returns its rect.
+pub(crate) fn paint_index(p: &egui::Painter, t: &Tokens, at: egui::Pos2, index: usize, square: bool, size: f32) -> Rect {
+    let text = (index + 1).to_string();
+    let colour = if square { t.text_dim.gamma_multiply(0.85) } else { Color32::from_white_alpha(210) };
+    let g = p.layout_no_wrap(text.clone(), t.semibold(size), colour);
+    let rect = Rect::from_min_size(pos2(at.x, at.y - g.size().y / 2.0), g.size());
+    if !square {
+        // a dark edge keeps it readable on a pale sky
+        for d in [vec2(1.0, 1.0), vec2(-1.0, 1.0), vec2(1.0, -1.0), vec2(-1.0, -1.0)] {
+            let shadow = p.layout_no_wrap(text.clone(), t.semibold(size), Color32::from_black_alpha(150));
+            p.galley(rect.min + d, shadow, Color32::from_black_alpha(150));
+        }
+    }
+    p.galley(rect.min, g, colour);
+    rect
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square: bool, onscreen: bool, ppp: f32, index: usize, badged: bool) {
     let t = Tokens::get(ui.ctx());
@@ -724,6 +757,18 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
     if let Some(r) = info_rect {
         register(ui.ctx(), format!("info:{}", id.0), r);
     }
+    // the index number: this photo's place in the view, big and faded in the cell's top-left corner
+    // (square cells: in the strip above the picture; justified: on the picture, the badges below it)
+    let mut name_dx = 0.0;
+    if app.ui.settings.grid_index {
+        let marker = app.left_off.marker == Some(id);
+        let at = if square { pos2(r.left() + 8.0, r.top() + 12.0) } else { index_corner(img_rect, marker) };
+        let ir = paint_index(p, &t, at, index, square, 14.0);
+        register(ui.ctx(), format!("index:{}", id.0), ir);
+        if square {
+            name_dx = ir.width() + 8.0;
+        }
+    }
     // labels and badges
     if square && app.ui.show_filenames {
         let m = &photo.meta;
@@ -751,8 +796,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
             }),
             _ => photo.file_name.rsplit_once('.').map(|(n, _)| n.to_string()).unwrap_or(photo.file_name.clone()),
         };
-        let name = if app.ui.settings.grid_index { format!("{}  {name}", index + 1) } else { name };
-        p.text(pos2(r.left() + 8.0, r.top() + 12.0), Align2::LEFT_CENTER, name, t.font(10.5), t.text_dim);
+        p.text(pos2(r.left() + 8.0 + name_dx, r.top() + 12.0), Align2::LEFT_CENTER, name, t.font(10.5), t.text_dim);
         let fmt = photo.format.clone();
         let g = p.layout_no_wrap(fmt, t.semibold(9.0), t.text_label);
         let br = Rect::from_min_size(pos2(r.right() - g.size().x - 14.0, r.top() + 5.0), g.size() + vec2(8.0, 3.0));
@@ -846,7 +890,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square
     {
         let g = p.layout_no_wrap(photo.format.trim().to_uppercase(), t.semibold(9.5), Color32::WHITE);
         // (a stack or sequence. badge sits at the same corner: the file type goes under it, not behind it)
-        let at = img_rect.left_top() + vec2(6.0, if badged && !square { 30.0 } else { 6.0 });
+        let at = img_rect.left_top() + vec2(6.0, if badged && !square { 30.0 } else { 6.0 } + index_shift(app.ui.settings.grid_index, square));
         let tag = Rect::from_min_size(at, g.size() + vec2(12.0, 6.0));
         p.rect_filled(tag, 4.0, Color32::from_black_alpha(165));
         p.galley(tag.center() - g.size() / 2.0, g, Color32::WHITE);
@@ -1191,7 +1235,7 @@ pub fn stack_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, sid:
     };
     let p = ui.painter();
     let g = p.layout_no_wrap(text, t.semibold(11.0), Color32::WHITE);
-    let origin = if square { r.min + vec2(10.0, 26.0) } else { r.min + vec2(5.0, 5.0) };
+    let origin = if square { r.min + vec2(10.0, 26.0) } else { r.min + vec2(5.0, 5.0 + index_shift(app.ui.settings.grid_index, square)) };
     let br = Rect::from_min_size(origin, vec2(g.size().x + 32.0, 20.0));
     let what = if seq.is_some() { "Sequence" } else { "Stack" };
     let resp = ui.interact(br, egui::Id::new(("stack-badge", id.0)), Sense::click()).on_hover_text(if collapsed {
@@ -1216,7 +1260,7 @@ pub fn stack_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, sid:
 /// the stack badge; a click plays the sequence (the preview loop).
 pub fn sequence_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, group: &str, n: usize, r: Rect, square: bool) {
     let t = Tokens::get(ui.ctx());
-    let origin = if square { r.min + vec2(10.0, 26.0) } else { r.min + vec2(5.0, 5.0) };
+    let origin = if square { r.min + vec2(10.0, 26.0) } else { r.min + vec2(5.0, 5.0 + index_shift(app.ui.settings.grid_index, square)) };
     let br = crate::sequences::badge(ui.painter(), &t, origin, n, false);
     let resp = ui
         .interact(br, egui::Id::new(("sequence-badge", id.0)), Sense::click())
