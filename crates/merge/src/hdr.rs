@@ -56,11 +56,16 @@ impl Deghost {
 pub struct HdrOptions {
     pub align: bool,
     pub deghost: Deghost,
+    /// Faces taken from one photo onto the others before they are merged ([`crate::take::swap_frames`]; each
+    /// swap's `target` is the photo it goes onto). Empty: none. The merge itself doesn't read them: the caller
+    /// swaps the frames first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub swaps: Vec<crate::take::FaceSwap>,
 }
 
 impl Default for HdrOptions {
     fn default() -> Self {
-        HdrOptions { align: true, deghost: Deghost::None }
+        HdrOptions { align: true, deghost: Deghost::None, swaps: Vec::new() }
     }
 }
 

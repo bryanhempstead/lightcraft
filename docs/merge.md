@@ -16,8 +16,11 @@ All algorithms are our own implementations from published papers (cited in the m
   - `merge.hdr {ids?, align=true, deghost=none|low|medium|high, autoSettings=true, stack=false, preview=false, showOverlay=false, previewPath?}`
   - `merge.panorama {ids?, projection=auto|spherical|cylindrical|perspective, boundaryWarp=0..100, autoCrop=false, crop=[x0,y0,x1,y1] (normalized; replaces the auto-crop rectangle — the dialog's draggable crop frame), fillEdges=false, autoSettings=true, maxMegapixels=40, preview, previewPath?}`
   - `merge.hdrPanorama {ids?, bracket=0 (from EXIF), …both sets of options}`
-  - `merge.focus {ids?, align=true, swaps?: [{donor: photo index, baseBox: [x, y, w, h], donorBox}], …}`: a focus stack; `swaps` is
-    the faces. pick below (boxes from `merge.faces`, `baseBox` = the face in the FIRST photo).
+  - `merge.focus {ids?, align=true, swaps?: [{donor: photo index, baseBox: [x, y, w, h], donorBox, blend?, matchColor?, grow?}], …}`:
+    a focus stack; `swaps` is the faces. pick below (boxes from `merge.faces`, `baseBox` = the face in the FIRST photo).
+  - `swaps` is a parameter of **every** `merge.*` kind (not a multiple exposure). `merge.hdr` / `merge.panorama` /
+    `merge.hdrPanorama` take `[{donor, target, baseBox, donorBox, blend?, matchColor?, grow?}]`: the face of photo `donor`
+    (at `donorBox`) goes onto photo `target` (at `baseBox`) before the photos are merged; photo numbers count all the photos.
   - every `merge.*` command (not a multiple exposure) also takes `denoise` (0..100, or `true` for 50; default off): the raw
     frames are denoised (Enhance's Denoise: RawNIND when installed, else the built-in denoiser) **before** they are merged,
     because Denoise works on the Bayer mosaic and a merged picture is no longer one (`lightcraft_merge::load_frame_with`,
@@ -127,18 +130,36 @@ scale in `BaselineExposure`; raw sources keep their DNG colour tags (camera RGB)
 and the same person is in multiple I want to be able to choose the best take from them." Best Take used to be its
 own kind (`take.`) he had to choose on purpose. Now the choice is where he works:
 
-- **Where:** the Merge box of a **focus stack** (`focus.`: a picked group, a found group opened from the merge. page, a
-  selection, Merge Again) shows a `faces.` row between the kind chips and the options; the merge. page's right panel has
-  a `faces.` section for a selected stack group (its picks are kept per group in `merge.group_picks` and used by
-  merge.now., the group's `merge.` button and the Merge box opened on it). `take.` keeps its own picker (start photo +
-  every person). **Not** HDR (the photos differ in exposure and a bracket's people are deghosted already), a panorama /
-  HDR panorama (the stitched picture is no single photo's, so a face box has no place on it) or a multiple exposure
-  (layers laid over each other): their rows would promise a pick the result can't carry.
-- **The row:** each person found in the first photo and at least one other, as a name and their face from every photo that
-  has it (72 px, 8 px apart, 12 px between people; scrolls inside 300 px). The first photo's face is framed (the
-  default); a click uses that photo's face (hover: the face about 200 px). A photo with no faces says `photo n: 0 faces`
-  in dim text; nobody found at all says `0 faces`. While the faces are looked for the row shows `…`; nothing is greyed.
-  Widgets: `takeFace-<person>-<photo>`, `label:takeFaceLoading`, `label:takeFaceZero-<photo>`, `label:takeFaceNone`.
+- **Where (changed 2026-12-15):** the Merge box of **every kind but a multiple exposure** has a `swap.faces.` area under
+  the preview (above keep.): panorama, HDR, HDR panorama, focus stack, best take. The merge. page's right panel still
+  has its smaller `faces.` section for a selected stack group (picks kept per group in `merge.group_picks`). `take.`
+  keeps its start-photo chips; its people are in the area too.
+- **The area** (`crates/ui-egui/src/merge_swap.rs`): head `swap.faces.` + `all.` / `none.`; below, one row per person
+  found in two photos or more: their name, `as merged` / `photo n's face`, and a 92 px tile of their face from every
+  photo that has them (a crop made with the faces from a 1600 px render, up to 400 px; the photo's number bottom left;
+  8 px apart, 12 px between people). A click uses that photo's face (the one used is outlined in the crop green; a click
+  on it again goes back to the merge's own); `none.` puts everyone back (no swaps, the plain merge to the byte), `all.`
+  takes every person's face from the photo clicked last. The list scrolls inside its own height (one row on a small
+  screen, up to ~300 px on a big one).
+- **Per swapped person, right in their row:** `blend.` (edge feather 0..100, 50 = the feather swaps always had), `match.`
+  (brightness / colour matched on a ring around the face; on by default) and `size.` (80..150 %, the oval around the
+  face). They are fields of `FaceSwap` (`blend`, `matchColor`, `grow`; absent from the JSON when they are the default).
+- **Enlarge:** space over a face, or the magnifier icon in its corner, shows it over the box (74 x 76 % of it; the face
+  as large as that allows); `←` / `→` flip through that person's faces (they wrap), `enter` or `use.` uses the one shown,
+  `esc` / `close.` closes only that view. Widgets: `swapFace-<person>-<photo>`, `swapZoom-<person>-<photo>`,
+  `swapZoomCard`, `swapZoomImage`, `button:swapZoom{Prev,Use,Next,Close}`, `label:swapTitle`, `label:swapLoading`,
+  `label:swapNoFaces`, `scroll:swapFaces`, `slider:merge.faceBlend`, `slider:merge.faceSize`, `check:swapMatch-<person>`.
+- **Where the swap lands:** a best take and a focus stack put the picked face on the merged picture with
+  `take::apply_swaps` (the base photo's geometry). **HDR, panorama and HDR panorama swap in the source frames before
+  they are merged** (`take::swap_frames`, each swap's `target` = the photo it goes onto): the donor's face is put onto
+  every other photo that shows the person (boxes + patch search + ring colour match, which may correct a big exposure
+  difference), then the merge/stitch carries it through its own warp, seams, exposure blend and deghost to wherever the
+  face ends up. A panorama is lined up first (`pano::stitch` registers the photos as they were, then swaps their frames),
+  so its cameras and canvas are the plain stitch's and only the face's spot changes; an HDR panorama swaps before its
+  brackets are merged (the stitch then registers the swapped frames). Chosen because the merged picture has no single photo's geometry (a panorama's is warped
+  and blended), so there is no box on it to swap at, and swapping first needs no knowledge of the warp. A face the
+  finder missed in a photo of a panorama is not swapped there (the frames differ in view); in an HDR the same spot as
+  in the nearest photo is used (a bracket is one view).
 - **Finding faces off the UI thread:** `Session::plan_take_faces` (on the session: the tagged faces and the render jobs)
   then `FacesJob::run` on a `merge-faces` thread (the renders + Apple Vision for photos with no tagged face); the answer
   is kept per set of photos in `merge.faces` until the Merge box opens again (`faces_of`). `merge.faces` (command) is the

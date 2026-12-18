@@ -41,11 +41,16 @@ pub struct PanoOptions {
     pub fill_edges: bool,
     /// Output size limit (megapixels); the panorama is scaled down to fit.
     pub max_megapixels: f64,
+    /// Faces taken from one photo onto the others ([`crate::take::swap_frames`]; each swap's `target` is the photo it
+    /// goes onto). Empty: none. [`stitch`] puts them on the frames after the photos are registered, so the cameras,
+    /// the canvas and everything away from the face are those of the plain stitch.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub swaps: Vec<crate::take::FaceSwap>,
 }
 
 impl Default for PanoOptions {
     fn default() -> Self {
-        PanoOptions { projection: Projection::Auto, boundary_warp: 0.0, auto_crop: false, fill_edges: false, max_megapixels: 40.0 }
+        PanoOptions { projection: Projection::Auto, boundary_warp: 0.0, auto_crop: false, fill_edges: false, max_megapixels: 40.0, swaps: Vec::new() }
     }
 }
 
@@ -210,13 +215,15 @@ pub fn register(frames: &[Frame], progress: &Progress) -> Result<(Vec<Option<Cam
 }
 
 /// Stitch `frames` (oriented, linear) into a panorama.
-pub fn stitch(frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -> Result<PanoResult> {
+pub fn stitch(mut frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -> Result<PanoResult> {
     let n = frames.len();
     if n < 2 {
         return Err(MergeError::TooFew(n, 2));
     }
     check(progress, 0.01, "Finding features")?;
     let (cams, rms_before, rms) = register(&frames, progress)?;
+    // (the photos were lined up as they were: a face put on one doesn't move the cameras)
+    crate::take::swap_frames(&mut frames, &opts.swaps, progress, (0.35, 0.45))?;
     let used: Vec<usize> = (0..n).filter(|&i| cams[i].is_some()).collect();
     let fov = fov(&frames, &cams);
     let projection = match opts.projection {

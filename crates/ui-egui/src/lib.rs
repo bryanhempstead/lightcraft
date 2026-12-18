@@ -56,6 +56,7 @@ pub mod menubar;
 pub mod menus;
 pub mod merge;
 pub mod merge_page;
+pub mod merge_swap;
 pub mod merges;
 pub mod missing;
 pub mod moments_ui;

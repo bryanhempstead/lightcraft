@@ -120,33 +120,34 @@ pub(crate) fn audit_merge_dialog(h: &mut Headless, what: &str) -> Vec<String> {
     let win = rect(&all, "dialog:window");
     // (the first kind chip, panorama, starts the right column)
     let split = rect(&all, "button:mergeKind-merge.panorama").left() - 4.0;
-    let list = all.iter().find(|(i, _)| i == "scroll:takePeople").map(|(_, r)| *r);
+    let list = all.iter().find(|(i, _)| i == "scroll:swapFaces").map(|(_, r)| *r);
     // each control once (a widget is often registered under two ids), no painted-only pieces, no nested ones
     let control = |id: &str, r: Rect| {
         win.contains(r.center())
             && (id.starts_with("button:")
                 || id.starts_with("check:merge")
+                || id.starts_with("check:swapMatch-")
                 || id.starts_with("slider:merge")
                 || id.starts_with("mergeKeep-")
-                || id.starts_with("takeFace-"))
+                || id.starts_with("swapFace-"))
             && !id.starts_with("button:mergeKeepTick")
     };
     let never = |_: &str| false;
-    let fixed = |id: &str| !id.starts_with("takeFace-");
+    let fixed = |id: &str| !id.starts_with("swapFace-");
     let left = Region {
         name: &format!("{what} / left"),
         bounds: win,
         y_edges: true,
-        view: None,
-        fixed: &never,
+        view: list,
+        fixed: &fixed,
         member: &|id, r| control(id, r) && r.center().x < split,
     };
     let right = Region {
         name: &format!("{what} / right"),
         bounds: win,
         y_edges: true,
-        view: list,
-        fixed: &fixed,
+        view: None,
+        fixed: &never,
         member: &|id, r| control(id, r) && r.center().x >= split,
     };
     let mut bad = Vec::new();
@@ -158,8 +159,7 @@ pub(crate) fn audit_merge_dialog(h: &mut Headless, what: &str) -> Vec<String> {
     bad
 }
 
-/// Best Take: its people list keeps the column's full width and its faces end well short of the scroll bar; the faces'
-/// hover card stays inside the dialog; the keep. strip's tick discs sit clear of the tile frame and its hover card
+/// Best Take: its swap.faces. list keeps the column's full width and its faces end short of the scroll bar; the keep. strip's tick discs sit clear of the tile frame and its hover card
 /// stays inside the dialog; and every mode of the dialog keeps the gaps.
 #[test]
 fn merge_dialog_every_mode_keeps_its_gaps() {
@@ -168,29 +168,23 @@ fn merge_dialog_every_mode_keeps_its_gaps() {
     h.settle(SETTLE);
     shot(&mut h, "layout-take.png");
     let all = collect(&mut h);
+    // the swap.faces. list: the left column wide, faces clear of the bar, each at least 88 px
     let win = rect(&all, "dialog:window");
-    // the people list: full column width, faces clear of the bar (three people overflow its 300 px: it scrolls)
-    let list = rect(&all, "scroll:takePeople");
-    let faces: Vec<Rect> = all.iter().filter(|(i, _)| i.starts_with("takeFace-")).map(|(_, r)| *r).collect();
+    eprintln!("MEASURE take box: window {win:?} on a 1440x900 screen: {:.1} px clear above, {:.1} below", win.top(), 900.0 - win.bottom());
+    assert!(win.top() >= 24.0 && 900.0 - win.bottom() >= 24.0, "the box clears the top bar and the screen's edge: {win:?}");
+    let list = rect(&all, "scroll:swapFaces");
+    let faces: Vec<Rect> = all.iter().filter(|(i, _)| i.starts_with("swapFace-")).map(|(_, r)| *r).collect();
     assert!(faces.len() >= 6, "faces listed: {}", faces.len());
-    let right_most = faces.iter().filter(|f| list.contains(f.center())).map(|f| f.right()).fold(f32::MIN, f32::max);
+    assert!(faces.iter().all(|f| f.height() >= 88.0 && f.width() >= 88.0), "faces big enough to judge");
+    // (the faces fill the left of each row, the hint or blend. / match. / size. column the right: the edge is the last of either)
+    let beside: Vec<Rect> = all.iter().filter(|(i, _)| i.starts_with("label:swapHint-")).map(|(_, r)| *r).collect();
+    assert!(!beside.is_empty(), "each unswapped person says how to swap");
+    let right_most = faces.iter().chain(&beside).filter(|f| list.contains(f.center())).map(|f| f.right()).fold(f32::MIN, f32::max);
     let gap = list.right() - right_most;
-    eprintln!("MEASURE take people list: viewport {list:?}, last face ends {gap:.1} px short of the scroll bar's edge");
-    assert!(list.width() >= 200.0, "the list is the options column wide, not as wide as its faces: {list:?}");
-    assert!(gap >= 16.0, "faces end {gap} px short of the bar");
-    // hover a face: the card sits inside the dialog, clear of its edge
-    hover(&mut h, "takeFace-0-0");
-    let all = collect(&mut h);
-    assert!(has(&all, "hover:mergeTakeHover"), "the face's hover card is up");
-    let card = rect(&all, "hover:mergeTakeHover");
-    assert!(card.width() < 260.0, "the face card is as wide as its picture, not its caption: {card:?}");
-    eprintln!(
-        "MEASURE take face hover: card {card:?} in dialog {win:?}: {:.1} px from its left edge, {:.1} from the bottom",
-        card.left() - win.left(),
-        win.bottom() - card.bottom()
-    );
-    assert!(win.shrink(8.0).contains_rect(card), "the face's hover card {card:?} stays inside {win:?}");
-    shot(&mut h, "layout-take-hover.png");
+    eprintln!("MEASURE swap.faces list: viewport {list:?}, last face ends {gap:.1} px short of the scroll bar's edge");
+    assert!(list.width() >= 360.0, "the list is the preview column wide: {list:?}");
+    assert!(gap >= 8.0, "faces end {gap} px short of the edge");
+    shot(&mut h, "layout-take-swap.png");
     h.request("ui.move", json!({"x": 5.0, "y": 5.0}), T);
     h.settle(T);
     // every mode

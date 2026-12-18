@@ -1157,6 +1157,7 @@ fn a_stack_group_has_a_faces_section_and_its_picks_reach_the_merge() {
     let people = vec![lightcraft_engine::faces::TakePerson {
         name: "Kate".into(),
         boxes: vec![Some([0.30, 0.30, 0.15, 0.2]), Some([0.31, 0.30, 0.15, 0.2]), Some([0.32, 0.30, 0.15, 0.2])],
+        crops: Vec::new(),
     }];
     h.app.merge.faces.insert(ids.clone(), FacesEntry::Done(Ok(people.clone())));
     h.settle(SETTLE);

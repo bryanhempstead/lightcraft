@@ -77,7 +77,7 @@ fn bracket_merge_recovers_radiance_and_alignment() {
     let ks = [0.25f32, 1.0, 4.0];
     let frames: Vec<Frame> = (0..3).map(|i| shoot(&t, ks[i], shifts[i].0, shifts[i].1, i as u64 + 1)).collect();
     let t0 = std::time::Instant::now();
-    let r = merge_hdr(frames, &HdrOptions { align: true, deghost: Deghost::None }, &no_progress).unwrap();
+    let r = merge_hdr(frames, &HdrOptions { align: true, deghost: Deghost::None, swaps: Vec::new() }, &no_progress).unwrap();
     eprintln!("merge {W}x{H}: {:?}", t0.elapsed());
     assert_eq!(r.reference, 1);
     // exposure estimates within 0.02 EV of the truth
@@ -145,9 +145,9 @@ fn deghost_removes_a_moving_object() {
         }
         v.iter().sum::<f32>() / v.len() as f32
     };
-    let none = merge_hdr(frames(()), &HdrOptions { align: false, deghost: Deghost::None }, &no_progress).unwrap();
-    let high = merge_hdr(frames(()), &HdrOptions { align: false, deghost: Deghost::High }, &no_progress).unwrap();
-    let med = merge_hdr(frames(()), &HdrOptions { align: false, deghost: Deghost::Medium }, &no_progress).unwrap();
+    let none = merge_hdr(frames(()), &HdrOptions { align: false, deghost: Deghost::None, swaps: Vec::new() }, &no_progress).unwrap();
+    let high = merge_hdr(frames(()), &HdrOptions { align: false, deghost: Deghost::High, swaps: Vec::new() }, &no_progress).unwrap();
+    let med = merge_hdr(frames(()), &HdrOptions { align: false, deghost: Deghost::Medium, swaps: Vec::new() }, &no_progress).unwrap();
     for (cx, cy) in [pos[0], pos[2]] {
         let (en, eh, em) = (err_at(&none.radiance, cx, cy), err_at(&high.radiance, cx, cy), err_at(&med.radiance, cx, cy));
         eprintln!("ghost at ({cx},{cy}): none {en:.3}, medium {em:.3}, high {eh:.3}");

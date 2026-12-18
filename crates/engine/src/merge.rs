@@ -236,7 +236,9 @@ impl MergeJob {
         let notes = DenoiseNotes::default();
         let (image, color, orientation, metadata, baseline, samples, crop, mut info, ghost) = match &self.kind {
             MergeKind::Hdr { hdr } => {
-                let frames = self.load(false, progress, (0.0, 0.3), &notes)?;
+                let mut frames = self.load(false, progress, (0.0, 0.28), &notes)?;
+                // (faces picked from other photos go onto the frames first: the merge then carries them through)
+                lightcraft_merge::swap_frames(&mut frames, &hdr.swaps, &sub(0.28, 0.3), (0.0, 1.0)).map_err(err)?;
                 let p = sub(0.3, 0.9);
                 let r = lightcraft_merge::merge_hdr(frames, hdr, &p).map_err(err)?;
                 let info = json!({
@@ -249,6 +251,9 @@ impl MergeJob {
             }
             MergeKind::Panorama { pano } => {
                 let frames = self.load(true, progress, (0.0, 0.25), &notes)?;
+                // (a face picked from another photo goes onto the frames it shows in, in their own pixels, once the
+                // stitch has lined the photos up: it then carries the face through its warp, seams and blend to wherever
+                // the face lands)
                 let p = sub(0.25, 0.9);
                 let r = lightcraft_merge::stitch(frames, pano, &p).map_err(err)?;
                 let info = pano_info(&r, &self.sources);
@@ -265,7 +270,9 @@ impl MergeJob {
                 )
             }
             MergeKind::HdrPanorama { hdr, pano, bracket } => {
-                let frames = self.load(false, progress, (0.0, 0.2), &notes)?;
+                let mut frames = self.load(false, progress, (0.0, 0.17), &notes)?;
+                // (picks are numbered among all the photos; each frame of a bracket gets the face in its own exposure)
+                lightcraft_merge::swap_frames(&mut frames, &pano.swaps, &sub(0.17, 0.2), (0.0, 1.0)).map_err(err)?;
                 let b =
                     if *bracket >= 2 { *bracket } else { detect_bracket(&frames).ok_or("could not detect the bracket size from EXIF; set it")? };
                 if !frames.len().is_multiple_of(b) || frames.len() / b < 2 {
@@ -292,7 +299,9 @@ impl MergeJob {
                     merged.push(f);
                 }
                 let p = sub(0.6, 0.9);
-                let r = lightcraft_merge::stitch(merged, pano, &p).map_err(err)?;
+                // (the faces are already on the frames)
+                let plain = PanoOptions { swaps: Vec::new(), ..pano.clone() };
+                let r = lightcraft_merge::stitch(merged, &plain, &p).map_err(err)?;
                 let mut info = pano_info(&r, &self.sources);
                 info["bracket"] = json!(b);
                 (
@@ -562,7 +571,14 @@ fn output_names(first: &str, suffix: &str) -> impl Iterator<Item = std::path::Pa
 pub fn parse(id: &str, p: &Value) -> Result<(MergeKind, MergeFinish)> {
     let bad = |m: String| EngineError::BadParams { cmd: id.into(), msg: m };
     let deghost: Deghost = serde_json::from_value(p.get("deghost").cloned().unwrap_or(json!("none"))).map_err(|e| bad(format!("deghost: {e}")))?;
-    let hdr = HdrOptions { align: p.get("align").and_then(Value::as_bool).unwrap_or(true), deghost };
+    // faces picked from other photos (every kind takes them; HDR panorama's go with its pano options)
+    let swaps: Vec<lightcraft_merge::FaceSwap> =
+        serde_json::from_value(p.get("swaps").filter(|v| !v.is_null()).cloned().unwrap_or(json!([]))).map_err(|e| bad(format!("swaps: {e}")))?;
+    let hdr = HdrOptions {
+        align: p.get("align").and_then(Value::as_bool).unwrap_or(true),
+        deghost,
+        swaps: if id == "merge.hdr" { swaps.clone() } else { Vec::new() },
+    };
     let projection: Projection =
         serde_json::from_value(p.get("projection").cloned().unwrap_or(json!("auto"))).map_err(|e| bad(format!("projection: {e}")))?;
     let pano = PanoOptions {
@@ -571,16 +587,14 @@ pub fn parse(id: &str, p: &Value) -> Result<(MergeKind, MergeFinish)> {
         auto_crop: p.get("autoCrop").and_then(Value::as_bool).unwrap_or(false),
         fill_edges: p.get("fillEdges").and_then(Value::as_bool).unwrap_or(false),
         max_megapixels: p.get("maxMegapixels").and_then(Value::as_f64).unwrap_or(40.0),
+        swaps: if matches!(id, "merge.panorama" | "merge.hdrPanorama") { swaps.clone() } else { Vec::new() },
     };
     let kind = match id {
         "merge.hdr" => MergeKind::Hdr { hdr },
         "merge.panorama" => MergeKind::Panorama { pano },
-        "merge.take" => MergeKind::Take {
-            take: TakeOptions {
-                base: p.get("base").and_then(Value::as_u64).unwrap_or(0) as usize,
-                swaps: serde_json::from_value(p.get("swaps").cloned().unwrap_or(json!([]))).map_err(|e| bad(format!("swaps: {e}")))?,
-            },
-        },
+        "merge.take" => {
+            MergeKind::Take { take: TakeOptions { base: p.get("base").and_then(Value::as_u64).unwrap_or(0) as usize, swaps: swaps.clone() } }
+        }
         "merge.multiExposure" => MergeKind::MultiExposure {
             multi: match p.get("layers").filter(|v| !v.is_null()) {
                 Some(v) => MultiOptions { layers: serde_json::from_value(v.clone()).map_err(|e| bad(format!("layers: {e}")))? }.sanitized(),
@@ -591,8 +605,7 @@ pub fn parse(id: &str, p: &Value) -> Result<(MergeKind, MergeFinish)> {
             focus: FocusOptions {
                 align: p.get("align").and_then(Value::as_bool).unwrap_or(true),
                 // Best Take on the stack: each person's face from the frame picked for them (the first photo is the base)
-                swaps: serde_json::from_value(p.get("swaps").filter(|v| !v.is_null()).cloned().unwrap_or(json!([])))
-                    .map_err(|e| bad(format!("swaps: {e}")))?,
+                swaps,
             },
         },
         _ => MergeKind::HdrPanorama { hdr, pano, bracket: p.get("bracket").and_then(Value::as_u64).unwrap_or(0) as usize },
@@ -614,7 +627,9 @@ fn parse_denoise(v: Option<&Value>) -> std::result::Result<f32, String> {
     match v {
         None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(0.0),
         Some(Value::Bool(true)) => Ok(50.0),
-        Some(v) => v.as_f64().filter(|n| n.is_finite()).map(|n| n.clamp(0.0, 100.0) as f32).ok_or_else(|| "is a number 0..100 (or true for 50)".to_string()),
+        Some(v) => {
+            v.as_f64().filter(|n| n.is_finite()).map(|n| n.clamp(0.0, 100.0) as f32).ok_or_else(|| "is a number 0..100 (or true for 50)".to_string())
+        }
     }
 }
 

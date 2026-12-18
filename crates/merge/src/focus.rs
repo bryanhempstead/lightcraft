@@ -242,7 +242,7 @@ mod tests {
         let a = faces_scene(w, h, &[(p1, 1.0), (p2, 2.0)]);
         let b = faces_scene(w, h, &[(p1, 3.0), (p2, 4.0)]);
         let bx = |c: (f64, f64)| [(c.0 - 18.0) / w as f64, (c.1 - 18.0) / h as f64, 36.0 / w as f64, 36.0 / h as f64];
-        let opts = FocusOptions { align: false, swaps: vec![crate::take::FaceSwap { donor: 1, base_box: bx(p2), donor_box: bx(p2) }] };
+        let opts = FocusOptions { align: false, swaps: vec![crate::take::FaceSwap::new(1, bx(p2), bx(p2))] };
         let fa = Frame::from_linear_rec2020(a.clone(), None);
         let fb = Frame::from_linear_rec2020(b.clone(), None);
         let plain = merge_focus(vec![fa.clone(), fb.clone()], &FocusOptions { align: false, ..Default::default() }, &crate::no_progress).unwrap();
@@ -257,11 +257,11 @@ mod tests {
             assert_eq!(r.image.get(x, y), plain.image.get(x, y), "({x},{y}) untouched");
         }
         // and a swap from the first frame itself, or a bad box, is harmless / an error
-        let own = FocusOptions { align: false, swaps: vec![crate::take::FaceSwap { donor: 0, base_box: bx(p2), donor_box: bx(p2) }] };
+        let own = FocusOptions { align: false, swaps: vec![crate::take::FaceSwap::new(0, bx(p2), bx(p2))] };
         let fa = Frame::from_linear_rec2020(a.clone(), None);
         let fb = Frame::from_linear_rec2020(b.clone(), None);
         assert_eq!(merge_focus(vec![fa.clone(), fb.clone()], &own, &crate::no_progress).unwrap().image, plain.image);
-        let bad = FocusOptions { align: false, swaps: vec![crate::take::FaceSwap { donor: 9, base_box: bx(p2), donor_box: bx(p2) }] };
+        let bad = FocusOptions { align: false, swaps: vec![crate::take::FaceSwap::new(9, bx(p2), bx(p2))] };
         assert!(merge_focus(vec![fa, fb], &bad, &crate::no_progress).is_err());
     }
 
