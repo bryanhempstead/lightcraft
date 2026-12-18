@@ -13,6 +13,7 @@ finds photos by what is in them. LightCraft does the same with open models run o
 | Recognise faces | SFace 2021dec (OpenCV Zoo, Apache-2.0, 39 MB) | the face aligned on its landmarks (ArcFace template, 112 × 112) → 128 numbers; same person ≈ cosine ≥ 0.36 |
 | Eyes open / closed | open-closed-eye-0001 (Intel Open Model Zoo, Apache-2.0, 46 kB) | a grey crop around each eye landmark |
 | Expression (smiles) | facial_expression_recognition_mobilefacenet_2022july (OpenCV Zoo, Progressive Teacher on a MobileFaceNet, Apache-2.0, 4.8 MB; optional, its own download) | the face aligned as for recognition → 7 classes (angry, disgust, fearful, happy, neutral, sad, surprised) |
+| Face mesh (Best Take donor ranking) | MediaPipe Face Landmarker, ONNX conversions of the two networks in Google's `face_landmarker.task` (Google, Apache-2.0; converted by t9749 on Hugging Face, 6.8 MB; optional, its own `mesh` download, pinned by SHA-256 in `crates/vision/src/models.rs`) | a 256 px crop around a face box → 478 landmarks → 52 blendshapes; eyes open = 1 − mean blink, smile = mean mouth-smile, plus Laplacian-variance sharpness (`lightcraft_vision::mesh`, `engine::faces::best_donor`). Without it Best Take keeps the faces as found, with a notice |
 | Face focus | none | the culling focus measure (Laplacian energy) on the face alone |
 | AI search | CLIP ViT-B/32 trained on LAION-2B (LAION, MIT, 607 MB) | one 512-number embedding per photo; a phrase's embedding ranks them |
 

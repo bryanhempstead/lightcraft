@@ -7,6 +7,8 @@
 //!   Apache-2.0).
 //! - [`expression`]: seven basic facial expressions (smiles) on a detected face (OpenCV Zoo's Progressive Teacher
 //!   MobileFaceNet, Apache-2.0).
+//! - [`mesh`]: MediaPipe's Face Landmarker (Apache-2.0) — 478 landmarks and 52 blendshapes (blink, smile) per face, and
+//!   the scoring Best Take uses to pick each person's best face.
 //! - [`clip`]: CLIP ViT-B/32 (OpenAI, MIT) image and text embeddings, ported from candle-transformers.
 //! - [`cluster`]: grouping faces into people and matching them to named people.
 //! - [`index`]: the append-only, checksummed side files the embeddings are kept in.
@@ -20,6 +22,7 @@
 pub mod cluster;
 pub mod image;
 pub mod index;
+pub mod mesh;
 pub mod models;
 pub mod shared;
 
