@@ -415,6 +415,12 @@ pub fn log_lum(c: [f32; 3]) -> f32 {
     (luminance_2020(c).max(1e-7) / crate::tone::GREY).log2()
 }
 
+/// The empty margin of a photo ([`crate::margin::Margin`]) from its log-luminance plane: the pixels
+/// [`log_lum`] floors (exactly black), connected to the edge. `None` for a photo without one.
+pub fn margin_of(log_l: &[f32], w: usize, h: usize) -> Option<crate::margin::Margin> {
+    crate::margin::Margin::of_plane(log_l, w, h, log_lum([0.0; 3]) + 1e-3)
+}
+
 /// Spatial planes of one (pre-exposure) image, each tagged with the radius it was computed at.
 /// `key` identifies the image; see [`crate::StageCache`].
 #[derive(Clone, Default)]
@@ -618,7 +624,7 @@ pub(crate) fn prepare(
     );
     let tone_stats = match (base.is_some() || tone_stats_wanted(s), planes.tone_stats) {
         (true, None) => {
-            let k = crate::tone::lr::image_stats(&log_l.data);
+            let k = crate::tone::lr::image_stats_without(&log_l.data, margin_of(&log_l.data, log_l.width, log_l.height).as_ref());
             planes.tone_stats = k;
             k
         }

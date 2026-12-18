@@ -1643,6 +1643,8 @@ mod tests_merge_real;
 #[cfg(test)]
 mod tests_merge_redo;
 #[cfg(test)]
+mod tests_merge_render;
+#[cfg(test)]
 mod tests_merge_wb;
 #[cfg(test)]
 mod tests_merges;

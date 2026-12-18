@@ -447,6 +447,54 @@ fn highlights_and_shadows_leave_no_halos_at_edges() {
     }
 }
 
+/// Bryan 2026-12-15 ("when I do merging the images edit way different and way worse"): a panorama
+/// written without Auto Crop has empty black corners, exactly zero. Camera Raw's tone rules read the
+/// photo's statistics (its key, dark key, percentiles, the histogram Shadows follows); counting the
+/// corners as the darkest tenth of the photo moved all of them, so the picture rendered unlike the same
+/// picture without its corners. The corners are not part of the photo.
+#[test]
+fn a_black_margin_does_not_change_how_the_picture_renders() {
+    let curve = crate::tone::CameraTone::new(std::array::from_fn(|i| {
+        let x = 2f32.powf(-12.0 + 12.5 * i as f32 / 31.0);
+        [x, (x / (x + 0.2)).min(0.999)]
+    }))
+    .unwrap();
+    let info = SourceInfo { raw: true, camera_tone: Some(curve), ..Default::default() };
+    let (w, h, pad_x, pad_y) = (160usize, 100usize, 10usize, 6usize);
+    // a scene with shadows, midtones and a few highlights
+    let scene = |x: usize, y: usize| {
+        let (u, v) = (x as f32 / w as f32, y as f32 / h as f32);
+        let l = 0.004 * 2f32.powf(9.0 * u) * (0.8 + 0.4 * v) * (1.0 + 0.1 * ((x / 5 + y / 4) % 2) as f32);
+        [l, l * 0.9, l * 0.8]
+    };
+    let plain = Rgb32f::from_fn(w, h, scene);
+    let (pw, ph) = (w + 2 * pad_x, h + 2 * pad_y);
+    let padded = Rgb32f::from_fn(pw, ph, |x, y| {
+        if x >= pad_x && y >= pad_y && x < pad_x + w && y < pad_y + h { scene(x - pad_x, y - pad_y) } else { [0.0; 3] }
+    });
+    assert!((1.0 - (w * h) as f32 / (pw * ph) as f32) > 0.1, "a real margin");
+    for (name, edit) in [("shadows +60", (0.0, 60.0, 0.0)), ("contrast +40 shadows +40", (40.0, 40.0, 0.3)), ("shadows -50", (0.0, -50.0, 0.0))] {
+        let mut s = DevelopSettings::default();
+        s.light.contrast = edit.0;
+        s.light.shadows = edit.1;
+        s.light.exposure = edit.2;
+        let a = render(&plain, &info, &s, &RenderRequest::fit(w, h)).image;
+        let b = render(&padded, &info, &s, &RenderRequest::fit(pw, ph)).image;
+        let (mut d, mut n) = (0.0f32, 0.0f32);
+        for y in 0..h {
+            for x in 0..w {
+                let (p, q) = (a.data[y * w + x], b.data[(y + pad_y) * pw + x + pad_x]);
+                for c in 0..3 {
+                    d += (p[c] as f32 - q[c] as f32).abs();
+                    n += 1.0;
+                }
+            }
+        }
+        let mean = d / n;
+        assert!(mean < 1.0, "{name}: the picture with an empty margin renders {mean:.2} levels away from the picture alone");
+    }
+}
+
 /// Round 11: Camera Raw's Clarity (`scene_cr`) multiplies log contrast at every scale up to a
 /// large fraction of the frame — on our oracle's frequency scene Camera Raw's +100 is ×2.16 from
 /// 3 to 233 px periods — and a render with it completes (a lazily made map detail used to block

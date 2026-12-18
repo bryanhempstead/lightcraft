@@ -1881,3 +1881,23 @@ His develop settings were read from a copy of the catalog (photo 8583); renders 
   byte-identical on all; Colour NR 25 against the parent build ΔE2000: base step mean 0.074, all steps mean 0.17 over photos (median 0.02), ISO ≤ 1600
   photos 0.05 (base step ≤ 0.11); high ISO moves on purpose (X100F 12800 3.0, A7S III 12800 1.1, GR III 5000 / 6400 0.7–0.8). ISO ≤ 1600 outliers
   only on the pushed steps in near-black frames (R6 deep shadow ISO 100 Shadows +100 1.7, nothing visible in it).
+
+## Round 22 (2026-12-15): a panorama's empty corners are not shadows
+
+Bryan: merged photos "edit way different and way worse" than their frames. A panorama written without Auto Crop has black
+corners, exactly zero (10 % of `L1001647-Pano`, one of Bryan's 19 M262 panoramas). Camera Raw's tone rules read the photo's statistics, and
+LightCraft counted the corners as the darkest tenth of the photo: the key (Contrast's pivot, Highlights / Shadows' key
+offset), the 0.1th-percentile dark key (the default black's toe), the percentiles and the histogram the Highlights /
+Shadows rule follows all moved. Measured on `L1001647` (one frame through the merge writer with 17 % empty border added vs
+the frame itself, Exposure +0.5, Shadows +40, Highlights −40, Contrast +20): mean difference 2.2 levels without the border
+(demosaic only), 8.8 with it (default render 2.0 → 5.5). Fix: `margin::Margin` finds exact-floor pixels connected to the
+picture's edge (at least 0.5 % of it; a black-clipped shadow inside the photo is not one) and `tone::lr::image_stats_without`
+(CPU `local::prepare`, GPU `render::prepare`) and `scene_cr::MapBase::new` (the map is filled with the nearest real
+pixels there) skip them. Photos without such a margin are unchanged bit for bit. Merged DNG tags themselves are fine: a merge of
+identical frames renders like the frame (`tests_merge_render`).
+
+Shadows / Blacks reach (not changed): on a 0–100 % ramp as an Adobe-profiled LinearRaw DNG Shadows +100 lifts 18 % grey by
++1.3 EV, 50 % by +0.4, 85 % by +0.1; Blacks +100 lifts grey +0.4, 50 % +0.1 (Blacks matches the global-Blacks Camera Raw numbers
+noted with the masks work: +0.5 / +0.1 at +50). Shadows is the fitted RAWmakase rule; a dark patch in a bright field lifts the same as in a dark one
+(ratio 1.0, no halo), so the spatial reading is not what Bryan sees. Camera Raw's own −6 EV | −1.5 EV field lifts the dark half
++0.74 at Shadows +100; LightCraft's rule +2.5 (flat fields, which the rule was not fitted on: round 8).

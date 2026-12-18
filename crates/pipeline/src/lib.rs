@@ -42,6 +42,7 @@ pub mod lens_blur;
 pub mod local;
 pub mod local_tone_cr;
 pub mod lut;
+pub mod margin;
 pub mod masks;
 pub mod noise;
 pub mod optics;
