@@ -300,6 +300,8 @@ pub struct Vision {
     clip: Option<Arc<lightcraft_vision::clip::Clip>>,
     /// The last search: query, index generation, ranked photos.
     search_cache: Option<(String, u64, Arc<Vec<(PhotoId, f32)>>)>,
+    /// Other wordings of a query ([`crate::qwen`]): a photo scores its best match among them and the query.
+    pub(crate) search_also: std::collections::HashMap<String, Vec<String>>,
     messages: Vec<String>,
     /// Automatic face finding was stopped by the user (until [`Vision::resume_auto`] or the next library).
     pub auto_paused: bool,
@@ -332,6 +334,7 @@ impl Default for Vision {
             #[cfg(not(target_arch = "wasm32"))]
             clip: None,
             search_cache: None,
+            search_also: Default::default(),
             messages: Vec::new(),
             auto_paused: false,
             auto_planned: None,
@@ -860,6 +863,21 @@ pub const SEARCH_SPREAD: f32 = 0.07;
 /// … at most this many.
 pub const SEARCH_MAX: usize = 1000;
 
+/// Of `ranked` (best first), those `keep` lets through that are close to the best of them.
+pub fn closest(ranked: &[(PhotoId, f32)], keep: impl Fn(PhotoId) -> bool) -> Vec<PhotoId> {
+    let mut kept = ranked.iter().filter(|(id, _)| keep(*id)).peekable();
+    let best = kept.peek().map_or(0.0, |r| r.1);
+    kept.take_while(|r| r.1 >= best - SEARCH_SPREAD).take(SEARCH_MAX).map(|r| r.0).collect()
+}
+
+impl Vision {
+    pub(crate) fn set_search_also(&mut self, query: String, also: Vec<String>) {
+        self.search_also.insert(query, also);
+        self.search_cache = None;
+        self.generation += 1;
+    }
+}
+
 impl Session {
     /// The photos matching a natural-language `query`, best first, with their CLIP similarity (cached by query and
     /// index). Errors when the search model isn't installed or no photo is indexed yet.
@@ -875,20 +893,21 @@ impl Session {
         if lock(&index).is_empty() {
             return Err(crate::EngineError::Other("no photo is indexed for AI search yet: run Library ▸ Index for AI Search (search.index)".into()));
         }
-        let text = self.embed_query(&q)?;
+        let mut texts = vec![self.embed_query(&q)?];
+        for other in self.vision.search_also.get(&q).cloned().unwrap_or_default() {
+            texts.push(self.embed_query(&other)?);
+        }
         let mut scored: Vec<(PhotoId, f32)> = {
             let idx = lock(&index);
             self.catalog
                 .photos()
                 .filter(|p| p.in_library())
-                .filter_map(|p| idx.get(&crate::media::content_key(p)).map(|e| (p.id, lightcraft_vision::shared::cosine(&e.0, &text))))
+                .filter_map(|p| idx.get(&crate::media::content_key(p)).map(|e| (p.id, texts.iter().map(|t| lightcraft_vision::shared::cosine(&e.0, t)).fold(f32::MIN, f32::max))))
                 .filter(|(_, v)| v.is_finite())
                 .collect()
         };
         scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        let best = scored.first().map(|s| s.1).unwrap_or(0.0);
-        scored.retain(|(_, v)| *v >= SEARCH_MIN && *v >= best - SEARCH_SPREAD);
-        scored.truncate(SEARCH_MAX);
+        scored.retain(|(_, v)| *v >= SEARCH_MIN);
         let r = Arc::new(scored.into_iter().map(|(id, v)| (id, (v * 1000.0).round() / 1000.0)).collect::<Vec<_>>());
         self.vision.search_cache = Some((q, self.vision.generation, r.clone()));
         Ok(r)

@@ -20,6 +20,7 @@ use crate::widgets::register;
 pub const TABS: &[(&str, &str)] = &[
     ("general", "General"),
     ("import", "Import"),
+    ("export", "export."),
     ("performance", "Performance"),
     ("backup", "backup."),
     ("interface", "Interface"),
@@ -73,6 +74,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String) {
     ui.add_space(2.0);
     match tab.as_str() {
         "import" => import_tab(app, ui, &t),
+        "export" => scrolling(ui, "settingsExport", |ui| export_tab(app, ui, &t)),
         "performance" => performance_tab(app, ui, &t),
         "backup" => backup_tab(app, ui, &t),
         "interface" => scrolling(ui, "settingsInterface", |ui| interface_tab(app, ui, &t)),
@@ -136,6 +138,49 @@ fn choices<V: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, options: &[(V, &str
         }
     });
     changed
+}
+
+// ------------------------------------------------------------------------------------- export.
+
+/// naming defaults.: the words the moment folders of every export are named with. Type over one; empty = back to it.
+fn export_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    if !heading(ui, t, "settings.export.naming", "naming defaults.") {
+        return;
+    }
+    hint(ui, t, "Used by every export that makes a folder per moment. A folder you rename on the export page keeps its own name.");
+    let words = app.session.moments.prefs.words.clone();
+    let mut set: Option<Value> = None;
+    for (category, list) in lightcraft_engine::moments::WORDS {
+        ui.add_space(12.0);
+        ui.label(RichText::new(*category).color(t.text));
+        for word in *list {
+            ui.add_space(8.0);
+            row(ui, t, word, |ui| {
+                let id = egui::Id::new(("settings-word", *word));
+                let kept = words.get(*word).cloned().unwrap_or_default();
+                let mut buf: String = ui.data(|d| d.get_temp(id)).unwrap_or_else(|| kept.clone());
+                let r = ui.add(egui::TextEdit::singleline(&mut buf).hint_text(*word).desired_width(240.0).margin(egui::vec2(6.0, 4.0)));
+                register(ui.ctx(), format!("field:settingsWord-{word}"), r.rect);
+                if r.has_focus() {
+                    ui.data_mut(|d| d.insert_temp(id, buf));
+                } else {
+                    ui.data_mut(|d| d.remove::<String>(id));
+                    if r.lost_focus() && buf != kept {
+                        set = Some(json!({"word": word, "to": buf}));
+                    }
+                }
+            });
+        }
+    }
+    ui.add_space(12.0);
+    if !words.is_empty() && crate::widgets::text_button(ui, "settingsWordsReset", "reset all.", false).clicked() {
+        set = Some(json!({"reset": true}));
+    }
+    if let Some(p) = set
+        && let Err(e) = app.run("moments.words", p)
+    {
+        log::warn!("settings: naming defaults: {e}");
+    }
 }
 
 // ------------------------------------------------------------------------------------- General

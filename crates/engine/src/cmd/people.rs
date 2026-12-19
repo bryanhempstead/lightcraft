@@ -140,6 +140,11 @@ fn semantic(s: &mut Session, p: &Value) -> Result<Value> {
         s.filter.semantic = None;
         return Ok(json!({"query": null}));
     }
+    if let Some(also) = p.get("also").and_then(Value::as_array) {
+        let key = q.split_whitespace().collect::<Vec<_>>().join(" ");
+        let also = also.iter().filter_map(Value::as_str).take(8).map(str::to_string).collect();
+        s.vision.set_search_also(key, also);
+    }
     // ranking first, so a missing model or index is an error rather than an empty grid
     let ranked = s.semantic_rank(q).map_err(|e| bad(C, e.to_string()))?;
     let top: Vec<Value> =
@@ -347,7 +352,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "AI Search",
             [],
             None,
-            "{query, limit?, filter?: bool (true)} — natural-language search (\"dog on the beach\", \"red car at night\"): the view shows the photos that match best, best first, with the other filters still applying; an empty query clears it → {query, matches, top: [{id, score}]}",
+            "{query, limit?, filter?: bool (true), also?: [other wordings]} — natural-language search (\"dog on the beach\", \"red car at night\"): the view shows the photos that match best, best first, with the other filters still applying; an empty query clears it → {query, matches, top: [{id, score}]}",
             always,
             semantic
         ),

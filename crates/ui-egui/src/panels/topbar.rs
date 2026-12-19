@@ -70,13 +70,41 @@ fn ai_search(app: &mut LightcraftApp, ctx: &egui::Context, q: &str) {
         let _ = app.run("library.filter", json!({"semantic": null}));
         return;
     }
+    // Qwen words it a few more ways in the background; the plain results show meanwhile
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (slot, query, ctx) = (Wordings::default(), q.to_string(), ctx.clone());
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("search-wordings"), slot.clone()));
+        std::thread::spawn(move || {
+            if let Some(also) = lightcraft_engine::qwen::looks_like(&query) {
+                *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((query, also));
+                ctx.request_repaint();
+            }
+        });
+    }
     match app.run("search.ai", json!({"query": q})) {
         Ok(r) => app.toast(ctx, crate::i18n::tr_format!("{n} photos match “{q}”, best first", n = r["matches"].as_u64().unwrap_or(0), q = q)),
         Err(e) => app.toast_error(ctx, e),
     }
 }
 
+/// Where Qwen's wordings of a query arrive.
+type Wordings = std::sync::Arc<std::sync::Mutex<Option<(String, Vec<String>)>>>;
+
+/// Qwen answered: search again with its wordings, when the box still holds the same words.
+fn take_wordings(app: &mut LightcraftApp, ctx: &egui::Context) {
+    let slot: Option<Wordings> = ctx.data(|d| d.get_temp(egui::Id::new("search-wordings")));
+    let Some((q, also)) = slot.and_then(|s| s.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()) else { return };
+    if app.ui.search_ai && app.ui.search.trim() == q {
+        match app.run("search.ai", json!({"query": q, "also": also})) {
+            Ok(r) => app.toast(ctx, format!("qwen: {} matches for “{q}”", r["matches"].as_u64().unwrap_or(0))),
+            Err(e) => app.toast_error(ctx, e),
+        }
+    }
+}
+
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    take_wordings(app, ui.ctx());
     let t = Tokens::get(ui.ctx());
     let left = if app.integrated_titlebar { 78 } else { 10 };
     egui::Panel::top("top_bar")

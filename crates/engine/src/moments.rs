@@ -119,7 +119,17 @@ pub struct Prefs {
     pub view: bool,
     /// Offsets set by hand: camera key → seconds the camera's clock is ahead of the day's main camera.
     pub offsets: BTreeMap<String, i64>,
+    /// Settings ▸ export. ▸ naming defaults.: a folder word of [`WORDS`] → what he calls it instead.
+    pub words: BTreeMap<String, String>,
 }
+
+/// The words a moment folder is named with, by category: what Settings lists to be reworded.
+pub const WORDS: &[(&str, &[&str])] = &[
+    ("getting ready.", &["girls getting ready", "guys getting ready", "details", "first look"]),
+    ("ceremony.", &["ceremony"]),
+    ("portraits.", &["family portraits", "wedding party portraits", "couple"]),
+    ("reception. & other.", &["reception", "moment", NO_TIME]),
+];
 
 /// What a session keeps of its moments.
 #[derive(Default)]
@@ -797,6 +807,24 @@ fn decode(cost: &[[f64; NP]]) -> Vec<usize> {
     out
 }
 
+/// Two shooters' getting-ready runs that overlap in time and don't look like the same place.
+fn two_rooms<'s, 'a: 's>(by_cam: &BTreeMap<usize, Vec<usize>>, shot: impl Fn(usize) -> Option<&'s Shot<'a>>) -> bool {
+    let runs: Vec<(i64, i64, Vec<f32>)> = by_cam
+        .values()
+        .filter(|ps| ps.len() >= MIN_GROUP)
+        .filter_map(|ps| {
+            let shots: Vec<&Shot<'_>> = ps.iter().filter_map(|&p| shot(p)).collect();
+            let from = shots.iter().map(|s| s.t).min()?;
+            let to = shots.iter().map(|s| s.t).max()?;
+            Some((from, to, centroid(shots.iter().filter_map(|s| s.emb))?))
+        })
+        .collect();
+    match runs.as_slice() {
+        [a, b] if by_cam.len() == 2 => a.0 <= b.1 && b.0 <= a.1 && sim(&a.2, &b.2) < SCENE_SIM,
+        _ => false,
+    }
+}
+
 /// Guys (true) or girls for every photo of one shooter's getting-ready run: `lean[i]` is how much more the photo looks
 /// like the guys than the girls (0: no look, it follows the photo before); a change costs [`GENDER_SWITCH`].
 fn decode_guys(lean: &[f64]) -> Vec<bool> {
@@ -1060,7 +1088,10 @@ fn phased_groups(shots: &[Shot<'_>], at: &[i64], vocab: &[(String, Vec<f32>)]) -
         for &(ph, a, b) in &st.segs {
             let positions: Vec<usize> = (st.lo + a..st.lo + b).collect();
             if ph != 0 {
-                groups.push((positions, PHASES.get(ph).map_or_else(String::new, |p| (*p).to_string())));
+                let name = PHASES.get(ph).map_or("", |p| *p);
+                // the posed groups are portraits, and are called that (Bryan, 2026-12-19)
+                let name = if name == "family" || name == "wedding party" { format!("{name} portraits") } else { name.to_string() };
+                groups.push((positions, name));
                 continue;
             }
             // getting ready: who is being got ready? each shooter decides on their own
@@ -1085,7 +1116,12 @@ fn phased_groups(shots: &[Shot<'_>], at: &[i64], vocab: &[(String, Vec<f32>)]) -
             } else {
                 // one side only (a day with the guys and the girls never reads plain `getting ready`): whose it mostly is
                 let label = if guys.len() > girls.len() { GUYS } else { GIRLS };
-                groups.push((positions, label.to_string()));
+                // … but two brides (or two grooms) are still two parties: shooters at the same time in different
+                // rooms get a folder each (Bryan, 2026-12-19)
+                match two_rooms(&by_cam, |p| order.get(p).and_then(|&i| shots.get(i))) {
+                    true => groups.extend(by_cam.into_values().map(|ps| (ps, label.to_string()))),
+                    false => groups.push((positions, label.to_string())),
+                }
             }
         }
     }
@@ -1408,8 +1444,9 @@ pub struct MomentFolder {
 }
 
 /// A moment's default folder name (the guess with the asked-for number, time and count): `03-ceremony-1402-105`.
-fn default_folder_name(m: &Moment, n: usize, o: &MomentsExport) -> String {
-    let label = if m.label.is_empty() { "moment".to_string() } else { m.label.replace(' ', "-") };
+fn default_folder_name(m: &Moment, n: usize, o: &MomentsExport, words: &BTreeMap<String, String>) -> String {
+    let word = if m.label.is_empty() { "moment" } else { m.label.as_str() };
+    let label = words.get(word).map_or(word, String::as_str).replace(' ', "-");
     let mut name = String::new();
     if o.num {
         name.push_str(&format!("{:02}-", n + 1));
@@ -1427,7 +1464,7 @@ fn default_folder_name(m: &Moment, n: usize, o: &MomentsExport) -> String {
 /// The folders of `total` photos in `set`, moment order, `no-time` last: names from the options (a rename wins), made
 /// different from each other (`details`, `details-2`, case aside) in that order. The one place a folder is named, for
 /// both the tree and the export.
-pub(crate) fn folder_list(set: &MomentSet, total: usize, o: &MomentsExport) -> Vec<MomentFolder> {
+pub(crate) fn folder_list(set: &MomentSet, total: usize, o: &MomentsExport, words: &BTreeMap<String, String>) -> Vec<MomentFolder> {
     let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out: Vec<MomentFolder> = Vec::new();
     let mut add = |key: String, default: String, count: usize| {
@@ -1441,12 +1478,13 @@ pub(crate) fn folder_list(set: &MomentSet, total: usize, o: &MomentsExport) -> V
         out.push(MomentFolder { key, name, count });
     };
     for (n, m) in set.moments.iter().enumerate() {
-        add(m.key.clone(), default_folder_name(m, n, o), m.ids.len());
+        add(m.key.clone(), default_folder_name(m, n, o, words), m.ids.len());
     }
     let seen: usize = set.moments.iter().map(|m| m.ids.len()).sum();
     let rest = total.saturating_sub(seen);
     if rest > 0 {
-        add(NO_TIME.into(), if o.count { format!("{NO_TIME}-{rest}") } else { NO_TIME.into() }, rest);
+        let word = words.get(NO_TIME).map_or(NO_TIME, String::as_str).replace(' ', "-");
+        add(NO_TIME.into(), MomentsExport::clean_name(&if o.count { format!("{word}-{rest}") } else { word }), rest);
     }
     out
 }
@@ -1832,7 +1870,7 @@ impl Session {
     /// Photos with no capture time are in `no-time`, last. What the export page draws as the tree before exporting.
     pub fn moment_folder_list(&mut self, ids: &[PhotoId], o: &MomentsExport) -> Vec<MomentFolder> {
         let set = self.moment_set(ids);
-        let mut folders = folder_list(&set, ids.len(), o);
+        let mut folders = folder_list(&set, ids.len(), o, &self.moments.prefs.words);
         with_custom_counts(&set, ids, &mut folders, o);
         folders
     }
@@ -1842,7 +1880,7 @@ impl Session {
     /// `custom.order.` ([`crate::export_custom::CustomOrder`]). What the export page's tree lists and drags.
     pub fn moment_arrangement(&mut self, ids: &[PhotoId], o: &MomentsExport) -> Vec<ArrangedFolder> {
         let set = self.moment_set(ids);
-        let mut folders = folder_list(&set, ids.len(), o);
+        let mut folders = folder_list(&set, ids.len(), o, &self.moments.prefs.words);
         let lists = arranged(&set, ids, &folders, o);
         for (f, l) in folders.iter_mut().zip(&lists) {
             f.count = l.len();
@@ -1855,7 +1893,7 @@ impl Session {
     /// and the folders are the ones he dragged them into, and the times follow that order.
     pub fn moment_export_plan(&mut self, ids: &[PhotoId], o: &MomentsExport) -> ExportPlan {
         let set = self.moment_set(ids);
-        let folders = folder_list(&set, ids.len(), o);
+        let folders = folder_list(&set, ids.len(), o, &self.moments.prefs.words);
         let lists = arranged(&set, ids, &folders, o);
         let no_time = folders.iter().find(|f| f.key == NO_TIME).map_or_else(|| NO_TIME.to_string(), |f| f.name.clone());
         let mut plan = ExportPlan::default();

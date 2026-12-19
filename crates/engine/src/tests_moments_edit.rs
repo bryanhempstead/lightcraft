@@ -361,7 +361,7 @@ fn getting_ready_and_the_posed_portraits_are_not_the_ceremony_and_come_out_in_ti
     let c = cluster_labelled(&s, 1, &[None], &[], &vocab());
     assert_eq!(
         c.labels,
-        ["girls getting ready", "details", "ceremony", "family", "wedding party", "couple", "reception"],
+        ["girls getting ready", "details", "ceremony", "family portraits", "wedding party portraits", "couple", "reception"],
         "{:?}",
         c.moments.iter().map(Vec::len).collect::<Vec<_>>()
     );

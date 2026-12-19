@@ -1,5 +1,11 @@
 # Progress — Bryan's LightCraft (his copy of storytold/lightcraft, ~/crafts/lightcraft)
 
+## 12-19 — export page folder grid, naming defaults, Qwen search (branch export-grid-groups; committed + installed, not merged to main)
+- Export page grid is grouped by the moment folders (by.moments. / both.); drag a photo in the grid onto another (or a folder header) to move it (turns custom.order. on); a folder's line in the tree scrolls the grid to it. Commands exportPage.jump / groups / rename.
+- Folder words: "family portraits", "wedding party portraits"; one-sided getting ready splits per shooter when two cameras overlap in different rooms. Settings ▸ export. ▸ naming defaults. (`moments.words`, kept in prefs.json).
+- AI search: closeness cut is now among the shown folder's photos (was library-wide); Qwen (qwen4-35b-abliterated, src crates/engine/src/qwen.rs) adds other wordings in the background. second-brain src/localtools.js has a `lightcraft_folders` tool (needs a second-brain restart).
+- Next: try on a real wedding, then merge to main.
+
 ## 12-18 night — scheduled leftovers run (stopped early)
 - Committed the two fmt-only files (tests_merge_render.rs, pano/mod.rs).
 - NOT done: face-mesh UI wiring (step 2) — another session is already doing it right now (uncommitted merge.rs, merge_swap.rs, tests_merge_faces.rs, docs, people.rs; a cargo test was running at 15:03). Left untouched to avoid collisions.

@@ -90,6 +90,8 @@ pub mod places;
 pub mod preset_import;
 pub mod preset_luminar;
 pub mod presets;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod qwen;
 pub mod publish;
 pub mod remove_detect;
 pub mod rename;
@@ -1395,7 +1397,8 @@ impl Session {
             if let Some(q) = self.filter.semantic.clone() {
                 let ranked = self.semantic_rank(&q).unwrap_or_default();
                 let shown: std::collections::HashSet<PhotoId> = visible.iter().copied().collect();
-                visible = ranked.iter().map(|(id, _)| *id).filter(|id| shown.contains(id)).collect();
+                // (the closeness cut is made among these: another wedding's better match doesn't empty this one)
+                visible = vision::closest(&ranked, |id| shown.contains(&id));
             }
             if visible.is_empty() && self.source == LibrarySource::LibraryFolder && !self.folder_holds_photos() {
                 // the shown folder lost its last photo (deleted, moved, removed): everything, not

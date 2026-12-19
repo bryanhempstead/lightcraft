@@ -474,6 +474,10 @@ pub struct Runtime {
     ready_source: bool,
     /// The photos picked in the tree (custom.order.).
     pub(crate) tree_picked: HashSet<u64>,
+    /// A folder (its key) whose line in the tree was clicked: the grid scrolls to it.
+    jump: Option<String>,
+    /// The photos as the grid lists them, top to bottom (what a ⇧-click runs over).
+    grid_order: Arc<Vec<PhotoId>>,
     /// save.as.favourite.: the label being typed, once the box is open.
     pub(crate) fav_label: Option<String>,
     /// The last export started from the page, once it is written.
@@ -974,13 +978,15 @@ fn mode_of(m: egui::Modifiers) -> &'static str {
 /// Check photos: `replace` (just these), `toggle` (add or take away), `range` (from the last click to `ids[0]`).
 fn pick(app: &mut LightcraftApp, ids: &[u64], mode: &str) {
     let all = app.export_page.all.clone();
+    let order = app.export_page.grid_order.clone();
     let rt = &mut app.export_page;
     match mode {
         "range" => {
             let to = ids.first().copied();
-            let pos = |id: u64| all.iter().position(|p| p.0 == id);
+            let run = if order.len() == all.len() { &order } else { &all };
+            let pos = |id: u64| run.iter().position(|p| p.0 == id);
             if let (Some(to), Some(a)) = (to.and_then(pos), rt.anchor.and_then(pos)) {
-                for p in all.iter().take(a.max(to) + 1).skip(a.min(to)) {
+                for p in run.iter().take(a.max(to) + 1).skip(a.min(to)) {
                     rt.unchecked.remove(&p.0);
                 }
             } else if let Some(id) = to {
@@ -1358,6 +1364,46 @@ pub fn run_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Resul
                 app.export_page.opts.opts.moments.custom.clear();
                 app.export_page.tree_picked.clear();
                 sync_custom(app);
+            }
+            "exportPage.groups" => {
+                // the folders an export by moments makes now, with their photos (what a local model reads before it moves or
+                // renames anything)
+                let ids = app.export_page.checked_ids();
+                let mx = app.export_page.opts.opts.moments.clone();
+                let groups: Vec<Value> = app
+                    .session
+                    .moment_arrangement(&ids, &mx)
+                    .into_iter()
+                    .map(|a| json!({"folder": a.folder.key, "name": a.folder.name, "photos": a.ids.iter().map(|i| i.0).collect::<Vec<_>>()}))
+                    .collect();
+                return Ok(
+                    json!({"source": app.export_page.source_name(), "byFolders": matches!(mx.folders, MomentFolders::Only | MomentFolders::Also), "groups": groups}),
+                );
+            }
+            "exportPage.rename" => {
+                // {folder: its key or name, name: the new one (empty: back to its own)}
+                let folder = p.get("folder").and_then(Value::as_str).ok_or("folder: its key or name")?;
+                let name = lightcraft_engine::export::MomentsExport::clean_name(p.get("name").and_then(Value::as_str).ok_or("name: the new name")?);
+                let ids = app.export_page.checked_ids();
+                let mx = app.export_page.opts.opts.moments.clone();
+                let key = app
+                    .session
+                    .moment_arrangement(&ids, &mx)
+                    .into_iter()
+                    .find(|a| a.folder.key == folder || a.folder.name == folder)
+                    .map(|a| a.folder.key)
+                    .ok_or_else(|| format!("`{folder}` is not one of the folders"))?;
+                let names = &mut app.export_page.opts.opts.moments.names;
+                if name.is_empty() {
+                    names.remove(&key);
+                } else {
+                    names.insert(key, name);
+                }
+                persist(app);
+            }
+            "exportPage.jump" => {
+                // {folder: a folder's key}: scroll the photo list to that folder's group
+                app.export_page.jump = Some(p.get("folder").and_then(Value::as_str).ok_or("folder: its key")?.to_string());
             }
             "exportPage.movePhotos" => {
                 // {ids: [photo ids], folder: a folder's key (`m12`, `no-time`) or its name, before?: a photo id}: drag photos
@@ -2056,86 +2102,271 @@ const SECTION_HEAD: f32 = ROW_H + 12.0;
 /// Between one section's tiles and the next section's header (stacked blocks: 12 points).
 const SECTION_GAP: f32 = 12.0;
 
-/// Where each section of the grid goes: (its span, whether it has a header, the top of its header, the top of its
-/// first row of tiles, rows).
-fn section_blocks(spans: &[Span], cols: usize, row_h: f32) -> (Vec<(Span, bool, f32, f32, usize)>, f32) {
-    // the headers show when there is more than the edited photos to tell apart
-    let headed = spans.iter().any(|s| s.section != Section::Edited);
+/// One block of the grid: a section (edited, never edited …) or, by moments, a folder of the export.
+#[derive(Clone, Default)]
+struct Group {
+    /// The folder's key (None: a section).
+    key: Option<String>,
+    title: String,
+    ids: Vec<PhotoId>,
+}
+
+/// By moments: the grid's blocks are the folders of the export, in the order they are written. Unchecked photos go in
+/// none of them, so each sits where its capture time would put it.
+fn folder_groups(app: &mut LightcraftApp, ctx: &egui::Context, mx: &lightcraft_engine::export::MomentsExport) -> Arc<Vec<Group>> {
+    use std::hash::{Hash, Hasher};
+    let all = app.export_page.all.clone();
+    let checked = app.export_page.checked_ids();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    all.hash(&mut h);
+    tree_sig(&checked, mx).hash(&mut h);
+    let sig = h.finish();
+    let key = egui::Id::new("export-grid-groups");
+    let now = ctx.input(|i| i.time);
+    if let Some((s, at, list)) = ctx.data(|d| d.get_temp::<(u64, f64, Arc<Vec<Group>>)>(key))
+        && s == sig
+        && now - at < 2.0
+    {
+        return list;
+    }
+    let mut groups: Vec<Group> = app
+        .session
+        .moment_arrangement(&checked, mx)
+        .into_iter()
+        .map(|a| Group { key: Some(a.folder.key), title: a.folder.name, ids: a.ids })
+        .collect();
+    let cat = &app.session.catalog;
+    let taken = |id: PhotoId| cat.photo(id).and_then(|p| p.captured.as_deref()).unwrap_or("");
+    let placed: HashSet<PhotoId> = groups.iter().flat_map(|g| g.ids.iter().copied()).collect();
+    // (the time each folder starts, before any unchecked photo joins it)
+    let starts: Vec<&str> = groups.iter().map(|g| g.ids.iter().map(|i| taken(*i)).min().unwrap_or("")).collect();
+    for id in all.iter().filter(|i| !placed.contains(i)) {
+        let at = taken(*id);
+        let n = starts.iter().rposition(|s| !s.is_empty() && *s <= at).unwrap_or(0);
+        match groups.get_mut(n) {
+            Some(g) => {
+                let k = g.ids.iter().position(|i| taken(*i) > at).unwrap_or(g.ids.len());
+                g.ids.insert(k, *id);
+            }
+            None => groups.push(Group { key: None, title: "not checked".into(), ids: vec![*id] }),
+        }
+    }
+    groups.retain(|g| !g.ids.is_empty());
+    let list = Arc::new(groups);
+    ctx.data_mut(|d| d.insert_temp(key, (sig, now, list.clone())));
+    list
+}
+
+fn section_groups(app: &LightcraftApp) -> Arc<Vec<Group>> {
+    let all = &app.export_page.all;
+    Arc::new(
+        app.export_page
+            .spans
+            .iter()
+            .map(|s| Group { key: None, title: s.section.title().to_string(), ids: all.iter().skip(s.start).take(s.len).copied().collect() })
+            .collect(),
+    )
+}
+
+/// Where each block of the grid goes: (the top of its header, the top of its first row of tiles, rows).
+fn group_blocks(groups: &[Group], headed: bool, cols: usize, row_h: f32) -> (Vec<(f32, f32, usize)>, f32) {
     let mut y = 0.0f32;
     let mut out = Vec::new();
-    for sp in spans {
-        let rows = sp.len.div_ceil(cols);
+    for g in groups {
+        let rows = g.ids.len().div_ceil(cols);
         let top = y;
         let tiles_top = if headed { y + SECTION_HEAD } else { y };
         y = tiles_top + (rows as f32 * row_h - TILE_ROW_GAP).max(0.0) + SECTION_GAP;
-        out.push((*sp, headed, top, tiles_top, rows));
+        out.push((top, tiles_top, rows));
     }
-    ((out), (y - SECTION_GAP).max(0.0))
+    (out, (y - SECTION_GAP).max(0.0))
 }
 
 fn tiles(app: &mut LightcraftApp, ui: &mut egui::Ui, grid: Rect, ctx: &egui::Context) {
     let t = Tokens::get(ui.ctx());
-    let all = app.export_page.all.clone();
-    let spans = app.export_page.spans.clone();
+    let mx = app.export_page.opts.opts.moments.clone();
+    let by_folder = matches!(mx.folders, MomentFolders::Only | MomentFolders::Also);
+    let custom = by_folder && mx.custom.on;
+    let groups = if by_folder { folder_groups(app, ctx, &mx) } else { section_groups(app) };
+    // the headers show when there is more than the edited photos to tell apart
+    let headed = by_folder || app.export_page.spans.iter().any(|s| s.section != Section::Edited);
+    let order: Vec<PhotoId> = groups.iter().flat_map(|g| g.ids.iter().copied()).collect();
+    app.export_page.grid_order = Arc::new(order);
     let target = app.ui.export_page.tile;
     // the columns follow the width: as many as fit at about the size asked for
     let w = grid.width();
     let cols = (((w + TILE_GAP) / (target + TILE_GAP)).floor() as usize).max(1);
     let tile = ((w - TILE_GAP * (cols - 1) as f32) / cols as f32).floor().max(40.0);
     let row_h = tile + TILE_ROW_GAP;
-    let (blocks, height) = section_blocks(&spans, cols, row_h);
+    let (blocks, height) = group_blocks(&groups, headed, cols, row_h);
     let ppp = ctx.pixels_per_point();
     let mut clicks: Vec<(u64, egui::Modifiers, bool)> = Vec::new();
+    // the photos on their way to another place (ids, in grid order)
+    let drag_id = egui::Id::new("export-grid-drag");
+    let mut drag: Option<Vec<u64>> = ctx.data(|d| d.get_temp(drag_id));
+    let mut drop: Option<Value> = None;
     egui::ScrollArea::vertical().id_salt("exportPhotosScroll").auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
         let (area, _) = ui.allocate_exact_size(vec2(w, height), Sense::hover());
         register(ui.ctx(), "scroll:exportPhotos", grid);
-        for (sp, headed, top, tiles_top, rows) in &blocks {
-            // (a section out of view is not drawn)
+        if let Some(want) = app.export_page.jump.take()
+            && let Some((_, (top, ..))) = groups.iter().zip(&blocks).find(|(g, _)| g.key.as_deref() == Some(want.as_str()))
+        {
+            ui.scroll_to_rect(Rect::from_min_size(area.min + vec2(0.0, *top), vec2(w, grid.height())), Some(Align::TOP));
+        }
+        let ptr = ui.input(|i| i.pointer.latest_pos()).filter(|p| grid.contains(*p));
+        for (n, (g, (top, tiles_top, rows))) in groups.iter().zip(&blocks).enumerate() {
+            // (a block out of view is not drawn)
             let bottom = tiles_top + *rows as f32 * row_h;
             if bottom < viewport.top() - row_h || *top > viewport.bottom() + row_h {
                 continue;
             }
-            if *headed {
+            // the first checked photo from place `k` on that isn't moving: what a drop lands in front of
+            let landing = |app: &LightcraftApp, k: usize, moving: &[u64]| -> Option<u64> {
+                g.ids.iter().skip(k).find(|i| app.export_page.is_checked(**i) && !moving.contains(&i.0)).map(|i| i.0)
+            };
+            if headed {
                 let head = Rect::from_min_size(area.min + vec2(0.0, *top), vec2(w, ROW_H));
-                let checked = all.iter().skip(sp.start).take(sp.len).filter(|id| app.export_page.is_checked(**id)).count();
-                let text = format!("{} · {checked} of {}", sp.section.title(), sp.len);
+                let checked = g.ids.iter().filter(|id| app.export_page.is_checked(**id)).count();
+                let text = format!("{} · {checked} of {}", g.title, g.ids.len());
                 ui.painter().text(head.left_center(), Align2::LEFT_CENTER, &text, t.semibold(12.5), t.text);
-                register(ui.ctx(), format!("label:exportSection-{}", sp.section.title()), head);
+                let name = if g.key.is_some() { format!("label:exportGroup-{n}") } else { format!("label:exportSection-{}", g.title) };
+                register(ui.ctx(), name, head);
+                if drag.is_some()
+                    && ptr.is_some_and(|p| head.contains(p))
+                    && let Some(key) = &g.key
+                {
+                    ui.painter().rect_stroke(head, CornerRadius::same(4), Stroke::new(2.0, t.accent), StrokeKind::Inside);
+                    drop = Some(json!({"folder": key}));
+                }
             }
             let first = (((viewport.top() - tiles_top) / row_h).floor().max(0.0) as usize).saturating_sub(1);
             let last = ((((viewport.bottom() - tiles_top) / row_h).ceil().max(0.0)) as usize + 1).min(*rows);
             for row in first..last {
                 for col in 0..cols {
                     let k = row * cols + col;
-                    if k >= sp.len {
-                        break;
-                    }
-                    let Some(id) = all.get(sp.start + k).copied() else { break };
+                    let Some(id) = g.ids.get(k).copied() else { break };
                     let r = Rect::from_min_size(area.min + vec2(col as f32 * (tile + TILE_GAP), tiles_top + row as f32 * row_h), vec2(tile, tile));
                     if !ui.clip_rect().intersects(r) {
                         continue;
                     }
                     let checked = app.export_page.is_checked(id);
-                    let (click, on_box) = tile_ui(app, ui, &t, id, r, checked, ppp);
+                    let movable = by_folder && checked;
+                    let picked = custom && app.export_page.tree_picked.contains(&id.0);
+                    let (click, on_box, started) = tile_ui(app, ui, &t, id, r, checked, ppp, movable, picked);
+                    if started {
+                        // every picked photo moves; a drag from one that isn't picked moves it alone
+                        let moving = if picked {
+                            let set = &app.export_page.tree_picked;
+                            app.export_page.grid_order.iter().map(|i| i.0).filter(|i| set.contains(i)).collect()
+                        } else {
+                            vec![id.0]
+                        };
+                        drag = Some(moving);
+                    }
                     if let Some(m) = click {
                         clicks.push((id.0, m, on_box));
+                    }
+                    if let (Some(moving), Some(p), Some(key)) = (&drag, ptr, &g.key)
+                        && r.contains(p)
+                        && !moving.contains(&id.0)
+                    {
+                        let after = p.x >= r.center().x;
+                        let x = if after { r.right() + TILE_GAP / 2.0 } else { r.left() - TILE_GAP / 2.0 };
+                        ui.painter().line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(3.0, t.accent));
+                        let mut q = json!({"folder": key});
+                        if let Some(b) = landing(app, k + usize::from(after), moving) {
+                            q["before"] = json!(b);
+                        }
+                        drop = Some(q);
                     }
                 }
             }
         }
+        if let Some(moving) = &drag {
+            if let Some(p) = ui.input(|i| i.pointer.latest_pos()) {
+                // near the top or bottom edge the grid scrolls by itself
+                if p.y < grid.top() + 36.0 {
+                    ui.scroll_with_delta(vec2(0.0, 14.0));
+                } else if p.y > grid.bottom() - 36.0 {
+                    ui.scroll_with_delta(vec2(0.0, -14.0));
+                }
+                let label = format!("{} photo{}.", moving.len(), if moving.len() == 1 { "" } else { "s" });
+                let lp = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("export-grid-ghost")));
+                let g = lp.layout_no_wrap(label, t.font(12.0), t.text);
+                let box_r = Rect::from_min_size(p + vec2(14.0, 14.0), g.size() + vec2(16.0, 8.0));
+                lp.rect(box_r, 6.0, t.button, Stroke::new(1.0, t.accent), StrokeKind::Inside);
+                lp.galley(box_r.min + vec2(8.0, 4.0), g, t.text);
+            }
+            ui.ctx().request_repaint();
+        }
+    });
+    if !ctx.input(|i| i.pointer.primary_down())
+        && let Some(moving) = drag.take()
+        && let Some(mut q) = drop
+    {
+        q["ids"] = json!(moving);
+        if let Err(e) = app.run("exportPage.movePhotos", q) {
+            log::warn!("export page: move: {e}");
+        }
+    }
+    ctx.data_mut(|d| match drag {
+        Some(v) => {
+            d.insert_temp(drag_id, v);
+        }
+        None => d.remove::<Vec<u64>>(drag_id),
     });
     for (id, m, on_box) in clicks {
         if on_box {
             pick(app, &[id], "toggle");
+        } else if custom {
+            // custom.order.: the picture picks what a drag moves (the box still checks), as in the tree
+            tree_click(app, ctx, id, m);
         } else {
             pick(app, &[id], mode_of(m));
         }
     }
 }
 
-/// One thumbnail with its check box. Returns the click (its modifiers, and whether it was on the box).
-fn tile_ui(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, id: PhotoId, r: Rect, checked: bool, ppp: f32) -> (Option<egui::Modifiers>, bool) {
-    let resp = ui.interact(r, egui::Id::new(("export-tile", id.0)), Sense::click());
+/// A click on a photo of the grid with custom.order. on: this one, ⌘-click add / remove, ⇧-click the run.
+fn tree_click(app: &mut LightcraftApp, ctx: &egui::Context, id: u64, m: egui::Modifiers) {
+    let anchor_id = egui::Id::new("export-tree-anchor");
+    let mode = crate::panels::grid::pick_mode(m);
+    let order = app.export_page.grid_order.clone();
+    let at = |id: u64| order.iter().position(|p| p.0 == id);
+    let run = ctx.data(|d| d.get_temp::<u64>(anchor_id)).and_then(at).zip(at(id));
+    let q = match (mode, run) {
+        ("range", Some((a, b))) => {
+            let ids: Vec<u64> = order.iter().take(a.max(b) + 1).skip(a.min(b)).map(|p| p.0).collect();
+            json!({"ids": ids, "mode": "replace"})
+        }
+        ("toggle", _) => json!({"ids": [id], "mode": "toggle"}),
+        _ => json!({"ids": [id], "mode": "replace"}),
+    };
+    if mode != "range" || run.is_none() {
+        ctx.data_mut(|d| d.insert_temp(anchor_id, id));
+    }
+    if let Err(e) = app.run("exportPage.treePick", q) {
+        log::warn!("export page: pick: {e}");
+    }
+}
+
+/// One thumbnail with its check box. Returns the click (its modifiers, and whether it was on the box) and whether a
+/// drag started on it.
+#[allow(clippy::too_many_arguments)]
+fn tile_ui(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    id: PhotoId,
+    r: Rect,
+    checked: bool,
+    ppp: f32,
+    movable: bool,
+    picked: bool,
+) -> (Option<egui::Modifiers>, bool, bool) {
+    let sense = if movable { Sense::click_and_drag() } else { Sense::click() };
+    let resp = ui.interact(r, egui::Id::new(("export-tile", id.0)), sense);
+    let started = movable && resp.drag_started();
     register(ui.ctx(), format!("exportTile:{}", id.0), r);
     let p = ui.painter();
     p.rect_filled(r, 3.0, t.cell);
@@ -2152,6 +2383,9 @@ fn tile_ui(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, id: PhotoId, 
         p.rect_filled(img, 0.0, Color32::from_black_alpha(150));
     } else {
         p.rect_stroke(r, 3.0, Stroke::new(2.0, t.accent), StrokeKind::Inside);
+    }
+    if picked {
+        p.rect_filled(r, 3.0, t.accent.gamma_multiply(0.35));
     }
     // on a drive that isn't connected
     if drive_off(app, id) {
@@ -2181,11 +2415,11 @@ fn tile_ui(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, id: PhotoId, 
     }
     let m = ui.input(|i| i.modifiers);
     if cbr.clicked() {
-        (Some(m), true)
+        (Some(m), true, started)
     } else if resp.clicked() {
-        (Some(m), false)
+        (Some(m), false, started)
     } else {
-        (None, false)
+        (None, false, started)
     }
 }
 
@@ -3631,6 +3865,9 @@ fn paint_tree(
                     if whole && picked.is_some() {
                         targets.push((rr, DropOn::Folder(*i)));
                     }
+                    // (under the arrow, pencil and name, which are added after it)
+                    let line_click = ui.interact(rr, egui::Id::new(("export-folder-row", *i)), Sense::click());
+                    let mut go = line_click.clicked();
                     let hot = ui.rect_contains_pointer(rr) || renaming;
                     if hot {
                         p.rect_filled(rr.shrink2(vec2(6.0, 1.0)), CornerRadius::same(4), t.hover.gamma_multiply(0.5));
@@ -3694,6 +3931,11 @@ fn paint_tree(
                         let nb = ui.interact(name_rect, egui::Id::new(("export-folder-name", *i)), Sense::click());
                         reg(ui.ctx(), format!("label:exportFolderLabel-{i}"), name_rect);
                         start |= nb.double_clicked();
+                        go |= nb.clicked();
+                    }
+                    if go {
+                        cmds.push(("exportPage.jump", json!({"folder": f.key})));
+                        ui.ctx().request_repaint();
                     }
                     if start && st.rename.is_none() {
                         st.rename = Some((f.key.clone(), f.name.clone()));

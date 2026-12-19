@@ -296,8 +296,44 @@ fn view_moments(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"on": on, "active": s.moments_active()}))
 }
 
+/// `moments.words {word?, to?, reset?}`: the folder wording kept for every export; with nothing given, just lists it.
+fn words(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "moments.words";
+    let known = || crate::moments::WORDS.iter().flat_map(|(_, w)| w.iter());
+    let mut changed = false;
+    if p.get("reset").and_then(Value::as_bool) == Some(true) {
+        s.moments.prefs.words.clear();
+        changed = true;
+    } else if let Some(word) = str_param(p, "word") {
+        if !known().any(|w| *w == word) {
+            return Err(bad(C, format!("no folder word `{word}` (see moments.words)")));
+        }
+        let to = crate::export::MomentsExport::clean_name(str_param(p, "to").unwrap_or(""));
+        if to.is_empty() || to == word {
+            s.moments.prefs.words.remove(word);
+        } else {
+            s.moments.prefs.words.insert(word.to_string(), to);
+        }
+        changed = true;
+    }
+    if changed {
+        s.moments.rev += 1;
+        s.save_prefs()?;
+    }
+    Ok(json!({"words": s.moments.prefs.words, "known": known().collect::<Vec<_>>()}))
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
+        cmd!(
+            "moments.words",
+            "Folder Naming Defaults",
+            [],
+            None,
+            "{word?, to?, reset?} → {words, known} — what the moment folders of every export are called (Settings ▸ export. ▸ naming defaults.)",
+            always,
+            words
+        ),
         cmd!(
             "moments.rename",
             "Rename Moment",

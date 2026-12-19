@@ -460,7 +460,7 @@ fn before_the_ceremony_there_is_no_reception_and_after_it_no_getting_ready() {
     a.extend((0..40).map(|i| (BASE + 1200 + i * 10, picture(&mut rng, 3))));
     let s = shots_of(&[&a]);
     let c = cluster_labelled(&s, 1, &[None], &[], &vocab());
-    assert_eq!(names(&c), vec!["family", "ceremony", "details", "reception"], "{:?}", c.moments.iter().map(Vec::len).collect::<Vec<_>>());
+    assert_eq!(names(&c), vec!["family portraits", "ceremony", "details", "reception"], "{:?}", c.moments.iter().map(Vec::len).collect::<Vec<_>>());
     // without a ceremony in the day the same frames keep their reception and their getting ready
     let mut b: Frames = (0..40).map(|i| (BASE + i * 10, blend(&mut rng, 3, 6))).collect();
     b.extend((0..40).map(|i| (BASE + 400 + i * 10, blend(&mut rng, 0, 1))));
@@ -471,7 +471,7 @@ fn before_the_ceremony_there_is_no_reception_and_after_it_no_getting_ready() {
     d.extend((0..40).map(|i| (BASE + 400 + i * 10, blend(&mut rng, 3, 6))));
     d.extend((0..40).map(|i| (BASE + 800 + i * 10, picture(&mut rng, 2))));
     let c = cluster_labelled(&shots_of(&[&d]), 1, &[None], &[], &vocab());
-    assert_eq!(names(&c), vec!["family", "ceremony"]);
+    assert_eq!(names(&c), vec!["family portraits", "ceremony"]);
     assert_eq!(c.moments.iter().map(Vec::len).collect::<Vec<_>>(), vec![80, 40]);
 }
 
@@ -807,7 +807,7 @@ fn named_set(moments: &[(&str, usize, &str)]) -> crate::moments::MomentSet {
 }
 
 fn names_of(set: &crate::moments::MomentSet, total: usize, o: &crate::export::MomentsExport) -> Vec<String> {
-    crate::moments::folder_list(set, total, o).into_iter().map(|f| f.name).collect()
+    crate::moments::folder_list(set, total, o, &Default::default()).into_iter().map(|f| f.name).collect()
 }
 
 #[test]
@@ -829,7 +829,7 @@ fn folder_names_follow_the_num_time_and_count_chips_and_default_to_the_plain_lab
     // no photos without a time: no `no-time` folder
     assert_eq!(names_of(&set, 110, &on(false, false, false)), ["girls-getting-ready", "first-look", "reception"]);
     // the counts are the photos in each
-    let counts: Vec<usize> = crate::moments::folder_list(&set, 115, &M::default()).iter().map(|f| f.count).collect();
+    let counts: Vec<usize> = crate::moments::folder_list(&set, 115, &M::default(), &Default::default()).iter().map(|f| f.count).collect();
     assert_eq!(counts, [3, 105, 2, 5]);
 }
 

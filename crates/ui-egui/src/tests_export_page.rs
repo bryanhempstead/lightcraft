@@ -1193,6 +1193,56 @@ fn custom_page(tag: &str, size: egui::Vec2) -> (Headless, crate::tests_library2:
 }
 
 #[test]
+fn export_page_grid_shows_the_folders_drags_between_them_and_jumps_from_the_tree() {
+    let (mut h, _dir) = custom_page("export-page-grid-groups", egui::vec2(1600.0, 1000.0));
+    let chrono = arrangement(&mut h);
+    assert!(widget(&mut h, "label:exportGroup-0").is_some(), "the grid is headed by folder");
+    look(&mut h, "exportui/grid-groups.png");
+    let tile = |id: u64| format!("exportTile:{id}");
+
+    // a photo dragged in the grid onto the left half of another folder's photo lands in front of it
+    let r = widget(&mut h, &tile(chrono[1][1])).unwrap();
+    drag_row(&mut h, &tile(chrono[0][0]), ((r[0] + r[2] * 0.25) as f32, (r[1] + r[3] / 2.0) as f32));
+    let a = arrangement(&mut h);
+    assert_eq!(a[1][..3], [chrono[1][0], chrono[0][0], chrono[1][1]], "{a:?}");
+    assert_eq!(a[0], chrono[0][1..], "and left its own folder");
+    assert!(h.app.export_page.opts.opts.moments.custom.on);
+    assert_eq!(h.app.export_page.checked_ids().len(), 20, "a drag changes no checks");
+
+    // a click on a folder's line in the tree brings its group to the top of the grid
+    h.app.ui.export_page.tile = 260.0;
+    settle(&mut h);
+    let grid = widget(&mut h, "scroll:exportPhotos").unwrap();
+    click(&mut h, "label:exportFolderLabel-3");
+    for _ in 0..30 {
+        h.step();
+    }
+    settle(&mut h);
+    let head = widget(&mut h, "label:exportGroup-3").expect("the group is in view");
+    assert!(head[1] - grid[1] < 40.0, "{head:?} at the top of {grid:?}");
+}
+
+#[test]
+fn export_page_folder_names_follow_the_naming_defaults_in_settings() {
+    let (mut h, _dir) = custom_page("export-page-words", egui::vec2(1600.0, 1000.0));
+    let names = |h: &mut Headless| -> Vec<String> {
+        let v = h.app.run("exportPage.groups", json!({})).unwrap();
+        v["groups"].as_array().unwrap().iter().map(|g| g["name"].as_str().unwrap().to_string()).collect()
+    };
+    let before = names(&mut h);
+    assert!(before.iter().all(|n| n.starts_with("moment")), "{before:?}");
+    h.app.run("app.settings", json!({"tab": "export"})).unwrap();
+    settle(&mut h);
+    assert!(widget(&mut h, "field:settingsWord-couple").is_some());
+    look(&mut h, "exportui/naming-defaults.png");
+    h.app.run("moments.words", json!({"word": "moment", "to": "scene"})).unwrap();
+    assert_eq!(names(&mut h)[0], before[0].replacen("moment", "scene", 1));
+    assert!(h.app.run("moments.words", json!({"word": "nope", "to": "x"})).is_err());
+    h.app.run("moments.words", json!({"reset": true})).unwrap();
+    assert_eq!(names(&mut h), before);
+}
+
+#[test]
 fn export_page_custom_order_drags_photos_within_and_between_folders_and_is_kept() {
     let (mut h, _dir) = custom_page("export-page-custom", egui::vec2(1600.0, 1000.0));
     let chrono = arrangement(&mut h);
